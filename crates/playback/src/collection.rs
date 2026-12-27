@@ -138,7 +138,7 @@ impl Collection {
             if let Some(clip) = entries.open_clip(id) {
                 return Ok(clip);
             }
-            entries.path(id).ok_or("unknown recording selection")?
+            entries.path(id).ok_or_else(|| entries.absence(id))?
         };
         // From before the attempt, so that a change during it is noticed.
         let found = Found::at(&path);

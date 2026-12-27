@@ -183,10 +183,9 @@ fn a_replaced_recording_goes_on_while_it_is_open_and_the_new_one_has_its_own_id(
     wait_until("another file is ready", || browser.ids("b.h5").len() == 1);
     let other = browser.ids("b.h5").remove(0);
     assert_eq!(shade(&browser, &other), Ok(3));
-    assert_eq!(
-        shade(&browser, &old),
-        Err("unknown recording selection".into())
-    );
+    let error = "the file of this recording was deleted or replaced";
+    assert_eq!(shade(&browser, &old), Err(error.into()));
+    assert_eq!(browser.select(&old).unwrap_err(), error);
     assert_eq!(browser.ids("a.h5"), [new]);
 }
 

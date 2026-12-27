@@ -144,6 +144,15 @@ impl Entries {
         Some(self.entry(id)?.file.path.clone())
     }
 
+    /// Why there is no [`path`](Self::path).
+    pub(super) fn absence(&self, id: RecordingId) -> &'static str {
+        if (1..=self.last_id).contains(&id.0) {
+            "the file of this recording was deleted or replaced"
+        } else {
+            "unknown recording selection"
+        }
+    }
+
     pub(super) fn next_pending(&self) -> Option<(RecordingId, PathBuf)> {
         let mut pending = self.all.iter().filter(|e| e.state == EntryState::Pending);
         pending
