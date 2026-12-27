@@ -51,7 +51,7 @@ load_main() {
         --jq '.workflow_runs[0].id // empty') || fail "GitHub cannot be asked"
     [ -n "$run" ] || fail "no build of the main branch has passed all checks yet"
     found=$(gh api "$actions/runs/$run/artifacts?per_page=100" --jq \
-        ".artifacts[] | select(.name == \"$file\" and (.expired | not)) | \"\\(.id) \\(.digest)\"") ||
+        "[.artifacts[] | select(.name == \"$file\" and (.expired | not))][0] // empty | \"\\(.id) \\(.digest)\"") ||
         fail "GitHub cannot be asked"
     [ -n "$found" ] || fail "GitHub stores no build of the newest commit that passed all checks, so the channel main has nothing to install at the moment"
     gh api "$actions/artifacts/${found%% *}/zip" >"$work/$file" || fail "the build cannot be loaded"
