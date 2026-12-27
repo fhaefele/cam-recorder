@@ -18,8 +18,8 @@ use crate::{
 /// How often an output is switched off before the process gives up and ends.
 const ATTEMPTS: u32 = 5;
 const RETRY_PAUSE: Duration = Duration::from_millis(10);
-/// How long it may take altogether until an output is off, and how long a call may take that
-/// switches one on. It takes milliseconds, so one that takes longer hangs.
+/// How long it may take altogether until an output is off, and how long the call may take that
+/// raises the acknowledgement. It takes milliseconds, so one that takes longer hangs.
 pub const SWITCH_OFF_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +36,7 @@ pub enum Output {
 /// without once somebody wants it off: either that succeeds after some attempts and within
 /// [`SWITCH_OFF_LIMIT`], or the alarm is raised and the process ends. This goes for every
 /// caller, also if the call never returns, because the watch looks at the time. It does the
-/// same for a call that switches an output on, which can have its effect and hang. If an
+/// same for the call that raises the acknowledgement, which can have its effect and hang. If an
 /// output may still be on at the end, the exit reason is [`ExitReason::OutputsUnknown`],
 /// and the recorder starts a cleanup. An output is switched on only while it is known to
 /// be off, and never after the alarm.
@@ -62,7 +62,7 @@ struct State {
 #[derive(Debug, Default)]
 struct Line {
     switch: Switch,
-    /// When each attempt to switch it began that has not ended. One that succeeds says
+    /// When each watched attempt to switch it began that has not ended. One that succeeds says
     /// nothing about a thread that hangs in another one.
     attempts: Vec<Instant>,
 }
@@ -232,7 +232,10 @@ impl Outputs {
                     }
                 });
             }
-            (cameras, state.line(output).begin_attempt())
+            // The recorder gives a start its own time, which can be longer.
+            let is_watched = matches!(output, Output::Acknowledgement);
+            let began = is_watched.then(|| state.line(output).begin_attempt());
+            (cameras, began)
         };
         let started = MonotonicNanos::now();
         let result = cameras.switch(output, true);
@@ -240,7 +243,9 @@ impl Outputs {
         {
             let mut state = self.state();
             state.line(output).switch.end_raising();
-            state.line(output).end_attempt(began);
+            if let Some(began) = began {
+                state.line(output).end_attempt(began);
+            }
         }
         match result {
             Ok(()) => Ok(Switched { started, completed }),
