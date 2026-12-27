@@ -73,6 +73,12 @@ impl Loader<'_> {
             self.findings
                 .add(Impact::Images, "configuration/fps", problem);
         }
+        let revision = consistency::revision(&contents.configuration.attributes);
+        self.note(
+            Impact::Evidence,
+            "configuration",
+            revision.map_err(Unreadable::from),
+        );
         for name in consistency::applied_window(&contents.configuration) {
             let place = format!("configuration/{name}");
             let problem = "contradicts the applied configuration";

@@ -542,7 +542,8 @@ pub(crate) fn ranges(settings: &Attributes, frame_rate: Option<f64>) -> Vec<Stri
 }
 
 /// Counts, lengths of time and rates are never negative, whatever happened
-/// during a recording. The drift of a clock can be.
+/// during a recording. The drift of a clock can be. A rate that nobody could
+/// measure is not a number.
 pub(crate) fn statistics(timing: &Attributes) -> impl Iterator<Item = String> {
     [
         "frame_id_gaps",
@@ -558,9 +559,19 @@ pub(crate) fn statistics(timing: &Attributes) -> impl Iterator<Item = String> {
     .filter(|name| timing.get(name).is_some())
     .filter(|name| {
         let number = timing.number(name);
-        !number.is_some_and(|number| number.is_finite() && number >= 0.0)
+        number.is_none_or(|number| number < 0.0)
     })
     .map(|name| format!("timing/{name} must be a nonnegative number"))
+}
+
+/// The recorder counts the changes of its settings from 0 on.
+pub(crate) fn revision(configuration: &Attributes) -> Result<(), &'static str> {
+    let name = "configuration_revision";
+    let revision = configuration.integer(name);
+    if configuration.contains(name) && revision.is_none_or(|revision| revision < 0) {
+        return Err("configuration_revision must be a nonnegative integer");
+    }
+    Ok(())
 }
 
 /// A command that is not completed has the time 0 there. The times of different

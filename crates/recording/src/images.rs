@@ -15,6 +15,8 @@ const MAX_DECODED_BYTES: u64 = 64 << 20;
 /// Reading that many takes a second or two. Images of up to a million samples can
 /// have one in every chunk.
 const MAX_CHUNKS_PER_FRAME: u64 = 1 << 20;
+/// Of the compression.
+const MAX_LEVEL: u32 = 9;
 const CHECKSUM_BYTES: usize = 4;
 /// Of images one after the other that are missing.
 const MAX_NAMED_RUNS: usize = 16;
@@ -154,6 +156,9 @@ impl Images {
 
     fn check_chunks(&self) -> Result<(), String> {
         let [rows, height, width] = self.chunk;
+        if height > self.height || width > self.width {
+            return Err("the image chunks are larger than an image".into());
+        }
         let chunks = product(&[self.height.div_ceil(height), self.width.div_ceil(width)]);
         let decoded = chunks
             .and_then(|chunks| product(&[chunks, rows, height, width, self.sample_bytes.into()]));
@@ -166,7 +171,11 @@ impl Images {
             match filter {
                 Filter::Shuffle { element_bytes }
                     if *element_bytes == u32::from(self.sample_bytes) => {}
-                Filter::Deflate { .. } | Filter::Fletcher32 => {}
+                Filter::Deflate { level } if level.is_none_or(|level| level <= MAX_LEVEL) => {}
+                Filter::Fletcher32 => {}
+                Filter::Deflate { .. } => {
+                    return Err("the images have an unknown compression level".into());
+                }
                 Filter::Shuffle { .. } => {
                     return Err("the images are shuffled with another sample size".into());
                 }
@@ -538,6 +547,8 @@ mod tests {
         assert!(!refused([3, 300, 4], [1, 256, 4], &ALL));
         assert!(!refused([u64::MAX, 4096, 4096], [1, 4096, 4096], &ALL));
         assert!(refused([3, 0, 4], [1, 1, 4], &ALL), "no pixels");
+        assert!(refused([3, 4, 4], [1, 5, 4], &ALL), "chunk height");
+        assert!(refused([3, 4, 4], [1, 4, 5], &ALL), "chunk width");
         assert!(refused([3, 4097, 4096], [1, 256, 4096], &ALL), "frame size");
         assert!(refused([3, u64::MAX, 4], [1, 256, 4], &ALL), "overflow");
         assert!(
@@ -552,6 +563,7 @@ mod tests {
             vec![Filter::Shuffle { element_bytes: 4 }, Filter::Fletcher32],
             vec![Filter::Shuffle { element_bytes: 0 }, Filter::Fletcher32],
             vec![Filter::Fletcher32, Filter::Fletcher32],
+            vec![Filter::Deflate { level: Some(10) }, Filter::Fletcher32],
             vec![],
             ALL[..2].to_vec(),
         ] {

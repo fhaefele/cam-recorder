@@ -1071,7 +1071,7 @@ fn statistics_are_no_negative_numbers() {
     let cases = [
         ("stall_count", -1.0),
         ("interval_stddev_ns", -0.5),
-        ("segment_rate_hz", f64::INFINITY),
+        ("segment_rate_hz", -99.5),
     ];
     for (name, value) in cases {
         let copy = Copy::of("valid.h5").edit(|root| {
@@ -1082,4 +1082,14 @@ fn statistics_are_no_negative_numbers() {
         assert_eq!(copy.problems(), [problem]);
         assert!(matches!(copy.open().playback(), Playback::Ready(_)));
     }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(CONFIGURATION).number("configuration_revision", -1);
+        // Python stores this for a rate that it could not measure.
+        let timing = root.at(CAMERA_1).at("timing");
+        timing
+            .set_attr_numeric("observed_rate_hz", &f64::NAN)
+            .unwrap();
+    });
+    let problem = "configuration: configuration_revision must be a nonnegative integer";
+    assert_eq!(copy.problems(), [problem]);
 }
