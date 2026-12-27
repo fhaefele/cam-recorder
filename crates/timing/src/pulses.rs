@@ -2,7 +2,10 @@ use std::{fmt, time::Duration};
 
 use cam_recorder_events::HostNanos;
 
-use crate::{CaptureId, Contradiction, FrameRate, OtherCapture};
+use crate::{
+    CaptureId, Contradiction, FrameRate, OtherCapture,
+    tolerances::{COUNTER_SPREAD_NS, at_most, signed_ns},
+};
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
 /// 30001 pulses after 37475 read 1940.
@@ -103,19 +106,30 @@ impl PulseCounter {
         let (last, last_began) = *self.last.get_or_insert((value, began));
         let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
-        // Twice the applied rate leaves room for the time a read itself takes.
-        let possible = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
-        let possible = possible.saturating_add(2);
+        let possible = self.possible(signed_ns(ended, last_began));
         if pulses > possible {
             return Err(PulseCountError::TooManyPulses { pulses, possible });
         }
         self.pulses += pulses;
         self.last = Some((value, began));
-        if possible >= PULSE_COUNT_MODULUS {
+        // A wrap must not go unnoticed even if the generator runs at twice its rate.
+        let most = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
+        if most.saturating_add(2) >= PULSE_COUNT_MODULUS {
             let ambiguous = PulseCountError::AmbiguousGap { elapsed };
             self.uncertain.get_or_insert(ambiguous);
         }
         Ok(())
+    }
+
+    /// The most pulses that the counter can show in a time that the host measured. Every rise
+    /// confirms the reading before it, so more must not be accepted than the rate allows.
+    fn possible(&self, elapsed_ns: i128) -> u64 {
+        let shortest_ns = self.rate.period_ns() - self.rate.drift_ns();
+        let longest_ns = at_most(elapsed_ns.max(0)) + COUNTER_SPREAD_NS;
+        let periods = longest_ns / i128::from(shortest_ns.max(1));
+        // One pulse needs no time, and the first one can be shown right before the second.
+        let more = if self.pulses == 0 { 2 } else { 1 };
+        u64::try_from(periods).map_or(u64::MAX, |periods| periods.saturating_add(more))
     }
 }
 
@@ -593,7 +607,7 @@ mod tests {
             audit.sample(499, SECOND),
             Err(PulseCountError::TooManyPulses {
                 pulses: 65_535,
-                possible: 402
+                possible: 227
             })
         );
         let mut audit = begin(200.0, quiet(65_535, &[0]));
@@ -689,8 +703,9 @@ mod tests {
 
     #[test]
     fn a_value_that_cannot_be_true_is_left_out() {
-        // Outside of the range, back by some pulses, and more than twice the rate.
-        for wrong in [70_000, 150, 1100] {
+        // Outside of the range, back by some pulses, and one pulse more than fits into the
+        // time with all tolerances.
+        for wrong in [70_000, 150, 200 + 227] {
             let mut audit = begin(200.0, quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
             assert!(audit.sample(wrong, SECOND).is_err());
@@ -714,7 +729,7 @@ mod tests {
         for pulses in 1..39_000 {
             let error = PulseCountError::TooManyPulses {
                 pulses: 14_537,
-                possible: 4,
+                possible: 2,
             };
             assert_eq!(audit.sample(pulses, reading), Err(error));
         }

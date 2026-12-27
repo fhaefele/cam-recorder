@@ -46,8 +46,8 @@ proptest! {
         let mut run = PulseRun::begin(OWN, rig.rate(), &timings, first, now).unwrap();
         let (last, samples) = readings.split_last().unwrap();
         let time = |pulses: u64| (pulses as f64 * 1e9 / RATE_HZ) as u64;
-        // Twice the rate and two pulses more are possible in a pause. The pulses since the
-        // last value that can be true decide.
+        // The counter may have wrapped if twice the rate and two pulses more reach its range.
+        // The pulses since the last value that can be true decide.
         let (mut pulses, mut pause, mut is_known) = (0, 0, true);
         let mut was_wrong = false;
         for &(more, is_wrong) in samples {

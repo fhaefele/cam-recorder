@@ -6,8 +6,8 @@ use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Contradiction,
     Delivery, FrameMismatch, FrameRate, GroupStatus, Inconclusive, InvalidSegment, OtherCapture,
-    PairingFault, PairingFaultCause, PulseRun, QuietBoundary, SegmentProof, Unsettled,
-    UnsettledReason, WrongBoundary, capture_deadline,
+    PairingFault, PairingFaultCause, PulseCountError, PulseRun, QuietBoundary, SegmentProof,
+    Unsettled, UnsettledReason, WrongBoundary, capture_deadline,
 };
 
 use crate::simulator::{Camera, Deviation, Reading, Rig, Run};
@@ -1192,10 +1192,33 @@ fn a_reading_after_the_stop_proves_nothing() {
     let rig = without_readings(Rig::at(200.0, vec![late, camera.skipping(&[0])]));
     let (mut run, _, _) = play(&rig);
     run.stop_generator();
-    // The next pulse never came, and the counter then shows two that do not exist.
+    // The next pulse never came, and the counter then shows one that does not exist.
     let due = all as i64 * 5 * MS;
     run.read(&Reading::at(due + 2 * MS), all);
-    run.read(&Reading::at(due + 3 * MS), all + 2);
+    run.read(&Reading::at(due + 3 * MS), all + 1);
+    assert!(!confirmed(&run).is_empty());
+    assert_eq!(judge(confirmed(&run), &run), SegmentProof::Open);
+}
+
+/// The generator has stopped by itself. The counter then shows two pulses more, for which there
+/// was not enough time.
+#[test]
+fn a_count_that_rose_too_fast_confirms_no_reading_before_it() {
+    let all = START + 20;
+    let mut camera = Camera::steady(all);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let late = camera.clone().delayed(0, vec![5 * MS; all]);
+    let rig = without_readings(Rig::at(200.0, vec![late, camera.skipping(&[0])]));
+    let (mut run, _, _) = play(&rig);
+    let due = all as i64 * 5 * MS;
+    run.read(&Reading::at(due + 2 * MS), all);
+    assert_eq!(
+        run.try_to_read(&Reading::at(due + 3 * MS), all + 2),
+        Err(PulseCountError::TooManyPulses {
+            pulses: 2,
+            possible: 1,
+        })
+    );
     assert!(!confirmed(&run).is_empty());
     assert_eq!(judge(confirmed(&run), &run), SegmentProof::Open);
 }

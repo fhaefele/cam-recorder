@@ -2,7 +2,11 @@ use std::time::Duration;
 
 use cam_recorder_events::HostNanos;
 
-use crate::{CameraTiming, Contradiction, FrameRate, pairing::saturate};
+use crate::{
+    CameraTiming, Contradiction, FrameRate,
+    pairing::saturate,
+    tolerances::{at_least, signed_ns},
+};
 
 /// A frame may end this much sooner than exposure and readout after the counter
 /// showed its pulse. This covers the read-back values, the way of the pulse to the
@@ -20,12 +24,6 @@ use crate::{CameraTiming, Contradiction, FrameRate, pairing::saturate};
 /// 700 Hz and exposures from 0.1 ms to nearly the whole period, no frame ended more than
 /// 0.1 ms sooner than exposure and readout after its pulse.
 const EARLIEST_END_NS: i128 = 200_000;
-
-/// This part of a time that the host measured from a frame to a reading is given up. It
-/// covers a clock that is up to a seventh too fast or a ninth too slow. The kernel lets a
-/// program that sets the clock change its rate by up to 10.05 %. So much tolerance costs
-/// little, because this time is short whenever the comparison is tight.
-const HOST_CLOCK_TOLERANCE: i128 = 8;
 
 /// Part of a period by which readings move from pulse to pulse. The golden ratio
 /// spreads any number of them evenly, so that some come just before a pulse.
@@ -239,16 +237,6 @@ impl RunningComparison {
 /// The latest time at which the counter showed the pulse of a frame that ended then.
 fn latest_pulse_ns(ended_ns: u64, frame_end_ns: i64) -> i128 {
     i128::from(ended_ns) - i128::from(frame_end_ns) + EARLIEST_END_NS
-}
-
-/// The least time on the clock of the transfers if the host measured this one. Both
-/// times and the tolerance are rounded to 1 ns.
-const fn at_least(host_ns: i128) -> i128 {
-    host_ns - host_ns.abs() / HOST_CLOCK_TOLERANCE - 2
-}
-
-fn signed_ns(time: HostNanos, reference: HostNanos) -> i128 {
-    i128::from(time.0) - i128::from(reference.0)
 }
 
 #[cfg(test)]

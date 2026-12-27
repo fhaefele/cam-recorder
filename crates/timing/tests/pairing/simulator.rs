@@ -9,9 +9,9 @@ use std::{
 use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId,
-    Contradiction, Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseReading,
-    PulseRun, QuietBoundary, Refused, RunEnd, SegmentProof, StoppedRun, Unsettled, UnsettledReason,
-    WrongBoundary,
+    Contradiction, Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseCountError,
+    PulseReading, PulseRun, QuietBoundary, Refused, RunEnd, SegmentProof, StoppedRun, Unsettled,
+    UnsettledReason, WrongBoundary,
 };
 
 /// Time of the first pulse on the clock of the frame grabber.
@@ -329,14 +329,24 @@ impl Run {
 
     /// Passes on a reading that finds this number of pulses.
     pub fn read(&mut self, reading: &Reading, pulses: usize) {
+        self.try_to_read(reading, pulses).unwrap();
+    }
+
+    /// The same with a number that may not be possible.
+    pub fn try_to_read(&mut self, reading: &Reading, pulses: usize) -> Result<(), PulseCountError> {
         let reading = PulseReading {
             capture: self.capture,
             pulse_count: raw(pulses),
             began: self.host_time(reading.began),
             ended: self.host_time(reading.ended),
         };
-        let counted = self.read_pulses(reading).unwrap();
+        let counted = self.read_pulses(reading);
+        let counted = counted.map_err(|refused| match refused {
+            Refused::Failed(error) => error,
+            Refused::OtherCapture(_) => unreachable!("the reading is of this capture"),
+        })?;
         self.report(counted.contradiction);
+        Ok(())
     }
 
     fn host_time(&self, ns: i64) -> HostNanos {
