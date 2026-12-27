@@ -8,7 +8,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseReport};
-use cam_recorder_camera_supervisor::{CameraProcess, CleanUpEnd, End, Exit, Outputs};
+use cam_recorder_camera_supervisor::{CameraProcess, CleanUpEnd, End, Exit, LaunchId, Outputs};
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
     SessionLog,
@@ -69,6 +69,8 @@ enum Work {
 /// 4. [`finish`](Self::finish) waits for the writers.
 pub struct Session<S> {
     core: Core,
+    /// Only this process can supply the next shutdown evidence.
+    launch: Option<LaunchId>,
     pool: Option<PoolId>,
     sink: S,
     files: Files,
@@ -82,6 +84,12 @@ pub struct Session<S> {
 pub struct Ended {
     /// The pool is in it if the camera process can no longer write to it.
     pub process: End,
+}
+
+impl Ended {
+    fn cleanup<'a>(&self, end: Option<&'a CleanUpEnd>) -> Option<&'a CleanUpEnd> {
+        end.filter(|end| end.launch.as_ref() == Some(&self.process.launch))
+    }
 }
 
 /// How a session ended.
@@ -99,16 +107,23 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         sink: S,
     ) -> Result<Self, PlanError> {
-        plan.revision.check_names(process.requested_cameras())?;
+        plan.revision.check_request(process.open_request())?;
         check_opened(process, &plan.opened)?;
         let pool_bytes = process.pool().map_or(0, ImagePool::bytes);
         let core = Core::new(plan, pool_bytes, process.id(), now())?;
-        Self::with_core(core, run, process.pool().map(ImagePool::id), sink)
+        Self::with_core(
+            core,
+            run,
+            process.launch().clone(),
+            process.pool().map(ImagePool::id),
+            sink,
+        )
     }
 
     pub(crate) fn with_core(
         core: Core,
         run: RunDirectory,
+        launch: LaunchId,
         pool: Option<PoolId>,
         sink: S,
     ) -> Result<Self, PlanError> {
@@ -124,6 +139,7 @@ impl<S: EventSink> Session<S> {
             let _ = sender.send(Work::Writer(number, answer));
         });
         Ok(Self {
+            launch: Some(launch),
             pool,
             core,
             sink,
@@ -149,15 +165,18 @@ impl<S: EventSink> Session<S> {
         self.core.recovery_since()
     }
 
-    /// Count a recovery open immediately before sending it.
+    /// Register the new process before asking it to open the cameras.
     /// Each attempt must end with either a successful restart or retirement.
-    pub fn opening(&mut self) -> Result<(), PlanError> {
+    pub fn opening(&mut self, process: &CameraProcess<'_>) -> Result<(), PlanError> {
+        self.opening_for(process.launch().clone())
+    }
+
+    pub(crate) fn opening_for(&mut self, launch: LaunchId) -> Result<(), PlanError> {
         let result = self.core.opening();
-        if result.is_err() && self.disposition() != Disposition::Stopping {
-            self.fail(Problem {
-                kind: ErrorType::Hardware,
-                message: "The previous camera process was not retired before opening".into(),
-            });
+        if result.is_ok() {
+            self.launch = Some(launch);
+        } else if self.disposition() != Disposition::Stopping {
+            self.reject_process("The previous camera process was not retired before opening");
         }
         result
     }
@@ -214,7 +233,8 @@ impl<S: EventSink> Session<S> {
 
     fn capture_using(&mut self, mut process: CameraProcess<'_>, mut inputs: Inputs<'_>) -> Ended {
         let run = AssertUnwindSafe(|| {
-            if !self.core.may_start(process.id())
+            if self.launch.as_ref() != Some(process.launch())
+                || !self.core.may_start(process.id())
                 || self.pool.is_none()
                 || process.pool().map(ImagePool::id) != self.pool
             {
@@ -344,6 +364,7 @@ impl<S: EventSink> Session<S> {
 
     /// An unannounced process may have changed the outputs after the last retirement.
     fn reject_process(&mut self, message: &str) -> Problem {
+        self.launch = None;
         let problem = Problem {
             kind: ErrorType::Hardware,
             message: message.into(),
@@ -366,6 +387,12 @@ impl<S: EventSink> Session<S> {
         clean_up: Option<&CleanUpEnd>,
     ) -> Result<Option<ImagePool>, Problem> {
         let end = &ended.process;
+        if self.launch.take().as_ref() != Some(&end.launch) {
+            return Err(self.reject_process(
+                "The shutdown report does not belong to the current camera process",
+            ));
+        }
+        let clean_up = ended.cleanup(clean_up);
         let reusable = end
             .pool
             .as_ref()
@@ -432,21 +459,16 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         route: &AcknowledgementRoute,
     ) -> Result<(), PlanError> {
-        if !self.core.opening {
-            self.reject_process("No replacement opening was announced");
+        if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
+            self.reject_process("This replacement process was not announced");
             return Err(PlanError::NotRecovering);
         }
         if self.disposition() == Disposition::Stopping {
             return Err(PlanError::NotRecovering);
         }
         let result = check_opened(process, opened).and_then(|actual| {
-            self.core.restart(
-                actual,
-                process.id(),
-                process.requested_cameras(),
-                route,
-                now(),
-            )
+            self.core
+                .restart(actual, process.id(), process.open_request(), route, now())
         });
         if let Err(error) = &result {
             self.fail(Problem {
@@ -480,8 +502,12 @@ impl<S: EventSink> Session<S> {
         clean_up: Option<&CleanUpEnd>,
         stop_waiting: impl FnMut(&mut S, usize) -> bool,
     ) -> Report {
-        if !self.core.managed && self.core.closed.is_none() {
-            self.core.cameras_closed(closed(ended, clean_up), now());
+        if !self.core.managed
+            && self.core.closed.is_none()
+            && self.launch.as_ref() == Some(&ended.process.launch)
+        {
+            self.core
+                .cameras_closed(closed(ended, ended.cleanup(clean_up)), now());
             self.perform(None);
         }
         self.finish_retired_until(stop_waiting)
@@ -716,6 +742,7 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
         released: Ok(()),
     };
     let cleanup = CleanUpEnd {
+        launch: None,
         report: Ok(report.clone()),
         output: Default::default(),
     };
@@ -757,6 +784,7 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
             Some(&cleanup)
         ));
         let failed = CleanUpEnd {
+            launch: None,
             report: Ok(bad),
             output: Default::default(),
         };

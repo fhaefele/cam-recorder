@@ -104,7 +104,8 @@ pub use child::{CameraProgram, Exit};
 pub use clean_up::CleanUpEnd;
 pub use output::Output;
 pub use process::{
-    CameraProcess, End, Event, Failure, Group, HandOverRefused, Operation, Outputs, RequestError,
+    CameraProcess, End, Event, Failure, Group, HandOverRefused, LaunchId, Operation, Outputs,
+    RequestError,
 };
 
 /// How long the board may write after its process was killed.
@@ -266,7 +267,7 @@ impl Supervisor {
         if report.exit == Exit::StillRunning {
             self.stuck = Some(Stuck::Running(child));
         } else if !given_back {
-            self.begin_clean_up();
+            self.begin_clean_up(None);
         }
         let found = match discovery {
             Some(discovery) => search_result(discovery.found, report.exit),
@@ -328,7 +329,7 @@ impl Supervisor {
         if child.wait(Duration::ZERO) == Exit::StillRunning {
             self.stuck = Some(Stuck::Running(child));
         } else if may_have_begun {
-            self.begin_clean_up();
+            self.begin_clean_up(None);
         }
         Err(error)
     }
@@ -347,7 +348,7 @@ impl Supervisor {
                     Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
                 self.stuck = Some(stuck);
             } else if matches!(stuck, Stuck::Running(_)) {
-                self.begin_clean_up();
+                self.begin_clean_up(None);
                 self.wait_for_clean_up();
             }
         }
@@ -373,8 +374,8 @@ impl Supervisor {
     }
 
     /// The previous process has ended. Until the cleanup is complete the device stays open.
-    fn begin_clean_up(&mut self) {
-        match CleanUp::start(&self.program, &self.limits, &self.device) {
+    fn begin_clean_up(&mut self, launch: Option<LaunchId>) {
+        match CleanUp::start(&self.program, &self.limits, &self.device, launch) {
             Ok(clean_up) => self.clean_up = Some(clean_up),
             Err(end) => {
                 self.keep_device();
@@ -636,7 +637,7 @@ mod tests {
             let (done, ended) = mpsc::channel();
             let work = thread::spawn(move || {
                 if cleanup {
-                    supervisor.begin_clean_up();
+                    supervisor.begin_clean_up(None);
                 } else {
                     assert!(supervisor.start().is_err());
                 }
