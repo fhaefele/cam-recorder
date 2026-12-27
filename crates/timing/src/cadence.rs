@@ -1,5 +1,7 @@
 use std::{collections::VecDeque, time::Duration};
 
+use cam_recorder_events::{DeviceNanos, HostNanos};
+
 use crate::{FrameRate, pairing::saturate};
 
 const WINDOW: usize = 64;
@@ -71,17 +73,21 @@ impl CameraCadence {
         self.received_ns.clear();
     }
 
-    /// Adds the next frame. `transferred_ns` is the end of its transfer on the
-    /// clock of the frame grabber, where 0 means that there is none.
-    /// `received_ns` is the time of receipt on the monotonic clock of the host.
-    pub fn observe(&mut self, number: u64, transferred_ns: Option<u64>, received_ns: u64) {
+    /// Adds the next frame. `transferred` is the end of its transfer, where 0 means that
+    /// there is none. `received` is the time when the driver gave the frame.
+    pub fn observe(
+        &mut self,
+        number: u64,
+        transferred: Option<DeviceNanos>,
+        HostNanos(received_ns): HostNanos,
+    ) {
         self.frames += 1;
         match self.last_number.replace(number) {
             Some(last) if number <= last => self.transfers = TransferClock::default(),
             Some(last) => self.gaps = self.gaps.saturating_add(number - last - 1),
             None => {}
         }
-        if let Some(transferred_ns) = transferred_ns.filter(|&ns| ns > 0) {
+        if let Some(DeviceNanos(transferred_ns)) = transferred.filter(|&DeviceNanos(ns)| ns > 0) {
             self.observe_transfer(number, transferred_ns);
         }
         if self.received_ns.back().is_some_and(|&l| received_ns <= l) {
@@ -234,14 +240,18 @@ mod tests {
         CameraCadence::new(rate, deadline)
     }
 
+    fn observe(cadence: &mut CameraCadence, number: u64, transferred: Option<u64>, received: u64) {
+        cadence.observe(number, transferred.map(DeviceNanos), HostNanos(received));
+    }
+
     /// Feeds consecutive frames with these transfer intervals.
     fn feed(cadence: &mut CameraCadence, start_ns: u64, intervals_ns: &[u64]) -> u64 {
         let mut time = start_ns;
         let first = cadence.last_number.map_or(1, |number| number + 1);
-        cadence.observe(first, Some(time), time + 700);
+        observe(cadence, first, Some(time), time + 700);
         for (number, interval) in (first + 1..).zip(intervals_ns) {
             time += interval;
-            cadence.observe(number, Some(time), time + 700);
+            observe(cadence, number, Some(time), time + 700);
         }
         time
     }
@@ -297,8 +307,13 @@ mod tests {
     #[test]
     fn frames_lost_by_the_driver_are_gaps_and_not_drift() {
         let mut cadence = cadence();
-        cadence.observe(4, Some(1_000), 1_100);
-        cadence.observe(7, Some(1_000 + 3 * PERIOD_NS), 1_100 + 3 * PERIOD_NS);
+        observe(&mut cadence, 4, Some(1_000), 1_100);
+        observe(
+            &mut cadence,
+            7,
+            Some(1_000 + 3 * PERIOD_NS),
+            1_100 + 3 * PERIOD_NS,
+        );
         let statistics = cadence.statistics();
         assert_eq!(statistics.frame_id_gaps, 2);
         assert_eq!(statistics.drift_ns, 0);
@@ -313,7 +328,7 @@ mod tests {
             (3, None),
             (4, Some(7_005_000_000 + 2 * PERIOD_NS)),
         ] {
-            cadence.observe(number, transferred_ns, number * PERIOD_NS);
+            observe(&mut cadence, number, transferred_ns, number * PERIOD_NS);
         }
         let statistics = cadence.statistics();
         assert_eq!(statistics.observed_frames, 4);
@@ -325,19 +340,19 @@ mod tests {
     #[test]
     fn totals_beyond_their_range_stay_at_its_end() {
         let mut cadence = cadence();
-        cadence.observe(0, None, 1);
-        cadence.observe(u64::MAX, None, 2);
+        observe(&mut cadence, 0, None, 1);
+        observe(&mut cadence, u64::MAX, None, 2);
         cadence.restart();
-        cadence.observe(0, None, 3);
-        cadence.observe(3, None, 4);
+        observe(&mut cadence, 0, None, 3);
+        observe(&mut cadence, 3, None, 4);
         assert_eq!(cadence.statistics().frame_id_gaps, u64::MAX);
 
         for (number, transferred_ns, drift_ns) in
             [(2_000_000_000_000, 2, i64::MIN), (1, u64::MAX, i64::MAX)]
         {
             let mut cadence = self::cadence();
-            cadence.observe(0, Some(1), 1);
-            cadence.observe(number, Some(transferred_ns), 2);
+            observe(&mut cadence, 0, Some(1), 1);
+            observe(&mut cadence, number, Some(transferred_ns), 2);
             let statistics = cadence.statistics();
             assert_eq!(statistics.drift_ns, drift_ns);
             assert_eq!(statistics.drift_ppm < 0.0, drift_ns < 0);
@@ -384,7 +399,12 @@ mod tests {
         let end = feed(&mut cadence, 1, &[PERIOD_NS; 3]);
         cadence.restart();
         assert_eq!(cadence.statistics().observed_rate_hz, None);
-        cadence.observe(1, Some(end + 9_000_000_000), end + 9_000_000_000);
+        observe(
+            &mut cadence,
+            1,
+            Some(end + 9_000_000_000),
+            end + 9_000_000_000,
+        );
         let statistics = cadence.statistics();
         assert_eq!(statistics.observed_frames, 5);
         assert_eq!(

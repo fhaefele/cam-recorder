@@ -288,7 +288,7 @@ proptest! {
         let wait = (capture_deadline(rig.rate(), &cameras) - scheduling).as_nanos();
         let mut waiting_since = FIRST_PULSE_NS;
         for group in rig.groups() {
-            let complete = group.iter().flatten().filter_map(|frame| frame.timestamp_ns).max();
+            let complete = group.iter().flatten().filter_map(|frame| Some(frame.timestamp_ns?.0)).max();
             let complete = complete.unwrap();
             prop_assert!(u128::from(complete.saturating_sub(waiting_since)) <= wait);
             waiting_since = complete;

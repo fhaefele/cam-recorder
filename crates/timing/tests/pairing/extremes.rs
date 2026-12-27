@@ -1,7 +1,7 @@
 //! Numbers that no working hardware delivers. They must neither end the process nor
 //! turn into proof.
 
-use cam_recorder_events::HostNanos;
+use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
     BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     PulseReading, PulseRun, QuietBoundary, capture_deadline,
@@ -59,14 +59,14 @@ proptest! {
         for group in frames {
             let received = run.observe(CAPTURE, &group.map(|(number, ns)| Some(Delivery {
                 number,
-                timestamp_ns: Some(ns),
+                timestamp_ns: Some(DeviceNanos(ns)),
             })), time(group[1].0));
             groups.push(received.unwrap().group);
             if let Some((pulse_count, began, ended)) = readings.next() {
                 let (began, ended) = (time(began), time(ended));
                 let _ = run.read_pulses(PulseReading { capture: CAPTURE, pulse_count, began, ended });
             }
-            cadence.observe(group[0].0, Some(group[0].1), group[1].1);
+            cadence.observe(group[0].0, Some(DeviceNanos(group[0].1)), time(group[1].1));
             let _ = cadence.statistics();
         }
         let (mut run, ()) = run.stop_generator(now, || ());

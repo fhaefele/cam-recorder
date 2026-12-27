@@ -372,7 +372,9 @@ impl PulseRun {
             *observed += u64::from(delivery.is_some());
         }
         // A group without a fault has a timestamp for every camera.
-        let ended = deliveries.iter().map(|frame| frame.as_ref()?.timestamp_ns);
+        let ended = deliveries
+            .iter()
+            .map(|frame| Some(frame.as_ref()?.timestamp_ns?.0));
         if let (Ok(status), Some(ended_ns)) = (&status, ended.collect()) {
             self.running.observe(status.group, ended_ns, received);
         }

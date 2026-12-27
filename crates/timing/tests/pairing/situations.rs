@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use cam_recorder_events::HostNanos;
+use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Contradiction,
     Delivery, FrameMismatch, FrameRate, GroupStatus, Inconclusive, InvalidSegment, OtherCapture,
@@ -618,7 +618,7 @@ fn skips_of_two_cameras_right_after_each_other_do_not_cancel() {
 fn a_transfer_clock_that_starts_again_ends_the_run() {
     let at = START + 3;
     let (mut run, [left, mut right]) = settled(at);
-    right.timestamp_ns = Some(12_345);
+    right.timestamp_ns = Some(DeviceNanos(12_345));
     let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
     assert_eq!(
         fault.cause,
@@ -666,9 +666,9 @@ fn the_reason_of_a_fault_names_the_cameras() {
 fn a_missing_timestamp_is_never_accepted() {
     for (at, timestamp_ns) in [
         (0, None),
-        (0, Some(0)),
+        (0, Some(DeviceNanos(0))),
         (START + 4, None),
-        (START + 4, Some(0)),
+        (START + 4, Some(DeviceNanos(0))),
     ] {
         let (mut run, [left, mut right]) = settled(at);
         right.timestamp_ns = timestamp_ns;
@@ -689,7 +689,7 @@ fn nothing_is_called_on_time_before_the_time_is_known() {
     let frame = |number, ms: u64| {
         Some(Delivery {
             number,
-            timestamp_ns: Some(1_000_000_000 + ms * 1_000_000),
+            timestamp_ns: Some(DeviceNanos(1_000_000_000 + ms * 1_000_000)),
         })
     };
     run.observe(&[frame(1, 10), frame(1, 9)]).unwrap();
@@ -1390,12 +1390,12 @@ fn a_boundary_of_another_capture_that_did_not_settle_changes_nothing() {
 }
 
 /// Timestamps that say nothing, from the one of the frame before.
-fn unusable_clocks() -> [fn(Option<u64>) -> Option<u64>; 4] {
+fn unusable_clocks() -> [fn(Option<DeviceNanos>) -> Option<DeviceNanos>; 4] {
     [
         |_| None,
-        |_| Some(0),
+        |_| Some(DeviceNanos(0)),
         |before| before,
-        |before| before.map(|ns| ns - 1),
+        |before| before.map(|DeviceNanos(ns)| DeviceNanos(ns - 1)),
     ]
 }
 
