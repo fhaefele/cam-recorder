@@ -1,11 +1,9 @@
-//! The guarantees stated on `PairingMonitor`, on simulated camera groups that
+//! The guarantees stated on `PulseRun`, on simulated camera groups that
 //! use the documented bounds in full.
 
 use std::{collections::BTreeSet, ops::RangeInclusive, time::Duration};
 
-use cam_recorder_timing::{
-    FrameRate, PairingFaultCause, PairingMonitor, PulseRun, SegmentProof, capture_deadline,
-};
+use cam_recorder_timing::{FrameRate, PairingFaultCause, PulseRun, SegmentProof, capture_deadline};
 use proptest::prelude::*;
 
 use crate::simulator::{Camera, FIRST_PULSE_NS, Host, Reading, Rig, Run};
@@ -34,10 +32,10 @@ pub fn limits(rate_hz: f64) -> Limits {
     let rate = FrameRate::from_hz(rate_hz).unwrap();
     let period = rate.period_ns();
     Limits {
-        start: PairingMonitor::settling_groups(rate) as usize,
-        longest_delay: PairingMonitor::longest_delay(rate) as usize,
+        start: PulseRun::settling_groups(rate) as usize,
+        longest_delay: PulseRun::longest_delay(rate) as usize,
         period,
-        spread: PairingMonitor::jitter_bound_ns(rate) - 1,
+        spread: PulseRun::jitter_bound_ns(rate) - 1,
         least_step: period.unsigned_abs().div_ceil(20) as i64,
         before_next: (1e9 / (rate_hz * (1.0 + 200e-6))) as i64 - 1,
     }
@@ -240,7 +238,7 @@ fn check_claims(rig: &Rig) -> Result<(Run, Option<usize>), TestCaseError> {
     let mut resolved = start;
     for (index, group) in rig.groups().iter().enumerate() {
         let result = run.observe(group);
-        let confirmed = run.pairing().confirmed();
+        let confirmed = run.confirmed();
         prop_assert_eq!(confirmed.start as usize, start);
         let end = confirmed.end as usize;
         for group in resolved..end {
@@ -309,12 +307,12 @@ proptest! {
         let groups = rig.groups().len();
         let Limits { start, longest_delay, .. } = limits(rig.rate_hz);
         let (run, stopped) = check_claims(&rig)?;
-        prop_assert!(run.pairing().confirmed().end as usize <= pulse.max(start));
+        prop_assert!(run.confirmed().end as usize <= pulse.max(start));
         let latest = pulse.max(start) + longest_delay;
         if latest < groups {
             prop_assert!(stopped.is_some_and(|group| group <= latest));
         }
-        if let Some(fault) = run.pairing().fault() {
+        if let Some(fault) = run.fault() {
             prop_assert!(fault.first_group() as usize <= pulse.max(start));
             prop_assert!(fault.first_group() as usize + longest_delay >= pulse);
             // If all others are late as well, they may have skipped the pulse too.
@@ -352,7 +350,7 @@ proptest! {
         }
         // With the audit nothing torn is ever published.
         rig.stop(&mut run);
-        for group in start..run.pairing().received_groups() as usize {
+        for group in start..run.received_groups() as usize {
             let proof = run.judge(group as u64..group as u64 + 1);
             prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
         }
@@ -443,7 +441,7 @@ proptest! {
         let camera = camera.index(cameras.len());
         cameras[camera].skipped.insert(pulse);
         let (run, stopped) = check_claims(&Rig { slow_ppm, ..Rig::at(rate_hz, cameras) })?;
-        prop_assert!(run.pairing().confirmed().end as usize <= pulse.max(limits.start));
+        prop_assert!(run.confirmed().end as usize <= pulse.max(limits.start));
         prop_assert!(stopped.is_some());
     }
 
@@ -460,8 +458,11 @@ proptest! {
                 break;
             }
         }
+        let shown = run.compared_groups();
+        let has_fault = run.fault().is_some();
         rig.stop(&mut run);
-        for group in limits(rig.rate_hz).start..run.pairing().received_groups() as usize {
+        prop_assert!(!has_fault || run.compared_groups() == shown);
+        for group in limits(rig.rate_hz).start..run.received_groups() as usize {
             let proof = run.judge(group as u64..group as u64 + 1);
             prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));
         }
@@ -644,7 +645,7 @@ proptest! {
             .collect();
         cameras[1].skipped.insert(skip);
         let (run, stopped) = check_claims(&Rig { slow_ppm, ..Rig::at(rate_hz, cameras) })?;
-        let fault = run.pairing().fault();
+        let fault = run.fault();
         prop_assert_eq!(stopped, Some(skip + 1));
         prop_assert_eq!(fault.map(|fault| fault.first_group() as usize), Some(skip));
     }
@@ -652,7 +653,7 @@ proptest! {
 
 #[test]
 fn the_bound_leaves_room_for_the_measured_jitter() {
-    let bound = |hz| PairingMonitor::jitter_bound_ns(FrameRate::from_hz(hz).unwrap());
+    let bound = |hz| PulseRun::jitter_bound_ns(FrameRate::from_hz(hz).unwrap());
     assert_eq!(bound(200.0), 2_432_933);
     assert_eq!(bound(50.0), 9_923_962);
     assert_eq!(bound(700.0), 695_056);
@@ -679,7 +680,7 @@ fn a_generator_at_the_edge_of_the_tolerance_is_followed() {
             for group in rig.groups() {
                 assert!(run.observe(&group).unwrap().late.is_empty(), "{rate_hz} Hz");
             }
-            assert_eq!(run.pairing().confirmed().end as usize, groups);
+            assert_eq!(run.confirmed().end as usize, groups);
         }
     }
 }

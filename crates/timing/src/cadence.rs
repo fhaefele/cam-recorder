@@ -20,7 +20,8 @@ pub struct CadenceStatistics {
     pub observed_frames: u64,
     pub frame_id_gaps: u64,
     pub nonmonotonic_timestamps: u64,
-    /// Intervals longer than the capture deadline.
+    /// Intervals longer than the [capture deadline](crate::capture_deadline), which is
+    /// 122 ms at 200 Hz with 4 ms exposure.
     pub stall_count: u64,
     pub longest_interval_ns: u64,
     pub interval_stddev_ns: f64,
@@ -221,12 +222,16 @@ fn window_rate_hz(times_ns: &VecDeque<u64>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CameraTiming, capture_deadline};
 
     const PERIOD_NS: u64 = 5_000_000;
+    const DEADLINE_NS: u64 = 122_000_000;
 
     fn cadence() -> CameraCadence {
         let rate = FrameRate::from_hz(200.0).unwrap();
-        CameraCadence::new(rate, Duration::from_millis(43))
+        let camera = CameraTiming::new(4000.0, 4680.0).unwrap();
+        let deadline = capture_deadline(rate, &[camera]);
+        CameraCadence::new(rate, deadline)
     }
 
     /// Feeds consecutive frames with these transfer intervals.
@@ -280,12 +285,12 @@ mod tests {
     fn a_single_stall_is_counted_without_becoming_drift() {
         let mut cadence = cadence();
         let mut intervals = [PERIOD_NS; 63];
-        intervals[20] = 43_000_001;
+        intervals[20] = DEADLINE_NS + 1;
         feed(&mut cadence, 1, &intervals);
         let statistics = cadence.statistics();
         assert_eq!(statistics.stall_count, 1);
-        assert_eq!(statistics.longest_interval_ns, 43_000_001);
-        assert_eq!(statistics.drift_ns, 38_000_001);
+        assert_eq!(statistics.longest_interval_ns, DEADLINE_NS + 1);
+        assert_eq!(statistics.drift_ns, (DEADLINE_NS + 1 - PERIOD_NS) as i64);
         assert!(!statistics.sustained_drift);
     }
 
@@ -363,7 +368,7 @@ mod tests {
     #[test]
     fn a_clock_that_goes_back_starts_a_new_window_and_keeps_totals() {
         let mut cadence = cadence();
-        feed(&mut cadence, 900_000_000, &[PERIOD_NS, 50_000_000]);
+        feed(&mut cadence, 900_000_000, &[PERIOD_NS, DEADLINE_NS + 1]);
         feed(&mut cadence, 5_000, &[PERIOD_NS; 2]);
         let statistics = cadence.statistics();
         assert_eq!(statistics.observed_frames, 6);

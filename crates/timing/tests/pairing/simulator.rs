@@ -1,16 +1,17 @@
-//! A camera group that answers pulses, for tests of the pairing monitor.
+//! A camera group that answers pulses, for tests of a run.
 
 use std::{
     collections::{BTreeSet, VecDeque},
     ops::{Deref, DerefMut, Range},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
 };
 
+use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId,
-    Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseReading, PulseRun,
-    QuietBoundary, Refused, SegmentProof, StoppedRun, Unsettled, UnsettledReason, WrongBoundary,
+    Contradiction, Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseReading,
+    PulseRun, QuietBoundary, Refused, RunEnd, SegmentProof, StoppedRun, Unsettled, UnsettledReason,
+    WrongBoundary,
 };
 
 /// Time of the first pulse on the clock of the frame grabber.
@@ -118,19 +119,21 @@ impl Reading {
 /// program takes meanwhile.
 pub struct Run {
     capture: CaptureId,
+    cameras: usize,
     rate_hz: f64,
     /// Empty after the stop.
     running: Option<PulseRun>,
     stopped: Option<StoppedRun>,
     fast_ppm: i64,
     /// The host clock at the first pulse.
-    first_pulse: Instant,
+    first_pulse: HostNanos,
     latencies_ns: Vec<i64>,
     /// With the number of pulses.
     readings: VecDeque<(Reading, usize)>,
     now: i64,
     /// What the run has handed out for each group.
     groups: Vec<CaptureGroups>,
+    contradictions: Vec<Contradiction>,
 }
 
 impl Deref for Run {
@@ -156,7 +159,7 @@ impl Run {
     ) -> Result<GroupStatus, PairingFault> {
         let ends = deliveries.iter().filter_map(|frame| (*frame)?.timestamp_ns);
         let ends = ends.map(|end| end.saturating_sub(FIRST_PULSE_NS) as i64);
-        let group = self.pairing().received_groups() as usize;
+        let group = self.groups.len();
         let latency = self
             .latencies_ns
             .get(group % self.latencies_ns.len().max(1));
@@ -165,7 +168,28 @@ impl Run {
         let (capture, received) = (self.capture, self.host_time(self.now));
         let received = PulseRun::observe(self, capture, deliveries, received).unwrap();
         self.groups.push(received.group);
+        self.report(received.contradiction);
         received.status
+    }
+
+    pub fn received_groups(&self) -> u64 {
+        self.groups.len() as u64
+    }
+
+    pub fn has_contradiction(&self) -> bool {
+        self.contradiction().is_some()
+    }
+
+    /// All that the run has returned.
+    pub fn contradictions(&self) -> &[Contradiction] {
+        &self.contradictions
+    }
+
+    fn report(&mut self, found: Option<Contradiction>) {
+        self.contradictions.extend(found);
+        assert_eq!(self.contradiction(), self.contradictions.last());
+        let agrees = matches!(self.audit(), Some(AuditDecision::Agreed { .. }));
+        assert!(!agrees || self.contradictions.is_empty());
     }
 
     /// Groups that this run has received.
@@ -191,7 +215,7 @@ impl Run {
     pub fn refuse_evidence_of(&mut self, other: &Self, group: Option<&Vec<Option<Delivery>>>) {
         let now = self.host_time(self.now);
         if let Some(group) = group {
-            let cameras = self.pairing().camera_count();
+            let cameras = self.cameras;
             let mut group = group.clone();
             group.resize(cameras, None);
             PulseRun::observe(self, other.capture, &group, now).unwrap_err();
@@ -208,7 +232,7 @@ impl Run {
 
     /// The same at the stop.
     pub fn refuse_boundaries_of(&mut self, other: &Self) {
-        let received = vec![self.groups.len(); self.pairing().camera_count()];
+        let received = vec![self.groups.len(); self.cameras];
         self.stop_of(other.capture, self.groups.len(), &received, false)
             .unwrap_err();
         self.give_up_of(other.capture).unwrap_err();
@@ -227,14 +251,14 @@ impl Run {
     /// The program stops waiting for quiet counts.
     pub fn give_up(&mut self, unsettled: Unsettled) -> Result<(), WrongBoundary> {
         let read = self.stop_generator();
-        let stopped = self.stopped().stop(Err(unsettled), read);
-        stopped.map(drop)
+        let end = self.stopped().stop(Err(unsettled), read)?;
+        self.report_end(end);
+        Ok(())
     }
 
     /// Counts of this capture that may not be for its cameras.
     pub fn try_to_stop(&mut self, pulses: usize, received: &[usize]) -> Result<(), WrongBoundary> {
-        let stopped = self.stop_of(self.capture, pulses, received, false);
-        stopped.map(drop)
+        self.stop_of(self.capture, pulses, received, false)
     }
 
     /// `unwatched` if so much time passed since the last reading that the counter may
@@ -257,17 +281,24 @@ impl Run {
         pulses: usize,
         received: &[usize],
         unwatched: bool,
-    ) -> Result<&AuditDecision, WrongBoundary> {
+    ) -> Result<(), WrongBoundary> {
         let mut read = self.stop_generator();
         if unwatched {
             read = self.wait(40_000.0);
         }
         let end = boundary(capture, pulses, received);
-        self.stopped().stop(Ok(end), read)
+        let end = self.stopped().stop(Ok(end), read)?;
+        self.report_end(end);
+        Ok(())
+    }
+
+    fn report_end(&mut self, end: RunEnd) {
+        assert_eq!(Some(&end.audit), self.audit());
+        self.report(end.contradiction);
     }
 
     /// Returns a time after which the program has every reading.
-    pub fn stop_generator(&mut self) -> Instant {
+    pub fn stop_generator(&mut self) -> HostNanos {
         let began = self.host_time(self.now);
         if let Some(run) = self.running.take() {
             self.stopped = Some(run.stop_generator(began, || ()).0);
@@ -279,7 +310,7 @@ impl Run {
         self.stopped.as_mut().unwrap()
     }
 
-    fn wait(&mut self, periods: f64) -> Instant {
+    fn wait(&mut self, periods: f64) -> HostNanos {
         self.now += (periods * 1e9 / self.rate_hz) as i64;
         self.pass_readings();
         self.host_time(self.now)
@@ -302,18 +333,14 @@ impl Run {
             began: self.host_time(reading.began),
             ended: self.host_time(reading.ended),
         };
-        self.read_pulses(reading).unwrap();
+        let counted = self.read_pulses(reading).unwrap();
+        self.report(counted.contradiction);
     }
 
-    fn host_time(&self, ns: i64) -> Instant {
+    fn host_time(&self, ns: i64) -> HostNanos {
         let ns = i128::from(ns) * i128::from(1_000_000 + self.fast_ppm);
         let ns = ns.div_euclid(1_000_000) as i64;
-        let distance = Duration::from_nanos(ns.unsigned_abs());
-        if ns < 0 {
-            self.first_pulse - distance
-        } else {
-            self.first_pulse + distance
-        }
+        HostNanos(self.first_pulse.0.saturating_add_signed(ns))
     }
 }
 
@@ -344,11 +371,13 @@ impl Rig {
             pulses
         });
         let count = |reading: &Reading| pulses.partition_point(|&pulse| pulse <= reading.counted);
-        let first_pulse = Instant::now() + Duration::from_secs(1);
-        let before = first_pulse - Duration::from_millis(1);
+        // More than any time before the first pulse.
+        let first_pulse = HostNanos(1 << 60);
+        let before = HostNanos(first_pulse.0 - 1_000_000);
         let baseline = boundary(self.capture, 0, &nothing);
         Run {
             capture: self.capture,
+            cameras: self.cameras.len(),
             rate_hz: self.rate_hz,
             running: PulseRun::begin(self.capture, self.rate(), &timings, baseline, before).ok(),
             stopped: None,
@@ -361,6 +390,7 @@ impl Rig {
                 .collect(),
             now: 0,
             groups: Vec::new(),
+            contradictions: Vec::new(),
         }
     }
 

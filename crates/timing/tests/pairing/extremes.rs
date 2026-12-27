@@ -1,8 +1,7 @@
 //! Numbers that no working hardware delivers. They must neither end the process nor
 //! turn into proof.
 
-use std::time::{Duration, Instant};
-
+use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     PulseReading, PulseRun, QuietBoundary, capture_deadline,
@@ -50,8 +49,8 @@ proptest! {
             CameraTiming::new(3.6e9, 3.6e9).unwrap(),
         ];
         let deadline = capture_deadline(rate, &cameras);
-        let now = Instant::now();
-        let time = |seconds| now.checked_add(Duration::from_secs(seconds)).unwrap_or(now);
+        let now = HostNanos(1_000_000_000);
+        let time = HostNanos;
         let mut readings = readings.into_iter();
         let baseline = boundary(baseline.0, baseline.1);
         let mut run = PulseRun::begin(CAPTURE, rate, &cameras, baseline, now).unwrap();
@@ -71,7 +70,7 @@ proptest! {
             let _ = cadence.statistics();
         }
         let (mut run, ()) = run.stop_generator(now, || ());
-        run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
+        let _ = run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
         for group in &groups {
             let _ = run.judge(group);
         }

@@ -1,8 +1,7 @@
 //! What the counts at the stop say about pulses and frames, with readings that come after any
 //! pause or cannot be true.
 
-use std::time::{Duration, Instant};
-
+use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CaptureId, PulseReading, PulseRun,
     QuietBoundary,
@@ -42,19 +41,19 @@ proptest! {
     ) {
         let rig = Rig::at(RATE_HZ, vec![Camera::steady(1); before.len()]);
         let timings: Vec<_> = rig.cameras.iter().map(Camera::timing).collect();
-        let mut now = Instant::now();
+        let mut now = HostNanos(1_000_000_000);
         let first = boundary(baseline, &before);
         let mut run = PulseRun::begin(OWN, rig.rate(), &timings, first, now).unwrap();
         let (last, samples) = readings.split_last().unwrap();
-        let time = |pulses: u64| Duration::from_secs_f64(pulses as f64 / RATE_HZ);
+        let time = |pulses: u64| (pulses as f64 * 1e9 / RATE_HZ) as u64;
         // Twice the rate and two pulses more are possible in a pause. The pulses since the
         // last value that can be true decide.
         let (mut pulses, mut pause, mut is_known) = (0, 0, true);
         for &(more, is_wrong) in samples {
             pulses += more;
             pause += more;
-            now += time(more);
-            is_known &= !is_wrong && 2 * pause + 3 < WRAP;
+            now.0 += time(more);
+            is_known &= 2 * pause + 3 < WRAP;
             let shown = (baseline + pulses) % WRAP;
             let counted = run.read_pulses(PulseReading {
                 capture: OWN,
@@ -62,13 +61,13 @@ proptest! {
                 began: now,
                 ended: now,
             });
-            prop_assert!(!is_known || counted == Ok(pulses));
+            prop_assert_eq!(counted.ok().map(|counted| counted.pulses), (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;
             }
         }
         pulses += last.0;
-        now += time(last.0);
+        now.0 += time(last.0);
         is_known &= 2 * (pause + last.0) + 3 < WRAP;
         let (mut run, ()) = run.stop_generator(now, || ());
         let frames = before.iter().zip(&missing);
@@ -76,13 +75,15 @@ proptest! {
             frames.map(|(before, missing)| (before + pulses).saturating_sub(*missing)).collect();
         let fewer: Vec<_> = received.iter().zip(&before).map(|(end, before)| end.checked_sub(*before)).collect();
         let end = boundary((baseline + pulses) % WRAP, &received);
-        let agreed = matches!(run.stop(Ok(end), now), Ok(AuditDecision::Agreed { .. }));
+        let end = run.stop(Ok(end), now).unwrap();
+        prop_assert_eq!(run.contradiction(), end.contradiction.as_ref());
+        let agreed = matches!(end.audit, AuditDecision::Agreed { .. });
         let is_complete = fewer.iter().all(|&frames| frames == Some(pulses));
         prop_assert!(!agreed || is_complete);
         prop_assert!(!is_known || pulses == 0 || agreed == is_complete);
         // Right counts are never doubted, and frames of a single camera never disappear.
-        prop_assert!(!(is_complete && run.has_contradiction()));
+        prop_assert!(!(is_complete && end.contradiction.is_some()));
         let differ = fewer.iter().any(|frames| *frames != fewer[0]);
-        prop_assert!(!(differ || is_known && !is_complete) || run.has_contradiction());
+        prop_assert!(!(differ || is_known && !is_complete) || end.contradiction.is_some());
     }
 }
