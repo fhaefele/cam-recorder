@@ -1190,6 +1190,23 @@ fn pulses_that_the_counter_shows_with_different_delays_prove_and_refute_nothing_
     assert_eq!(judged(13_000, true), (SegmentProof::Proven, 0));
 }
 
+/// The counter shows pulse 10 as much later than pulse 9 as is allowed. A clock that runs fast
+/// makes the time between them look even longer, but the generator has not paused.
+#[test]
+fn a_pulse_that_the_counter_shows_late_is_no_pause_of_the_generator() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(30); 2]);
+    rig.counter_ns = vec![0; 30];
+    rig.counter_ns[10] = 10_000;
+    rig.host.fast_ppm = vec![142_000];
+    // The first two both find ten pulses.
+    let around = [9 * 5 * MS, 10 * 5 * MS + 9_999];
+    let later = rig.pulses_ns().skip(11).map(|ns| ns - 1000);
+    let readings = around.into_iter().chain(later);
+    rig.host.readings = Some(readings.map(Reading::at).collect());
+    let (run, _, _) = play(&rig);
+    assert_eq!(run.compared_groups(), 30);
+}
+
 /// The counter shows the first pulse about 0.1 ms later than all others. With a short exposure
 /// and readout its frames can come before that.
 #[test]
