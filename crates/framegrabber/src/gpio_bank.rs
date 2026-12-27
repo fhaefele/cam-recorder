@@ -308,38 +308,43 @@ fn last_lines(text: &str) -> String {
 
 /// The settings of bank 0, which is the front connector, in the short or the long
 /// form of the tool. `None` if one is missing or shown with two values.
+///
+/// Only what follows the name of this bank counts, because the tool also prints examples and
+/// the settings of other banks.
 fn parse(output: &str) -> Option<GpioBank> {
-    let mut bank = "0".to_owned();
+    let mut is_front = false;
     let (mut inputs, mut bias, mut outputs) = (Once::Unseen, Once::Unseen, Once::Unseen);
     for line in output.lines() {
-        let line = line.to_ascii_lowercase();
-        let words: Vec<&str> = line
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .filter(|word| !word.is_empty())
-            .collect();
-        let named = words.windows(2).find(|pair| pair[0] == "bank");
-        let named = named.map(|pair| pair[1]).or(words.first().copied());
-        if let Some(number) = named.filter(|word| word.bytes().all(|byte| byte.is_ascii_digit())) {
-            bank = number.to_owned();
-        }
-        if bank != "0" {
+        let line = line.trim().to_ascii_lowercase();
+        if let Some((bank, rest)) = named_bank(&line) {
+            is_front = bank == "0";
+            let short: Vec<_> = rest.split(',').map(str::trim).collect();
+            if let (true, [a @ ("se" | "ds"), b @ ("pu" | "pd"), c @ ("ni" | "in")]) =
+                (is_front, &short[..])
+            {
+                inputs.see(if *a == "se" { "se" } else { "ds" });
+                bias.see(if *b == "pu" { "pu" } else { "pd" });
+                outputs.see(if *c == "ni" { "ni" } else { "in" });
+            }
             continue;
         }
-        for three in words.windows(3) {
-            match three {
-                [a @ ("se" | "ds"), b @ ("pu" | "pd"), c @ ("ni" | "in")] => {
-                    inputs.see(if *a == "se" { "se" } else { "ds" });
-                    bias.see(if *b == "pu" { "pu" } else { "pd" });
-                    outputs.see(if *c == "ni" { "ni" } else { "in" });
-                }
-                ["inputs", "are", "single-ended"] => inputs.see("se"),
-                ["inputs", "are", "differential"] => inputs.see("ds"),
-                ["inputs", "have", "pull-ups"] => bias.see("pu"),
-                ["inputs", "have", "pull-downs"] => bias.see("pd"),
-                ["outputs", "are", "not-inverted"] => outputs.see("ni"),
-                ["outputs", "are", "inverted"] => outputs.see("in"),
-                _ => {}
-            }
+        // Something else begins here.
+        if line.starts_with("board") || line.contains("bank") {
+            is_front = false;
+        }
+        if !is_front {
+            continue;
+        }
+        let words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        let words: Vec<_> = words.filter(|word| !word.is_empty()).take(3).collect();
+        match words[..] {
+            ["inputs", "are", "single-ended"] => inputs.see("se"),
+            ["inputs", "are", "differential"] => inputs.see("ds"),
+            ["inputs", "have", "pull-ups"] => bias.see("pu"),
+            ["inputs", "have", "pull-downs"] => bias.see("pd"),
+            ["outputs", "are", "not-inverted"] => outputs.see("ni"),
+            ["outputs", "are", "inverted"] => outputs.see("in"),
+            _ => {}
         }
     }
     Some(GpioBank {
@@ -347,6 +352,32 @@ fn parse(output: &str) -> Option<GpioBank> {
         bias: bias.value()?,
         outputs: outputs.value()?,
     })
+}
+
+/// The number of the bank whose settings begin in this line, and what follows the colon. The
+/// line begins with `Bank 0`, `Board 0, bank 0` or `0:`.
+fn named_bank(line: &str) -> Option<(&str, &str)> {
+    let (name, rest) = line.split_once(':').unwrap_or((line, ""));
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if is_number(name) {
+        return Some((name, rest));
+    }
+    let name = match name.strip_prefix("board ") {
+        Some(board) => {
+            board
+                .split_once(',')
+                .filter(|(number, _)| is_number(number))?
+                .1
+        }
+        None => name,
+    };
+    // Its label can follow, such as "Front GPIO".
+    let number = name
+        .trim_start()
+        .strip_prefix("bank ")?
+        .split_whitespace()
+        .next()?;
+    is_number(number).then_some((number, rest))
 }
 
 /// A value that may be shown again but not changed.
@@ -411,18 +442,53 @@ mod tests {
     fn both_forms_of_the_settings_are_understood() {
         assert_eq!(parse("0: se,pu,ni\n"), Some(GpioBank::REQUIRED));
         assert_eq!(parse("Board 3, bank 0: DS, pd, in"), bank("ds", "pd", "in"));
-        let long = "Board 0\nBank 0 (front):\n Inputs are differential; set to differential\n \
-                    Inputs have pull-ups\n Outputs are not-inverted\n";
-        assert_eq!(parse(long), bank("ds", "pu", "ni"));
-        let long = "Inputs are single-ended\nInputs have pull-downs\nOutputs are inverted";
-        assert_eq!(parse(long), bank("se", "pd", "in"));
+        // The tool of SDK 5.11.5 shows them like this. What they were set to does not count.
+        let long = "Board 0 is a imaWorx CXP-12 Quad\nBank 0 \"Front GPIO\":\n\
+                    \tOutputs are not-inverted; set to inverted\n\
+                    \tInputs have pull-ups; set to pull-ups\n\
+                    \tInputs are single-ended; set to differential\n";
+        assert_eq!(parse(long), Some(GpioBank::REQUIRED));
+        let long = "Bank 0:\nInputs are differential\nInputs have pull-downs\nOutputs are inverted";
+        assert_eq!(parse(long), bank("ds", "pd", "in"));
     }
 
     #[test]
     fn only_bank_0_counts() {
         let banks = "Bank 1: ds,pd,in\nBank 0: se,pu,ni\nBank 2:\nInputs are differential\n";
         assert_eq!(parse(banks), Some(GpioBank::REQUIRED));
-        assert_eq!(parse("1: se,pu,ni"), None);
+        let long = "\nInputs are single-ended\nInputs have pull-ups\nOutputs are not-inverted";
+        for other in [
+            "1: ",
+            "Bank1: ",
+            "Bank 1: ",
+            "Bank 10: ",
+            "Bank: ",
+            "Banks 0: ",
+        ] {
+            assert_eq!(parse(&format!("{other}se,pu,ni")), None, "{other}");
+            assert_eq!(parse(&format!("{other}{long}")), None, "{other}");
+            // Neither does another bank go on with what came before it.
+            let after = format!("Bank 0:\nInputs are single-ended\n{other}{long}");
+            assert_eq!(parse(&after), None, "{other}");
+        }
+    }
+
+    /// Only a reading shows how the outputs work, and it names the bank.
+    #[test]
+    fn a_text_that_names_no_bank_is_no_reading() {
+        for text in [
+            "Usage example: se,pu,ni",
+            "Example: gpioTool -b 0 -s 0:se,pu,ni",
+            "Set GPIO bank 0 of board 0 to : se,pu,ni",
+            "se,pu,ni",
+            "Board 0: se,pu,ni",
+            "Board 0\nInputs are single-ended\nInputs have pull-ups\nOutputs are not-inverted",
+            "Bank 0: Example se,pu,ni",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        let usage = script("echo 'Usage example: se,pu,ni'; exit 2", Path::new(""));
+        assert!(read_with(usage, QUICK).is_err());
     }
 
     #[test]
