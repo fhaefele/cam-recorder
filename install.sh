@@ -82,6 +82,9 @@ unpack() {
     mkdir "$work/$1"
     tar -xzf "$work/$file" -C "$work/$1"
     release=$(echo "$work/$1"/*)
+    installer=$release/cam-recorder-install
+    [ ! -L "$release" ] && [ ! -L "$installer" ] && [ -f "$installer" ] && [ -x "$installer" ] ||
+        fail "the archive has no installer of its own"
 }
 
 # In a function, so that nothing runs if only a part of this script arrives.
@@ -142,12 +145,12 @@ main() {
     "" | stable)
         if load_release 2>"$work/errors"; then
             unpack stable
-            [ -n "$channel" ] || channel=$("$release/cam-recorder-install" saved-channel)
+            [ -n "$channel" ] || channel=$("$installer" saved-channel)
         elif [ -z "$channel" ]; then
             # There may not be a stable release yet.
             load_main
             unpack main
-            channel=$("$release/cam-recorder-install" saved-channel)
+            channel=$("$installer" saved-channel)
             [ "$channel" = main ] || fail "$unavailable"
         else
             cat "$work/errors" >&2
@@ -164,7 +167,7 @@ main() {
         fi
         set -- --commit "$commit" "$@"
     fi
-    "$release/cam-recorder-install" install "$release" --channel "$channel" "$@" </dev/null
+    "$installer" install "$release" --channel "$channel" "$@" </dev/null
 }
 
 # The braces stop a script whose last characters are missing.

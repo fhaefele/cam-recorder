@@ -372,6 +372,32 @@ mod installed {
     }
 
     #[test]
+    fn the_script_refuses_a_link_in_place_of_the_installer() {
+        let computer = NewComputer::offline();
+        let place = computer.path("fhaefele/cam-recorder/releases/latest/download");
+        fs::create_dir_all(&place).unwrap();
+        let archive = place.join(FILE);
+        let release = computer.path("release");
+        fs::create_dir(&release).unwrap();
+        std::os::unix::fs::symlink(
+            computer.path("another"),
+            release.join("cam-recorder-install"),
+        )
+        .unwrap();
+        let done = Command::new("tar")
+            .current_dir(&computer.directory)
+            .arg("-czf")
+            .arg(&archive)
+            .arg("release")
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        fs::write(place.join(format!("{FILE}.sha256")), checksum(&archive)).unwrap();
+        let refused = error(&computer.run("sh", &[]));
+        assert!(refused.contains("no installer"), "{refused}");
+    }
+
+    #[test]
     fn the_script_checks_the_commit_of_the_main_build() {
         let computer = NewComputer::offline();
         computer.build("a");
@@ -1005,18 +1031,28 @@ fn the_check_of_an_archive_fails_with_the_programs() {
     let end = start + script[start..].find("\n}\n").unwrap() + 3;
     let release = tempfile::tempdir().unwrap();
     fs::write(release.path().join("cam-recorder-viewer"), "").unwrap();
+    let commands = release.path().join(".local/bin");
+    fs::create_dir_all(&commands).unwrap();
     let is_accepted = |status: i32, version: i32, commit: &str| {
+        let viewer = commands.join("cam-recorder-viewer");
+        write_program(
+            &viewer,
+            format!("#!/bin/sh\necho 'cam-recorder-viewer 1.0.0'\nexit {version}\n"),
+        );
         let text = format!(
             "set -eu\nfail() {{ echo \"error: $1\"; exit 1; }}\n\
              commit_of() {{ echo '{commit}'; }}\n\
              show() {{ printf 'active: example\\n  commit abc, no camera program\\n'; return {status}; }}\n\
-             cam-recorder-viewer() {{ echo 'cam-recorder-viewer 1.0.0'; return {version}; }}\n\
+             cam-recorder-viewer() {{ echo 'cam-recorder-viewer 1.0.0'; }}\n\
              installer=show release=$1\n{}\nexpect archive\n",
             &script[start..end]
         );
         // Not every sh accepts the name of the viewer for a function.
         let mut check = Command::new("bash");
-        check.args(["-c", &text, "bash"]).arg(release.path());
+        check
+            .env("HOME", release.path())
+            .args(["-c", &text, "bash"])
+            .arg(release.path());
         check.output().unwrap().status.success()
     };
     assert!(is_accepted(0, 0, "abc"));
