@@ -122,7 +122,7 @@ impl Recovery {
                     && process.refusal().is_none();
                 match failure {
                     Failure::Unsafe(reason) => fail(attempt.session, reason),
-                    Failure::Refused(reason) if attempt.purpose == RestartPurpose::Apply => {
+                    Failure::Refused(reason) if attempt.can_restore() => {
                         attempt.active.refused = Some(reason);
                     }
                     Failure::Refused(reason) => fail(attempt.session, reason),
@@ -159,6 +159,13 @@ impl Recovery {
 }
 
 impl Attempt<'_, '_, '_, '_> {
+    fn can_restore(&self) -> bool {
+        matches!(
+            self.purpose,
+            RestartPurpose::Apply | RestartPurpose::Preview(_)
+        )
+    }
+
     fn step(&mut self) -> Result<(), Failure> {
         let began = Instant::now();
         loop {
@@ -231,13 +238,21 @@ impl Attempt<'_, '_, '_, '_> {
 
     fn rollback(&mut self, reason: &str) -> Result<(), Failure> {
         let mut state = self.active.gate.state();
-        let Some(id) = state.installing.take() else {
-            return Err(unsafe_end("The proposed revision is missing."));
+        // The session has already moved to Restore after a clean Start
+        // refusal. Use the original action to report what failed.
+        let Some((id, purpose)) = state.installing.take() else {
+            return Err(unsafe_end("The proposed settings are missing."));
         };
-        match state.tuning.committed(id, Err(reason.into())) {
-            Committed::TakeBack(action) => self.active.next = Some(action),
-            _ => return Err(unsafe_end("Cannot restore the verified camera settings.")),
-        }
+        let next = match purpose {
+            RestartPurpose::Apply => match state.tuning.committed(id, Err(reason.into())) {
+                Committed::TakeBack(action) => Some(action),
+                _ => None,
+            },
+            RestartPurpose::Preview(_) => state.tuning.preview_started(id, Err(reason.into())),
+            _ => None,
+        };
+        self.active.next =
+            Some(next.ok_or_else(|| unsafe_end("Cannot restore the verified camera settings."))?);
         Ok(())
     }
 
@@ -296,8 +311,7 @@ impl Attempt<'_, '_, '_, '_> {
             .tuning
             .configured(id, Ok(observed))
             .ok_or_else(|| unsafe_end("The cameras could not confirm the previous revision."))?;
-        let applying = self.purpose == RestartPurpose::Apply;
-        if matches!(action.task, CameraTask::Configure(_)) && applying {
+        if matches!(action.task, CameraTask::Configure(_)) && self.can_restore() {
             self.active.next = Some(action);
             let reason = reply.err().map_or_else(
                 || "The camera readback differs from the proposed settings.".to_owned(),
@@ -306,11 +320,18 @@ impl Attempt<'_, '_, '_, '_> {
             return Err(Failure::Refused(reason));
         }
         let opened = reply.map_err(unsafe_end)?;
-        let applied = match action.task {
-            CameraTask::Commit(revision) if applying && revision.requested == *requested => {
+        let applied = match (self.purpose, action.task) {
+            (RestartPurpose::Apply, CameraTask::Commit(revision))
+                if revision.requested == *requested =>
+            {
                 revision.applied
             }
-            CameraTask::Resume if !applying => {
+            (RestartPurpose::Preview(target), CameraTask::Preview { camera, settings })
+                if target == camera =>
+            {
+                *settings
+            }
+            (RestartPurpose::Restore, CameraTask::Resume) => {
                 self.active.gate.state().tuning.current().applied.clone()
             }
             _ => {
@@ -319,13 +340,15 @@ impl Attempt<'_, '_, '_, '_> {
                 ));
             }
         };
-        self.active.gate.state().installing = Some(action.id);
+        self.active.gate.state().installing = Some((action.id, self.purpose));
         let result = self.stage(process, &opened, requested, &applied, facts);
         match &result {
-            Err(Failure::Refused(reason)) if applying => self.rollback(reason)?,
-            Err(Failure::Refused(reason) | Failure::Unsafe(reason)) if !applying => {
+            Err(Failure::Refused(reason)) if self.can_restore() => self.rollback(reason)?,
+            Err(Failure::Refused(reason) | Failure::Unsafe(reason))
+                if self.purpose == RestartPurpose::Restore =>
+            {
                 let mut state = self.active.gate.state();
-                if let Some(id) = state.installing.take() {
+                if let Some((id, RestartPurpose::Restore)) = state.installing.take() {
                     state.tuning.resumed(id, Err(reason.clone()));
                 }
             }
@@ -364,49 +387,61 @@ impl Attempt<'_, '_, '_, '_> {
         };
         self.active.pool = ActivePool::from(&pool);
         self.active.spare = Some(pool);
-        let (route, events, revision, candidate) = if self.purpose == RestartPurpose::Apply {
-            let number = self
-                .active
-                .gate
-                .state()
-                .tuning
-                .current()
-                .number
-                .checked_add(1)
-                .ok_or_else(|| {
-                    Failure::Refused("No further settings revisions are available.".into())
-                })?;
-            let mut save = self
-                .session
-                .save_snapshot(number, applied.clone(), Duration::from_secs(5))
-                .map_err(Failure::Refused)?;
-            let snapshot = loop {
-                self.step()?;
-                if let Some(result) = save.poll() {
-                    break result.map_err(Failure::Refused)?;
-                }
-                thread::sleep(TURN);
-            };
-            let candidate = facts
-                .candidate(
-                    requested.clone(),
-                    applied.clone(),
-                    &snapshot,
-                    opened,
-                    self.session.capacity(),
+        let (route, events, revision, candidate) = match self.purpose {
+            RestartPurpose::Apply => {
+                let number = self
+                    .active
+                    .gate
+                    .state()
+                    .tuning
+                    .current()
+                    .number
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        Failure::Refused("No further settings revisions are available.".into())
+                    })?;
+                let mut save = self
+                    .session
+                    .save_snapshot(number, applied.clone(), Duration::from_secs(5))
+                    .map_err(Failure::Refused)?;
+                let snapshot = loop {
+                    self.step()?;
+                    if let Some(result) = save.poll() {
+                        break result.map_err(Failure::Refused)?;
+                    }
+                    thread::sleep(TURN);
+                };
+                let candidate = facts
+                    .candidate(
+                        requested.clone(),
+                        applied.clone(),
+                        &snapshot,
+                        opened,
+                        self.session.capacity(),
+                    )
+                    .map_err(|error| Failure::Refused(error.reason))?;
+                (
+                    candidate.route,
+                    candidate.events,
+                    Some(candidate.revision),
+                    Some((snapshot.revision, candidate.facts)),
                 )
-                .map_err(|error| Failure::Refused(error.reason))?;
-            (
-                candidate.route,
-                candidate.events,
-                Some(candidate.revision),
-                Some((snapshot.revision, candidate.facts)),
-            )
-        } else {
-            let (route, events) = facts
-                .replacement(applied, opened, self.session.capacity())
-                .map_err(|error| unsafe_end(error.reason))?;
-            (route, events, None, None)
+            }
+            RestartPurpose::Preview(camera) => {
+                let (route, events, revision) = facts
+                    .preview(camera, requested, applied, opened)
+                    .map_err(|error| Failure::Refused(error.reason))?;
+                (route, events, Some(revision), None)
+            }
+            RestartPurpose::Restore => {
+                let (route, events) = facts
+                    .replacement(applied, opened, self.session.capacity())
+                    .map_err(|error| unsafe_end(error.reason))?;
+                (route, events, None, None)
+            }
+            RestartPurpose::Lock => {
+                return Err(unsafe_end("Lock must keep the original camera process."));
+            }
         };
         self.step()?;
         for message in &opened.warnings {
@@ -417,8 +452,12 @@ impl Attempt<'_, '_, '_, '_> {
         process
             .hand_over(self.active.spare.take().expect("allocated image pool"))
             .map_err(unsafe_end)?;
-        if candidate.is_some() {
-            self.session.sink_mut().live.prepare_change(applied);
+        let live = &mut self.session.sink_mut().live;
+        match self.purpose {
+            RestartPurpose::Apply => live.prepare_change(applied),
+            RestartPurpose::Preview(_) => live.prepare_preview(applied),
+            RestartPurpose::Restore => live.prepare_return(applied),
+            RestartPurpose::Lock => unreachable!("checked before handing over the pool"),
         }
         self.session
             .replace_for_tuning(process, opened, &route, revision, events)

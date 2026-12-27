@@ -11,12 +11,14 @@ use super::{
 use crate::Controls;
 use cam_recorder_camera_supervisor::CameraProcess;
 use cam_recorder_config::{LoadedSession, RequestedSession};
-use cam_recorder_events::{EventBody, HostNanos, Notice, RejectionReason, TuningOperationFailed};
+use cam_recorder_events::{
+    ErrorType, EventBody, HostNanos, Notice, RejectionReason, TuningOperationFailed,
+};
 use cam_recorder_preview::Services;
-use cam_recorder_session::{Admission, Disposition, Ended, RestartPurpose, Session};
+use cam_recorder_session::{Admission, Disposition, Ended, Problem, RestartPurpose, Session};
 use cam_recorder_tuning::{
-    Action, CameraAction, CameraActionId, CameraTask, Committed, LastingActionId, Limits,
-    NotStarted, Phase, RecoveryId, RunId, Trial, Tuning,
+    Action, CameraAction, CameraActionId, CameraState, CameraTask, Committed, LastingActionId,
+    Limits, NotStarted, Phase, RecoveryId, RunId, Trial, Tuning,
 };
 use cam_recorder_tuning_web::{Owner, Service, connect};
 use std::{
@@ -35,7 +37,7 @@ struct Gate(Arc<Mutex<State>>);
 struct State {
     tuning: Tuning,
     restart: Option<CameraActionId>,
-    installing: Option<CameraActionId>,
+    installing: Option<(CameraActionId, RestartPurpose)>,
 }
 
 impl Gate {
@@ -49,16 +51,23 @@ impl Gate {
 impl Admission for Gate {
     fn started(&mut self, purpose: RestartPurpose, number: u32) -> bool {
         let mut state = self.state();
-        let Some(id) = state.installing.take() else {
+        let Some((id, expected)) = state.installing.take() else {
             return false;
         };
+        if purpose != expected {
+            return false;
+        }
         match purpose {
             RestartPurpose::Apply => {
                 matches!(state.tuning.committed(id, Ok(number)), Committed::InEffect)
             }
+            RestartPurpose::Preview(camera) if state.tuning.current().number == number => {
+                state.tuning.preview_started(id, Ok(())).is_none()
+                    && state.tuning.status().cameras == CameraState::Previewing(camera)
+            }
             RestartPurpose::Restore if state.tuning.current().number == number => {
                 state.tuning.resumed(id, Ok(()));
-                state.tuning.status().cameras == cam_recorder_tuning::CameraState::Verified
+                state.tuning.status().cameras == CameraState::Verified
             }
             _ => false,
         }
@@ -78,6 +87,7 @@ impl Admission for Gate {
 }
 
 struct Change {
+    purpose: RestartPurpose,
     id: CameraActionId,
     operation: String,
     requested: Box<RequestedSession>,
@@ -279,31 +289,7 @@ impl Active {
                         self.lock = Some(operation);
                     }
                     CameraTask::Configure(requested) => {
-                        let change = Change {
-                            id: action.id,
-                            operation,
-                            requested,
-                        };
-                        let result = if status.phase == Phase::Applying && session.tuning_drained()
-                        {
-                            let state = self.gate.state();
-                            self.check.start(
-                                &state.tuning.current().applied,
-                                &change.requested,
-                                state.tuning.limits(),
-                                self.pool,
-                                session.sink_mut().live.player_running(),
-                            )
-                        } else {
-                            Err(
-                                "Wait for the current acquisition before changing camera settings."
-                                    .into(),
-                            )
-                        };
-                        match result {
-                            Ok(()) => self.checking = Some(change),
-                            Err(reason) => self.refuse(session, change, reason),
-                        }
+                        self.configure(session, status.phase, action.id, operation, requested);
                     }
                     _ => unreachable!("only a configuration or a restart can begin at a browser"),
                 }
@@ -321,9 +307,75 @@ impl Active {
         }
     }
 
+    fn configure(
+        &mut self,
+        session: &mut Recording<'_, '_>,
+        phase: Phase,
+        id: CameraActionId,
+        operation: String,
+        requested: Box<RequestedSession>,
+    ) {
+        let target = self.gate.state().tuning.preview_camera();
+        let purpose = match (phase, target, session.previewing()) {
+            (Phase::Applying, None, false) => RestartPurpose::Apply,
+            (Phase::ChangingPreview, Some(camera), false) => RestartPurpose::Preview(camera),
+            (Phase::ChangingPreview, None, true) => {
+                // EndRegionEdit restores the original request, including any
+                // rounding. Like a rollback it must never use the edited draft.
+                let current = *requested == self.gate.state().tuning.current().requested;
+                if current && session.retire_for_tuning(RestartPurpose::Restore, operation) {
+                    self.next = Some(CameraAction {
+                        id,
+                        task: CameraTask::Configure(requested),
+                    });
+                } else {
+                    session.fail(Problem {
+                        kind: ErrorType::Acquisition,
+                        message: "Cannot restore the recording revision after region editing."
+                            .into(),
+                    });
+                }
+                return;
+            }
+            _ => {
+                session.fail(Problem {
+                    kind: ErrorType::Acquisition,
+                    message: "The camera settings command does not match the active acquisition."
+                        .into(),
+                });
+                return;
+            }
+        };
+        let change = Change {
+            purpose,
+            id,
+            operation,
+            requested,
+        };
+        let result = if session.tuning_drained() {
+            let state = self.gate.state();
+            self.check.start(
+                &state.tuning.current().applied,
+                &change.requested,
+                state.tuning.limits(),
+                self.pool,
+                session.sink_mut().live.player_running(),
+            )
+        } else {
+            Err("Wait for the current acquisition before changing camera settings.".into())
+        };
+        match result {
+            Ok(()) => self.checking = Some(change),
+            Err(reason) => self.refuse(session, change, reason),
+        }
+    }
+
     fn refuse(&self, session: &mut Recording<'_, '_>, change: Change, reason: String) {
         let mut state = self.gate.state();
-        let action = state.tuning.status().operation.expect("configuration").name;
+        let action = match change.purpose {
+            RestartPurpose::Preview(_) => "roi-context",
+            _ => "apply",
+        };
         let next = state
             .tuning
             .configured(change.id, Err(NotStarted(reason.clone())));
@@ -345,7 +397,7 @@ impl Active {
     ) {
         match result {
             Err(reason) => self.refuse(session, change, reason),
-            Ok(_) if session.retire_for_tuning(RestartPurpose::Apply, change.operation.clone()) => {
+            Ok(_) if session.retire_for_tuning(change.purpose, change.operation.clone()) => {
                 self.next = Some(CameraAction {
                     id: change.id,
                     task: CameraTask::Configure(change.requested),
