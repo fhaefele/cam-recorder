@@ -19,7 +19,11 @@ env:
 
 jobs:
   workspace:
-    name: Workspace on Linux
+    name: Linux / ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [workspace, cameras, reports]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -29,14 +33,42 @@ jobs:
       # Only main can fill a cache that other pull requests can use.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.group == 'workspace' }}
       - run: cargo fmt --all -- --check
+        if: matrix.group == 'workspace'
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+        if: matrix.group == 'workspace'
+      - name: Test crates
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          # Keep each crate's test programs in Cargo's usual order on one runner.
+          # New crates go to the workspace group without changing this list.
+          cameras=(camera-simulation timing segments tuning)
+          reports=(events install run-report)
+          args=()
+          flag=-p
+          case "$GROUP" in
+            cameras) crates=("${cameras[@]}") ;;
+            reports) crates=("${reports[@]}") ;;
+            workspace)
+              crates=("${cameras[@]}" "${reports[@]}")
+              args=(--workspace)
+              flag=--exclude
+              ;;
+            *) exit 1 ;;
+          esac
+          for crate in "${crates[@]}"; do
+            args+=("$flag" "cam-recorder-$crate")
+          done
+          cargo test --locked "${args[@]}"
       # The pages in the Chrome that is installed on this image.
       - run: cargo test --locked -p cam-recorder-playback --test player -- --ignored
+        if: matrix.group == 'workspace'
       - run: cargo test --locked -p cam-recorder-preview --test live -- --ignored
+        if: matrix.group == 'workspace'
       - run: cargo doc --locked --workspace --no-deps
+        if: matrix.group == 'workspace'
         env:
           RUSTDOCFLAGS: -D warnings
 
