@@ -474,7 +474,7 @@ impl Bench {
         self.core.cameras_closed(closed, HostNanos(self.now));
         self.perform(false);
         for _ in 0..20_000 {
-            if self.core.is_drained() {
+            if self.core.is_drained() || self.core.writer_time_left(HostNanos(self.now)).is_none() {
                 break;
             }
             self.now += MS;

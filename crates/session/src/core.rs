@@ -160,7 +160,8 @@ pub(crate) struct Core {
     recovery_cancelled: bool,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
-    writer_progress: Option<HostNanos>,
+    /// Starts when the cameras close. A recovery keeps the same wait until it rearms.
+    writer_wait_since: Option<HostNanos>,
     check_writers_at: HostNanos,
     problem: Option<Problem>,
     notices: Vec<String>,
@@ -216,7 +217,7 @@ impl Core {
             recovery: None,
             recovery_cancelled: false,
             writer_failed: false,
-            writer_progress: None,
+            writer_wait_since: None,
             check_writers_at: now,
             problem: None,
             notices: Vec::new(),
@@ -282,6 +283,7 @@ impl Core {
     pub fn cameras_closed(&mut self, closed: Closed, now: HostNanos) {
         self.advance(now);
         self.capture_closed(closed);
+        self.writer_wait_since.get_or_insert(self.now);
         self.settle();
         if self.disposition == Disposition::Recovering {
             self.replacing();
@@ -358,7 +360,10 @@ impl Core {
     pub fn writer(&mut self, number: u64, answer: WriterAnswer, now: HostNanos) {
         self.advance(now);
         self.writer_answered(number, answer);
-        self.writer_progress = Some(self.now);
+        // An older writer can finish while a stopped session still collects images.
+        if let Some(since) = &mut self.writer_wait_since {
+            *since = self.now;
+        }
         self.settle();
     }
 
@@ -429,8 +434,8 @@ impl Core {
         self.recordings.iter().filter(|r| !r.has_result()).count()
     }
 
-    pub fn writer_time_left(&mut self, now: HostNanos) -> Option<Duration> {
-        let since = self.writer_progress.get_or_insert(now);
+    pub fn writer_time_left(&self, now: HostNanos) -> Option<Duration> {
+        let since = self.writer_wait_since?;
         let elapsed = Duration::from_nanos(now.0.saturating_sub(since.0));
         let limits = &self.plan.limits;
         let seconds = self.unwritten_bytes() / limits.written_bytes_per_second.max(1);
@@ -439,8 +444,11 @@ impl Core {
 
     fn watch_writers(&mut self) {
         if self.recordings.is_empty() || self.disposition == Disposition::Recording {
-            self.writer_progress = None;
-        } else if self.disposition == Disposition::Recovering && self.now >= self.check_writers_at {
+            self.writer_wait_since = None;
+        } else if self.disposition == Disposition::Recovering
+            && self.writer_wait_since.is_some()
+            && self.now >= self.check_writers_at
+        {
             self.check_writers_at = HostNanos(self.now.0.saturating_add(1_000_000_000));
             if self.writer_time_left(self.now).is_none() {
                 self.fail(

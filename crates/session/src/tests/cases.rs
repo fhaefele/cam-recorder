@@ -106,6 +106,32 @@ fn a_disk_that_does_not_finish_a_recording_prevents_no_stop() {
 }
 
 #[test]
+fn an_older_writer_cannot_start_the_wait_while_images_are_still_coming() {
+    // At 200 Hz each window collects three more seconds of images. The first
+    // writer answers after the stop, over two seconds before the second can start.
+    let prompt = DiskTurn::PROMPT;
+    let slow = DiskTurn {
+        before_ms: 500,
+        ..prompt
+    };
+    for auto_recovery in [false, true] {
+        let done = play(&Story {
+            auto_recovery,
+            post: 600,
+            requests_ms: vec![350, 3500],
+            stop_ms: 3600,
+            disk: vec![prompt, slow, prompt, prompt, slow],
+            ..Story::default()
+        });
+        let first = time_of(&done, "writer-complete");
+        assert!(first > time_of(&done, "shutdown-requested"));
+        assert!(time_of(&done, "acquisition-stopped") > first + 2_000_000_000);
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert_eq!(done.outcome.summary.saved_valid, 2);
+    }
+}
+
+#[test]
 fn a_thread_that_panics_while_it_writes_loses_only_its_own_recording() {
     let turn = DiskTurn::PROMPT;
     let done = play(&Story {
@@ -1185,6 +1211,27 @@ fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
     let problem = done.outcome.problem.unwrap();
     assert!(problem.message.contains("progress"), "{problem:?}");
     assert_eq!(done.outcome.unfinished.len(), 1);
+}
+
+#[test]
+fn stopping_during_recovery_does_not_restart_the_writer_wait() {
+    let done = play(&Story {
+        capacity: 1,
+        requests_ms: vec![350],
+        stop_ms: 2050,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 110,
+        }],
+        replacements: vec![vec![]],
+        disk_hangs_ms: Some(375),
+        ..Story::default()
+    });
+    assert_eq!(done.count("recovery-cancelled"), 1);
+    assert_eq!(done.outcome.unfinished.len(), 1);
+    let waited =
+        time_of(&done, "shutdown-complete") - time_of(&done, "recovery-acquisition-stopped");
+    assert!((2_000_000_000..2_002_000_000).contains(&waited), "{waited}");
 }
 
 #[test]
