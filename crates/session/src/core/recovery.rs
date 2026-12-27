@@ -27,7 +27,7 @@ impl Recovery {
 
 impl Core {
     pub(super) fn start_recovery(&mut self, fault: Fault) {
-        self.cancel_lock();
+        self.cancel_restart();
         // A fault during an operator Lock requires a new Lock after recovery.
         if self.gate == Gate::Locking {
             self.gate = Gate::Unlocked;
@@ -61,6 +61,10 @@ impl Core {
     }
 
     pub fn opening(&mut self) -> Result<(), PlanError> {
+        if self.can_open_for_change() {
+            self.opening = true;
+            return Ok(());
+        }
         if self.disposition != Disposition::Recovering || self.closed.is_none() || self.opening {
             return Err(PlanError::NotRecovering);
         }

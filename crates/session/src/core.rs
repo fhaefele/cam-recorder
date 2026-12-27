@@ -28,6 +28,7 @@ use cam_recorder_timing::CaptureId;
 use cam_recorder_writer::CapturedImage;
 
 pub use self::acquisition::Pauses;
+pub(crate) use self::tuning::TuningStart;
 pub use self::tuning::{Admission, RestartPurpose};
 use self::{
     acknowledgement::Pulse,
@@ -349,7 +350,12 @@ impl Core {
 
     fn reset_capture(&mut self) {
         let id = CaptureId(self.capture.id.0 + 1);
-        self.capture = Capture::new(id, &self.cameras, self.plan.revision.settings(), self.now);
+        self.capture = Capture::new(
+            id,
+            &self.cameras,
+            self.capture_revision().settings(),
+            self.now,
+        );
         self.pauses.last_group = None;
         self.faults.clear();
         self.kept.clear();
@@ -660,7 +666,7 @@ impl Core {
     }
 
     fn close_gate(&mut self) {
-        self.cancel_lock();
+        self.cancel_restart();
         self.disposition = Disposition::Stopping;
         self.ready_since = None;
         if let Some(selector) = &mut self.selector {

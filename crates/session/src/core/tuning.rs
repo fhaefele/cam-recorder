@@ -1,18 +1,28 @@
 //! Unlock closes admission without ending capture. Recovery can interrupt any
 //! of these phases, but never changes an Unlock into permission to record.
 
+mod change;
+
 use cam_recorder_camera_protocol::LINK_ERRORS_LIMIT;
 use cam_recorder_events::{
     AcknowledgementOutput, ErrorType, EventBody, HardwareConfiguration, HostNanos, RejectionReason,
     Startup, TuningLocked, TuningOperationFailed, TuningRestarting, TuningUnlocked,
 };
 use cam_recorder_segments::State;
+use change::Change;
+pub(crate) use change::TuningStart;
 
 use super::{Closed, Core, Disposition, PlanError, since};
 
-/// The optional tuning controller. Both calls run on the session owner and
+/// The optional tuning controller. Calls run on the session owner and
 /// must not block. No controller is consulted on the per-image path.
 pub trait Admission: Send {
+    /// Confirm Apply or Restore once the new start has a usable baseline.
+    /// A refusal stops capture without installing or announcing the revision.
+    fn started(&mut self, _purpose: RestartPurpose, _number: u32) -> bool {
+        false
+    }
+
     /// Complete the current Restart action with this instant as the lower
     /// bound for new requests. A refusal keeps the gate closed.
     fn ready(&mut self, now: HostNanos) -> bool;
@@ -54,6 +64,7 @@ pub(super) struct Controller {
     startup: Option<Box<Startup>>,
     hardware: Option<HardwareConfiguration>,
     lock: Option<Lock>,
+    change: Option<Change>,
 }
 
 struct Lock {
@@ -97,6 +108,7 @@ impl Core {
             startup: None,
             hardware: None,
             lock: None,
+            change: None,
         }));
         Ok(())
     }
@@ -222,6 +234,8 @@ impl Core {
                 operation,
                 phase: LockPhase::Stopping,
             });
+        } else {
+            self.tuning.as_mut().unwrap().change = Some(Change::new(operation));
         }
         self.disposition = Disposition::Replacing(purpose);
         self.stop_pulses();
@@ -310,7 +324,8 @@ impl Core {
         self.log(EventBody::AcknowledgementStartup(self.plan.route.clone()));
     }
 
-    pub(super) fn cancel_lock(&mut self) {
+    pub(super) fn cancel_restart(&mut self) {
+        self.cancel_change();
         if let Some(lock) = self.tuning.as_mut().and_then(|one| one.lock.take())
             && matches!(lock.phase, LockPhase::Starting)
         {
@@ -324,6 +339,7 @@ impl Core {
     }
 
     pub(super) fn tuning_replacing(&mut self) {
+        self.retired_for_change();
         let next_acquisition_index = self
             .acquisition
             .checked_add(1)

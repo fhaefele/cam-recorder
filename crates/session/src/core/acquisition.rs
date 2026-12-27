@@ -232,9 +232,8 @@ impl Capture {
     }
 
     /// Only counter reports can precede a start that failed without an image or pulse.
-    fn can_retry(&self) -> bool {
+    fn failed_before_images(&self) -> bool {
         self.phase == Phase::Starting
-            && !self.retried
             && !self.is_lost()
             && self
                 .early
@@ -427,7 +426,7 @@ impl Core {
                 self.input_pauses.count += 1;
                 self.input_pauses.longest = self.input_pauses.longest.max(length);
             }
-            event if is_early && self.awaiting_lock_start() => {
+            event if is_early && (self.awaiting_lock_start() || self.awaiting_change_start()) => {
                 // A faulty helper must not grow the pre-start queue indefinitely.
                 if self.capture.early.len() >= 256 {
                     self.start_failed(
@@ -463,18 +462,35 @@ impl Core {
         let start = match result {
             Ok(start) => start,
             Err(CameraError::UnsettledBaseline)
-                if !self.is_stopping() && self.capture.can_retry() =>
+                if !self.is_stopping()
+                    && !self.capture.retried
+                    && self.capture.failed_before_images() =>
             {
                 // Only this answer confirms that acquisition already stopped without
                 // an image. Start afresh, including the counters and the front input.
                 // Wait for the next input check before starting again.
-                let settings = self.plan.revision.settings();
+                let settings = self.capture_revision().settings();
                 let id = CaptureId(self.capture.id.0 + 1);
                 self.capture = Capture::new(id, &self.cameras, settings, self.now);
                 self.capture.retried = true;
                 return;
             }
             Err(error) => {
+                // With a clean refusal there are no pulses to compare. Any
+                // early image, fault or lost process rules out restoration.
+                if self.capture.failed_before_images()
+                    && matches!(
+                        error,
+                        CameraError::Failed(_)
+                            | CameraError::NotPossibleNow(_)
+                            | CameraError::UnsettledBaseline
+                    )
+                    && self.refused_change_start(format!("The cameras cannot be started: {error}"))
+                {
+                    self.capture.early.clear();
+                    self.capture.phase = Phase::Ended;
+                    return;
+                }
                 self.capture.early.clear();
                 if self.capture.phase == Phase::Stopping
                     && matches!(
@@ -516,6 +532,13 @@ impl Core {
             self.capture.phase = Phase::Running;
         }
         self.confirm_lock_start();
+        if !self.confirm_change_start() {
+            // The controller refused this start. Never publish evidence for
+            // an acquisition whose revision was not installed.
+            self.capture.early.clear();
+            self.capture.selecting = false;
+            return;
+        }
         for event in mem::take(&mut self.capture.early) {
             self.capture_event(event);
         }
@@ -529,10 +552,9 @@ impl Core {
     /// Takes the counts from before the first pulse, or says why they are of no use.
     fn begin_selection(&mut self, boundaries: &QuietBoundaries) -> Result<(), String> {
         let (baseline, pulses) = self.quiet_boundary(boundaries)?;
-        let settings = self.plan.revision.settings();
         let start = AcquisitionStart {
             capture: self.capture.id,
-            window: settings.recording.window,
+            window: self.capture_revision().settings().recording.window,
             frame_rate: self.cameras.rate,
             cameras: self.cameras.timings.clone(),
             baseline,
@@ -547,7 +569,7 @@ impl Core {
         let mut selector = Selector::new(
             self.cameras.ids.clone(),
             self.capacity().recording_capacity,
-            self.managed || settings.recording.auto_recovery,
+            self.managed || self.plan.revision.settings().recording.auto_recovery,
             self.now,
             start,
         )

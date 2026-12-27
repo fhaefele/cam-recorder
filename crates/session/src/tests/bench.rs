@@ -83,11 +83,26 @@ pub enum Command {
 
 #[derive(Default)]
 struct Controller {
+    revision: u32,
     since: Option<HostNanos>,
     refuse: Arc<AtomicBool>,
 }
 
 impl Admission for Controller {
+    fn started(&mut self, purpose: RestartPurpose, number: u32) -> bool {
+        if self.refuse.load(Ordering::Relaxed) {
+            return false;
+        }
+        match purpose {
+            RestartPurpose::Apply => assert!(number > self.revision),
+            RestartPurpose::Restore => assert_eq!(number, self.revision),
+            RestartPurpose::Lock => panic!("a Lock is not an installation"),
+        }
+        self.revision = number;
+        self.since = None;
+        true
+    }
+
     fn ready(&mut self, now: HostNanos) -> bool {
         self.since = Some(now);
         true
@@ -100,7 +115,7 @@ impl Admission for Controller {
         if self.since.is_none_or(|since| detected <= since) {
             return Err(RejectionReason::NotArmed);
         }
-        Ok(0)
+        Ok(self.revision)
     }
 }
 
@@ -382,6 +397,7 @@ fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfil
         bench
             .core
             .set_admission(Controller {
+                revision: 0,
                 since: None,
                 refuse: Arc::clone(&bench.refuse),
             })
@@ -1395,3 +1411,5 @@ fn tuning_apply_requires_the_matching_pool_and_a_clean_retirement() {
         assert_shutdown(bench.log, report, AcknowledgementOutput::Low);
     }
 }
+
+mod change;
