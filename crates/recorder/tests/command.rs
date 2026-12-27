@@ -212,7 +212,13 @@ fn an_exposure_that_is_too_long_is_named_for_every_camera() {
 
     let output = recorder(&["check", "--config", path, "--json"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(text(&output.stderr).ends_with(&format!("{expected}\n")));
+    // The search failed as well, so nobody has looked at the outputs.
+    let errors = text(&output.stderr);
+    assert!(errors.contains(&format!("{expected}; ")), "{errors}");
+    assert!(
+        errors.contains("nothing has checked the outputs"),
+        "{errors}"
+    );
     let document = json_of(&output.stdout);
     assert_eq!(document["code"], "invalid_configuration");
     let reasons = &document["operations"]["record"]["reasons"];
