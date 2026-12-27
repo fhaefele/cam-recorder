@@ -38,7 +38,7 @@ fn found(grabber: &impl FrameGrabber, camera: Camera) -> FoundCamera {
         connector: driver::connector(camera.port),
         channel: camera.dma as u8,
         link,
-        state,
+        state: Ok(state),
         serial: camera.serial,
         model: camera.model,
     }
@@ -51,14 +51,11 @@ struct Reader<'a, G> {
 }
 
 impl<G: FrameGrabber> Reader<'_, G> {
-    fn state(&self) -> Fact<CameraState> {
-        // Every camera has a width. Without an answer to this, each of the many others could
-        // take until its time limit, and the search has only a short time for all cameras.
-        let width = self.pixels(p::WIDTH)?;
+    fn state(&self) -> CameraState {
         let settings = CurrentSettings {
             offset_x: self.pixels(p::OFFSET_X),
             offset_y: self.pixels(p::OFFSET_Y),
-            width: Ok(width),
+            width: self.pixels(p::WIDTH),
             height: self.pixels(p::HEIGHT),
             pixel_format: self.name(p::PIXEL_FORMAT),
             exposure_time_us: self.read(p::EXPOSURE_TIME),
@@ -68,13 +65,10 @@ impl<G: FrameGrabber> Reader<'_, G> {
             reverse_horizontal: self.read(p::REVERSE_X),
             reverse_vertical: self.read(p::REVERSE_Y),
         };
-        let limits = settings.exposure_time_us.clone().and_then(|exposure_us| {
-            driver::limits(self.grabber, self.camera.dma, exposure_us)
-                .map_err(|error| self.error(error))
-        });
+        let limits = driver::limits(&settings.exposure_time_us, |parameter| self.read(parameter));
         let sensor_width = self.read(p::SENSOR_WIDTH);
         let sensor_height = self.read(p::SENSOR_HEIGHT);
-        Ok(CameraState {
+        CameraState {
             settings,
             pixel_formats: self.pixel_formats(),
             limits,
@@ -96,7 +90,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
                 trigger_state: self.name(p::TRIGGER_STATE),
                 pulse_width_us: self.read(p::PULSE_GENERATOR_WIDTH),
             },
-        })
+        }
     }
 
     fn pixel_formats(&self) -> Fact<Vec<PixelFormat>> {

@@ -594,26 +594,21 @@ fn a_search_reads_all_cameras_and_changes_none() {
 
 #[test]
 fn a_search_shows_what_it_can() {
-    // One camera does not answer, and the kernel says nothing about the board.
+    // One width and the connection of the board cannot be read.
     let fake = installed();
     fake.state().connection = None;
     fake.state().unreadable = vec![(2, p::WIDTH.name())];
-    let discovery = Driver::new(fake.clone()).discover();
+    let discovery = Driver::new(fake).discover();
     assert!(discovery.released.unwrap().outputs_are_safe());
     let inventory = discovery.found.unwrap();
     assert_eq!(inventory.connection, None);
-    let error = inventory.cameras[0].state.as_ref().unwrap_err();
-    let error = error.to_string();
+    let state = inventory.cameras[0].state.as_ref().unwrap();
+    let error = state.settings.width.as_ref().unwrap_err().to_string();
     let expected = "could not read camera 32 parameter Width: ";
     assert!(error.starts_with(expected), "{error}");
-    let reads = fake
-        .state()
-        .calls
-        .iter()
-        .filter(|call| call.starts_with("read 2 "))
-        .count();
-    // Each further one could take long.
-    assert_eq!(reads, 2);
+    assert_eq!(state.settings.height, Ok(768));
+    assert_eq!(state.limits.as_ref().unwrap().link_hz, 240.0);
+    assert!(state.ranges.height.is_ok());
     assert!(inventory.cameras[1].state.is_ok());
 
     // No camera at all is no error, a board that does not open is.
@@ -624,6 +619,38 @@ fn a_search_shows_what_it_can() {
     fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
     let discovery = Driver::new(fake).discover();
     assert!(discovery.found.is_err() && discovery.released.is_none());
+}
+
+#[test]
+fn a_search_reports_the_other_timings_when_one_is_missing() {
+    for (missing, known) in [
+        (p::EXPOSURE_TIME.name(), ["260 Hz", "240 Hz", "4700 us"]),
+        (
+            p::RESULTING_ACQUISITION_FRAME_RATE.name(),
+            ["501 us", "240 Hz", "4700 us"],
+        ),
+        (
+            p::RESULTING_TRANSFER_FRAME_RATE.name(),
+            ["501 us", "260 Hz", "4700 us"],
+        ),
+        (
+            p::SENSOR_READOUT_TIME.name(),
+            ["501 us", "260 Hz", "240 Hz"],
+        ),
+    ] {
+        let fake = installed();
+        fake.state().unreadable = vec![(2, missing)];
+        let found = Driver::new(fake).discover().found.unwrap();
+        let state = found.cameras[0].state.as_ref().unwrap();
+        assert_eq!(state.settings.width, Ok(1024));
+        assert!(state.ranges.frame_rate_hz.is_ok());
+        let error = state.limits.as_ref().unwrap_err().to_string();
+        assert!(error.contains(missing), "{error}");
+        assert!(
+            known.iter().all(|reading| error.contains(reading)),
+            "{error}"
+        );
+    }
 }
 
 /// The description of a camera with these pixel formats.

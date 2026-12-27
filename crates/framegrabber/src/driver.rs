@@ -3,16 +3,16 @@
 use std::time::{Duration, Instant};
 
 use basler_framegrabber::{
-    Camera, Error, OpenFailure as NotOpened, OutputState,
+    Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
     parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
         LINK_CONFIGURATION_STATUS, RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE,
-        SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
+        ReadOnly, SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
-    CAMERA_MODEL, CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened,
+    CAMERA_MODEL, CameraError, CameraFacts, CameraLimits, Discovery, Fact, OpenRequest, Opened,
     ReleaseReport, RequestedCamera, board_serial, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
@@ -324,8 +324,11 @@ fn inspect(
     applied: &CameraReadback,
     frame_rate_hz: f64,
 ) -> Result<CameraFacts, CameraError> {
-    let limits = limits(grabber, channel, applied.settings.exposure_time_us);
-    let limits = limits.map_err(|error| channels.error(error))?;
+    let limits = limits(&Ok(applied.settings.exposure_time_us), |parameter| {
+        grabber
+            .read(channel, parameter)
+            .map_err(|error| channels.error(error))
+    })?;
     limits
         .check(name, frame_rate_hz)
         .map_err(CameraError::failed)?;
@@ -348,18 +351,43 @@ fn inspect(
     })
 }
 
-/// What the camera reports for its current settings, of which this is the exposure.
+/// The protocol has one result for all four readings. Name the ones that
+/// succeeded first so a long driver error cannot hide them.
 pub fn limits(
-    grabber: &impl FrameGrabber,
-    channel: u32,
-    exposure_us: f64,
-) -> Result<CameraLimits, Error> {
-    Ok(CameraLimits {
-        sensor_hz: grabber.read(channel, RESULTING_ACQUISITION_FRAME_RATE)?,
-        link_hz: grabber.read(channel, RESULTING_TRANSFER_FRAME_RATE)?,
-        exposure_us,
-        readout_us: grabber.read(channel, SENSOR_READOUT_TIME)?,
-    })
+    exposure: &Fact<f64>,
+    read: impl Fn(Parameter<f64, ReadOnly>) -> Fact<f64>,
+) -> Fact<CameraLimits> {
+    let sensor = read(RESULTING_ACQUISITION_FRAME_RATE);
+    let link = read(RESULTING_TRANSFER_FRAME_RATE);
+    let readout = read(SENSOR_READOUT_TIME);
+    if let (Ok(&exposure_us), Ok(&sensor_hz), Ok(&link_hz), Ok(&readout_us)) = (
+        exposure.as_ref(),
+        sensor.as_ref(),
+        link.as_ref(),
+        readout.as_ref(),
+    ) {
+        return Ok(CameraLimits {
+            sensor_hz,
+            link_hz,
+            exposure_us,
+            readout_us,
+        });
+    }
+    let mut known = Vec::new();
+    let mut failures = Vec::new();
+    for (name, value, unit) in [
+        ("exposure", exposure, "us"),
+        ("acquisition", &sensor, "Hz"),
+        ("transfer", &link, "Hz"),
+        ("readout", &readout, "us"),
+    ] {
+        match value {
+            Ok(number) => known.push(format!("{name} {number} {unit}")),
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    known.extend(failures);
+    Err(CameraError::failed(known.join(", ")))
 }
 
 /// The number that is printed at the connector.
