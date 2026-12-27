@@ -74,21 +74,21 @@ impl Server {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, answer: &dyn Fn(&Request) -> Response) {
+fn serve_connection(stream: TcpStream, answer: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_nodelay(true);
-    match request::read(&mut stream) {
+    match request::read(&stream) {
         Ok(request) => {
             // Nothing of the connection is used after a panic, and what `answer`
             // shares between requests must be sound after one.
             let result = catch_unwind(AssertUnwindSafe(|| answer(&request)));
             let result = result.unwrap_or_else(|_| Response::error(500, "the request failed"));
             // A browser that does not wait for its answer misses nothing.
-            let _ = result.send(&mut stream);
+            let _ = result.send(&stream);
         }
         Err(Refusal::Silent) => {}
         Err(Refusal::Status(status, problem)) => {
-            if Response::error(status, problem).send(&mut stream).is_ok() {
-                let _ = request::discard_rest(&mut stream);
+            if Response::error(status, problem).send(&stream).is_ok() {
+                let _ = request::discard_rest(&stream);
             }
         }
     }
@@ -96,10 +96,10 @@ fn serve_connection(mut stream: TcpStream, answer: &dyn Fn(&Request) -> Response
 
 /// Runs where new connections are accepted, so it must not wait. The answer is
 /// small enough for the buffer of a new connection.
-fn refuse(mut stream: TcpStream) {
+fn refuse(stream: TcpStream) {
     if stream.set_nonblocking(true).is_ok() {
         let answer = Response::error(503, "too many connections");
-        let _ = answer.send(&mut stream);
+        let _ = answer.send(&stream);
     }
 }
 
