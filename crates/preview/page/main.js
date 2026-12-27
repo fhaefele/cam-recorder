@@ -1,6 +1,6 @@
 // The live page: the newest images of all cameras and the state of the recorder.
 
-import {Connection} from './connection.js';
+import {Connection, LOST_MS} from './connection.js';
 import {DisplayPanel} from './display.js';
 import {LiveStage} from './stage.js';
 import {WarningsPanel} from './warnings.js';
@@ -8,7 +8,6 @@ import {setUpView} from '/shared/view.js';
 
 /** The recorder answers at least twice per second. */
 const LATE_MS = 1000;
-const LOST_MS = 1800;
 
 const $ = id => document.getElementById(id);
 

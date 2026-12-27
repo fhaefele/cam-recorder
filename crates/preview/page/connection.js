@@ -2,6 +2,8 @@
 
 import {byName, decodeAll, unpack} from '/shared/packet.js';
 
+/** After this silence, the connection counts as lost. */
+export const LOST_MS = 1800;
 /** Longer than the recorder waits before it answers without new images. */
 const LONGEST_SILENCE_MS = 3000;
 /** Images that take longer to arrive are of no use. */
@@ -124,8 +126,10 @@ export class Connection {
         length += value.length;
         if (length > LARGEST_ANSWER) throw Error('the answer has no end');
         hear();
-        // On a slow connection one answer can take a while.
-        this.arriving = performance.now();
+        // On a slow connection one answer can take a while. After a loss, only a
+        // whole answer tells whether it is still the same session.
+        const now = performance.now();
+        if (now - this.heard <= LOST_MS) this.arriving = now;
       }
     } finally {
       end.abort();

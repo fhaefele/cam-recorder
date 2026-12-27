@@ -237,7 +237,24 @@ fn a_lost_connection_claims_no_outcome_and_a_new_session_starts_afresh() {
         &format!("port = {port}"),
         still,
     );
-    browser.run("window.fetch = window.realFetch; 0");
+    // Its answer comes in two parts. The first one does not say whose it is.
+    browser.run(
+        "window.fetch = async (...request) => {
+           const answer = await (await window.realFetch(...request)).arrayBuffer();
+           const body = new ReadableStream({start(parts) {
+             parts.enqueue(new Uint8Array(answer.slice(0, 4)));
+             window.complete = () => {
+               parts.enqueue(new Uint8Array(answer.slice(4)));
+               parts.close();
+             };
+           }});
+           return new Response(body);
+         }; 0",
+    );
+    browser.wait_for("Boolean(window.complete)");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(text(&mut browser, "#status"), expected);
+    browser.run("window.complete(); 0");
     browser.wait_for("document.querySelectorAll('.card').length === 3");
     wait_for_images(&mut browser);
     assert_eq!(
