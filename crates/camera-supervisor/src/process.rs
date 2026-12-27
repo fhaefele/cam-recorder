@@ -62,7 +62,9 @@ pub enum Event {
     LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
-    /// The front input was not read in between, so a pulse can have been missed.
+    /// The front input was not read for so long that a signal can have been missed. The camera
+    /// process leaves out pauses of a few milliseconds, although a very short signal can be
+    /// missed in one.
     InputPaused {
         from: MonotonicNanos,
         to: MonotonicNanos,
