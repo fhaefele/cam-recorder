@@ -760,6 +760,25 @@ fn a_jump_is_a_loss_up_to_4096_frames() {
     }
 }
 
+/// The limit is for all gaps of a camera in the window together.
+#[test]
+fn a_second_gap_is_listed_only_as_far_as_the_first_one_leaves_room() {
+    for (second, skipped, broken) in [(1096, 4096, 0), (1097, 3000, 1)] {
+        let mut rig = Rig::without_recovery(1, 0, 2, 1);
+        rig.groups(1);
+        rig.trigger();
+        for lost in [3000, second] {
+            rig.lose(0, lost);
+            assert_eq!(rig.observe().faults.len(), 1);
+        }
+        let outcome = rig.publish().1;
+        let count = |kind: fn(&&Loss) -> bool| outcome.losses().filter(kind).count();
+        assert_eq!(count(|loss| matches!(loss, Loss::Skipped { .. })), skipped);
+        let is_broken = |loss: &&Loss| matches!(loss, Loss::BrokenSequence { .. });
+        assert_eq!(count(is_broken), broken);
+    }
+}
+
 #[test]
 fn a_failed_acknowledgement_makes_the_segment_invalid() {
     let cases = [

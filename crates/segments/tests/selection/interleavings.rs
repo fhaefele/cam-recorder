@@ -572,6 +572,27 @@ fn no_request_is_accepted_after_the_stop_command() {
     assert_eq!(rig.ledger.groups(), 0);
 }
 
+/// The boundary is still the newest group, but no Trigger Frame will follow it.
+#[test]
+fn a_request_from_before_the_stop_is_not_committed_after_it() {
+    let stops: [fn(&mut Rig); 2] = [
+        |rig| {
+            rig.stop_generator();
+        },
+        |rig| assert!(!rig.end()),
+    ];
+    for stop in stops {
+        let mut rig = Rig::new(2, 0, 1, 1);
+        rig.groups(1);
+        let ticket = rig.admit();
+        stop(&mut rig);
+        let decision = rig.commit(ticket);
+        assert_eq!(answer(&decision), "trigger-boundary-unavailable");
+        assert!(!rig.selector.is_capturing());
+        assert_eq!(rig.selector.capacity().outstanding_segments, 0);
+    }
+}
+
 #[test]
 fn only_an_accepted_request_is_acknowledged_and_only_once() {
     let mut rig = Rig::new(2, 1, 1, 1);
