@@ -110,6 +110,20 @@ impl Counter {
         )
     }
 
+    /// Older Rust recordings left an overflow out of the numeric increases.
+    /// A later successful reading does not undo that evidence.
+    fn legacy_overflow(self, fault: &TransportFault) -> bool {
+        fault.unknown_increments.is_none()
+            && self.proves_loss()
+            && self.of(&fault.before).is_some()
+            && self.of(&fault.after).is_none()
+            && fault
+                .after
+                .unavailable_reasons
+                .get(self.name())
+                .is_some_and(|why| why == TransportCounters::OVERFLOWED)
+    }
+
     /// Python and older version 2 recordings can report 16-bit wrapping.
     fn is_increment(self, told: u64, before: u64, after: u64) -> bool {
         if self.can_fall() {
@@ -150,6 +164,18 @@ impl Counter {
         }
         unknown && told.is_none()
     }
+}
+
+pub(crate) fn describe_increases(fault: &TransportFault) -> String {
+    let mut description = fault.describe_increments();
+    for counter in Counter::all().filter(|counter| counter.legacy_overflow(fault)) {
+        if !description.is_empty() {
+            description.push_str(", ");
+        }
+        description.push_str(counter.name());
+        description.push_str(" increased by an unknown amount");
+    }
+    description
 }
 
 /// The counter whose reported increase disagrees with its readings.
@@ -204,6 +230,7 @@ impl Told<'_> {
         self.fault.is_some_and(|fault| {
             let name = counter.name();
             fault.increments.get(name).is_some_and(|count| *count > 0)
+                || counter.legacy_overflow(fault)
                 || fault
                     .unknown_increments
                     .as_ref()

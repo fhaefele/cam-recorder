@@ -910,22 +910,23 @@ fn a_rise_until_a_late_hand_over_is_noticed() {
 
 #[test]
 fn an_unknown_increase_still_casts_doubt_on_recordings() {
-    for overflow in [false, true] {
+    for (overflow, legacy) in [(false, false), (true, false), (true, true)] {
         let mut run = Run::start();
         run.record("one", End::Valid);
         let mut fault = doubts::transport(0);
         let name = "camera_frame_lost_count";
-        fault["before"][name] = json!(42);
+        fault["before"][name] = if overflow { json!(0) } else { json!(42) };
         if overflow {
             fault["after"][name] = Value::Null;
             fault["after"]["unavailable_reasons"][name] = json!("the counter overflowed");
         }
         fault["increments"] = json!({});
-        fault["unknown_increments"] = json!([name]);
-        let after = fault["after"].clone();
+        if !legacy {
+            fault["unknown_increments"] = json!([name]);
+        }
         run.event("integrity-fault", fault);
-        // Keep the overflow unavailable so a later reading cannot imply a rise.
-        run.stop_acquisition()["transport_counters"]["SYN-A"] = after;
+        // Zero again at stop. Only the overflow report proves the loss.
+        run.stop_acquisition();
         run.shut_down();
         let report = run.report();
         assert_eq!(report.outcome(), Outcome::Doubtful, "{}", report.text());

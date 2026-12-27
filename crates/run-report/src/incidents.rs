@@ -443,7 +443,7 @@ impl Described {
             FaultEvidence::Transport(fault) => described(
                 "transport",
                 vec![fault.camera_id.clone()],
-                fault.describe_increments(),
+                crate::counters::describe_increases(fault),
             ),
             FaultEvidence::FailedObservation(fault)
             | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
