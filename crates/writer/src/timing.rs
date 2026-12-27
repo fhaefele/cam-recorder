@@ -3,7 +3,7 @@ use cam_recorder_timing::{
     CameraCadence, CameraTiming, FrameRate, InvalidTiming, capture_deadline,
 };
 
-use crate::content::{Observation, fill_unknown};
+use crate::content::Observation;
 
 /// The clock with which the frame grabber stamps the end of a transfer.
 pub(crate) const TRANSFER_CLOCK: &str = "sdk-dma-transfer";
@@ -18,8 +18,14 @@ pub(crate) fn frame_timing(
     // time is not known here, and a few milliseconds do not matter for that.
     let settings = CameraTiming::new(exposure_us, exposure_us)?;
     let mut cadence = CameraCadence::new(rate, capture_deadline(rate, &[settings]));
-    let ids = fill_unknown(frames.iter().map(|frame| frame.id));
-    for (frame, id) in frames.iter().zip(ids) {
+    for frame in frames {
+        let Some(id) = frame.id else {
+            // Like the Python recorder, count gaps only between known neighbours.
+            // Even a transfer time cannot tell how many periods passed on either
+            // side. Restart the clocks too, keeping the gaps already counted.
+            cadence.restart();
+            continue;
+        };
         let transferred = frame.transferred_ns.map(DeviceNanos);
         let received = HostNanos(frame.received_ns.unwrap_or(0));
         cadence.observe(id, transferred, received);
@@ -38,7 +44,7 @@ pub(crate) fn frame_timing(
             "unspecified"
         }
         .into(),
-        observed_frames: statistics.observed_frames,
+        observed_frames: frames.len() as u64,
         frame_id_gaps: statistics.frame_id_gaps,
         nonmonotonic_timestamps: statistics.nonmonotonic_timestamps,
         longest_interval_ns: statistics.longest_interval_ns,
@@ -57,25 +63,73 @@ mod tests {
 
     #[test]
     fn unknown_ids_are_no_gaps() {
-        for (ids, expected, gaps) in [
-            ([None, None, Some(12), Some(13)], [10, 11, 12, 13], 0),
-            ([Some(7), None, None, Some(10)], [7, 8, 9, 10], 0),
-            ([Some(7), None, Some(11), None], [7, 8, 11, 12], 2),
-            ([None; 4], [0, 1, 2, 3], 0),
-            ([None, None, Some(1), None], [0, 1, 1, 2], 0),
+        for ids in [
+            [None, None, Some(12), Some(13)],
+            [Some(7), None, None, Some(14)],
+            [Some(7), None, Some(11), None],
+            [None; 4],
         ] {
             let frames = ids.map(|id| Observation {
                 id,
                 transferred_ns: None,
                 received_ns: None,
             });
-            assert!(fill_unknown(ids.into_iter()).eq(expected), "{ids:?}");
             let rate = FrameRate::from_hz(125.0).unwrap();
             let timing = frame_timing(&frames, rate, 1500.0).unwrap();
-            assert_eq!((timing.observed_frames, timing.frame_id_gaps), (4, gaps));
+            assert_eq!(
+                (timing.observed_frames, timing.frame_id_gaps),
+                (4, 0),
+                "{ids:?}"
+            );
             assert_eq!(timing.receive_rate_hz, None);
         }
     }
+
+    #[test]
+    fn missing_receive_times_are_filled_in_order() {
+        for (times, expected) in [
+            ([None, None, Some(12), Some(13)], [10, 11, 12, 13]),
+            ([Some(7), None, None, Some(10)], [7, 8, 9, 10]),
+            ([Some(7), None, Some(11), None], [7, 8, 11, 12]),
+            ([None; 4], [0, 1, 2, 3]),
+            ([None, None, Some(1), None], [0, 1, 1, 2]),
+        ] {
+            assert!(
+                crate::content::fill_unknown(times.into_iter()).eq(expected),
+                "{times:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_number_breaks_the_sequence_even_with_a_transfer_time() {
+        let frames = [
+            (Some(7), 1),
+            (Some(9), 21),
+            (None, 32),
+            (Some(15), 62),
+            (Some(18), 89),
+        ]
+        .map(|(id, ms)| Observation {
+            id,
+            transferred_ns: Some(ms * 1_000_000),
+            received_ns: None,
+        });
+        let rate = FrameRate::from_hz(125.0).unwrap();
+        let timing = frame_timing(&frames, rate, 1500.0).unwrap();
+        assert_eq!(timing.observed_frames, 5);
+        // One gap before the unknown number and two after it.
+        assert_eq!(timing.frame_id_gaps, 3);
+        // Only 15 to 18 counts for drift, 27 ms for three periods of 8 ms.
+        assert_eq!(timing.drift_ns, 3_000_000);
+        assert_eq!(timing.drift_ppm, Some(125_000.0));
+
+        let end = frame_timing(&frames[..3], rate, 1500.0).unwrap();
+        assert_eq!(end.frame_id_gaps, 1);
+        assert_eq!(end.drift_ns, 0);
+        assert_eq!(end.segment_rate_hz, None);
+    }
+
     /// The verifier uses these values too, so it cannot notice if two of them are
     /// exchanged. Every one is different here.
     #[test]
