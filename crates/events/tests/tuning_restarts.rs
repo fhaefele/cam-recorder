@@ -58,6 +58,12 @@ fn applied() -> Recorder {
     run.emit_settings([3, 5]);
     start(&mut run);
     run.reject();
+    let request = run.events.last_mut().unwrap().as_object_mut().unwrap();
+    request.insert("decision".into(), json!("tuning"));
+    request.insert("rejection_reason".into(), json!("tuning"));
+    request.insert("outstanding_segments".into(), json!(0));
+    request.remove("rejection_limit");
+    request.remove("acknowledgement_route_startup");
     run
 }
 
@@ -99,6 +105,7 @@ fn apply_and_lock_keep_the_first_recording_and_use_the_new_window() {
 fn neither_an_unsafe_stop_nor_a_missing_release_allows_a_clean_restart() {
     let run = tuned();
     for (name, field, value) in [
+        ("capacity-released", "outstanding_segments", json!(1)),
         ("tuning-unlocked", "explicit_restarts", json!(false)),
         ("acquisition-stopped", "trigger_eligible", json!(true)),
         ("acquisition-stopped", "outstanding_segments", json!(1)),
@@ -124,6 +131,36 @@ fn neither_an_unsafe_stop_nor_a_missing_release_allows_a_clean_restart() {
         lines.remove(index);
         verify(&lines, None);
     }
+}
+
+#[test]
+fn only_the_last_release_before_unlock_has_to_report_zero() {
+    let mut run = Recorder::new();
+    run.open();
+    for _ in 0..2 {
+        run.accept();
+        run.capture(true);
+    }
+    run.finish(None);
+    assert_eq!(run.last("capacity-released")["outstanding_segments"], 1);
+    run.finish(None);
+    assert_eq!(run.last("capacity-released")["outstanding_segments"], 0);
+    run.emit("tuning-unlocked", json!({"explicit_restarts": true}));
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+
+    let mut lines = run.events.clone();
+    lines[run.place("capacity-released")]["outstanding_segments"] = json!(1);
+    verify(&lines, None);
+    lines.remove(run.place("tuning-unlocked"));
+    verify(&lines, Some(Outcome::Ok));
+
+    let mut lines = run.events.clone();
+    lines.insert(
+        run.place("tuning-unlocked") + 1,
+        run.last("capacity-released"),
+    );
+    verify(&lines, None);
 }
 
 #[test]
@@ -205,6 +242,27 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
 }
 
 #[test]
+fn unlocked_requests_and_status_reports_must_stay_drained() {
+    let mut run = applied();
+    run.emit(
+        "trigger-eligibility",
+        json!({"eligible": false, "outstanding_segments": 0}),
+    );
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+    for name in ["request", "trigger-eligibility", "publication-monitor"] {
+        let mut lines = run.events.clone();
+        let at = run.place(name);
+        assert_eq!(lines[at]["outstanding_segments"], 0);
+        lines[at]["outstanding_segments"] = json!(1);
+        verify(&lines, None);
+    }
+    let mut lines = run.events.clone();
+    lines[run.place("trigger-eligibility")]["eligible"] = json!(true);
+    verify(&lines, None);
+}
+
+#[test]
 fn unlocked_stops_cannot_claim_eligibility_or_outstanding_work() {
     let mut run = unlocked();
     recover_unlocked(&mut run);
@@ -222,6 +280,28 @@ fn unlocked_stops_cannot_claim_eligibility_or_outstanding_work() {
                 lines[index]["trigger_eligible"] = json!(true);
                 verify(&lines, None);
             }
+        }
+    }
+}
+
+#[test]
+fn unlocked_recovery_stays_drained_even_when_the_next_fault_arrives_first() {
+    for concurrent in [false, true] {
+        let mut run = unlocked();
+        recover_unlocked(&mut run);
+        if concurrent {
+            let history = run.place("recovery-history-ready");
+            recover_unlocked(&mut run);
+            let fault = run.events.remove(run.place("integrity-fault"));
+            run.events.insert(history, fault);
+        }
+        let run = run.stop();
+        verify(&run.events, Some(Outcome::Ok));
+        for name in ["recovery-history-ready", "recovery-complete"] {
+            let mut lines = run.events.clone();
+            let first = lines.iter_mut().find(|line| line["event"] == name).unwrap();
+            first["outstanding_segments"] = json!(1);
+            verify(&lines, None);
         }
     }
 }
@@ -247,10 +327,13 @@ fn a_locked_recovery_can_still_finish_a_writer_without_new_route_reports() {
         for name in ["acquisition-stopped", "recovery-acquisition-stopped"] {
             assert_eq!(run.last(name)["outstanding_segments"], 1);
         }
-        run.finish(None);
         run.emit_startup();
-        run.emit("recovery-history-ready", run.history());
-        run.emit("recovery-complete", run.history());
+        run.events.last_mut().unwrap()["outstanding_segments"] = json!(1);
+        let mut history = run.history();
+        history["outstanding_segments"] = json!(1);
+        run.emit("recovery-history-ready", history.clone());
+        run.emit("recovery-complete", history);
+        run.finish(None);
         verify(&run.stop().events, Some(Outcome::Ok));
     }
 }
@@ -323,6 +406,28 @@ fn an_apply_cannot_double_as_the_restart_for_lock() {
     run.accept();
     verify(&run.stop().events, None);
     verify(&applied().stop().events, Some(Outcome::Ok));
+}
+
+#[test]
+fn a_lock_with_fresh_history_needs_an_explicit_restart() {
+    for legacy_unlock in [false, true] {
+        let mut run = Recorder::new();
+        run.open();
+        if legacy_unlock {
+            run.emit("tuning-unlocked", json!({}));
+        }
+        run.emit("tuning-locked", run.history());
+        run.accept();
+        let mut run = run.stop();
+        verify(&run.events, None);
+
+        let lock = run.place("tuning-locked");
+        run.events[lock]
+            .as_object_mut()
+            .unwrap()
+            .remove("pre_trigger_frames");
+        verify(&run.events, Some(Outcome::Ok));
+    }
 }
 
 #[test]
