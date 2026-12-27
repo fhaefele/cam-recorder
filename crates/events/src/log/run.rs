@@ -28,17 +28,18 @@ use std::{
 /// | Event | Needs | What it has to say | After it |
 /// |---|---|---|---|
 /// | `session-start` | the first line | | |
-/// | `front-gpio-startup`, `acknowledgement-startup`, `camera-timing`, `integrity-counters` | cameras not `Stopped` | the route validated | cameras `Opening`, if they were `Unopened` |
+/// | `front-gpio-startup` | cameras not `Stopped` | | cameras `FrontGpio`, if they were `Unopened` |
+/// | `acknowledgement-startup`, `camera-timing`, `integrity-counters` | cameras not `Stopped` | the route validated | cameras `Opening` unless already `Running` |
 /// | `hardware-configuration` | cameras not `Stopped` | exactly the cameras of the settings, also if those come later | the same |
-/// | `startup` | cameras `Unopened` or `Opening` | the same run and the same settings as before; cameras and windows that agree with them | cameras `Running` |
+/// | `startup` | cameras `Unopened`, `FrontGpio` or `Opening` | the same run and the same settings as before; cameras and windows that agree with them | cameras `Running` |
 /// | `configuration-applied` | cameras `Running`, after a recovery also its `recovery-complete` | a later revision, the same cameras | |
 /// | `request` accepted | cameras `Running` | the running acquisition and settings, a new file in the directory of the others | |
-/// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault`, cameras `Opening`, if they were `Unopened` |
+/// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault`, cameras `Opening` unless already `Running` |
 /// | `acquisition-stopped` | | the Frame Triggers stopped, no new fault | cameras `Stopped` |
 /// | `recovery-started` | recovery `Fault` | | recovery `Started` |
 /// | `recovery-acquisition-stopped` | recovery `Started`, cameras `Stopped` | output low, Frame Triggers stopped | recovery `Closed` |
 /// | `recovery-restarting` | recovery `Closed` | the next acquisition | recovery `Restarting`, cameras `Unopened` |
-/// | `recovery-retry` | a recovery that has started and not ended | | cameras `Unopened`, if they were `Opening` |
+/// | `recovery-retry` | a recovery that has started and not ended | | cameras `Unopened`, if they were `FrontGpio` |
 /// | `recovery-history-ready` | recovery `Restarting` or `Fault`, cameras `Running` | the pre-trigger frames of the settings | recovery `Ready`, but a new fault stays |
 /// | `recovery-complete` | recovery `Ready` or `Fault`, cameras `Running` | the same | no recovery, but a new fault stays |
 /// | `recovery-cancelled` | a recovery that has started | a reason of the operator | recovery `Cancelled`, which no fault changes |
@@ -79,8 +80,6 @@ pub(super) struct Run {
     cameras: Cameras,
     /// An event of the session speaks for open cameras.
     has_used_cameras: bool,
-    /// A lifecycle or eligibility notice says this acquisition used cameras.
-    has_camera_notice: bool,
     recovery: Recovery,
     /// The operator can cancel a recovery only after it has started.
     is_recovering: bool,
@@ -108,6 +107,9 @@ pub(super) struct Run {
 #[derive(Clone, Copy, PartialEq)]
 enum Cameras {
     Unopened,
+    /// An attempt can set up the front connector and then find no cameras.
+    FrontGpio,
+    /// Camera use is proven, even if the startup event has not arrived.
     Opening,
     Running,
     Stopped,
@@ -185,7 +187,6 @@ impl Run {
             revisions: BTreeSet::from([0]),
             cameras: Cameras::Unopened,
             has_used_cameras: false,
-            has_camera_notice: false,
             recovery: Recovery::None,
             is_recovering: false,
             is_restarting: false,
@@ -235,9 +236,14 @@ impl Run {
     fn take(&mut self, facts: Facts, body: &EventBody) -> Result<(), Conflict> {
         match body {
             EventBody::Startup(startup) => self.open(facts.acquisition_index, startup),
-            EventBody::FrontGpioStartup(_)
-            | EventBody::CameraTiming(_)
-            | EventBody::IntegrityCounters(_) => self.use_cameras(),
+            EventBody::FrontGpioStartup(_) => {
+                self.has_used_cameras = true;
+                if self.cameras == Cameras::Unopened {
+                    self.cameras = Cameras::FrontGpio;
+                }
+                fits(self.cameras != Cameras::Stopped)
+            }
+            EventBody::CameraTiming(_) | EventBody::IntegrityCounters(_) => self.use_cameras(),
             EventBody::HardwareConfiguration(hardware) => {
                 let used = self.use_cameras();
                 let mut ids = hardware.camera_ids.clone();
@@ -287,7 +293,6 @@ impl Run {
                 let next = self.acquisition.checked_add(1);
                 self.acquisition = restart.next_acquisition_index;
                 self.cameras = Cameras::Unopened;
-                self.has_camera_notice = false;
                 self.is_restarting = true;
                 self.is_faulty = false;
                 let is_due = self.recovery == Recovery::Closed;
@@ -296,7 +301,7 @@ impl Run {
                 recovered
             }
             EventBody::RecoveryRetry(_) => {
-                if self.cameras == Cameras::Opening {
+                if self.cameras == Cameras::FrontGpio {
                     self.cameras = Cameras::Unopened;
                 }
                 // Only the end of its recovery tells whether a later attempt worked.
@@ -367,7 +372,9 @@ impl Run {
             }
             EventBody::ShutdownComplete(shutdown) => self.end(shutdown),
             EventBody::TriggerEligibility(trigger) => {
-                self.has_camera_notice |= trigger.eligible;
+                if trigger.eligible {
+                    self.note_camera_use();
+                }
                 Ok(())
             }
             EventBody::ResourcePreflight(_)
@@ -401,7 +408,10 @@ impl Run {
     }
 
     fn open(&mut self, acquisition: NonZeroU64, startup: &Startup) -> Result<(), Conflict> {
-        let is_due = matches!(self.cameras, Cameras::Unopened | Cameras::Opening);
+        let is_due = matches!(
+            self.cameras,
+            Cameras::Unopened | Cameras::FrontGpio | Cameras::Opening
+        );
         self.cameras = Cameras::Running;
         self.has_used_cameras = true;
         let before = self.settings.take();
@@ -435,12 +445,16 @@ impl Run {
         compared
     }
 
-    /// The hardware is in use.
-    fn use_cameras(&mut self) -> Result<(), Conflict> {
+    /// A late notice can confirm use after the acquisition has already stopped.
+    fn note_camera_use(&mut self) {
         self.has_used_cameras = true;
-        if self.cameras == Cameras::Unopened {
+        if matches!(self.cameras, Cameras::Unopened | Cameras::FrontGpio) {
             self.cameras = Cameras::Opening;
         }
+    }
+
+    fn use_cameras(&mut self) -> Result<(), Conflict> {
+        self.note_camera_use();
         fits(self.cameras != Cameras::Stopped)
     }
 
@@ -459,17 +473,15 @@ impl Run {
 
     fn pass(&mut self, lifecycle: &Lifecycle) -> Result<(), Conflict> {
         match lifecycle.state {
-            LifecycleState::FrameTriggersStopped => {
-                self.has_camera_notice = true;
-            }
             LifecycleState::FrameTriggerStopFailed => {
-                self.has_camera_notice = true;
+                self.note_camera_use();
                 self.troubles.shut_down_with(RUNNING.into());
             }
-            LifecycleState::HardwareReady
+            LifecycleState::FrameTriggersStopped
+            | LifecycleState::HardwareReady
             | LifecycleState::Armed
             | LifecycleState::CapturingPost
-            | LifecycleState::WriterBusy => self.has_camera_notice = true,
+            | LifecycleState::WriterBusy => self.note_camera_use(),
             // The cameras can still be closed.
             LifecycleState::Arming | LifecycleState::TuningDraining | LifecycleState::Other(_) => {}
         }
@@ -560,7 +572,7 @@ impl Run {
     }
 
     fn end(&mut self, shutdown: &ShutdownComplete) -> Result<(), Conflict> {
-        let used = self.has_used_cameras || self.has_camera_notice;
+        let used = self.has_used_cameras;
         // An interrupted open can need cleanup before the first camera event.
         // A confirmed stop then says nothing against the startup failure.
         if !used && has_stopped(&shutdown.stopped) {
@@ -579,8 +591,7 @@ impl Run {
                 "the session ended with {count} outstanding segments"
             ));
         }
-        let has_ended = self.cameras == Cameras::Stopped
-            || self.cameras == Cameras::Unopened && !self.has_camera_notice;
+        let has_ended = matches!(self.cameras, Cameras::Unopened | Cameras::Stopped);
         // A session that reports trouble can have ended anywhere.
         fits(has_ended || self.troubles.first().is_some())?;
         self.confirm(&shutdown.summary)?;
