@@ -13,7 +13,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
     LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRefusal, OpenRequest, Opened, PulseReading,
-    ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched, ToCameras,
+    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched,
+    ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -216,10 +217,75 @@ struct Open<C: Cameras> {
     shortest_quiet: Duration,
     shortest_group_limit: Duration,
     acquisition: Acquisition<C>,
+    restart: Restart,
     /// Read before the pulses of the last capture.
     link_errors: AllCounts,
     /// The last reading of them, which can still be under way.
     reading_link_errors: Option<JoinHandle<()>>,
+}
+
+/// The next acquisition and its link diagnostics must not disturb a
+/// transfer from the previous capture, even if Stop had a short deadline.
+enum Restart {
+    Ready,
+    After(Instant),
+    PulsesUnknown,
+}
+
+impl Restart {
+    fn after_stop(&mut self, off: Option<Instant>, quiet: bool) {
+        match off {
+            None => *self = Self::PulsesUnknown,
+            // A retry of Stop can return the same cached counts. The
+            // original deadline still applies until the next acquisition.
+            Some(at) if !quiet && matches!(self, Self::Ready) => {
+                *self = Self::After(at + QuietBoundaries::LATEST_IMAGE);
+            }
+            Some(_) => {}
+        }
+    }
+
+    // A failed Start can have emitted pulses. There are no final
+    // counts to rule out transfers when this capture is abandoned.
+    fn start_failed(
+        &mut self,
+        error: CameraError,
+        off: Result<Switched, SwitchError>,
+    ) -> CameraError {
+        self.after_stop(off.is_ok().then(Instant::now), false);
+        match off {
+            Ok(_) => error,
+            Err(off) => CameraError::failed(format_args!(
+                "{error}, and the pulses may still run because {}",
+                off.error
+            )),
+        }
+    }
+
+    fn wait(&mut self, shared: &Shared) -> Result<(), CameraError> {
+        let until = match *self {
+            Self::Ready => return Ok(()),
+            Self::PulsesUnknown => return Err(not_now("the pulses may still run")),
+            Self::After(until) => until,
+        };
+        loop {
+            if shared.alarm.raised().is_some() {
+                return Err(not_now("the camera process is ending"));
+            }
+            {
+                let contact = shared.out.contact();
+                if contact.is_stopping() || contact.is_closing() {
+                    return Err(not_now("the capture was stopped before the first pulse"));
+                }
+            }
+            let rest = until.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                *self = Self::Ready;
+                return Ok(());
+            }
+            thread::sleep(rest.min(Duration::from_millis(5)));
+        }
+    }
 }
 
 /// What the cameras do, as far as a start and a stop are concerned.
@@ -328,6 +394,7 @@ impl<D: CameraDriver> Session<D> {
                     shortest_quiet: opened.shortest_quiet(),
                     shortest_group_limit: opened.shortest_group_limit(),
                     acquisition: Acquisition::Stopped,
+                    restart: Restart::Ready,
                     link_errors: BTreeMap::new(),
                     reading_link_errors: None,
                 });
@@ -398,6 +465,7 @@ impl<D: CameraDriver> Session<D> {
         if let Acquisition::Abandoned = open.acquisition {
             open.stop_acquisition()?;
         }
+        open.restart.wait(&shared)?;
         let started = open.start_capture(&shared, pool, id, request);
         // Only a successful stop preserves permission to retry an unsettled baseline.
         started.map_err(|error| match open.abandon_capture() {
@@ -419,12 +487,14 @@ impl<D: CameraDriver> Session<D> {
         };
         capture.expect_silence();
         let triggers_stopped = untimed(outputs.turn_off(Output::Pulses));
+        let off = triggers_stopped.is_ok().then(Instant::now);
         let LastCounts {
             boundaries,
             lost,
             has_last_counters,
             has_ended,
         } = capture.finish(request.limit, triggers_stopped.is_ok());
+        open.restart.after_stop(off, boundaries.is_none_on_its_way);
         Ok((
             capture.id(),
             CaptureEnd {
@@ -526,12 +596,6 @@ impl<C: Cameras> Open<C> {
             .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
             .collect();
         let boundaries = capture.baseline(BASELINE_LIMIT)?;
-        let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
-            Ok(_) => error,
-            Err(off) => CameraError::failed(format_args!(
-                "{error}, and the pulses may still run because {off}"
-            )),
-        };
         // The reader can have queued Stop while acquisition or its baseline
         // was in progress. Never hold the contact lock across a driver call.
         if shared.out.contact().is_stopping() {
@@ -539,9 +603,12 @@ impl<C: Cameras> Open<C> {
         }
         match shared.outputs.turn_on(Output::Pulses) {
             Ok(_) => {}
-            Err(NotOn::Refused(error)) => return Err(error),
+            Err(NotOn::Refused(error)) => {
+                self.restart = Restart::PulsesUnknown;
+                return Err(error);
+            }
             Err(NotOn::Failed { failure, off }) => {
-                return Err(still_on(failure.error, untimed(*off)));
+                return Err(self.restart.start_failed(failure.error, *off));
             }
         }
         capture.expect_images(&boundaries);
@@ -553,7 +620,10 @@ impl<C: Cameras> Open<C> {
                     has_first_images,
                 })
             })
-            .map_err(|error| still_on(error, untimed(shared.outputs.turn_off(Output::Pulses))))
+            .map_err(|error| {
+                self.restart
+                    .start_failed(error, shared.outputs.turn_off(Output::Pulses))
+            })
     }
 
     /// Reads nothing unless the connection `is_silent`.
