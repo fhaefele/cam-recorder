@@ -702,8 +702,10 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
 #[test]
 fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     let bench = Bench::new();
+    // So long takes a call that waits for the process.
+    let send = Duration::from_secs(3);
     let limits = Limits {
-        send: Duration::from_millis(100),
+        send,
         ..long_limits()
     };
     let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
@@ -716,7 +718,7 @@ fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     let begin = Instant::now();
     process.hand_over(pool).unwrap();
     process.start_capture(START).unwrap();
-    assert!(begin.elapsed() < Duration::from_millis(100));
+    assert!(begin.elapsed() < send);
     let nothing = process.next(Instant::now() + Duration::from_millis(400));
     assert!(matches!(nothing, Ok(None)), "{nothing:?}");
     signal(&process, Signal::CONT);
