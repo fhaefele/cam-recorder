@@ -398,3 +398,36 @@ fn images_without_the_last_display_settings_are_named() {
         true
     );
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_last_images_are_not_live_even_when_they_arrive_with_the_outcome() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    let mut state = recorder.state();
+    state["is_over"] = true.into();
+    // Read the labels when the canvases change, before the next periodic update.
+    browser.run(&format!(
+        "window.answer = withHeader(header => header.state = {state});
+         new MutationObserver((changes, observer) => {{
+           if ({over}) {{
+             window.lastLabels = {GAPS};
+             observer.disconnect();
+           }}
+         }}).observe(document.querySelector('.card canvas').parentNode, {{childList: true}}); 0",
+        over = link("over")
+    ));
+    browser.wait_for("Boolean(window.lastLabels)");
+    let labels = browser.run("window.lastLabels");
+    let labels = labels.as_array().unwrap();
+    assert_eq!(labels.len(), SMALL.len());
+    for label in labels {
+        assert!(
+            label
+                .as_str()
+                .unwrap()
+                .starts_with("Not live · the session is over"),
+            "{label}"
+        );
+    }
+}
