@@ -501,8 +501,8 @@ impl PulseRun {
     ///
     /// - after two values in a row that cannot be true, because the counter may have started
     ///   again,
-    /// - after a time without a value that can be true in which it may have wrapped unnoticed,
-    ///   as soon as one is read again, and
+    /// - after more than 32766 periods without a value that can be true, because it may have
+    ///   wrapped unnoticed, as soon as it is read again, whatever it shows, and
     /// - from the start if the value of the baseline does not fit the counter.
     ///
     /// A single value that cannot be true is only left out. A count that rises too slowly or not

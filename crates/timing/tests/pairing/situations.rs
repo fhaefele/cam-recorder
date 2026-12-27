@@ -1,6 +1,6 @@
 //! Named situations. The bounds are covered by the property tests.
 
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
@@ -1574,6 +1574,39 @@ fn rounding_does_not_weaken_the_upper_limit() {
             possible: 1,
         })
     );
+}
+
+/// The gap is too long whatever is read after it. Until then group 20 waits for the timestamps
+/// of the next one.
+#[test]
+fn a_gap_that_is_too_long_ends_all_proofs_whatever_is_read() {
+    let late = Camera::steady(22).deviating(20, 2_600_000);
+    let mut rig = Rig::at(200.0, vec![Camera::steady(22), late]);
+    let readings = (1..=22).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    rig.host.readings = Some(readings.collect());
+    let groups = rig.groups();
+    let last = 22 * 5 * MS - 1000;
+    let longest = 32_766 * 5 * MS;
+    for (gap, pulses, is_lost) in [
+        (longest, 22, false),
+        (longest + 1, 22, true),
+        (longest + 1, 50_000, true),
+    ] {
+        let mut run = rig.begin();
+        for group in &groups[..=20] {
+            run.observe(group).unwrap();
+        }
+        assert_eq!((run.compared_groups(), confirmed(&run).end), (21, 20));
+        let read = run.try_to_read(&Reading::at(last + gap), pulses);
+        let elapsed = Duration::from_nanos(gap as u64);
+        let ambiguous = Err(PulseCountError::AmbiguousGap { elapsed });
+        assert_eq!(read, if is_lost { ambiguous } else { Ok(()) });
+        assert_eq!(run.is_counter_lost(), is_lost);
+        run.observe(&groups[21]).unwrap();
+        assert_eq!(judge(START..20, &run), SegmentProof::Proven);
+        let expected = [SegmentProof::Proven, SegmentProof::Open][usize::from(is_lost)];
+        assert_eq!(judge(20..21, &run), expected);
+    }
 }
 
 #[test]
