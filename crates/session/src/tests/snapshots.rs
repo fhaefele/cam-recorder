@@ -176,6 +176,11 @@ fn abandoned_reservations_keep_the_directory_busy_until_their_answers_arrive() {
         });
     }
     assert!(files.directory_busy());
+    assert!(
+        files
+            .save_snapshot(1, applied, Instant::now() + LIMIT)
+            .is_err()
+    );
     resume.send(()).unwrap();
     for expected in 1..=2 {
         let answer = answers.recv_timeout(LIMIT).unwrap();

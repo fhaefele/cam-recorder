@@ -141,8 +141,8 @@ impl Files {
         applied: AppliedSession,
         deadline: Instant,
     ) -> Result<PendingSnapshot, String> {
-        if self.snapshot_pending() {
-            return Err("a settings snapshot is still pending".into());
+        if self.directory_busy() {
+            return Err("the run directory worker is unavailable".into());
         }
         let applied = Arc::new(applied);
         self.snapshot = Arc::downgrade(&applied);

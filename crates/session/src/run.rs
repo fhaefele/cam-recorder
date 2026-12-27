@@ -191,6 +191,11 @@ impl<S: EventSink> Session<S> {
     /// Queue Stop in the active capture loop. Lock restarts the same process,
     /// while hardware changes return it to the caller for retirement.
     pub fn retire_for_tuning(&mut self, purpose: RestartPurpose) -> bool {
+        // An abandoned write or ticket may still occupy the sole worker
+        // that next has to reserve a recording. Restoration stays possible.
+        if purpose != RestartPurpose::Restore && self.directory_busy() {
+            return false;
+        }
         self.core.retire_for_tuning(purpose, now())
     }
 
@@ -266,8 +271,11 @@ impl<S: EventSink> Session<S> {
         applied: AppliedSession,
         limit: Duration,
     ) -> Result<PendingSnapshot, String> {
-        if self.disposition() == Disposition::Stopping {
-            return Err("the session is stopping".into());
+        if self.disposition() != Disposition::Replacing(RestartPurpose::Apply)
+            || !self.core.closed.as_ref().is_some_and(Closed::is_safe)
+            || !self.core.is_drained()
+        {
+            return Err("settings can only be saved during a stopped Apply".into());
         }
         if u64::from(revision) <= self.core.plan.revision.number {
             return Err("the settings revision must increase".into());
