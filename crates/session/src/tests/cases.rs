@@ -1047,3 +1047,22 @@ fn the_next_gate_waits_for_a_report_and_a_live_input_and_rejects_an_old_key() {
         assert_eq!(done.outcome.summary.saved_valid, 1);
     }
 }
+
+#[test]
+fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
+    let done = play(&Story {
+        capacity: 1,
+        requests_ms: vec![350, 900, 1500, 2100, 2800],
+        stop_ms: 5000,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 110,
+        }],
+        replacements: vec![vec![]],
+        disk_hangs_ms: Some(375),
+        ..Story::default()
+    });
+    let problem = done.outcome.problem.unwrap();
+    assert!(problem.message.contains("progress"), "{problem:?}");
+    assert_eq!(done.outcome.unfinished.len(), 1);
+}

@@ -273,6 +273,7 @@ pub fn play(story: &Story) -> Done {
         writer_threads: NonZeroUsize::MIN,
         limits: Limits {
             counters: Duration::from_millis(LIMIT_MS),
+            writers: Duration::from_secs(2),
             ..Limits::default()
         },
     };
@@ -452,7 +453,7 @@ impl Bench {
             }
             self.now += MS;
             self.disk_works(false);
-            self.core.caught_up(HostNanos(self.now));
+            self.core.service(HostNanos(self.now));
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();

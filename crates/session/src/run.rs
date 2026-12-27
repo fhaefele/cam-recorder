@@ -188,7 +188,7 @@ impl<S: EventSink> Session<S> {
 
     fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &Receiver<Input>) {
         // A stop that came during the start counts.
-        self.take_inputs(inputs);
+        self.service(inputs);
         self.core.begin(now());
         self.perform(Some(process));
         // A request is only decided once everything was taken that had arrived, so the loop only
@@ -206,24 +206,34 @@ impl<S: EventSink> Session<S> {
             has_caught_up = matches!(next, Ok(None));
             match next {
                 Ok(Some(event)) => self.core.camera(event, now()),
-                Ok(None) => {
-                    self.take_inputs(inputs);
-                    self.take_answers();
-                    self.core.caught_up(now());
-                }
+                Ok(None) => {}
                 Err(failure) => {
                     self.core
                         .camera_failed(&failure.to_string(), lost_delivery(&failure), now())
                 }
             }
             self.perform(Some(process));
-            self.take_inputs(inputs);
-            self.take_answers();
+            self.take_work(inputs);
+            if has_caught_up {
+                self.core.caught_up(now());
+            }
             self.perform(Some(process));
         }
     }
 
-    fn take_inputs(&mut self, inputs: &Receiver<Input>) {
+    /// One nonblocking turn while waiting to open, or for the answer to an open.
+    pub fn service(&mut self, inputs: &Receiver<Input>) -> Disposition {
+        self.take_work(inputs);
+        self.core.service(now());
+        self.perform(None);
+        self.disposition()
+    }
+
+    fn take_work(&mut self, inputs: &Receiver<Input>) {
+        self.check_log();
+        while let Ok(answer) = self.work.try_recv() {
+            self.take_answer(answer);
+        }
         loop {
             match inputs.try_recv() {
                 Ok(input) => self.core.input(input, now()),
@@ -240,9 +250,12 @@ impl<S: EventSink> Session<S> {
         }
     }
 
-    fn take_answers(&mut self) {
-        while let Ok(answer) = self.work.try_recv() {
-            self.take_answer(answer);
+    fn check_log(&mut self) {
+        if !self.has_log_failed
+            && let Some(reason) = self.sink.failure()
+        {
+            self.has_log_failed = true;
+            self.core.log_failed(&reason, now());
         }
     }
 
@@ -259,12 +272,7 @@ impl<S: EventSink> Session<S> {
             match effect {
                 Effect::Log(event) => {
                     self.sink.append(&event);
-                    if !self.has_log_failed
-                        && let Some(reason) = self.sink.failure()
-                    {
-                        self.has_log_failed = true;
-                        self.core.log_failed(&reason, now());
-                    }
+                    self.check_log();
                 }
                 Effect::Cameras(_) if self.core.camera_lost() => {}
                 Effect::Cameras(order) => {
@@ -383,21 +391,15 @@ impl<S: EventSink> Session<S> {
     }
 
     fn wait_for_writers(&mut self) {
-        let mut progress = Instant::now();
         while !self.core.is_drained() {
-            let bytes = self.core.unwritten_bytes();
-            let own = Duration::from_secs(bytes / self.limits.written_bytes_per_second.max(1));
-            let Some(rest) = (self.limits.writers + own).checked_sub(progress.elapsed()) else {
+            let Some(rest) = self.core.writer_time_left(now()) else {
                 return;
             };
             match self.work.recv_timeout(rest.min(MONITOR)) {
-                Ok(answer) => {
-                    progress = Instant::now();
-                    self.take_answer(answer);
-                }
+                Ok(answer) => self.take_answer(answer),
                 Err(_) => {
                     // This also frees slots whose images were in use for a moment longer.
-                    self.core.caught_up(now());
+                    self.core.service(now());
                     self.core.show_writers(now());
                 }
             }

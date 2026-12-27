@@ -11,7 +11,7 @@ pub(crate) mod faults;
 mod publication;
 mod requests;
 
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
 
 use cam_recorder_camera_protocol::{CameraError, Opened, StartCapture, StopCapture};
 use cam_recorder_camera_supervisor::Event as CameraEvent;
@@ -145,6 +145,8 @@ pub(crate) struct Core {
     pub managed: bool,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
+    writer_progress: Option<HostNanos>,
+    check_writers_at: HostNanos,
     problem: Option<Problem>,
     notices: Vec<String>,
     /// Whether `problem` is about a fault, and whether it says what to do.
@@ -194,6 +196,8 @@ impl Core {
             disposition: Disposition::Recording,
             managed: false,
             writer_failed: false,
+            writer_progress: None,
+            check_writers_at: now,
             problem: None,
             notices: Vec::new(),
             is_fault_shown: false,
@@ -327,6 +331,13 @@ impl Core {
     pub fn writer(&mut self, number: u64, answer: WriterAnswer, now: HostNanos) {
         self.advance(now);
         self.writer_answered(number, answer);
+        self.writer_progress = Some(self.now);
+        self.settle();
+    }
+
+    /// A turn between acquisitions, with no camera queue to drain.
+    pub fn service(&mut self, now: HostNanos) {
+        self.advance(now);
         self.settle();
     }
 
@@ -338,6 +349,7 @@ impl Core {
         self.advance(now);
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
+        self.watch_writers();
         self.reopen();
         self.decide_pending();
         self.settle();
@@ -386,8 +398,30 @@ impl Core {
         self.recordings.is_empty() && self.pending.is_none()
     }
 
+    pub fn writer_time_left(&mut self, now: HostNanos) -> Option<Duration> {
+        let since = self.writer_progress.get_or_insert(now);
+        let elapsed = Duration::from_nanos(now.0.saturating_sub(since.0));
+        let limits = &self.plan.limits;
+        let seconds = self.unwritten_bytes() / limits.written_bytes_per_second.max(1);
+        (limits.writers + Duration::from_secs(seconds)).checked_sub(elapsed)
+    }
+
+    fn watch_writers(&mut self) {
+        if self.recordings.is_empty() || self.disposition == Disposition::Recording {
+            self.writer_progress = None;
+        } else if self.disposition == Disposition::Recovering && self.now >= self.check_writers_at {
+            self.check_writers_at = HostNanos(self.now.0.saturating_add(1_000_000_000));
+            if self.writer_time_left(self.now).is_none() {
+                self.fail(
+                    ErrorType::Publication,
+                    "The writers made no progress during recovery.".into(),
+                );
+            }
+        }
+    }
+
     /// Bytes of images that are not written yet.
-    pub fn unwritten_bytes(&self) -> u64 {
+    fn unwritten_bytes(&self) -> u64 {
         let settings = self.plan.revision.settings();
         let format = settings.pixel_format;
         let images = settings.cameras.values().map(|camera| {
@@ -536,6 +570,7 @@ impl Core {
         self.hand_over();
         self.permit();
         self.free_slots();
+        self.watch_writers();
         self.note_history();
         self.watch_history();
         self.show_state();
