@@ -5,7 +5,7 @@ use std::{
 
 use cam_recorder_events::DeviceNanos;
 
-use crate::{CameraTiming, FrameRate, applied::TransferOffsets};
+use crate::{CameraTiming, FrameRate, applied::TransferOffsets, contradiction::camera_name};
 
 /// A delay that ends comes closer to its pulse by at least one part in this many
 /// of a period with every frame.
@@ -129,7 +129,7 @@ impl PairingFault {
     /// Reason for the operator. `names` holds one name per camera.
     pub fn reason<S: AsRef<str>>(&self, names: &[S]) -> String {
         let list = |cameras: &[usize]| {
-            let cameras: Vec<&str> = cameras.iter().map(|&c| names[c].as_ref()).collect();
+            let cameras: Vec<_> = cameras.iter().map(|&c| camera_name(names, c)).collect();
             cameras.join(", ")
         };
         let unverifiable = |problem: &str, cameras: &[usize]| {
@@ -175,11 +175,14 @@ impl PairingFault {
 
     fn late_cameras(&self) -> Vec<usize> {
         let is_late = |camera: &usize| {
-            let lags = self.groups.iter().map(|group| group.frames[*camera].lag_ns);
+            let mut lags = self
+                .groups
+                .iter()
+                .filter_map(|group| group.frames.get(*camera)?.lag_ns);
             let period_ns = i128::from(self.period_ns);
-            lags.flatten().any(|ns| 2 * i128::from(ns) >= period_ns)
+            lags.any(|ns| 2 * i128::from(ns) >= period_ns)
         };
-        let cameras = 0..self.groups[0].frames.len();
+        let cameras = 0..self.groups.first().map_or(0, |group| group.frames.len());
         cameras.filter(is_late).collect()
     }
 

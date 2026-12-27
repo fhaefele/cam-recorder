@@ -867,10 +867,10 @@ mod tests {
     fn a_missing_name_does_not_keep_the_operator_from_the_result() {
         let queued = unsettled(UnsettledReason::FramesQueued { camera: 1 });
         for (end, expected) in [
-            (queued, "frames of camera at position 2 are still queued"),
+            (queued, "frames of camera #2 are still queued"),
             (
                 Ok(quiet(200, &[200, 199])),
-                "camera at position 2 delivered 199 frames",
+                "camera #2 delivered 199 frames",
             ),
         ] {
             let decision = begin(200.0, quiet(0, &[0, 0])).finish(end, SECOND);
@@ -879,6 +879,6 @@ mod tests {
         }
         let decision = AuditDecision::Contradicted(Contradiction::FrameCountWentBack { camera: 1 });
         let summary = decision.summary(&["left"]);
-        assert!(summary.contains("camera at position 2 "), "{summary}");
+        assert!(summary.contains("camera #2 "), "{summary}");
     }
 }

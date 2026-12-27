@@ -42,11 +42,11 @@ pub enum Contradiction {
     },
 }
 
-/// The name of a camera in a text for the operator. The end of a recording must not fail
-/// because one is missing.
+/// The name of a camera in a text for the operator, or its position from 1, such as `#2`. A
+/// result must be reported even if a name is missing.
 pub(crate) fn camera_name<S: AsRef<str>>(names: &[S], camera: usize) -> String {
     names.get(camera).map_or_else(
-        || format!("at position {}", camera.saturating_add(1)),
+        || format!("#{}", camera.saturating_add(1)),
         |name| name.as_ref().into(),
     )
 }

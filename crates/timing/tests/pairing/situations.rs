@@ -879,6 +879,38 @@ fn a_final_reading_of_other_cameras_is_refused_and_a_right_one_still_decides() {
     }
 }
 
+/// Reporting a fault must not end the recorder.
+#[test]
+fn a_missing_name_does_not_keep_the_operator_from_a_fault() {
+    let cameras = vec![Camera::steady(30), Camera::steady(30).skipping(&[20])];
+    let mut fault = fault(&Rig::at(200.0, cameras));
+    let second = || vec![1];
+    for (cause, position) in [
+        (different(&[1]), "#2"),
+        (PairingFaultCause::UnexplainedInterval, "#2"),
+        // The first camera came earliest.
+        (PairingFaultCause::WrongTimeBase, "#1"),
+        (
+            PairingFaultCause::MissingTimestamp { cameras: second() },
+            "#2",
+        ),
+        (PairingFaultCause::ClockWentBack { cameras: second() }, "#2"),
+        (
+            PairingFaultCause::DeliveryNumber { cameras: second() },
+            "#2",
+        ),
+        (PairingFaultCause::MissingCamera { cameras: second() }, "#2"),
+    ] {
+        fault.cause = cause;
+        let reason = fault.reason::<&str>(&[]);
+        assert!(reason.contains(position), "{reason}");
+    }
+    // Nor do missing groups, which the late cameras are taken from.
+    fault.cause = PairingFaultCause::UnexplainedInterval;
+    fault.groups.clear();
+    assert!(!fault.reason::<&str>(&[]).is_empty());
+}
+
 #[test]
 fn a_final_reading_of_other_cameras_is_refused_also_if_it_did_not_settle() {
     let (mut run, _) = settled(START + 5);
