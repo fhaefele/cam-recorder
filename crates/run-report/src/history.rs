@@ -41,7 +41,7 @@ pub(crate) struct History {
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
     pub(crate) faults: Faults,
-    readings: Readings,
+    pub(crate) readings: Readings,
     /// The first acquisition that started and whose end has no event.
     without_stop: Option<NonZeroU64>,
     running: Option<NonZeroU64>,
@@ -206,12 +206,6 @@ impl History {
                 "The log does not tell how acquisition {index} ended, so its faults and counts \
                  are not all known"
             ));
-        }
-        if history.is_whole()
-            && history.has_started()
-            && let Some(problem) = history.readings.problem(&history.cameras)
-        {
-            problems.warning(problem);
         }
         if let Some((line, version)) = first {
             if history.has_no_event() {

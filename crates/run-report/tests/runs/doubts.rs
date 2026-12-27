@@ -1064,6 +1064,47 @@ fn a_session_without_readings_of_all_cameras_is_not_complete() {
     );
 }
 
+/// The settings in a damaged log can lack the cameras that the files have.
+#[test]
+fn the_files_tell_too_which_cameras_the_readings_have_to_name() {
+    let warnings = |with_file: bool, named: Value| {
+        let mut run = Run::start();
+        if with_file {
+            run.record("one", End::Valid);
+        }
+        run.stop();
+        for event in &mut run.events {
+            if event["event"] == "startup" {
+                event["resolved_configuration"] = json!({});
+            }
+            if event["event"] == "integrity-counters" {
+                event["unavailable"] = named.clone();
+            }
+        }
+        let report = run.report();
+        assert_ne!(report.outcome(), Outcome::Unknown);
+        let is_about_readings = |one: &&String| one.contains("transport counters");
+        let warnings = report.warnings().iter().filter(is_about_readings);
+        warnings.cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(
+        warnings(true, json!({"SYN-A": []})),
+        [
+            "Not every reading of the transport counters names camera SYN-C, so a fault of it can be \
+          missing"
+        ]
+    );
+    assert_eq!(warnings(true, json!({})).len(), 1);
+    assert_eq!(
+        warnings(false, json!({})),
+        ["The readings of the transport counters name no camera, so a fault can be missing"]
+    );
+    for with_file in [true, false] {
+        let named = json!({"SYN-A": [], "SYN-C": []});
+        assert_eq!(warnings(with_file, named), [""; 0]);
+    }
+}
+
 /// The recorder writes a fault for such a rise, so its line is missing here.
 #[test]
 fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {

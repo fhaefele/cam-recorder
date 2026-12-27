@@ -46,7 +46,7 @@ impl Readings {
     }
 
     /// Why nobody can know that no counter rose while the `cameras` were open.
-    pub(crate) fn problem(&self, cameras: &[String]) -> Option<String> {
+    pub(crate) fn problem(&self, cameras: &BTreeSet<&str>) -> Option<String> {
         let Some(named) = &self.named else {
             return Some(
                 "The log has no reading of the transport counters, so a fault of them can be \
@@ -54,7 +54,13 @@ impl Readings {
                     .into(),
             );
         };
-        let mut left_out = cameras.iter().filter(|camera| !named.contains(*camera));
+        if named.is_empty() && cameras.is_empty() {
+            return Some(
+                "The readings of the transport counters name no camera, so a fault can be missing"
+                    .into(),
+            );
+        }
+        let mut left_out = cameras.iter().filter(|camera| !named.contains(**camera));
         left_out.next().map(|camera| {
             format!(
                 "Not every reading of the transport counters names camera {camera}, so a fault \

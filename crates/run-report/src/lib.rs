@@ -182,13 +182,7 @@ pub enum OtherRole {
 impl RunReport {
     /// The serial numbers of the cameras that the recordings name.
     fn stored_cameras(&self) -> BTreeSet<&str> {
-        let facts = self
-            .recordings
-            .iter()
-            .filter_map(|file| file.condition.facts());
-        let cameras = facts.flat_map(|facts| &facts.cameras);
-        let ids = cameras.filter_map(|camera| camera.hardware_id.as_deref());
-        ids.collect()
+        serial_numbers(self.recordings.iter())
     }
 
     /// Reads the directory of a run, but not the directories in it.
@@ -262,8 +256,24 @@ impl RunReport {
             changed,
             problems,
         };
+        report.check_readings();
         report.note_what_is_left_out();
         report
+    }
+
+    /// Only a reading of the transport counters shows that none of them rose.
+    fn check_readings(&mut self) {
+        let history = &self.log.history;
+        if !history.is_whole() || !history.has_started() {
+            return;
+        }
+        let is_of_request = |file: &&RecordingReport| matches!(file.role, FileRole::OfRequest(_));
+        let files = self.recordings.iter().filter(is_of_request);
+        let mut cameras = serial_numbers(files);
+        cameras.extend(history.cameras.iter().map(String::as_str));
+        if let Some(problem) = history.readings.problem(&cameras) {
+            self.problems.warning(problem);
+        }
     }
 
     fn note_what_is_left_out(&mut self) {
@@ -548,6 +558,13 @@ fn inspect(
         });
     }
     (candidates, sizes, others)
+}
+
+fn serial_numbers<'a>(files: impl Iterator<Item = &'a RecordingReport>) -> BTreeSet<&'a str> {
+    let facts = files.filter_map(|file| file.condition.facts());
+    let cameras = facts.flat_map(|facts| &facts.cameras);
+    let ids = cameras.filter_map(|camera| camera.hardware_id.as_deref());
+    ids.collect()
 }
 
 /// Settings that the log names must be there.
