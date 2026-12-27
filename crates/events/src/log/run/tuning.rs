@@ -40,11 +40,11 @@ enum Phase {
 }
 
 /// Only an unchanged restart can discard the history accumulated while
-/// editing. Applying or restoring a configuration leaves editing unlocked.
+/// editing. Apply, restoration and a failed Lock all leave editing unlocked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Restart {
     Unchanged,
-    ApplyOrRestore,
+    StayUnlocked,
 }
 
 impl Run {
@@ -78,7 +78,7 @@ impl Run {
         // A failed candidate needs a new acquisition for restoration. Its
         // settings are unchanged, but these images still belong to tuning.
         let purpose = if self.tuning.phase == Phase::Failed {
-            Restart::ApplyOrRestore
+            Restart::StayUnlocked
         } else {
             Restart::Unchanged
         };
@@ -151,7 +151,7 @@ impl Tuning {
             Phase::Restarting(restart) => Some(restart),
             Phase::Failed => return false,
             Phase::Refused if cameras == Cameras::Opening => return false,
-            Phase::Applied | Phase::Refused => Some(Restart::ApplyOrRestore),
+            Phase::Applied | Phase::Refused => Some(Restart::StayUnlocked),
             _ => None,
         };
         if let Some(restart) = restart {
@@ -188,7 +188,7 @@ impl Tuning {
         if let Phase::Hardware(restart) = self.phase {
             self.phase = match restart {
                 Restart::Unchanged => Phase::Confirmed,
-                Restart::ApplyOrRestore => Phase::Drained,
+                Restart::StayUnlocked => Phase::Drained,
             };
         } else {
             fits(!matches!(
@@ -204,6 +204,17 @@ impl Tuning {
     }
 
     pub fn failed_open(&mut self, cameras: Cameras, action: &str) {
+        // A failed Lock invalidates its history even if startup has already
+        // succeeded. Still require the remaining hardware and route evidence.
+        if action == "lock" {
+            match &mut self.phase {
+                Phase::Started(restart) | Phase::Hardware(restart) => {
+                    *restart = Restart::StayUnlocked
+                }
+                Phase::Confirmed => self.phase = Phase::Drained,
+                _ => {}
+            }
+        }
         // A delayed Save or export failure says nothing about the camera attempt.
         if matches!(action, "apply" | "lock" | "restore")
             && matches!(self.phase, Phase::Restarting(_) | Phase::Refused)
