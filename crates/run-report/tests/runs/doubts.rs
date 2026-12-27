@@ -447,6 +447,7 @@ fn a_sound_session_raises_no_doubt() {
                 "unavailable_reasons": {}, "raw_diagnostics": {}}),
         ),
         ("preview-failure", json!({"message": "no browser"})),
+        ("notice", json!({"message": "link errors increased"})),
         ("tuning-unlocked", json!({})),
         (
             "tuning-operation-failed",
@@ -463,6 +464,7 @@ fn a_sound_session_raises_no_doubt() {
         lifecycle("frame-triggers-stopped"),
     ]);
     assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
+    assert!(report.text().contains("link errors increased"));
 
     let nothing = json!({"transport_counters": null, "transport_counter_error": NO_COUNTERS,
         "ready_frame_counts": null, "preview_failure_message": "no browser",

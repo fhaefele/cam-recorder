@@ -480,6 +480,7 @@ fn is_streamed(body: &EventBody, inputs_enabled: bool) -> bool {
         | EventBody::AcknowledgementStartup(_)
         | EventBody::PreviewReady(_)
         | EventBody::PreviewFailure(_)
+        | EventBody::Notice(_)
         | EventBody::Lifecycle(_)
         | EventBody::Request(_)
         | EventBody::WriterComplete(_)

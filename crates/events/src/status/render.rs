@@ -75,6 +75,7 @@ impl EventRenderer {
                 }
                 text
             }
+            EventBody::Notice(notice) => self.detail(Warning, "Notice", &notice.message),
             EventBody::PreviewFailure(failure) => {
                 self.detail(Warning, "Preview warning", &failure.message)
             }

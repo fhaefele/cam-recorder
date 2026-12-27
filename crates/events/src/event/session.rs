@@ -116,6 +116,12 @@ pub struct PreviewReady {
     pub ssh_forwarding: Option<String>,
 }
 
+/// Something the operator should know that does not change the verdict on a recording.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub message: String,
+}
+
 /// Recording continues without a preview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFailure {
