@@ -891,7 +891,7 @@ fn a_broken_rule_is_noticed_or_listed() {
     let mut unlisted = BTreeSet::new();
     let mut listed = BTreeSet::new();
     let mut needed = BTreeSet::new();
-    for seed in 1..600 {
+    for seed in 1..1200 {
         let mut story = Story::new(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
         let truth = story.unfold();
         let orders = story.orders();
