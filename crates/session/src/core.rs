@@ -56,6 +56,8 @@ pub(crate) enum CameraOrder {
     Start(StartCapture),
     Stop(StopCapture),
     RaiseAcknowledgement(std::time::Duration),
+    /// For the request with this number.
+    FindBoundary(u64),
     LowerAcknowledgement,
 }
 
@@ -102,7 +104,7 @@ pub(crate) struct Core {
     /// Exists once the counts from before the first pulse are known.
     selector: Option<Selector<CapturedImage>>,
     pending: Option<Pending>,
-    /// The requests that were given to the files thread.
+    /// The requests that were given to the files thread and to the camera process.
     asked: u64,
     pulse: Pulse,
 
@@ -216,8 +218,8 @@ impl Core {
             CameraOrder::RaiseAcknowledgement(_) => {
                 self.raised(Err(CameraError::NotPossibleNow(reason)));
             }
-            // The pulse ends by itself.
-            CameraOrder::LowerAcknowledgement => {}
+            // The pulse ends by itself, and the request has a deadline.
+            CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}
             CameraOrder::Start(_) | CameraOrder::Stop(_) => self.capture_lost(&reason),
         }
         self.settle();
@@ -268,8 +270,8 @@ impl Core {
 
     /// Everything that had arrived from the cameras by `now` was given to this.
     ///
-    /// Only then can a request get its boundary, and only then does a missing message mean
-    /// that it was not sent.
+    /// Only then does a missing message mean that it was not sent. A request also waits for
+    /// this, so that its boundary is the newest group.
     pub fn caught_up(&mut self, now: HostNanos) {
         self.advance(now);
         self.decide_pending();

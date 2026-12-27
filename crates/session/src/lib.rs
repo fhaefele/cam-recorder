@@ -24,6 +24,14 @@
 //! The loop of [`Session::capture`] takes the images, so nothing in it waits for a disk. The
 //! run directory has a thread of its own, and so has each writer.
 //!
+//! # When a request is accepted
+//!
+//! The newest group is its boundary, and the next one has the first images after it. An empty
+//! queue does not prove that no group from before the request is on its way, because the
+//! driver can still have it or the camera process can be copying it. So the session asks that
+//! process once for each request, and the answer comes in the same queue as the groups.
+//! Without an answer until the deadline the request is refused.
+//!
 //! # When a recording gets its final name
 //!
 //! 1. Its images are proven to belong together, or it is known that they never will be.

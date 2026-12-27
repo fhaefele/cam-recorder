@@ -65,6 +65,7 @@ use rustix::process::{Pid, PidfdFlags, getppid, pidfd_open};
 
 use crate::{
     alarm::{Alarm, Sources, exit},
+    capture::BoundaryRequest,
     outbox::Outbox,
     outputs::{Output, Outputs},
     session::{Session, Shared},
@@ -157,6 +158,7 @@ fn serve<D: CameraDriver>(driver: D, socket: UnixStream, signals: OwnedFd) -> io
             out,
             outputs,
             slots: Slots::default(),
+            boundary: BoundaryRequest::default(),
             acknowledgement,
         });
         let (work, received) = channel();

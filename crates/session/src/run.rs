@@ -25,7 +25,7 @@ use crate::{
 
 /// How long the loop waits for the cameras before it looks for anything else.
 const TURN: Duration = Duration::from_millis(2);
-/// The same while a request waits for its boundary.
+/// The same while a request waits for its file name and its boundary.
 const SHORT_TURN: Duration = Duration::from_micros(200);
 /// Between two events that tell of unfinished recordings.
 const MONITOR: Duration = Duration::from_secs(1);
@@ -160,7 +160,7 @@ impl<S: EventSink> Session<S> {
         self.core.begin(now());
         self.perform(Some(process));
         while !self.core.can_close_cameras() {
-            let turn = if self.core.waits_for_boundary() {
+            let turn = if self.core.is_deciding() {
                 SHORT_TURN
             } else {
                 TURN
@@ -305,6 +305,7 @@ fn send(process: &mut CameraProcess<'_>, order: CameraOrder) -> Result<(), Strin
         CameraOrder::Start(start) => process.start_capture(start),
         CameraOrder::Stop(stop) => process.stop_capture(stop),
         CameraOrder::RaiseAcknowledgement(length) => process.pulse_acknowledgement(length),
+        CameraOrder::FindBoundary(request) => process.find_boundary(request),
         CameraOrder::LowerAcknowledgement => {
             process.lower_acknowledgement();
             Ok(())

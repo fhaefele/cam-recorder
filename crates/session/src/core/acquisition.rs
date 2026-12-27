@@ -239,6 +239,7 @@ impl Core {
             CameraEvent::AcknowledgementRaised(result) => self.raised(result),
             CameraEvent::AcknowledgementLowered(result) => self.lowered(result),
             CameraEvent::LinkErrors(errors) => self.link_errors(&errors),
+            CameraEvent::BoundaryFound { request } => self.boundary_found(request),
             CameraEvent::Input(samples) => self.front_samples(&samples),
             CameraEvent::InputPaused { from, to } => {
                 let length = since(HostNanos(from.0), HostNanos(to.0));

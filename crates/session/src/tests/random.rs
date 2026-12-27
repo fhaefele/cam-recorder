@@ -28,6 +28,8 @@ fn trouble() -> impl Strategy<Value = Trouble> {
         (1_u64..2500).prop_map(|ms| Trouble::NoPulseReadings { ms }),
         (1_u64..2500).prop_map(|ms| Trouble::NoReports { ms }),
         (1_u64..2500).prop_map(|ms| Trouble::Dies { ms }),
+        (1_u64..500, 1_u64..30_000).prop_map(|(pulse, us)| Trouble::SlowCopy { pulse, us }),
+        Just(Trouble::NoBoundary),
         Just(Trouble::Unsettled),
         Just(Trouble::UnsettledStart { starts: 1 }),
     ]
@@ -225,7 +227,10 @@ pub fn check(story: &Story, done: &Done) {
     let is_healthy = |trouble: &Trouble| {
         matches!(
             trouble,
-            Trouble::Late { .. } | Trouble::UnsettledStart { .. }
+            Trouble::Late { .. }
+                | Trouble::UnsettledStart { .. }
+                | Trouble::SlowCopy { .. }
+                | Trouble::NoBoundary
         )
     };
     if !has_disk_trouble && !done.was_accused && story.troubles.iter().all(is_healthy) {

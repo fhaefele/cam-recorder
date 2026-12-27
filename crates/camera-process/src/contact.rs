@@ -45,10 +45,12 @@ impl Request {
             ToCameras::ReturnPool => Some(Self::ReturnPool),
             ToCameras::PulseAcknowledgement { .. } => Some(Self::PulseAcknowledgement),
             ToCameras::Close => Some(Self::Close),
-            // The thread that reads them is done with them before the next one.
+            // The thread that reads them is done with them before the next one. Of the
+            // requests for a boundary only the newest one is kept.
             ToCameras::TakePool { .. }
             | ToCameras::Grants(_)
             | ToCameras::LowerAcknowledgement
+            | ToCameras::FindBoundary { .. }
             | ToCameras::Alive { .. } => None,
         }
     }

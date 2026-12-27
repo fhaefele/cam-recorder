@@ -410,9 +410,16 @@ impl Bench {
                 is_newest,
                 "an image had arrived that is not before the boundary"
             );
+            let detected = request.detected_ns.0;
+            let later = &self.cameras.groups[self.groups_taken..];
+            assert!(
+                !self.cameras.keeps_group_from(detected)
+                    && later.iter().all(|(_, received)| *received > detected),
+                "an image from before the request comes after the boundary"
+            );
             self.accepted.push(Accepted {
                 path: segment.event_id.as_str().to_owned(),
-                boundary: self.cameras.groups[self.groups_taken - 1],
+                boundary: self.cameras.groups[self.groups_taken - 1].0,
             });
         }
         let _ = self.log.append(&event);

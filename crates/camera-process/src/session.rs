@@ -22,7 +22,7 @@ use crate::{
     CameraDriver, Cameras, OpenFailure,
     acknowledgement::Command,
     alarm::Alarm,
-    capture::{Capture, IMAGES_UNKNOWN, LastCounts},
+    capture::{BoundaryRequest, Capture, IMAGES_UNKNOWN, LastCounts},
     link_errors::{self, AllCounts, LinkErrorCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
@@ -57,6 +57,7 @@ pub struct Shared {
     pub out: Outbox,
     pub outputs: Arc<Outputs>,
     pub slots: Slots,
+    pub boundary: BoundaryRequest,
     pub acknowledgement: Sender<Command>,
 }
 
@@ -158,6 +159,10 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 }
                 shared.out.contact().received_pool(Instant::now());
                 shared.out.send(FromCameras::PoolTaken { handover });
+                continue;
+            }
+            Ok(Some(ToCameras::FindBoundary { request })) => {
+                shared.boundary.ask(request);
                 continue;
             }
             // It has told the contact everything that it says.

@@ -65,6 +65,14 @@ pub enum Trouble {
         camera: usize,
         ms: u64,
     },
+    /// The camera process copies the images of this pulse for so many microseconds longer.
+    /// The next ones wait in the driver.
+    SlowCopy {
+        pulse: u64,
+        us: u64,
+    },
+    /// The camera process does not say when it has sent the images from before a request.
+    NoBoundary,
     NoPulseReadings {
         ms: u64,
     },
@@ -91,7 +99,10 @@ impl Trouble {
             | Self::Corrupt { pulse, .. }
             | Self::Silent { pulse, .. }
             | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
-            Self::Late { .. } | Self::UnsettledStart { .. } => return None,
+            Self::Late { .. }
+            | Self::UnsettledStart { .. }
+            | Self::SlowCopy { .. }
+            | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
             | Self::NoPulseReadings { ms }
             | Self::NoReports { ms }
@@ -134,8 +145,23 @@ struct Running {
     next_report: u64,
     is_started: bool,
     has_fault: bool,
+    /// When the images of the group before were copied.
+    copied: u64,
+    /// The number of a request, and how many groups come before its answer.
+    boundary: Option<(u64, usize)>,
     /// When the pulses were stopped.
     stopped: Option<u64>,
+}
+
+impl Running {
+    /// When each group was complete that was not sent yet.
+    fn complete_groups(&self) -> impl Iterator<Item = u64> {
+        let count = self.images.iter().map(VecDeque::len).min().unwrap_or(0);
+        (0..count).map(|index| {
+            let images = self.images.iter().map(|images| images[index].received);
+            images.max().unwrap_or(0)
+        })
+    }
 }
 
 pub struct Cameras {
@@ -148,8 +174,9 @@ pub struct Cameras {
     reading_interval: u64,
     running: Option<Running>,
     starts: u64,
-    /// The pulse of the first camera's image in each group that was sent.
-    pub groups: Vec<u64>,
+    /// The pulse of the first camera's image in each group that was sent, and when the last
+    /// image of the group was received.
+    pub groups: Vec<(u64, u64)>,
     /// The first pulse of the last start.
     origin: Option<u64>,
     pulse_low_at: Option<u64>,
@@ -221,6 +248,13 @@ impl Cameras {
                 self.send(now + 30_000, CameraEvent::AcknowledgementRaised(Ok(times)));
                 self.pulse_low_at = Some(now + length.as_nanos() as u64);
             }
+            CameraOrder::FindBoundary(request) => {
+                if let Some(running) = &mut self.running {
+                    let arrived = running.complete_groups();
+                    let is_old = |received: &u64| *received <= now;
+                    running.boundary = Some((request, arrived.filter(is_old).count()));
+                }
+            }
             CameraOrder::LowerAcknowledgement => {
                 self.pulse_low_at = self.pulse_low_at.map(|at| at.min(now + 50_000));
             }
@@ -249,6 +283,8 @@ impl Cameras {
             next_report: now + self.report_every,
             is_started: false,
             has_fault: false,
+            copied: 0,
+            boundary: None,
             stopped: None,
         });
     }
@@ -285,6 +321,7 @@ impl Cameras {
         };
         self.make_images(&mut running, now);
         self.send_groups(&mut running, now);
+        self.answer_boundary(&mut running, now);
         self.read_counters(&mut running, now);
         if !self.end(&mut running, now) {
             self.running = Some(running);
@@ -384,12 +421,38 @@ impl Cameras {
                 }
                 return;
             };
-            let at = complete.into_iter().max().unwrap() + 100_000;
+            let pulse = running.images[0].front().map_or(0, |image| image.pulse);
+            let slow = self.troubles.iter().find_map(|trouble| match trouble {
+                Trouble::SlowCopy { pulse: of, us } if *of == pulse => Some(us * 1000),
+                _ => None,
+            });
+            let begins = complete.into_iter().max().unwrap().max(running.copied);
+            let at = begins + 100_000 + slow.unwrap_or(0);
             if at > now {
                 return;
             }
+            running.copied = at;
+            if let Some((_, groups)) = &mut running.boundary {
+                *groups = groups.saturating_sub(1);
+            }
             self.send_group(running, at);
         }
+    }
+
+    fn answer_boundary(&mut self, running: &mut Running, now: u64) {
+        let is_silent = running.has_fault || self.troubles.contains(&Trouble::NoBoundary);
+        if let Some((request, _)) = running.boundary.take_if(|(_, groups)| *groups == 0)
+            && !is_silent
+        {
+            self.send(now, CameraEvent::BoundaryFound { request });
+        }
+    }
+
+    /// Whether a group whose images were all received by then was not sent yet.
+    pub fn keeps_group_from(&self, time: u64) -> bool {
+        let running = self.running.iter();
+        let mut kept = running.flat_map(Running::complete_groups);
+        kept.any(|received| received <= time)
     }
 
     fn start_answered(&mut self, running: &mut Running, at: u64) {
@@ -411,14 +474,16 @@ impl Cameras {
         let slot = self.side.begin().unwrap();
         let mut frames = BTreeMap::new();
         let mut fault = None;
+        let mut received = 0;
         for (camera, &name) in self.names.iter().enumerate() {
             let Some(image) = running.images[camera].pop_front() else {
                 frames.insert(name, Frame::Missing);
                 continue;
             };
             running.sent[camera] += 1;
+            received = received.max(image.received);
             if camera == 0 {
-                self.groups.push(image.pulse);
+                self.groups.push((image.pulse, 0));
             }
             frames.insert(
                 name,
@@ -445,6 +510,7 @@ impl Cameras {
                 },
             );
         }
+        self.groups.last_mut().unwrap().1 = received;
         let images = self.pool.accept(slot.finish()).unwrap();
         let (finished, arrived) = (MonotonicNanos(at), MonotonicNanos(at));
         // The answer to the start waits for the first images, and either can come first.

@@ -79,6 +79,7 @@ fn to_cameras() -> Vec<ToCameras> {
             length: Duration::from_micros(1500),
         },
         ToCameras::LowerAcknowledgement,
+        ToCameras::FindBoundary { request: 1 << 41 },
         ToCameras::Close,
         ToCameras::Alive { read: 1 << 40 },
     ]
@@ -211,6 +212,7 @@ fn from_cameras() -> Vec<FromCameras> {
             .into(),
             finished: MonotonicNanos(u64::MAX),
         }),
+        FromCameras::BoundaryFound { request: 6 },
         FromCameras::Pulses(PulseReading {
             began: MonotonicNanos(81),
             ended: MonotonicNanos(82),
@@ -429,7 +431,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (11, 8_985_004_576_502_068_391, 14_812_247_098_572_024_017),
+        (13, 9_209_639_318_188_974_064, 16_503_622_539_034_495_611),
         "{structure}"
     );
 }

@@ -52,6 +52,10 @@ pub enum Event {
     AcknowledgementRaised(Result<Switched, CameraError>),
     AcknowledgementLowered(Result<Switched, CameraError>),
     Group(Group),
+    /// The answer to [`CameraProcess::find_boundary`] with this number.
+    BoundaryFound {
+        request: u64,
+    },
     Counters(CounterReport),
     Pulses(PulseReading),
     /// See [`FromCameras::LinkErrors`].
@@ -440,6 +444,16 @@ impl<'a> CameraProcess<'a> {
         }
     }
 
+    /// Asks for [`Event::BoundaryFound`] with this number, which says that every group whose
+    /// images had all arrived by now has come before it. Only the newest request is answered,
+    /// and none while the capture delivers nothing, so whoever waits needs a limit.
+    pub fn find_boundary(&mut self, request: u64) -> Result<(), RequestError> {
+        let bytes = encode(ToCameras::FindBoundary { request });
+        let bytes = bytes.map_err(RequestError::TooLong)?;
+        self.send(&bytes);
+        Ok(())
+    }
+
     /// What the process has printed so far.
     pub fn output(&self) -> Output {
         self.child.as_ref().map(Child::output).unwrap_or_default()
@@ -724,6 +738,7 @@ impl<'a> CameraProcess<'a> {
                 self.expected.renew(Operation::DeliverGroup, arrived);
                 Event::Group(self.accept(group, at)?)
             }
+            FromCameras::BoundaryFound { request } => Event::BoundaryFound { request },
             FromCameras::Counters(report) => Event::Counters(report),
             FromCameras::Pulses(reading) => Event::Pulses(reading),
             FromCameras::LinkErrors(errors) => Event::LinkErrors(errors),

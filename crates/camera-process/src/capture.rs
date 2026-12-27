@@ -76,6 +76,34 @@ pub struct LastCounts {
     pub has_ended: bool,
 }
 
+/// The newest [`ToCameras::FindBoundary`](cam_recorder_camera_protocol::ToCameras::FindBoundary)
+/// that nobody has looked at.
+#[derive(Debug, Default)]
+pub struct BoundaryRequest(Mutex<Option<u64>>);
+
+impl BoundaryRequest {
+    pub fn ask(&self, request: u64) {
+        *self.lock() = Some(request);
+    }
+
+    fn take(&self) -> Option<u64> {
+        self.lock().take()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<u64>> {
+        // It only ever changes as a whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A request that waits until these groups were sent.
+#[derive(Debug)]
+struct Boundary {
+    request: u64,
+    /// Complete in the driver when the request was seen, and not sent yet.
+    groups: u64,
+}
+
 #[derive(Debug)]
 struct Context<C: Cameras> {
     cameras: Arc<C>,
@@ -613,7 +641,12 @@ impl<C: Cameras> Context<C> {
         let result: Result<(), Box<CaptureFault>> = thread::scope(|scope| {
             let helpers = copying.start_helpers(scope);
             let _helpers = helpers.map_err(|error| boxed(CameraError::failed(error)))?;
-            while self.deliver_group(pool, group_limit, &copying)? {}
+            let mut boundary = None;
+            while self.deliver_group(pool, group_limit, &copying, &mut boundary)? {
+                if let Some(Boundary { groups, .. }) = &mut boundary {
+                    *groups = groups.saturating_sub(1);
+                }
+            }
             Ok(())
         });
         if let Err(fault) = result
@@ -655,6 +688,7 @@ impl<C: Cameras> Context<C> {
         pool: &'a CameraPool,
         limit: Duration,
         copying: &Copying<'a, C::Image<'a>>,
+        boundary: &mut Option<Boundary>,
     ) -> Result<bool, Box<CaptureFault>> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
@@ -663,7 +697,7 @@ impl<C: Cameras> Context<C> {
             mut frames,
             mut failures,
             has_ended,
-        } = self.receive_group(limit).map_err(boxed)?;
+        } = self.receive_group(limit, boundary).map_err(boxed)?;
         if has_ended || images.is_empty() {
             return failures.into_result().map(|()| !has_ended);
         }
@@ -730,7 +764,11 @@ impl<C: Cameras> Context<C> {
     }
 
     /// Takes one image of each camera, unless the capture ends before.
-    fn receive_group(&self, limit: Duration) -> Result<Received<C::Image<'_>>, CameraError> {
+    fn receive_group(
+        &self,
+        limit: Duration,
+        boundary: &mut Option<Boundary>,
+    ) -> Result<Received<C::Image<'_>>, CameraError> {
         let mut group = Received {
             images: BTreeMap::new(),
             frames: BTreeMap::new(),
@@ -744,6 +782,9 @@ impl<C: Cameras> Context<C> {
                 if self.ending() {
                     group.has_ended = true;
                     return Ok(group);
+                }
+                if deadline.is_none() {
+                    self.find_boundary(boundary);
                 }
                 let now = Instant::now();
                 let wait_until = deadline.map_or(now + CHECK_INTERVAL, |deadline: Instant| {
@@ -799,6 +840,25 @@ impl<C: Cameras> Context<C> {
             group.frames.insert(camera, frame);
         }
         Ok(group)
+    }
+
+    /// Answers a request for the boundary once nothing from before it is left. Call this only
+    /// while no image is in hand. Then every group that is complete and was not sent waits in
+    /// the driver.
+    fn find_boundary(&self, boundary: &mut Option<Boundary>) {
+        if let Some(request) = self.shared.boundary.take() {
+            let waiting = self.names.iter();
+            let waiting = waiting.map(|&camera| self.cameras.waiting_images(camera));
+            // A group is complete if every camera has an image for it. If the driver does not
+            // answer, nothing is known, and the recorder gives the request up.
+            let groups = waiting.collect::<Result<Vec<_>, _>>().ok();
+            let groups = groups.and_then(|waiting| waiting.into_iter().min());
+            *boundary = groups.map(|groups| Boundary { request, groups });
+        }
+        if let Some(found) = boundary.take_if(|boundary| boundary.groups == 0) {
+            let request = found.request;
+            self.send(FromCameras::BoundaryFound { request });
+        }
     }
 
     fn take_in_hand(&self, camera: CameraName) -> MonotonicNanos {

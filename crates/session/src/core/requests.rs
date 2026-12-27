@@ -10,18 +10,21 @@ use cam_recorder_output::SegmentReservation;
 use cam_recorder_requests::{RecordingRequest, RequestSource as Source};
 use cam_recorder_segments::{Admission, Commitment, Obstacle, Route, Ticket, TriggerRequest};
 
-use super::{Core, Effect, publication::Recording};
+use super::{CameraOrder, Core, Effect, publication::Recording};
 use crate::files::FilesOrder;
 
-/// The one request that is being decided. It waits for its file name and for the images that
-/// were already on their way.
+/// The one request that is being decided. It waits for its file name and for the images from
+/// before it. An image can still be in the driver or be copied by the camera process, so only
+/// that process can tell when they were all sent.
 pub(crate) struct Pending {
     ticket: Ticket,
     facts: Facts,
-    /// Of the order for its file name.
+    /// Of the orders for its file name and its boundary.
     number: u64,
     admitted: HostNanos,
     name: Option<Result<SegmentReservation, String>>,
+    /// Every group from before the request was observed.
+    has_boundary: bool,
 }
 
 /// What the log repeats about a request.
@@ -88,7 +91,10 @@ impl Core {
                     number: self.asked,
                     admitted: self.now,
                     name: None,
+                    has_boundary: false,
                 });
+                let order = CameraOrder::FindBoundary(self.asked);
+                self.effects.push_back(Effect::Cameras(order));
                 self.effects.push_back(Effect::Files(FilesOrder::Reserve {
                     request: self.asked,
                     recording: recording.unwrap_or(NonZeroU64::MIN),
@@ -114,16 +120,26 @@ impl Core {
         }
     }
 
-    /// Whether the request only waits for the images that have arrived by now.
-    pub fn waits_for_boundary(&self) -> bool {
-        let pending = self.pending.as_ref();
-        pending.is_some_and(|pending| pending.name.is_some())
+    pub(super) fn boundary_found(&mut self, request: u64) {
+        // An answer to an earlier request says nothing about this one.
+        if let Some(pending) = &mut self.pending {
+            pending.has_boundary |= pending.number == request;
+        }
+    }
+
+    pub fn is_deciding(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Accepts the request if it can be. Every image that had arrived was observed, so the
     /// newest group is the boundary.
     pub(super) fn decide_pending(&mut self) {
-        let Some(pending) = self.pending.take_if(|pending| pending.name.is_some()) else {
+        let is_ready = |pending: &mut Pending| match &pending.name {
+            Some(Ok(_)) => pending.has_boundary,
+            Some(Err(_)) => true,
+            None => false,
+        };
+        let Some(pending) = self.pending.take_if(is_ready) else {
             return;
         };
         match pending.name {
@@ -211,7 +227,7 @@ impl Core {
         match pending.name {
             Some(name) => {
                 self.release_name(name.ok());
-                let reason = "the file name and the last images were not there in time";
+                let reason = "the camera process did not send the last images in time";
                 self.boundary_unavailable(pending.ticket, &pending.facts, reason);
             }
             None => {

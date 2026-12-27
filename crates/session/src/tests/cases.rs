@@ -177,6 +177,36 @@ fn a_fault_after_the_proof_leaves_a_recording_valid() {
     assert_eq!(done.report.outcome(), RunOutcome::Explained);
 }
 
+/// The images of the pulse are there at 404.7 ms, but the session gets them long after the
+/// request. An empty inbox does not show that.
+#[test]
+fn no_image_from_before_the_request_comes_after_the_boundary() {
+    let done = play(&Story {
+        requests_ms: vec![410],
+        troubles: vec![Trouble::SlowCopy {
+            pulse: 79,
+            us: 11_000,
+        }],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    // The next image waited in the driver at that time.
+    assert!(done.accepted[0].boundary >= 80, "{:?}", done.accepted);
+}
+
+#[test]
+fn a_request_is_refused_if_nobody_knows_its_boundary() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        stop_ms: 1600,
+        troubles: vec![Trouble::NoBoundary],
+        ..Story::default()
+    });
+    assert_eq!(rejections(&done), [RejectionReason::BoundaryUnavailable]);
+    assert_eq!(done.count("acknowledgement"), 0);
+    assert_eq!(done.outcome.problem, None);
+}
+
 /// Nobody knows of a loss that the board counts before it is asked again.
 #[test]
 fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {

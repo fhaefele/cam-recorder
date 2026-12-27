@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, ti
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
-    InputSample, Role, StartCapture, ToCameras, VERSION, encode,
+    InputSample, MonotonicNanos, Role, StartCapture, ToCameras, VERSION, encode,
 };
 use cam_recorder_camera_simulation::{
     DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault, Script,
@@ -644,9 +644,54 @@ fn lost_images_are_counted_when_nobody_takes_them() {
     assert!(lost.number > 30);
 }
 
+/// The driver has several groups when the request comes, and a slot is free only later. An
+/// answer between two of them would leave images from before the request for after it.
+#[test]
+fn the_boundary_is_found_after_every_group_that_the_driver_had() {
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 1, START);
+    let (_, held) = recorder.group(&pool);
+    std::thread::sleep(Duration::from_millis(60));
+    // Only the newest request is answered.
+    recorder.send(ToCameras::FindBoundary { request: 6 });
+    recorder.send(ToCameras::FindBoundary { request: 7 });
+    let asked = MonotonicNanos::now().0;
+    drop(held);
+    recorder.grant(&pool);
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    let mut is_found = false;
+    while after.len() < 3 {
+        match recorder.next() {
+            FromCameras::Group(group) => {
+                let (group, images) = accept(&pool, group);
+                let arrivals = group
+                    .frames
+                    .values()
+                    .map(|frame| facts(frame).transferred_ns);
+                let groups = if is_found { &mut after } else { &mut before };
+                groups.push(arrivals.max().unwrap());
+                drop(images);
+                recorder.grant(&pool);
+            }
+            FromCameras::BoundaryFound { request } => {
+                assert_eq!((request, is_found), (7, false));
+                is_found = true;
+            }
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let is_old = |at: &&u64| **at <= asked;
+    assert!(before.iter().filter(is_old).count() >= 3, "{before:?}");
+    assert!(!after.iter().any(|at| *at <= asked), "{asked} {after:?}");
+}
+
 /// Messages of a recorder in any order, with a part of them destroyed.
 fn conversation() -> impl Strategy<Value = Vec<u8>> {
-    let valid = (0..9_u8).prop_map(|kind| {
+    let valid = (0..10_u8).prop_map(|kind| {
         let message = match kind {
             0 => ToCameras::Open(request(2)),
             1 => ToCameras::Start(START),
@@ -656,6 +701,7 @@ fn conversation() -> impl Strategy<Value = Vec<u8>> {
             5 => ToCameras::LowerAcknowledgement,
             6 => ToCameras::TakePool { handover: 1 },
             7 => ToCameras::Alive { read: 0 },
+            8 => ToCameras::FindBoundary { request: 1 },
             _ => ToCameras::Grants(vec![]),
         };
         encode(message).unwrap()

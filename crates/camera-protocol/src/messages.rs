@@ -10,7 +10,8 @@ use crate::{Discovery, MonotonicNanos, wire_enum, wire_struct};
 ///
 /// Each kind of request has at most one answer outstanding. Another one of the same
 /// kind before the answer ends the process. A `Start` before the answer to a `Stop` is
-/// refused. `Grants`, `LowerAcknowledgement` and `Alive` have none.
+/// refused. `Grants`, `LowerAcknowledgement` and `Alive` have none, and `FindBoundary` can be
+/// sent again without one.
 #[derive(Debug, PartialEq)]
 pub enum ToCameras {
     /// Answered by [`FromCameras::Opened`]. A process can do this once.
@@ -47,6 +48,10 @@ pub enum ToCameras {
     /// Ends the current pulse early. It has no answer of its own, and does nothing
     /// if the pulse has ended in the meantime.
     LowerAcknowledgement,
+    /// Asks for a sign that every group whose images had all arrived by now was sent.
+    /// Answered by [`FromCameras::BoundaryFound`] with the same number, unless a newer one of
+    /// these comes first or no capture delivers groups.
+    FindBoundary { request: u64 },
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message. The
     /// acknowledgement is lowered at once and not raised any more, also while a request from
     /// before is still being done.
@@ -84,6 +89,16 @@ pub enum FromCameras {
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
+    /// No group is on its way any more whose images had all arrived when the process read
+    /// [`ToCameras::FindBoundary`]. They were sent before this, also those that the driver
+    /// still had.
+    ///
+    /// The thread that takes the images answers between two groups, so this comes after the
+    /// group that it has in hand, and without images after some milliseconds. It does not come
+    /// while a group waits for a free slot.
+    BoundaryFound {
+        request: u64,
+    },
     /// Once before the pulses of a capture start, then about every second, and once after
     /// the request to stop has switched them off, unless that reading takes too long. If
     /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
@@ -767,6 +782,7 @@ wire_enum!(ToCameras {
     8 => LowerAcknowledgement,
     9 => Close,
     10 => Alive { read },
+    11 => FindBoundary { request },
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
@@ -787,6 +803,7 @@ wire_enum!(FromCameras {
     16 => Pulses(reading),
     17 => LinkErrors(errors),
     18 => Found(discovery),
+    19 => BoundaryFound { request },
 });
 wire_struct!(OpenRequest {
     hardware,
