@@ -101,6 +101,28 @@ fn a_name_that_was_chosen_for_another_boundary_is_refused() {
     assert_eq!(frame_ids(&rig.publish().0), [[2, 3], [2, 3]]);
 }
 
+/// The groups of every start are counted from 0, so equal numbers can come again.
+#[test]
+fn a_boundary_of_an_earlier_acquisition_is_refused() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    let old = rig.boundaries.last().unwrap().clone();
+    rig.fault("cable", 0, AfterFault::Recover);
+    assert!(!rig.end());
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
+    rig.groups(1);
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    let ticket = rig.admit();
+    let mut commitment = rig.commitment();
+    assert_eq!(commitment.boundary_group.numbers(), old.numbers());
+    commitment.boundary_group = old;
+    let decision = rig.selector.commit(ticket, commitment);
+    assert_eq!(answer(&decision), "trigger-boundary-unavailable");
+    rig.trigger();
+}
+
 #[test]
 fn segments_never_share_frames_and_can_be_adjacent_without_a_pre_trigger_window() {
     let mut rig = Rig::new(2, 0, 2, 3);

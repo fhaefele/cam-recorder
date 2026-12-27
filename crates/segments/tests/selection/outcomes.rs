@@ -149,6 +149,22 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
     }
 }
 
+/// Positions count from the oldest pre-trigger frame.
+#[test]
+fn a_cut_segment_keeps_every_frame_before_the_cut() {
+    let mut rig = Rig::new(2, 3, 3, 1);
+    // The oldest group is no longer needed.
+    rig.groups(4);
+    rig.trigger();
+    rig.groups(1);
+    let mut group = rig.next();
+    group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    let (segment, outcome) = rig.publish();
+    assert!(matches!(outcome, SegmentOutcome::Incomplete { .. }));
+    assert_eq!(frame_ids(&segment), [[2, 3, 4, 5], [2, 3, 4, 5]]);
+}
+
 #[test]
 fn a_skip_after_a_segment_does_not_concern_it() {
     let mut rig = Rig::new(2, 1, 1, 2);
