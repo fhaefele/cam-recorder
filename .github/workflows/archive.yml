@@ -54,6 +54,7 @@ jobs:
         if: inputs.days == 0
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Beside the checkout, because the cache restores old files in target/.
       - name: Build the archive
         run: |
