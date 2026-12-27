@@ -9,7 +9,8 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Cursor},
+    io::{self, Cursor, Read},
+    iter,
     path::Path,
     sync::mpsc,
     time::{Duration, Instant},
@@ -655,6 +656,53 @@ fn an_old_log_with_a_damaged_first_line_is_recognised() {
 fn an_event_of_a_later_version_does_not_make_the_outcome_unknown() {
     let log = SESSION.replacen("\"lifecycle\"", "\"lens-changed\"", 1);
     assert!(matches!(end_of(log), SessionEnd::Stopped(_)));
+}
+
+/// The recorder writes as much as the disk takes.
+#[test]
+fn a_session_with_a_long_log_is_read_to_its_end() {
+    let (start, end) = SESSION.trim_end().rsplit_once('\n').unwrap();
+    let mut failure = event("preview-failure");
+    let EventBody::PreviewFailure(facts) = &mut failure.body else {
+        panic!("another event");
+    };
+    facts.message = "m".repeat(1_040_000);
+    let failure = failure.to_json() + "\n";
+    // The log is never in memory as a whole.
+    let parts = iter::once(format!("{start}\n"))
+        .chain(iter::repeat_n(failure, 65))
+        .chain([format!("{end}\n")]);
+    let mut bytes = 0;
+    let log = parts.inspect(|part| bytes += part.len());
+    let mut reader = LogReader::new(io::BufReader::new(Parts {
+        parts: log,
+        current: Cursor::default(),
+    }));
+    assert!(reader.by_ref().all(|entry| entry.content.is_ok()));
+    let end = reader.session_end();
+    drop(reader);
+    assert!(bytes > 64 * 1024 * 1024);
+    assert!(matches!(end, SessionEnd::Stopped(_)), "{end:?}");
+}
+
+struct Parts<I> {
+    parts: I,
+    current: Cursor<String>,
+}
+
+impl<I: Iterator<Item = String>> Read for Parts<I> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.current.read(buffer)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            match self.parts.next() {
+                Some(part) => self.current = Cursor::new(part),
+                None => return Ok(0),
+            }
+        }
+    }
 }
 
 #[test]

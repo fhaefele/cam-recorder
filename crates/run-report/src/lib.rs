@@ -309,7 +309,8 @@ impl RunReport {
         let history = &self.log.history;
         if history.lines_left_out > 0 {
             self.problems.error(format!(
-                "The log has more recordings than this report has room for: {} left out",
+                "The log has more recordings than this report has room for: {} left out. \
+                 Only their number is the reason, and `inspect` can read each of the files",
                 plural(history.lines_left_out, "line was", "lines were")
             ));
         }

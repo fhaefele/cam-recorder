@@ -20,7 +20,7 @@ use std::{
 /// A damaged line and an unknown event are reported in their place and reading
 /// goes on. After a damaged line the end of the session is unknown, because the
 /// line can have said anything. Reading ends early only if the input fails, if
-/// it is larger than [`ReadLimits::total_bytes`], or if its first two events
+/// it is larger than a limit in [`ReadLimits::total_bytes`], or if its first two events
 /// have the same other version than [`Event::VERSION`], because then the whole
 /// log was written by another recorder version. A single one can be a damaged
 /// line.
@@ -75,11 +75,13 @@ impl LogVersion {
     }
 }
 
-/// Bounds the memory and the time for reading a log.
+/// Bounds the memory for a line and the time for reading a log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadLimits {
     /// Including the line end.
     pub line_bytes: u64,
+    /// The writer has no limit for a whole log, so there is none by default. The
+    /// memory does not depend on the length, only on the number of recordings.
     pub total_bytes: u64,
 }
 
@@ -87,7 +89,7 @@ impl Default for ReadLimits {
     fn default() -> Self {
         Self {
             line_bytes: MAX_LINE_BYTES as u64,
-            total_bytes: 64 * 1024 * 1024,
+            total_bytes: u64::MAX,
         }
     }
 }

@@ -14,8 +14,7 @@ use crate::{
 use cam_recorder_events::{
     AcknowledgementPhase, AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId,
     FaultEvidence, FrameLoss, HostNanos, LineProblem, LogReader, LoggedRecording, PerCamera,
-    ReadLimits, Record, Request, SegmentRef, SessionEnd, ShutdownComplete, TransportCounters,
-    Validity,
+    Record, Request, SegmentRef, SessionEnd, ShutdownComplete, TransportCounters, Validity,
 };
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
@@ -122,11 +121,7 @@ impl History {
     /// Reads the log to its end, however long it is. Only each line and what is
     /// remembered are limited.
     pub(crate) fn read(log: impl BufRead, max_held_bytes: usize, problems: &mut Problems) -> Self {
-        let limits = ReadLimits {
-            total_bytes: u64::MAX,
-            ..ReadLimits::default()
-        };
-        let mut reader = LogReader::with_limits(log, limits);
+        let mut reader = LogReader::new(log);
         let mut history = Self::new(max_held_bytes);
         // Lines of other versions before the first event: one, and how many follow.
         let mut first = None;
