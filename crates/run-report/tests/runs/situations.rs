@@ -5,7 +5,7 @@ use cam_recorder_run_report::{
     Condition, FileRole, OtherRole, Outcome, RequestState::*, RunReport,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, path::Path};
 
 /// A whole run with one valid recording.
 fn stored(end: End) -> Run {
@@ -610,4 +610,37 @@ fn unreadable_facts_of_one_file_do_not_stop_the_report() {
         report.recordings()[0].condition,
         Condition::Damaged(_)
     ));
+}
+
+/// An unfinished file can be the only copy of the images, a directory cannot.
+#[test]
+fn an_obstacle_at_the_unfinished_name_is_no_rest_of_a_recording() {
+    let rest = stored(End::Failed);
+    rest.write("one.incomplete.h5", b"half of a file");
+    let report = rest.report();
+    assert!(!report.has_errors(), "{:?}", report.errors());
+
+    let obstacles: [fn(&Path); 2] = [
+        |path| fs::create_dir(path).unwrap(),
+        #[cfg(unix)]
+        |path| std::os::unix::fs::symlink("nowhere", path).unwrap(),
+        #[cfg(not(unix))]
+        |path| fs::create_dir(path).unwrap(),
+    ];
+    for put in obstacles {
+        let run = stored(End::Failed);
+        put(&run.file("one.incomplete.h5"));
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Failed)]);
+        assert_eq!(report.requests()[0].file, None);
+        let is_told = |start: &str| report.errors().iter().any(|one| one.starts_with(start));
+        assert!(is_told(
+            "one.h5: failed - No space left on device; nothing of it is left"
+        ));
+        assert!(
+            is_told("one.incomplete.h5: it is a"),
+            "{:?}",
+            report.errors()
+        );
+    }
 }

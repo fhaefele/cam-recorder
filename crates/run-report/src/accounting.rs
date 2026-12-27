@@ -125,6 +125,8 @@ pub(crate) struct Candidate {
     pub(crate) name: Option<String>,
     pub(crate) shown_name: String,
     pub(crate) identity: Option<(u64, u64)>,
+    /// A directory, a link or something else that is no file.
+    pub(crate) is_obstacle: bool,
     pub(crate) condition: Condition,
 }
 
@@ -180,7 +182,7 @@ pub(crate) fn account(
     // First every request takes the files with its own names.
     let mut own = Vec::with_capacity(history.requests.len());
     for (index, request) in history.requests.iter().enumerate() {
-        let names = OwnFiles::find(history, index, request, &by_name);
+        let names = OwnFiles::find(history, index, request, files, &by_name);
         let chosen = names.chosen(request);
         if let Some(file) = chosen {
             roles[file] = Some(FileRole::OfRequest(index));
@@ -314,6 +316,7 @@ impl OwnFiles {
         history: &History,
         index: usize,
         request: &LoggedRequest,
+        files: &[Candidate],
         by_name: &HashMap<&str, usize>,
     ) -> Self {
         let name = LoggedRecording::reserved_name(request.id());
@@ -325,7 +328,10 @@ impl OwnFiles {
             .map_or(&*unfinished, |(_, name)| name);
         Self {
             published: name.and_then(|name| by_name.get(name).copied()),
-            unfinished: name.and_then(|_| by_name.get(unfinished).copied()),
+            // Something else at this place is no rest of the recording.
+            unfinished: name
+                .and_then(|_| by_name.get(unfinished).copied())
+                .filter(|&file| !files[file].is_obstacle),
         }
     }
 

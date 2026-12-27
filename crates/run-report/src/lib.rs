@@ -529,6 +529,7 @@ fn inspect(
                     name: name.to_str().map(str::to_owned),
                     shown_name,
                     identity,
+                    is_obstacle: matches!(kind, EntryKind::NoFile(_)),
                     condition,
                 });
                 sizes.push(bytes);
