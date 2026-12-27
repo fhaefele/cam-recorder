@@ -716,3 +716,23 @@ fn a_request_that_began_while_the_history_was_collected_is_refused_although_it_i
     assert_eq!(rejections(&later), []);
     assert_eq!(later.outcome.summary.saved_valid, 2);
 }
+
+/// The camera process sends only the fault then, and nothing more.
+#[test]
+fn damaged_images_of_all_cameras_end_an_open_window_at_once() {
+    for auto_recovery in [false, true] {
+        let story = Story {
+            post: 100,
+            auto_recovery,
+            requests_ms: vec![400],
+            stop_ms: 5000,
+            troubles: vec![Trouble::CorruptAll { pulse: 100 }],
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        assert_eq!(done.outcome.summary.incomplete, 1, "{}", done.log());
+        let ended = time_of(&done, "acquisition-stopped") - time_of(&done, "integrity-fault");
+        assert!(ended < 100_000_000, "{ended} ns");
+    }
+}

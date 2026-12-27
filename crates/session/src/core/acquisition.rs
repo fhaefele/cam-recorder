@@ -479,32 +479,38 @@ impl Core {
 
     /// The camera process delivers no more groups.
     fn capture_fault(&mut self, fault: &CaptureFault) {
-        if mem::replace(&mut self.capture.is_last_group_known, true) {
-            // Its fault is known already, but an open window waits for images that nobody
-            // sends any more.
-            if self.selector.as_ref().is_some_and(Selector::is_capturing)
-                && let Some(known) = self.faults.last().cloned()
-            {
-                let group = self.received_groups().saturating_sub(1);
-                self.found(vec![Found::from_group(known, group)]);
-            }
-            return;
-        }
-        let images: BTreeMap<_, _> = fault.images().collect();
-        let Some(selector) = self.selector.as_mut().filter(|_| !images.is_empty()) else {
+        let is_known = mem::replace(&mut self.capture.is_last_group_known, true);
+        if !is_known && !self.failed_group(fault) {
             let received = self.received_groups();
             let fault = acquisition_error(fault.error().to_string(), ErrorType::Hardware);
             self.found(vec![Found::from_group(fault, received)]);
-            return;
+        }
+        // A damaged image alone does not end a window, but this one waits for images that
+        // nobody sends any more.
+        if self.selector.as_ref().is_some_and(Selector::is_capturing) {
+            let known = self.faults.last().cloned();
+            let known = known.unwrap_or_else(|| {
+                acquisition_error(fault.error().to_string(), ErrorType::Hardware)
+            });
+            let group = self.received_groups().saturating_sub(1);
+            self.found(vec![Found::from_group(known, group)]);
+        }
+    }
+
+    /// Takes images of which none can be used. Their group was not sent, but every image counts
+    /// for the comparison with the pulses. Returns whether there was one.
+    fn failed_group(&mut self, fault: &CaptureFault) -> bool {
+        let images: BTreeMap<_, _> = fault.images().collect();
+        let Some(selector) = self.selector.as_mut().filter(|_| !images.is_empty()) else {
+            return false;
         };
-        // No camera had a good image for this group, so it was not sent. But every image
-        // counts for the comparison with the pulses.
         let (cameras, id) = (&self.cameras, self.capture.id);
         let deliveries = &mut self.capture.deliveries;
         let group = deliveries.take_failed(cameras, id, &images, self.now);
         if let Ok(observed) = selector.observe(group) {
             self.found(observed.faults.into_iter().map(Found::applied).collect());
         }
+        true
     }
 
     fn received_groups(&self) -> u64 {

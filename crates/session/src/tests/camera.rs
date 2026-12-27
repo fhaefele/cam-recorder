@@ -45,6 +45,10 @@ pub enum Trouble {
         camera: usize,
         pulse: u64,
     },
+    /// The images of every camera for this pulse are damaged.
+    CorruptAll {
+        pulse: u64,
+    },
     /// The camera makes no image from this pulse on.
     Silent {
         camera: usize,
@@ -127,6 +131,7 @@ impl Trouble {
             Self::Skip { pulse, .. }
             | Self::Lose { pulse, .. }
             | Self::Corrupt { pulse, .. }
+            | Self::CorruptAll { pulse }
             | Self::Silent { pulse, .. }
             | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
             Self::Late { .. }
@@ -427,6 +432,7 @@ impl Cameras {
                         pulse: p,
                         ..
                     } => (c, p) == (camera, pulse),
+                    Trouble::CorruptAll { pulse: p } => p == pulse,
                     Trouble::Silent {
                         camera: c,
                         pulse: p,
@@ -441,7 +447,7 @@ impl Cameras {
                 for trouble in self.troubles.iter().filter(of) {
                     match *trouble {
                         Trouble::Lose { .. } => is_lost = true,
-                        Trouble::Corrupt { .. } => is_corrupt = true,
+                        Trouble::Corrupt { .. } | Trouble::CorruptAll { .. } => is_corrupt = true,
                         Trouble::Late { us, .. } => late = us * 1000,
                         _ => is_made = false,
                     }
@@ -545,7 +551,7 @@ impl Cameras {
         self.side.add_grant(self.pool.grant().unwrap()).unwrap();
         let slot = self.side.begin().unwrap();
         let mut frames = BTreeMap::new();
-        let mut fault = None;
+        let mut damaged = BTreeMap::new();
         let mut received = 0;
         for (camera, &name) in self.names.iter().enumerate() {
             let Some(image) = running.images[camera].pop_front() else {
@@ -566,7 +572,7 @@ impl Cameras {
                         error_code: None,
                         error: CameraError::failed("synthetic damage"),
                     };
-                    fault = Some((name, failed.clone()));
+                    damaged.insert(name, failed.clone());
                     Frame::Failed(failed)
                 } else {
                     let place = slot.images().find(|place| place.camera() == name).unwrap();
@@ -584,6 +590,22 @@ impl Cameras {
             );
         }
         self.groups.last_mut().unwrap().1 = received;
+        let is_sent = damaged.len() < frames.len();
+        let fault = damaged.pop_first();
+        let fault = fault.map(|(camera, image)| CaptureFault::Image {
+            camera,
+            image,
+            others: damaged,
+        });
+        if let Some(fault) = fault.clone().filter(|_| !is_sent) {
+            // Without a good image there is no group, only the fault.
+            drop(slot);
+            self.groups.pop();
+            running.has_fault = true;
+            self.start_answered(running, at);
+            self.send(at, CameraEvent::Fault(fault));
+            return;
+        }
         let images = self.pool.accept(slot.finish()).unwrap();
         let finished = MonotonicNanos(at);
         let arrived = MonotonicNanos(self.back(at).unwrap_or(at));
@@ -601,13 +623,8 @@ impl Cameras {
             }),
         );
         self.start_answered(running, at);
-        if let Some((camera, image)) = fault {
+        if let Some(fault) = fault {
             running.has_fault = true;
-            let fault = CaptureFault::Image {
-                camera,
-                image,
-                others: BTreeMap::new(),
-            };
             self.send(at, CameraEvent::Fault(fault));
         }
     }
