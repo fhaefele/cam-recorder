@@ -54,7 +54,6 @@ impl Meaning {
             | EventBody::WriterStart(_)
             | EventBody::WriterComplete(_)
             | EventBody::SegmentIncompleteQueued(_)
-            | EventBody::SegmentIncomplete(_)
             | EventBody::CapacityReleased(_) => Self::Harmless,
             // It is described as a fault.
             EventBody::IntegrityFault(_) => Self::Harmless,
@@ -92,16 +91,13 @@ impl Meaning {
                 )
             }
             EventBody::PublicationDrained(event) => {
-                let is_known = matches!(
-                    event.reason,
-                    DrainReason::Recovery
-                        | DrainReason::WriterFailure
-                        | DrainReason::Tuning
-                        | DrainReason::Shutdown
-                );
+                // The other reasons are a fault and a failed recording. The
+                // events that tell of them can be missing.
+                let is_harmless =
+                    matches!(event.reason, DrainReason::Tuning | DrainReason::Shutdown);
                 objections(
                     [
-                        (is_known, format!("the reason is {}", event.reason)),
+                        (is_harmless, format!("the reason is {}", event.reason)),
                         (
                             !event.rearm_expected,
                             "the recorder was to be armed again, but was not".into(),
@@ -112,6 +108,7 @@ impl Meaning {
                 )
             }
             EventBody::CameraTiming(event) => objections(timing(&event.cameras)),
+            EventBody::SegmentIncomplete(event) => objections(timing(&event.camera_timing)),
             EventBody::IntegrityCounters(event) => objections(counters(event)),
             EventBody::AcquisitionStopped(event) => acquisition_stopped(event),
             EventBody::ShutdownRequested(event) => {
@@ -128,6 +125,7 @@ impl Meaning {
             EventBody::ShutdownComplete(event) => {
                 let never_started = event.stopped.acknowledgement_output
                     == AcknowledgementOutput::NotOpened
+                    && event.stopped.frame_triggers_stopped != Some(false)
                     && event.stopped.outstanding_segments == 0
                     && !cameras_started;
                 if never_started {
@@ -256,7 +254,7 @@ fn request(event: &Request) -> Meaning {
                     | RejectionReason::AcknowledgementOutputBusy
                     | RejectionReason::ShuttingDown
                     | RejectionReason::Tuning
-            );
+            ) && error.is_none();
             let has_known_limit = matches!(
                 limit,
                 None | Some(
@@ -295,6 +293,10 @@ fn acknowledgement(event: &Acknowledgement) -> Meaning {
         (
             event.failure.is_none() && !event.repeated_failure,
             failure.into(),
+        ),
+        (
+            event.phase != AcknowledgementPhase::Completed || event.low_completed_ns.is_some(),
+            "nothing tells when the output was switched off".into(),
         ),
     ])
 }
@@ -373,6 +375,16 @@ fn counters(event: &IntegrityCounters) -> Vec<(bool, String)> {
 }
 
 fn acquisition_stopped(event: &AcquisitionStopped) -> Meaning {
+    match (stopped_acquisition(event), &event.preview_failure_message) {
+        // The preview only gets copies of the images.
+        (Meaning::Harmless, Some(message)) => {
+            Meaning::Shown(format!("the preview failed: {message}"))
+        }
+        (meaning, _) => meaning,
+    }
+}
+
+fn stopped_acquisition(event: &AcquisitionStopped) -> Meaning {
     let counts = &event.observed_counts;
     let mut different = counts
         .values()

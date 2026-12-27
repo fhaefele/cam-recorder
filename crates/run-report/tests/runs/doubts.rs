@@ -287,7 +287,7 @@ fn an_unusual_event_about_a_recording_counts() {
             drain,
             &drained,
             json!({"reason": "recovery"}),
-            Outcome::Complete,
+            Outcome::Explained,
         ),
         (
             drain,
@@ -299,7 +299,7 @@ fn an_unusual_event_about_a_recording_counts() {
             drain,
             &drained,
             json!({"reason": "writer-failure"}),
-            Outcome::Complete,
+            Outcome::Explained,
         ),
         (
             drain,
@@ -324,6 +324,18 @@ fn an_unusual_event_about_a_recording_counts() {
             &acknowledged,
             json!({"phase": "stuck"}),
             Outcome::Explained,
+        ),
+        (
+            "acknowledgement",
+            &acknowledged,
+            json!({"low_completed_ns": 0}),
+            Outcome::Explained,
+        ),
+        (
+            "acknowledgement",
+            &acknowledged,
+            json!({"phase": "command-issued", "low_completed_ns": 0}),
+            Outcome::Complete,
         ),
     ] {
         let mut run = Run::start();
@@ -493,8 +505,40 @@ fn a_session_that_never_opened_a_camera_is_only_complete_without_a_failure() {
         report.warnings(),
         ["The session ended before it used the settings in effective-session.toml"]
     );
-    run.events.last_mut().unwrap()["outstanding_segments"] = json!(1);
-    assert_eq!(run.report().outcome(), Outcome::Explained);
+    for (key, value) in [
+        ("outstanding_segments", json!(1)),
+        ("frame_triggers_stopped", json!(false)),
+    ] {
+        let end = run.events.last_mut().unwrap();
+        let before = std::mem::replace(&mut end[key], value);
+        assert_eq!(run.report().outcome(), Outcome::Explained, "{key}");
+        run.events.last_mut().unwrap()[key] = before;
+    }
+}
+
+#[test]
+fn a_usual_rejection_with_an_error_counts() {
+    let mut run = Run::start();
+    run.reject("writer_busy");
+    run.stop();
+    assert_eq!(run.report().outcome(), Outcome::Complete);
+    let rejection = run.events.iter_mut().find(|one| one["event"] == "request");
+    rejection.unwrap()["error"] = json!("disk I/O failed");
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(report.text().contains("disk I/O failed"));
+}
+
+/// It is no fault of the recording, but the operator should know.
+#[test]
+fn a_failed_preview_is_shown() {
+    let mut run = Run::start();
+    let stopped = run.stop_acquisition();
+    stopped["preview_failure_message"] = json!("no browser");
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Complete);
+    assert!(report.text().contains("the preview failed: no browser"));
 }
 
 #[test]
