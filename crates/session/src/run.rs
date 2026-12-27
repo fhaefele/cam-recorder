@@ -167,6 +167,21 @@ impl<S: EventSink> Session<S> {
         self.core.recovery_since()
     }
 
+    /// Close a replacement that finished its greeting after a stop or deadline.
+    /// No opening was attempted. Retire this launch as usual because even a
+    /// process that received no open request can give a contradictory report.
+    pub fn close_before_open(&mut self, process: CameraProcess<'_>) -> Ended {
+        if self.launch.is_none() && self.core.closed.is_some() && process.open_request().is_none() {
+            self.launch = Some(process.launch().clone());
+            self.core.opening = true;
+        } else {
+            self.reject_process("Unexpected process while cancelling a camera launch");
+        }
+        Ended {
+            process: process.finish(),
+        }
+    }
+
     /// Register the new process before asking it to open the cameras.
     /// Each attempt must end with either a successful restart or retirement.
     pub fn opening(&mut self, process: &CameraProcess<'_>) -> Result<(), PlanError> {

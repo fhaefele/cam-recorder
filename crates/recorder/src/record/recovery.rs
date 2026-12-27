@@ -126,20 +126,19 @@ impl Recovery {
                 }
             };
             let request = OpenRequest::from(self.loaded.session.settings());
-            if !continuing(session, controls) || !self.budget.start(fault, now()) {
-                // No Open was sent. The last retirement still describes the outputs.
-                let end = process.finish();
-                session.sink_mut().end(&end, false);
-                if session.disposition() == Disposition::Recovering {
-                    fail(session, ErrorType::Acquisition, EXHAUSTED);
-                }
-                break;
-            }
-            if session.opening(&process).is_err() {
-                process.finish();
-                break;
-            }
             *outputs = Outputs::Unknown;
+            if !continuing(session, controls)
+                || !self.budget.start(fault, now())
+                || session.opening(&process).is_err()
+            {
+                ended = session.close_before_open(process);
+                // Even when the budget expired, settle this process before
+                // reporting an ordinary acquisition failure.
+                if session.disposition() == Disposition::Recovering {
+                    failed_open = Some(EXHAUSTED.to_owned());
+                }
+                continue;
+            }
             if let Err(error) = process.open(request) {
                 fail(session, ErrorType::Hardware, error);
                 ended = Ended {
@@ -159,7 +158,7 @@ impl Recovery {
                         retry = Some(error.to_string());
                         pool = Some(images);
                     } else if matches!(error, CameraError::Failed(_)) {
-                        failed_open = Some(error);
+                        failed_open = Some(error.to_string());
                     } else {
                         fail(session, ErrorType::Hardware, error);
                     }
