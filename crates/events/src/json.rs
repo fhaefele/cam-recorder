@@ -54,11 +54,40 @@ fn ascii(json: String) -> String {
     text
 }
 
-/// Reads one JSON object and refuses a repeated key at any depth.
+/// How deep the lists and objects of a log line may be nested, for its writer
+/// and its reader. The parser would take a few levels more.
+pub(crate) const MAX_DEPTH: usize = 100;
+
+/// Whether a JSON text is nested deeper than [`MAX_DEPTH`].
+pub(crate) fn is_too_deep(text: &[u8]) -> bool {
+    let mut depth = 0_usize;
+    let (mut in_string, mut is_escaped) = (false, false);
+    text.iter().any(|&byte| {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' => is_escaped = in_string,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'[' | b'{' => depth += 1,
+            // More of them than before are damage, which the parser finds.
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > MAX_DEPTH
+    })
+}
+
+/// Reads one JSON object and refuses a repeated key at any depth, and more than
+/// [`MAX_DEPTH`] levels.
 ///
 /// A parser usually keeps the last value of a repeated key. Of two values that
 /// contradict each other nobody knows which one is true.
 pub(crate) fn object(text: &[u8]) -> Result<Fields, serde_json::Error> {
+    if is_too_deep(text) {
+        return Err(Error::custom(format_args!(
+            "it has more than {MAX_DEPTH} levels"
+        )));
+    }
     match serde_json::from_slice(text)? {
         Unambiguous(Value::Object(fields)) => Ok(fields),
         _ => Err(Error::custom("not a JSON object")),
