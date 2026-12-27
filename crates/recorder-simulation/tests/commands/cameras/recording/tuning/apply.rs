@@ -45,12 +45,6 @@ fn still_unlocked(rig: &Rig, status: &Value) {
     assert_eq!(images.len(), 2);
 }
 
-fn try_while_disabled(rig: &Rig, screen: &mut File, count: usize) {
-    press(screen);
-    wait_for_all(&rig.session, "request", count);
-    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
-}
-
 #[test]
 fn lock_records_the_applied_readback_and_its_snapshot() {
     // A small difference within tolerance must reach the recording.
