@@ -621,9 +621,7 @@ impl<'a> Inputs<'a> {
                     Ok(Input::Request(_)) => self.stopping.is_some_and(|stop| !stop()),
                     _ => false,
                 };
-                if clear {
-                    core.caught_up(now());
-                }
+                core.caught_up(now(), clear);
             }
             match input {
                 Ok(input) => core.input(input, now()),
