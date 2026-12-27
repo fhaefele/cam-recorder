@@ -171,6 +171,8 @@ pub struct Rig {
     answered: Vec<u64>,
     /// The host clock when something was received or decided last.
     pub clock: u64,
+    /// Groups that arrive between a request and its commitment.
+    pub queued: u32,
     /// The next group is received at the same time as the one before it.
     pub is_clock_stuck: bool,
     received: u64,
@@ -228,6 +230,7 @@ impl Rig {
             pulses: 0,
             answered: vec![0; setup.cameras.len()],
             clock: HOST_START_NS,
+            queued: 0,
             is_clock_stuck: false,
             received: 0,
             setup,
@@ -378,6 +381,7 @@ impl Rig {
         let Admission::Admitted(ticket) = self.selector.request(request, now) else {
             panic!("the selector is not armed");
         };
+        self.groups(self.queued);
         let stem = format!("take-{:06}", self.selector.next_recording_number());
         let reservation = self.run.reserve(&stem).unwrap();
         let path = reservation.path().to_str().unwrap().to_owned();

@@ -76,7 +76,7 @@ fn recording(stored: &mut Stored, content: &Content, contents: &Contents) -> Res
             ("completion_state", Expected::Text(state)),
             (
                 "trigger_timestamp_ns",
-                time(content.segment.trigger.request.detected_ns),
+                time(content.segment.trigger.boundary.timestamp_ns),
             ),
             ("valid", Expected::Boolean(valid)),
             ("capture_complete", Expected::Boolean(complete)),

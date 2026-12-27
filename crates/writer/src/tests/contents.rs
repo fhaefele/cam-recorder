@@ -32,6 +32,11 @@ pub fn incomplete(publication: Publication) -> (SegmentIncomplete, Recording) {
     (event, recording)
 }
 
+fn open(event: &WriterComplete) -> rust_hdf5::H5File {
+    let options = rust_hdf5::H5File::options().no_locking();
+    options.open(Path::new(&event.path)).unwrap()
+}
+
 fn cause(event: &WriterComplete) -> &str {
     match &event.validity {
         Validity::Invalid { cause } => cause,
@@ -113,6 +118,27 @@ fn every_pixel_format_reads_back_as_captured() {
         assert_eq!(rig.files().len(), 1);
         assert_eq!(rig.retained(), 0);
     }
+}
+
+/// Whoever counts the frames up to this time has to get those before the trigger,
+/// also if some were still waiting at the time of the request.
+#[test]
+fn the_time_of_the_trigger_is_that_of_the_last_frame_before_it() {
+    let mut rig = Rig::new(Setup::small());
+    rig.queued = 1;
+    let (reservation, handoff) = rig.record();
+    let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
+    let (event, recording) = complete(publication);
+    let contents = recording.contents();
+    let stored = contents.recording.integer("trigger_timestamp_ns").unwrap();
+    let file = open(&event);
+    let last = ["Camera_1", "Camera_3"].map(|camera| {
+        let times = file.dataset(&format!("/Video/{camera}/timestamp_ns"));
+        times.unwrap().read_raw::<i64>().unwrap()[1]
+    });
+    assert_eq!(stored, i128::from(*last.iter().max().unwrap()));
+    let trigger = &contents.trigger.as_ref().unwrap().attributes;
+    assert!(trigger.integer("request_detected_ns").unwrap() < stored);
 }
 
 #[test]
@@ -237,8 +263,7 @@ fn unknown_facts_about_a_lost_frame_are_not_stored_as_known() {
     let has_receive_rate = [red, blue].map(|timing| timing.contains("receive_rate_hz"));
     assert_eq!(has_receive_rate, [false, true]);
 
-    let file = rust_hdf5::H5File::options().no_locking();
-    let file = file.open(Path::new(&event.path)).unwrap();
+    let file = open(&event);
     let column = |name| {
         let path = format!("/Video/Camera_1/observations/{name}");
         file.dataset(&path).unwrap()

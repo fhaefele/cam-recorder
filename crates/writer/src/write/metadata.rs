@@ -44,8 +44,10 @@ pub(super) fn write_metadata(file: &File, content: &Content) -> Result<Vec<Image
 
 fn write_recording(file: &File, content: &Content) -> Result<(), Failure> {
     let recording = file.create_group(RECORDING)?;
-    let detected = signed(content.segment.trigger.request.detected_ns.0)?;
-    recording.set("trigger_timestamp_ns", Value::Integer(detected))?;
+    // Frames received until then are from before the trigger. The time of the
+    // request stands with the trigger.
+    let boundary = signed(content.segment.trigger.boundary.timestamp_ns.0)?;
+    recording.set("trigger_timestamp_ns", Value::Integer(boundary))?;
     write_outcome(&recording, content)
 }
 
