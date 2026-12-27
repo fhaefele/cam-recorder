@@ -174,11 +174,10 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
     let slow_count = PlannedFault::new(Step::ReadPulseCount, Fault::Slow(ms(500)));
     let slow_count = slow_count.after(3).times(1);
     // Each of these calls takes 5 ms.
-    let wait = |time| {
+    let wait = |calls_before, time| {
         let step = Step::WaitImage { camera, taken: 0 };
-        PlannedFault::new(step, Fault::Slow(time))
-            .after(60)
-            .times(1)
+        let slow = PlannedFault::new(step, Fault::Slow(time));
+        slow.after(calls_before).times(1)
     };
     let take = Step::TakeImage { camera, pulse: 0 };
     let take = PlannedFault::new(take, Fault::Slow(ms(700)));
@@ -190,9 +189,11 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
     let unknown = "it is not known whether images still arrive before the pulses, because a call \
                    to the cameras did not return in time";
     for (incidents, late, expected) in [
-        (vec![], wait(ms(700)), None),
+        (vec![], wait(60, ms(700)), None),
         (vec![stray], take, Some(arrives)),
-        (vec![], wait(ms(2500)), Some(unknown)),
+        (vec![], wait(60, ms(2500)), Some(unknown)),
+        // Already the first readings do not become complete.
+        (vec![], wait(0, ms(2500)), Some(unknown)),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {

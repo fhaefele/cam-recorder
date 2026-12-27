@@ -31,7 +31,8 @@ use crate::{
 
 /// How long the last messages may take to reach the system after an alarm.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
-/// How long images may still arrive before the pulses of a capture start.
+/// How long images may still arrive before the pulses of a capture start, and how long it may
+/// take after that until it is known that none came.
 const BASELINE_LIMIT: Duration = Duration::from_secs(1);
 
 /// What the main thread does, in the order it was asked.
@@ -504,7 +505,7 @@ impl<C: Cameras> Open<C> {
         // It must not go on without somebody who takes the images.
         capture.check()?;
         // The recorder would take an image from before the pulses for the first one.
-        if !boundaries.settled() || capture.has_image(limit)? {
+        if !boundaries.settled() || capture.has_image(BASELINE_LIMIT)? {
             return Err(not_quiet(&boundaries));
         }
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
