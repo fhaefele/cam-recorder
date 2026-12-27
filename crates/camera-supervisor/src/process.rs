@@ -332,14 +332,16 @@ impl<'a> CameraProcess<'a> {
 
     /// Answered by [`Event::Started`]. The process has the free slots before the
     /// first pulse, even if [`Self::next`] is called only later. The images of the
-    /// pulses are lost while leases hold all slots. An earlier start or a request for
-    /// the pool must have its answer.
+    /// pulses are lost while leases hold all slots. An earlier start, a stop or a request
+    /// for the pool must have its answer.
     pub fn start_capture(&mut self, capture: StartCapture) -> Result<(), RequestError> {
         if self.pool.is_none() {
             return Err(RequestError::NoPool);
         }
-        // Before anything is sent. A pool that was asked back gets no more slots.
-        for operation in [Operation::Start, Operation::ReturnPool] {
+        // Before anything is sent. A pool that was asked back gets no more slots. A
+        // fault of the capture that is being stopped can still arrive, and it would
+        // count for the new one.
+        for operation in [Operation::Start, Operation::ReturnPool, Operation::Stop] {
             if self.expected.has(operation) {
                 return Err(RequestError::NotAnsweredYet(operation));
             }
@@ -423,7 +425,7 @@ impl<'a> CameraProcess<'a> {
     ///
     /// The recorder has to call this all the time, at least twice per second. It also
     /// grants the free slots, and it notices requests that are not answered in time.
-    /// From a start to the request to stop, the process ends itself if nobody calls
+    /// From a start to a fault or the request to stop, the process ends itself if nobody calls
     /// this for about 11 s. At any other time the recorder may be busy for longer.
     /// Time in which the recorder is slower than that does not count for the process.
     /// After a failure this returns the same one again.
