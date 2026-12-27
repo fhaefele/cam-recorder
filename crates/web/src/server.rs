@@ -32,6 +32,9 @@ pub struct Server {
 }
 
 impl Server {
+    /// The listener thread and one worker per active request.
+    pub const MAX_THREADS: usize = MAX_CONNECTIONS + 1;
+
     /// The listener, all active connections and one just accepted for refusal.
     pub const MAX_OPEN_SOCKETS: usize = MAX_CONNECTIONS + 2;
 

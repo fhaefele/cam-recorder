@@ -393,9 +393,11 @@ impl State {
 
     fn refresh(&mut self) {
         if self.reports.failed() {
-            if self.page.end.is_none() {
-                self.page.status = None;
-                self.page.end = Some(End::Failed("Preview stopped updating".into()));
+            // The image thread can fail before the status reporter.
+            if self.page.status.take().is_some() || self.page.end.is_none() {
+                self.page
+                    .end
+                    .get_or_insert_with(|| End::Failed("Preview stopped updating".into()));
                 self.page.version += 1;
             }
             return;
@@ -670,8 +672,28 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reporter_clears_armed_even_after_the_image_thread_failed() {
+        let (mut reporter, reports) = status::channel();
+        let board = Board::new(reports, Configuration::default());
+        reporter.report(status(0));
+        board.end(End::Failed("image thread".into()));
+        let version = board.page(|page| {
+            assert_eq!(page.status.as_ref().unwrap().state, "armed");
+            page.version
+        });
+        reporter.fail();
+        for _ in 0..2 {
+            board.page(|page| {
+                assert!(page.status.is_none());
+                assert!(matches!(&page.end, Some(End::Failed(reason)) if reason == "image thread"));
+                assert_eq!(page.version, version + 1);
+            });
+        }
+    }
+
+    #[test]
     fn a_late_failure_cannot_replace_the_outcome() {
-        let (_reporter, reports) = status::channel();
+        let (reporter, reports) = status::channel();
         let board = Board::new(reports, Configuration::default());
         board.end(End::Failed("first".into()));
         board.end(End::Session(Some(Outcome {
@@ -680,6 +702,7 @@ mod tests {
         })));
         let version = board.page(|page| page.version);
         board.end(End::Failed("late".into()));
+        reporter.fail();
         board.page(|page| {
             assert!(matches!(page.end, Some(End::Session(Some(_)))));
             assert_eq!(page.version, version);

@@ -368,7 +368,16 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         process.open(request(2)).unwrap();
         let opened = next(&mut process).unwrap();
         assert!(matches!(opened, Event::Opened(Ok(_))));
+        // Observe an unsolicited close before finish drains the rest.
+        let first = process.next(Instant::now() + Duration::from_secs(5));
+        assert!(first.is_err(), "{case}");
         let end = process.finish();
+        assert_eq!(
+            matches!(end.failure, Some(Failure::WrongMessage(_))),
+            outputs == Outputs::Unknown,
+            "{case}: {:?}",
+            end.failure
+        );
         assert_eq!(end.outputs, outputs, "{case}");
         assert_eq!(end.release.is_some(), outputs == Outputs::Safe);
         assert_eq!(supervisor.settle().is_some(), outputs == Outputs::Unknown);

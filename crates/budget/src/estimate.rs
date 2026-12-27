@@ -177,21 +177,38 @@ impl Budget {
         })
     }
 
-    /// If only the preview would put the session over the memory limit,
-    /// budget for recording alone and say why.
-    pub fn fit_preview(&mut self, available: u64) -> Option<String> {
-        let shortage = self.memory_shortage(available)?;
+    /// Budget for recording alone when preview would exceed host memory
+    /// or the remaining room under process and service limits.
+    pub fn fit_preview(
+        &mut self,
+        available: u64,
+        headroom: impl FnOnce() -> std::io::Result<u64>,
+    ) -> Option<String> {
+        if self.preview_worker_bytes == 0 {
+            return None;
+        }
         let subtotal =
             self.peak_memory_bytes - self.safety_margin_bytes - self.preview_worker_bytes;
         let margin = LEAST_MARGIN.max(five_percent(subtotal));
         if subtotal + margin > u128::from(available) {
             return None;
         }
+        let reason = match self.memory_shortage(available) {
+            Some(shortage) => format!("{shortage} with the preview"),
+            None => match headroom() {
+                Ok(bytes) if u128::from(bytes) >= self.peak_memory_bytes => return None,
+                Ok(bytes) => format!(
+                    "memory limits leave {bytes} B for recording and preview, {} B required",
+                    self.peak_memory_bytes
+                ),
+                Err(error) => format!("cannot check memory limits ({error})"),
+            },
+        };
         self.preview_worker_bytes = 0;
         self.preview_worker_cpu_percent = 0;
         self.safety_margin_bytes = margin;
         self.peak_memory_bytes = subtotal + margin;
-        Some(format!("preview unavailable: {shortage} with the preview"))
+        Some(format!("preview unavailable: {reason}"))
     }
 
     /// The number of image slots to allocate.

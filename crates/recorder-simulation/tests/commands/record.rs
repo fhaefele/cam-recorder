@@ -267,6 +267,13 @@ const STALLED_SYSTEM: &str = r#"
     }
     int open64(const char *path, int flags, ...) {
         const char *name = strrchr(path, '/');
+        if (is_stalled("low task limit") && name &&
+            (!strcmp(name, "/pids.max") || !strcmp(name, "/pids.current")))
+            return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
+        if (is_stalled("low memory limit") && name &&
+            (!strcmp(name, "/memory.max") || !strcmp(name, "/memory.current") ||
+             !strcmp(name, "/memory.limit_in_bytes") || !strcmp(name, "/memory.usage_in_bytes")))
+            return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
         if (is_stalled("small memory") && !strcmp(path, "/proc/meminfo"))
             return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
         if (is_stalled("session file") && name && !strcmp(name, "/session.toml")) stall();
