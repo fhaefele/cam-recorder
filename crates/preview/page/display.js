@@ -44,6 +44,7 @@ export class DisplayPanel {
   update(display, version) {
     if (version < this.version) return;
     this.version = version;
+    if (JSON.stringify(display) !== JSON.stringify(this.known)) this.accepted = version;
     this.known = display;
     this.write();
   }

@@ -3,7 +3,7 @@
 use crate::{
     browser::{GAPS, SHOWN, still, text, wait_for_images},
     chromium::Chromium,
-    recorder::Recorder,
+    recorder::{Recorder, post},
 };
 use cam_recorder_model::{CameraName, PixelFormat};
 use serde_json::json;
@@ -79,6 +79,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
         ("header.cameras[1].age_ms = null", "the age of an image"),
         ("header.cameras[1].age_ms = -5000", "the age of an image"),
         ("header.number = 1", "old images"),
+        ("delete header.display_version", "the display settings"),
     ] {
         browser.run(&format!(
             "window.answer = withHeader(header => {{ {change}; }}); 0"
@@ -289,6 +290,21 @@ fn images_without_the_last_display_settings_are_named() {
            requestAnimationFrame(look);
          })(); 0",
     );
+    // Also if another page has made the change.
+    let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    for is_on in [true, false] {
+        browser.run("window.named = 0");
+        let target = format!(
+            "/api/display?session={session}&camera=camera1&settings={{%22hdrEnabled%22:{is_on}}}"
+        );
+        assert_eq!(post(recorder.port, &target).status, 200);
+        browser.wait_for(&format!(
+            "window.named > 0 && document.querySelector('[name=hdrEnabled]').checked === {is_on}
+             && document.querySelector('#display-progress').textContent === ''"
+        ));
+        assert_eq!(browser.run("window.wrong"), 0);
+    }
+
     browser.click("[name=hdrEnabled]");
     browser.wait_for(
         "window.named > 5 && document.querySelector('#display-progress').textContent === ''",

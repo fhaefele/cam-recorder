@@ -164,8 +164,9 @@ export class Connection {
   }
 
   /** Fails unless the images are new, and exactly what was asked for. */
-  check({number, cameras}, {crop}) {
+  check({number, display_version: version, cameras}, {crop}) {
     if (!Number.isSafeInteger(number) || number <= this.seen) throw Error('the answer has old images');
+    if (!Number.isSafeInteger(version)) throw Error('the display settings of the images are unknown');
     const answered = byName(cameras, this.cameras);
     for (const {name, width, height} of this.cameras) {
       const image = answered.get(name);
