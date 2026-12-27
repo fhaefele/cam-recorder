@@ -49,8 +49,10 @@ fn a_change_is_recorded_only_after_it_was_confirmed_and_locked() {
         rig.tuning.may_record(HostNanos(4000)),
         Err(RejectionReason::Tuning)
     );
+    let before = rig.tuning.status().version;
     rig.tuning.waiting_for_input(restart.id);
-    assert!(rig.tuning.status().waiting_for_input);
+    let status = rig.tuning.status();
+    assert!(status.waiting_for_input && status.version > before);
     assert!(rig.tuning.ready(restart.id, HostNanos(5000)));
     // A key from before that does not count, even if it is noticed later.
     assert_eq!(
