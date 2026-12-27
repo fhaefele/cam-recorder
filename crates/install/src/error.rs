@@ -70,7 +70,8 @@ pub enum Error {
     NotInstalled(PathBuf),
     /// The commands were created in another directory than the one asked for.
     OtherCommandDirectory(PathBuf),
-    /// The directory with the commands is missing, although a version is active.
+    /// The directory with the commands is missing or cannot be read, although a
+    /// version is installed.
     MissingCommandDirectory(PathBuf),
     /// The file with the settings is missing, although a version is installed.
     UnknownCommandDirectory(PathBuf),
@@ -210,8 +211,8 @@ impl fmt::Display for Error {
             ),
             Self::MissingCommandDirectory(directory) => write!(
                 f,
-                "the commands were created in {}, which is missing. If it is on a disk that is \
-                 not mounted, mount that. Otherwise install the release again and name a \
+                "the commands were created in {}, which is missing or cannot be read. If it is on \
+                 a disk that is not mounted, mount that. Otherwise install the release again and name a \
                  directory for the commands with --command-directory",
                 directory.display()
             ),

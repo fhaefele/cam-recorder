@@ -583,3 +583,23 @@ fn another_directory_for_the_newest_version() {
     assert!(notes.iter().any(|note| note.contains("had no command")));
     scene.assert_runs(OLD);
 }
+
+/// The usual directory was deleted, but there is no newer version.
+#[test]
+fn missing_commands_of_the_newest_version() {
+    let online = Online::new();
+    let installation = online.installation();
+    online.publish_newest(OLD);
+    let stable = from(Channel::Stable);
+    installation.install_from_channel(None, &stable).unwrap();
+    let source = Source::Channel(None);
+    let plan = installation.plan_install(&source, &stable).unwrap();
+    assert!(plan[0].contains("change nothing"), "{plan:?}");
+    fs::remove_dir_all(online.scene.path("bin")).unwrap();
+    let plan = installation.plan_install(&source, &stable).unwrap();
+    assert!(plan[1].contains("create the commands"), "{plan:?}");
+    let notes = update(&online).unwrap().notes;
+    assert!(notes[0].contains("already installed"), "{notes:?}");
+    assert!(notes[1].contains("had no command"), "{notes:?}");
+    online.scene.assert_runs(OLD);
+}

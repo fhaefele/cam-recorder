@@ -152,8 +152,10 @@ fn a_recorder_that_starts_during_the_removal_keeps_its_version() {
         assert!(names(&scene.path("bin")).is_empty());
 
         *recorder.lock().unwrap() = None;
-        let change = scene.installation().uninstall().unwrap();
-        assert_eq!(change.notes, [""; 0]);
+        // Nothing remembers that the commands were removed.
+        let notes = scene.installation().uninstall().unwrap().notes;
+        assert!(notes[0].contains("had no command"), "{notes:?}");
+        assert_eq!(notes.len(), 1);
         assert!(!scene.root().exists());
     }
 }

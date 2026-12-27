@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    fs::{File, TryLockError},
+    fs::{self, File, TryLockError},
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -221,8 +221,8 @@ impl Installation {
             disk: &self.disk,
             is_used: false,
         };
-        // What cannot be read is reported when it is used.
-        commands.is_used = commands.own().map_or(true, |own| !own.is_empty());
+        // Whoever cannot read the directory cannot use commands in it either.
+        commands.is_used = commands.own().is_ok_and(|own| !own.is_empty());
         commands
     }
 
@@ -276,22 +276,25 @@ impl Installation {
         Ok(settings)
     }
 
-    /// The settings, if the directory for the commands still exists.
+    /// The settings, if commands can be created in their directory.
     fn usable_settings(&self) -> Result<Settings, Error> {
         let settings = self.settings()?;
-        // The commands came before the link to the active version.
-        if exists(&self.versions().current_link()) && !settings.commands.is_dir() {
-            return Err(Error::MissingCommandDirectory(settings.commands));
+        let is_usable = match fs::read_dir(&settings.commands) {
+            Ok(_) => true,
+            // Another one than the usual one can be on a disk that is not mounted.
+            // Without an active version, it may never have been created.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                settings.commands == self.default_commands
+                    || !exists(&self.versions().current_link())
+            }
+            // Before the first installation, the usual error says more.
+            Err(_) => !exists(&self.root.join(SETTINGS)),
+        };
+        if is_usable {
+            Ok(settings)
+        } else {
+            Err(Error::MissingCommandDirectory(settings.commands))
         }
-        Ok(settings)
-    }
-
-    /// Whether commands of this installation have to be in the directory for them.
-    /// Without the link to the active version, an earlier attempt to uninstall can
-    /// have removed them. That one left their directory.
-    fn expects_commands(&self, active: Option<&str>, settings: &Settings) -> Result<bool, Error> {
-        let has_versions = !self.versions().complete()?.is_empty();
-        Ok(active.is_some() || has_versions && !settings.commands.is_dir())
     }
 
     /// The version to repair. The link to it can be missing, but not be guessed.
@@ -421,6 +424,7 @@ impl Installation {
         let existing = versions.names()?;
         let path = self.root.join(SETTINGS);
         let saved = self.saved()?;
+        let was_installed = !self.installed(before)?.is_empty();
         let result = install(before);
         // After an incomplete change, a power failure could return to the version
         // before.
@@ -430,6 +434,12 @@ impl Installation {
                 !is_unfinished_version(name) && existing.contains(&name.into())
             });
             let _ = match saved {
+                // A new version that a program holds stays, and needs them.
+                None if !was_installed
+                    && !versions.complete().is_ok_and(|names| names.is_empty()) =>
+                {
+                    Ok(())
+                }
                 None => Settings::remove(&self.disk, &path),
                 Some(saved) if Settings::read(&path).ok().flatten().as_ref() != Some(&saved) => {
                     saved.write(&self.disk, &path)
@@ -448,21 +458,16 @@ impl Installation {
             && !matches!(versions.current(), Ok(Some(_)))
     }
 
-    /// What to say if a person names the directory for the commands, but those of an
-    /// earlier installation are not where they are expected.
-    fn other_directory(
-        &self,
-        saved: Option<&Settings>,
-        settings: &Settings,
-        options: &Options,
-    ) -> Option<String> {
+    /// What to say if the commands of an earlier installation are not where they are
+    /// expected. Then they can be in another directory, which nobody remembers.
+    fn other_directory(&self, saved: Option<&Settings>, settings: &Settings) -> Option<String> {
         let is_installed = self
             .versions()
             .current()
             .and_then(|active| self.installed(active.as_deref()))
             .is_ok_and(|installed| !installed.is_empty());
         let expected = saved.unwrap_or(settings);
-        (is_installed && options.commands.is_some() && !self.commands(expected).is_used)
+        (is_installed && !self.commands(expected).is_used)
             .then(|| no_commands_in(&expected.commands))
     }
 
@@ -479,11 +484,13 @@ impl Installation {
                 let saved = self.saved()?;
                 let mut settings = self.chosen_settings(options)?;
                 let mut notes = vec![reason];
-                notes.extend(self.other_directory(saved.as_ref(), &settings, options));
+                let other = self.other_directory(saved.as_ref(), &settings);
+                let is_without_commands = other.is_some();
+                notes.extend(other);
                 if saved.as_ref() != Some(&settings) {
                     settings.write(&self.disk, &self.root.join(SETTINGS))?;
                 }
-                if options.commands.is_some()
+                if (is_without_commands || options.commands.is_some())
                     && let Some(before) = before
                 {
                     let manifest = read_manifest(&self.versions().path(before))?;
@@ -636,7 +643,7 @@ impl Installation {
         let settings = self.chosen_settings(options)?;
         let mut plan = Vec::new();
         let saved = self.saved()?;
-        let note = self.other_directory(saved.as_ref(), &settings, options);
+        let note = self.other_directory(saved.as_ref(), &settings);
         plan.extend(note.map(|note| format!("say that {note}")));
         match source {
             Source::File(path) => {
@@ -659,7 +666,14 @@ impl Installation {
                 let github = self.github(PATIENCE);
                 match self.find(&github, version.as_deref(), options, before.as_deref())? {
                     Found::Build(build) => plan.push(format!("install {}", build.name())),
-                    Found::Nothing(reason) => return Ok(vec![format!("change nothing: {reason}")]),
+                    Found::Nothing(reason) => {
+                        plan.push(if plan.is_empty() {
+                            format!("change nothing: {reason}")
+                        } else {
+                            format!("create the commands, but install nothing: {reason}")
+                        });
+                        return Ok(plan);
+                    }
                 }
             }
         }
@@ -699,7 +713,7 @@ impl Installation {
         for name in self.installed(before)? {
             notes.extend(self.check_nothing_is_lost(&name, &manifest)?);
         }
-        notes.extend(self.other_directory(saved.as_ref(), &settings, options));
+        notes.extend(self.other_directory(saved.as_ref(), &settings));
         commands.check(manifest.commands())?;
         // Its files are needed until they are copied.
         let work;
@@ -1023,10 +1037,13 @@ impl Installation {
         let settings = self.settings()?;
         settings.shells.iter().try_for_each(Block::check)?;
         versions.check_nothing_runs()?;
-        let had_commands = self.expects_commands(active.as_deref(), &settings)?;
+        let was_installed = !self.installed(active.as_deref())?.is_empty();
         let commands = self.commands(&settings);
         let partly = |error: Error| error.after("only a part of the installation is removed");
-        commands.remove_except(&BTreeSet::new()).map_err(partly)?;
+        // A directory that cannot be read is named below.
+        if commands.own().is_ok() {
+            commands.remove_except(&BTreeSet::new()).map_err(partly)?;
+        }
         // Looks again for programs, because one can have been started since.
         let left = versions.remove_all().map_err(partly)?;
         let mut notes: Vec<_> = left
@@ -1053,7 +1070,7 @@ impl Installation {
         if left.iter().any(is_failed) {
             return Err(partly(Error::NotRemoved(notes)));
         }
-        if had_commands && !commands.is_used {
+        if was_installed && !commands.is_used {
             notes.push(no_commands_in(&settings.commands));
         }
         let is_used = |(_, why): &(String, Removal)| matches!(why, Removal::InUse(_));
@@ -1084,8 +1101,7 @@ impl Installation {
         let settings = self.settings()?;
         settings.shells.iter().try_for_each(Block::check)?;
         let mut notes = Vec::new();
-        if self.expects_commands(active.as_deref(), &settings)? && !self.commands(&settings).is_used
-        {
+        if !self.installed(active.as_deref())?.is_empty() && !self.commands(&settings).is_used {
             notes.push(no_commands_in(&settings.commands));
         }
         let mut plan: Vec<_> = self
@@ -1203,6 +1219,9 @@ impl Installation {
             problem = Some(error);
             Settings::new(self.default_commands.clone())
         });
+        if current.is_some() && problem.is_none() {
+            problem = self.usable_settings().err();
+        }
         let mut commands = Vec::new();
         if let Some(name) = &current
             && problem.is_none()
@@ -1348,6 +1367,15 @@ fn check_recorder(manifest: &Manifest) -> Result<(), String> {
 
 /// The commands are nowhere else remembered, so a person has to look.
 fn no_commands_in(directory: &Path) -> String {
+    if let Err(error) = fs::read_dir(directory)
+        && error.kind() != ErrorKind::NotFound
+    {
+        return format!(
+            "{} cannot be read: {error}. If commands of this installation are in there, delete \
+             them",
+            directory.display()
+        );
+    }
     format!(
         "{} had no command of this installation. If there are some in another directory, delete \
          them there",

@@ -180,14 +180,14 @@ fn missing_settings_without_an_active_version() {
     fs::remove_file(scene.root().join("settings.json")).unwrap();
     fs::remove_file(scene.root().join("current")).unwrap();
     let installation = scene.installation();
-    let before = scene.versions();
-    for result in [
-        installation.uninstall(),
-        installation.install(&scene.release(NEW), &default()),
+    let before = state(&scene);
+    for change in [
+        |installation: &Installation, _: &Path| installation.uninstall(),
+        |installation: &Installation, new: &Path| installation.install(new, &default()),
     ] {
+        let result = change(&installation, &scene.release(NEW));
         assert!(matches!(result, Err(Error::UnknownCommandDirectory(_))));
-        assert_eq!(names(&scene.path("bin")).len(), 2);
-        assert_eq!(scene.versions(), before);
+        assert_eq!(state(&scene), before);
     }
     // As the message says.
     let options = Options {
@@ -262,6 +262,178 @@ fn a_directory_for_the_commands_that_is_gone() {
     let had_none = format!("{} had no command", scene.path("bin").display());
     told(installation.uninstall(), &had_none);
     assert!(!scene.root().exists());
+}
+
+/// Each message leads to something that works.
+#[test]
+fn a_directory_for_the_commands_that_cannot_be_read() {
+    let block: [fn(&Scene); 2] = [
+        |scene| {
+            let closed = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(scene.path("disk"), closed).unwrap();
+        },
+        |scene| {
+            fs::remove_dir_all(scene.path("disk/own")).unwrap();
+            fs::write(scene.path("disk/own"), "").unwrap();
+        },
+    ];
+    for block in block {
+        for is_active in [true, false] {
+            let scene = Scene::new();
+            let installation = scene.installation();
+            let old = scene.path("disk/own");
+            installation
+                .install(&scene.release(OLD), &commands_in(old.clone()))
+                .unwrap();
+            block(&scene);
+            if !is_active {
+                fs::remove_file(scene.root().join("current")).unwrap();
+            }
+            let before = state(&scene);
+            let error = installation
+                .install(&scene.release(NEW), &default())
+                .unwrap_err();
+            assert!(matches!(&error, Error::MissingCommandDirectory(path) if *path == old));
+            assert_eq!(state(&scene), before);
+            let problem = installation.status().unwrap().problem;
+            assert_eq!(problem.is_some(), is_active);
+
+            let unread = format!("{} cannot be read", old.display());
+            let named = commands_in(scene.path("bin"));
+            told(installation.install(&scene.release(NEW), &named), &unread);
+            scene.assert_runs(NEW);
+            assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
+
+            fs::set_permissions(scene.path("disk"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(scene.path("disk")).unwrap();
+            installation
+                .install(&scene.release(OLD), &commands_in(old.clone()))
+                .unwrap();
+            block(&scene);
+            told(installation.uninstall(), &unread);
+            assert!(!scene.root().exists());
+            fs::set_permissions(scene.path("disk"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_default_directory_for_the_commands_is_created_again() {
+    let scene = Scene::with_old();
+    fs::remove_dir_all(scene.path("bin")).unwrap();
+    let installation = scene.installation();
+    assert!(installation.status().unwrap().problem.is_none());
+    told(
+        installation.install(&scene.release(NEW), &default()),
+        "had no command",
+    );
+    scene.assert_runs(NEW);
+}
+
+/// As after an attempt that was told a wrong directory and killed.
+#[test]
+fn a_directory_for_the_commands_that_is_the_wrong_one() {
+    let wrong = || {
+        let scene = Scene::with_old();
+        let settings = scene.root().join("settings.json");
+        let text = fs::read_to_string(&settings).unwrap();
+        let (bin, own) = (scene.path("bin"), scene.path("own"));
+        fs::create_dir(&own).unwrap();
+        let text = text.replace(bin.to_str().unwrap(), own.to_str().unwrap());
+        fs::write(&settings, text).unwrap();
+        let had_none = format!("{} had no command", own.display());
+        (scene, had_none)
+    };
+    let (scene, had_none) = wrong();
+    let change = scene
+        .installation()
+        .install(&scene.release(NEW), &default());
+    told(change, &had_none);
+    for is_active in [true, false] {
+        let (scene, had_none) = wrong();
+        if !is_active {
+            fs::remove_file(scene.root().join("current")).unwrap();
+        }
+        told(scene.installation().uninstall(), &had_none);
+    }
+}
+
+/// Otherwise they would be missing for a version that is complete.
+#[test]
+fn settings_of_a_first_version_that_stays_after_a_failure() {
+    for is_held in [true, false] {
+        let scene = Scene::new();
+        let program = Arc::new(Mutex::new(None));
+        let gate = gate_when(
+            |step, path| step == Step::Rename && path.ends_with("current"),
+            {
+                let (program, versions) = (program.clone(), scene.root().join("versions"));
+                move || {
+                    if is_held {
+                        let version = fs::File::open(versions.join(&names(&versions)[0]))?;
+                        version.lock_shared()?;
+                        *program.lock().unwrap() = Some(version);
+                    }
+                    Err(io::ErrorKind::StorageFull.into())
+                }
+            },
+        );
+        Scene::with_gate(scene.home.path(), gate)
+            .install(&scene.release(OLD), &default())
+            .unwrap_err();
+        assert_eq!(scene.root().exists(), is_held);
+        *program.lock().unwrap() = None;
+        let installation = scene.installation();
+        installation
+            .install(&scene.release(NEW), &default())
+            .unwrap();
+        scene.assert_runs(NEW);
+        assert_eq!(scene.versions().len(), 1);
+    }
+}
+
+/// Also what is left of an installation is not removed by an attempt that fails.
+#[test]
+fn a_failed_attempt_leaves_the_facts_that_are_left() {
+    let lose: [fn(&Scene); 3] = [
+        // Another directory is named, so the settings were changed.
+        |scene| fs::remove_dir_all(scene.path("bin")).unwrap(),
+        // Only the settings are left.
+        |scene| {
+            fs::remove_file(scene.root().join("current")).unwrap();
+            fs::remove_dir_all(scene.root().join("versions")).unwrap();
+            fs::remove_dir_all(scene.path("bin")).unwrap();
+        },
+        // Only the link to the active version is left.
+        |scene| {
+            fs::remove_file(scene.root().join("settings.json")).unwrap();
+            fs::remove_dir_all(scene.root().join("versions")).unwrap();
+        },
+    ];
+    for lose in lose {
+        let scene = Scene::with_old();
+        fs::create_dir(scene.path("own")).unwrap();
+        lose(&scene);
+        fs::create_dir_all(scene.root().join("versions")).unwrap();
+        let before = state(&scene);
+        let gate = gate_when(
+            |step, path| step == Step::Rename && path.ends_with("current"),
+            || Err(io::ErrorKind::StorageFull.into()),
+        );
+        Scene::with_gate(scene.home.path(), gate)
+            .install(&scene.release(NEW), &commands_in(scene.path("own")))
+            .unwrap_err();
+        let after = state(&scene);
+        // An empty directory says nothing.
+        let without = |state: Vec<(PathBuf, String)>| -> Vec<_> {
+            let is_empty = |path: &Path| path.ends_with("versions");
+            state
+                .into_iter()
+                .filter(|(path, _)| !is_empty(path))
+                .collect()
+        };
+        assert_eq!(without(after), without(before));
+    }
 }
 
 /// The links still lead to the old place, where another installation can be.
@@ -372,16 +544,26 @@ fn a_repair_after_missing_facts() {
     scene.assert_runs(OLD);
     assert_eq!(scene.versions(), version);
 
-    // Creating the directory again would hide that it was only not mounted.
-    fs::rename(scene.path("bin"), scene.path("away")).unwrap();
+    // The usual directory is created again.
+    fs::remove_dir_all(scene.path("bin")).unwrap();
+    assert!(installation.plan_repair().unwrap()[0].contains("create"));
+    installation.repair().unwrap();
+    scene.assert_runs(OLD);
+    installation.uninstall().unwrap();
+
+    // Creating another one again would hide that it was only not mounted.
+    installation
+        .install(&scene.release(OLD), &commands_in(scene.path("own")))
+        .unwrap();
+    fs::rename(scene.path("own"), scene.path("away")).unwrap();
     let plan = installation.plan_repair().map(drop);
     for result in [plan, installation.repair().map(drop)] {
         let error = result.unwrap_err();
         assert!(matches!(error, Error::MissingCommandDirectory(_)));
     }
-    assert!(!scene.path("bin").exists());
+    assert!(!scene.path("own").exists());
     let plan = installation.plan_uninstall().unwrap();
-    let had_none = format!("{} had no command", scene.path("bin").display());
+    let had_none = format!("{} had no command", scene.path("own").display());
     assert!(plan.iter().any(|step| step.contains(&had_none)), "{plan:?}");
 }
 
