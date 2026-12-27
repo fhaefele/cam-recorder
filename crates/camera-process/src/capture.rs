@@ -65,6 +65,8 @@ pub struct LastCounts {
     pub boundaries: QuietBoundaries,
     /// Images that the driver discarded.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
+    /// See [`CaptureEnd::has_last_counters`](cam_recorder_camera_protocol::CaptureEnd::has_last_counters).
+    pub has_last_counters: bool,
     /// Whether no thread can have an image any more.
     pub has_ended: bool,
 }
@@ -94,6 +96,10 @@ struct Context<C: Cameras> {
 #[derive(Debug)]
 struct Sent {
     images: BTreeMap<CameraName, Delivered>,
+    /// An image without a number was counted, which may have been none.
+    is_uncertain: bool,
+    /// The counters of the board were read once more after the pulses, and reported.
+    has_last_counters: bool,
     /// The last counts were read, so nothing may follow that they do not contain.
     is_final: bool,
 }
@@ -105,6 +111,20 @@ struct Delivered {
     reported: u64,
     /// Taken from the driver, and not reported yet.
     in_hand: u64,
+    /// When the last one was taken.
+    received: Option<MonotonicNanos>,
+}
+
+impl Delivered {
+    /// Returns when the image was taken, which is later than for the one before. Two
+    /// readings of the clock can be equal.
+    fn take_in_hand(&mut self, now: MonotonicNanos) -> MonotonicNanos {
+        let next = self.received.map(|last| MonotonicNanos(last.0 + 1));
+        let received = next.map_or(now, |next| next.max(now));
+        self.received = Some(received);
+        self.in_hand = 1;
+        received
+    }
 }
 
 /// One reading of all counts.
@@ -113,6 +133,8 @@ struct Counts {
     reading: BoundaryReading,
     /// Whether each camera has made as many images as pulses came.
     all_answered: bool,
+    /// See [`Sent::is_uncertain`].
+    is_uncertain: bool,
 }
 
 /// Who hears about an error of the capture thread.
@@ -144,6 +166,8 @@ impl<C: Cameras> Capture<C> {
             shared: Arc::clone(shared),
             sent: Mutex::new(Sent {
                 images: images.collect(),
+                is_uncertain: false,
+                has_last_counters: false,
                 is_final: false,
             }),
             names,
@@ -175,7 +199,7 @@ impl<C: Cameras> Capture<C> {
         self.delivery = Some(self.spawn("capture", move |context| {
             context.deliver_groups(&pool, request.group_limit);
         })?);
-        self.context.report_counters();
+        self.context.report_counters(false);
         let (counters, closed) = channel();
         self.counters = Some(counters);
         let observer = self.spawn("read counters", move |context| {
@@ -231,9 +255,11 @@ impl<C: Cameras> Capture<C> {
                 earlier: Some(earlier.reading),
                 is_none_on_its_way: later.is_none_on_its_way(stopped),
                 later: later.reading.clone(),
-                is_complete: counted,
+                is_complete: counted && !later.is_uncertain,
             };
-            if boundaries.settled() || Instant::now() >= give_up {
+            // Uncertain counts never settle, however long this waits.
+            let is_over = later.is_uncertain && boundaries.is_none_on_its_way;
+            if boundaries.settled() || is_over || Instant::now() >= give_up {
                 return boundaries;
             }
             earlier = later;
@@ -264,12 +290,13 @@ impl<C: Cameras> Capture<C> {
                 earlier: quiet.earlier,
                 is_none_on_its_way: later.is_none_on_its_way(stopped),
                 later: later.reading,
-                is_complete: has_ended,
+                is_complete: has_ended && !later.is_uncertain,
             },
             // Last, because the driver can still lose an image of the last pulses.
             lost: lost
                 .map(|&camera| (camera, self.context.cameras.lost_images(camera)))
                 .collect(),
+            has_last_counters: self.context.sent().has_last_counters,
             has_ended,
         };
         if has_ended {
@@ -440,17 +467,17 @@ impl<C: Cameras> Context<C> {
         let cameras = self.names.iter();
         let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
         let waiting: Vec<_> = waiting.collect();
-        let delivered = {
+        let (delivered, is_uncertain) = {
             let mut sent = self.sent();
             sent.is_final |= is_last;
-            sent.images.clone()
+            (sent.images.clone(), sent.is_uncertain)
         };
         let pulse_count = self.cameras.pulse_count();
         // Before the first pulse no image is expected.
         let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
         // The counter has at least 16 bits and wraps.
         let pulses = pulses.map(|(before, count)| count.wrapping_sub(*before) as u16);
-        let mut all_answered = true;
+        let mut all_answered = !is_uncertain;
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = delivered[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
@@ -473,6 +500,7 @@ impl<C: Cameras> Context<C> {
         Counts {
             reading,
             all_answered,
+            is_uncertain,
         }
     }
 
@@ -506,7 +534,8 @@ impl<C: Cameras> Context<C> {
         // no reading may come in between.
         let mut sent = self.sent();
         if !sent.is_final {
-            for (camera, _) in fault.images() {
+            for (camera, image) in fault.images() {
+                sent.is_uncertain |= image.number.is_none();
                 let images = sent.images.entry(camera).or_default();
                 images.in_hand = 0;
                 images.reported += 1;
@@ -648,8 +677,8 @@ impl<C: Cameras> Context<C> {
             deadline = deadline.or_else(|| Some(Instant::now() + limit));
             let frame = match image {
                 Ok(Some(image)) => {
-                    let facts = image.facts().received_now();
-                    self.take_in_hand(camera);
+                    let received = self.take_in_hand(camera);
+                    let facts = image.facts().received_at(received);
                     group.images.insert(camera, image);
                     Frame::Delivered(facts)
                 }
@@ -672,8 +701,10 @@ impl<C: Cameras> Context<C> {
         Ok(group)
     }
 
-    fn take_in_hand(&self, camera: CameraName) {
-        self.sent().images.entry(camera).or_default().in_hand = 1;
+    fn take_in_hand(&self, camera: CameraName) -> MonotonicNanos {
+        let now = MonotonicNanos::now();
+        let mut sent = self.sent();
+        sent.images.entry(camera).or_default().take_in_hand(now)
     }
 
     fn other_image_waits(&self, camera: CameraName) -> Result<bool, CameraError> {
@@ -723,19 +754,24 @@ impl<C: Cameras> Context<C> {
             next += COUNTER_INTERVAL;
             let rest = next.saturating_duration_since(Instant::now());
             let ended = closed.recv_timeout(rest) != Err(RecvTimeoutError::Timeout);
-            self.report_counters();
+            self.report_counters(ended);
             if ended {
                 return;
             }
         }
     }
 
-    fn report_counters(&self) {
+    fn report_counters(&self, is_last: bool) {
         let at = MonotonicNanos::now();
         let cameras = self.names.iter();
         let cameras = cameras.map(|&camera| (camera, self.cameras.counters(camera)));
         let cameras = cameras.collect();
-        self.send(FromCameras::Counters(CounterReport { at, cameras }));
+        let report = FromCameras::Counters(CounterReport { at, cameras });
+        let mut sent = self.sent();
+        if !sent.is_final {
+            self.shared.out.send(report);
+            sent.has_last_counters = is_last;
+        }
     }
 }
 
@@ -809,6 +845,15 @@ mod tests {
             next_reading(due, due + late, INTERVAL).unwrap()
         });
         assert_eq!(last - begin, 1000 * INTERVAL);
+    }
+
+    /// Whoever compares an image with the pulses finds it by its time.
+    #[test]
+    fn no_two_images_of_a_camera_have_the_same_time() {
+        let mut camera = Delivered::default();
+        let clock = [70, 70, 70, 71, 90];
+        let times = clock.map(|now| camera.take_in_hand(MonotonicNanos(now)).0);
+        assert_eq!(times, [70, 71, 72, 73, 90]);
     }
 
     #[test]

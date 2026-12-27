@@ -68,6 +68,7 @@ mod tests {
             boundaries: boundaries(),
             lost: BTreeMap::new(),
             link_errors: BTreeMap::new(),
+            has_last_counters: true,
             acquisition_stopped: Ok(()),
         }))
     }

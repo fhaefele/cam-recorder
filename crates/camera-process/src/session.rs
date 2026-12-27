@@ -355,6 +355,7 @@ impl<D: CameraDriver> Session<D> {
         let LastCounts {
             boundaries,
             lost,
+            has_last_counters,
             has_ended,
         } = capture.finish(request.limit);
         let no_traffic = triggers_stopped.is_ok() && has_ended && boundaries.settled();
@@ -364,6 +365,7 @@ impl<D: CameraDriver> Session<D> {
             boundaries,
             lost,
             link_errors,
+            has_last_counters,
             // It must not stop while a thread can still have an image.
             acquisition_stopped: if has_ended {
                 open.stop_acquisition()

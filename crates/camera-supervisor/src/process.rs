@@ -402,14 +402,12 @@ impl<'a> CameraProcess<'a> {
     /// [`Event::AcknowledgementLowered`], and only then can the next one follow.
     pub fn pulse_acknowledgement(&mut self, length: Duration) -> Result<(), RequestError> {
         let lowering = Operation::LowerAcknowledgement;
-        if self.expected.has(lowering) {
-            return Err(RequestError::NotAnsweredYet(lowering));
-        }
         let limit = self.supervisor.limits.acknowledgement;
-        let message = ToCameras::PulseAcknowledgement { length };
-        self.request(Operation::RaiseAcknowledgement, limit, message)?;
-        self.expect(lowering, length.saturating_add(limit));
-        Ok(())
+        let answers = [
+            (Operation::RaiseAcknowledgement, limit),
+            (lowering, length.saturating_add(limit)),
+        ];
+        self.request_all(answers, ToCameras::PulseAcknowledgement { length })
     }
 
     /// Ends the current pulse early, so that its
@@ -471,11 +469,25 @@ impl<'a> CameraProcess<'a> {
         limit: Duration,
         message: ToCameras,
     ) -> Result<(), RequestError> {
-        if self.expected.has(operation) {
-            return Err(RequestError::NotAnsweredYet(operation));
+        self.request_all([(operation, limit)], message)
+    }
+
+    /// Expects every answer before it sends the request, because an answer can arrive before
+    /// the sending returns.
+    fn request_all<const N: usize>(
+        &mut self,
+        answers: [(Operation, Duration); N],
+        message: ToCameras,
+    ) -> Result<(), RequestError> {
+        for (operation, _) in answers {
+            if self.expected.has(operation) {
+                return Err(RequestError::NotAnsweredYet(operation));
+            }
         }
         let bytes = encode(message).map_err(RequestError::TooLong)?;
-        self.expect(operation, limit);
+        for (operation, limit) in answers {
+            self.expect(operation, limit);
+        }
         self.send(&bytes);
         Ok(())
     }
@@ -875,5 +887,71 @@ fn read(connection: &Connection, arrivals: &Sender) {
         if !arrivals.send(arrival) || last {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use cam_recorder_camera_protocol::Role;
+
+    use super::*;
+    use crate::{CameraProgram, Limits};
+
+    /// The process is quicker than this side, which other threads can hold up. Here they do
+    /// until both answers have arrived.
+    #[test]
+    fn answers_that_arrive_while_the_request_is_being_sent_count() {
+        let program = CameraProgram {
+            path: "/bin/sh".into(),
+            arguments: ["-c", "exec sleep 60"].map(Into::into).into(),
+            environment: Vec::new(),
+        };
+        let mut supervisor =
+            Supervisor::new(program, Path::new("/dev/null"), Limits::default()).unwrap();
+        let (child, _) = Child::start(&supervisor.program, Role::Serve).unwrap();
+        let (socket, theirs) = UnixStream::pair().unwrap();
+        let mut process = CameraProcess::new(&mut supervisor, child, socket).unwrap();
+
+        let connection = Arc::clone(&process.connection);
+        let (held, is_held) = mpsc::channel();
+        let answering = thread::spawn(move || {
+            let answer = |_: &UnixStream| {
+                held.send(()).unwrap();
+                // Long enough for the request to get here.
+                thread::sleep(Duration::from_millis(500));
+                let switched = Switched {
+                    started: MonotonicNanos(3),
+                    completed: MonotonicNanos(4),
+                };
+                for message in [
+                    FromCameras::AcknowledgementRaised(Ok(switched)),
+                    FromCameras::AcknowledgementLowered(Ok(switched)),
+                ] {
+                    send_all(&theirs, &encode(message).unwrap())?;
+                }
+                thread::sleep(Duration::from_millis(200));
+                Ok::<_, io::Error>(())
+            };
+            connection.write(answer).unwrap();
+            theirs
+        });
+        is_held.recv().unwrap();
+        process
+            .pulse_acknowledgement(Duration::from_millis(1))
+            .unwrap();
+        let _theirs = answering.join().unwrap();
+        let mut next = || process.next(after(Duration::from_secs(30)));
+        let raised = next();
+        assert!(
+            matches!(raised, Ok(Some(Event::AcknowledgementRaised(Ok(_))))),
+            "{raised:?}"
+        );
+        let lowered = next();
+        assert!(
+            matches!(lowered, Ok(Some(Event::AcknowledgementLowered(Ok(_))))),
+            "{lowered:?}"
+        );
     }
 }

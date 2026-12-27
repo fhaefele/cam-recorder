@@ -167,6 +167,7 @@ fn from_cameras() -> Vec<FromCameras> {
             boundaries: boundaries(),
             triggers_stopped: Err(error()),
             lost: [(CameraName::Camera1, Ok(2))].into(),
+            has_last_counters: true,
             acquisition_stopped: Ok(()),
             link_errors: [
                 (
@@ -330,7 +331,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (9, 12_011_789_945_025_778_667, 2_861_653_842_194_103_055),
+        (10, 3_328_528_636_027_556_786, 16_662_359_530_743_639_925),
         "{structure}"
     );
 }
