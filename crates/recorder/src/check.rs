@@ -5,7 +5,10 @@ mod required;
 
 pub use required::required_comparisons;
 
-use crate::{Cameras, session::load_session};
+use crate::{
+    Cameras,
+    session::{broken_timing, load_session},
+};
 use cam_recorder_budget::{MeasureError, ThisMachine};
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
@@ -89,7 +92,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         } else {
             report.text(arguments.verbose, console::style(color))
         };
-        Ok((report.outcome(), text, report.not_found))
+        Ok((report.outcome(), text, report.failure().cloned()))
     });
     if arguments.verbose || !matches!(checked, Ok((Outcome::Ok, ..))) {
         console::show_camera_output(&camera_output);
@@ -122,6 +125,7 @@ fn check<'a>(
     Ok(Report {
         session,
         resources: Resources::new(settings, &hardware.buffer_counts, &ThisMachine, disk),
+        broken_timing: broken_timing(session),
         comparisons: hardware.comparisons,
         not_found,
         output,

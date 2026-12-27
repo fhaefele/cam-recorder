@@ -5,24 +5,28 @@ use cam_recorder_events::{Diagnostic, Failure, Outcome, Scalar, error_text};
 use num_bigint::BigInt;
 use std::path::Path;
 
-/// Loads a session that cameras can be started with.
+/// Its timing limits can be broken, see [`broken_timing`].
 pub(crate) fn load_session(path: &Path) -> Result<LoadedSession, Failure> {
-    let loaded = load(path).map_err(|error| {
+    load(path).map_err(|error| {
         let diagnostic = match &error.problem {
             LoadProblem::Config(problem) => diagnostic(problem),
             LoadProblem::Read(_) | LoadProblem::Changed => None,
         };
         invalid(error_text(&error), diagnostic)
-    })?;
-    loaded
-        .session
-        .settings()
-        .check_timing()
-        .map_err(|problem| {
-            let path = loaded.path.display();
-            invalid(format_args!("{path}: {problem}"), diagnostic(&problem))
-        })?;
-    Ok(loaded)
+    })
+}
+
+/// Why no camera can be started with these settings, with every broken limit. A
+/// program gets the values of the first one.
+pub(crate) fn broken_timing(session: &LoadedSession) -> Option<Failure> {
+    let errors = session.session.settings().timing_errors();
+    let first = diagnostic(errors.first()?);
+    let errors: Vec<_> = errors.iter().map(ToString::to_string).collect();
+    let path = session.path.display();
+    Some(invalid(
+        format_args!("{path}: {}", errors.join("; ")),
+        first,
+    ))
 }
 
 pub(crate) fn invalid(reason: impl std::fmt::Display, diagnostic: Option<Diagnostic>) -> Failure {

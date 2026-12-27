@@ -167,7 +167,7 @@ fn programs_get_wrong_arguments_as_json_in_the_form_of_the_command() {
 }
 
 #[test]
-fn a_session_file_that_cannot_be_used_is_refused_before_the_cameras() {
+fn an_exposure_that_is_too_long_is_named_for_every_camera() {
     let directory = tempfile::tempdir().unwrap();
     let long = "[camera]\nexposure_time_us = 8000";
     let path = directory.path().join("session.toml");
@@ -176,18 +176,23 @@ fn a_session_file_that_cannot_be_used_is_refused_before_the_cameras() {
     fs::write(&path, content.replace("[camera]", long)).unwrap();
     let path = path.to_str().unwrap();
     let shown = shown.display();
-    let expected = format!(
-        "Invalid configuration: {shown}: camera1.exposure_time_us must be shorter than the frame \
-         period (8000.0 us) (got 8000.0 us)"
-    );
+    let broken = ["camera1", "camera2"].map(|camera| {
+        format!(
+            "{camera}.exposure_time_us must be shorter than the frame period (8000.0 us) \
+             (got 8000.0 us)"
+        )
+    });
+    let expected = format!("Invalid configuration: {shown}: {}", broken.join("; "));
     let diagnostic = json!({"field": "camera1.exposure_time_us", "actual": 8000.0, "unit": "us",
         "exclusive_maximum": 8000.0});
 
     let output = recorder(&["check", "--config", path, "--json"]);
     assert_eq!(output.status.code(), Some(2));
-    assert_eq!(text(&output.stderr), format!("{expected}\n"));
+    assert!(text(&output.stderr).ends_with(&format!("{expected}\n")));
     let document = json_of(&output.stdout);
     assert_eq!(document["code"], "invalid_configuration");
+    let reasons = &document["operations"]["record"]["reasons"];
+    assert_eq!([&reasons[0], &reasons[1]], broken.each_ref());
     assert_eq!(
         document["error"],
         json!({"message": expected, "diagnostic": diagnostic})
@@ -202,8 +207,8 @@ fn a_session_file_that_cannot_be_used_is_refused_before_the_cameras() {
 
     let output = recorder(&["check", "--config", path]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(text(&output.stderr), format!("{expected}\n"));
+    assert!(text(&output.stdout).starts_with("Recording readiness  NOT READY\n"));
+    assert!(text(&output.stderr).ends_with(&format!("{expected}\n")));
 }
 
 #[test]

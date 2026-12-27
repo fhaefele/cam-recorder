@@ -3,7 +3,9 @@
 use super::{Comparison, Output, required::not_compared};
 use cam_recorder_budget::{Available, Budget, EstimateTooLarge, MeasureError, Shortage, System};
 use cam_recorder_config::{LoadedSession, Settings, TimingLimit};
-use cam_recorder_events::{Failure, Outcome, Role, Style, error_text, json_document, one_line};
+use cam_recorder_events::{
+    Diagnostic, Failure, Outcome, Role, Style, error_text, json_document, one_line,
+};
 use cam_recorder_model::RunId;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;
@@ -12,6 +14,8 @@ use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf, time::SystemTim
 pub(super) struct Report<'a> {
     pub session: &'a LoadedSession,
     pub comparisons: Vec<Comparison>,
+    /// Why no camera can be started with these settings, whatever is connected.
+    pub broken_timing: Option<Failure>,
     /// Why nothing could be compared, if the search for hardware failed.
     pub not_found: Option<Failure>,
     pub output: Output,
@@ -45,12 +49,14 @@ struct Document<'a> {
     resolved_configuration: Value,
     /// Where every command has the reason why it could not do its work.
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<Message>,
+    error: Option<Message<'a>>,
 }
 
 #[derive(Serialize)]
-struct Message {
+struct Message<'a> {
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<&'a Diagnostic>,
 }
 
 #[derive(Serialize)]
@@ -75,7 +81,6 @@ impl Readiness {
     }
 }
 
-/// A limit that is met, because a session that breaks one is refused before.
 #[derive(Serialize)]
 struct TimingCheck {
     name: String,
@@ -218,10 +223,10 @@ impl Serialize for Resources {
 }
 
 impl Report<'_> {
-    /// Hardware that does not fit matters more than a shortage, which may be gone
-    /// with other hardware.
+    /// Settings that nothing can use matter most. Hardware that does not fit
+    /// matters more than a shortage, which may be gone with other hardware.
     pub fn outcome(&self) -> Outcome {
-        if let Some(failure) = &self.not_found {
+        if let Some(failure) = self.failure() {
             failure.outcome
         } else if !self.hardware_fits() {
             Outcome::HardwareUnavailable
@@ -230,6 +235,11 @@ impl Report<'_> {
         } else {
             Outcome::Ok
         }
+    }
+
+    /// What every other command would report instead of its work.
+    pub fn failure(&self) -> Option<&Failure> {
+        self.broken_timing.as_ref().or(self.not_found.as_ref())
     }
 
     fn hardware_fits(&self) -> bool {
@@ -243,7 +253,9 @@ impl Report<'_> {
 
     /// Why the session cannot be recorded.
     fn reasons(&self) -> Vec<String> {
-        let mut reasons = self.resources.shortages();
+        let timing = self.session.session.settings().timing_errors();
+        let mut reasons: Vec<_> = timing.iter().map(ToString::to_string).collect();
+        reasons.extend(self.resources.shortages());
         if let Some(failure) = &self.not_found {
             // It is also the reason why nothing else is known about the hardware.
             reasons.push(failure.to_string());
@@ -301,8 +313,9 @@ impl Report<'_> {
             configuration_sha256: session.sha256(),
             resolved_configuration: serde_json::from_str(session.canonical_json())
                 .expect("the canonical form of a session is JSON"),
-            error: self.not_found.as_ref().map(|failure| Message {
+            error: self.failure().map(|failure| Message {
                 message: failure.to_string(),
+                diagnostic: failure.diagnostic.as_ref(),
             }),
         })
     }
@@ -327,17 +340,18 @@ impl Report<'_> {
                 })
                 .collect(),
         );
+        paragraph(
+            "Timing constraints",
+            self.timing_checks()
+                .iter()
+                .filter(|item| verbose || !item.passed)
+                .map(|item| {
+                    let actual = format!("{:?}", item.actual);
+                    comparison_line(style, item.passed, &item.name, &item.expected, &actual)
+                })
+                .collect(),
+        );
         if verbose {
-            paragraph(
-                "Timing constraints",
-                self.timing_checks()
-                    .iter()
-                    .map(|item| {
-                        let actual = format!("{:?}", item.actual);
-                        comparison_line(style, item.passed, &item.name, &item.expected, &actual)
-                    })
-                    .collect(),
-            );
             paragraph(
                 "Resource estimates in bytes",
                 self.resources
@@ -604,6 +618,7 @@ mod tests {
                     unit: None,
                 })
                 .collect(),
+            broken_timing: None,
             not_found: None,
             output: Output {
                 will_create: false,

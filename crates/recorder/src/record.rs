@@ -2,7 +2,7 @@
 
 use crate::{
     Cameras, Controls, FinishedSession, RecordError, RecordProblem,
-    session::{invalid, load_session},
+    session::{broken_timing, invalid, load_session},
 };
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_config::LoadedSession;
@@ -169,6 +169,9 @@ fn stopped(inputs: &Receiver<Input>) -> Failure {
 /// What can fail or take long before the cameras are needed.
 fn prepare(config: &Path) -> Result<LoadedSession, Failure> {
     let session = load_session(config)?;
+    if let Some(failure) = broken_timing(&session) {
+        return Err(failure);
+    }
     if session.session.settings().recording.keyboard_enabled {
         // Better now than after the cameras were opened.
         Keyboard::check(io::stdin()).map_err(|error| invalid(error_text(&error), None))?;
