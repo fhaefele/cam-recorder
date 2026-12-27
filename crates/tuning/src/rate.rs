@@ -127,10 +127,14 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
     if conflict.errors.is_empty() {
         // Now only the trigger pulse can be too long. It belongs to the fixed settings,
         // so the rate has to change.
-        return settings.check_timing().map_err(|error| Conflict {
-            errors: vec![FieldError::new(Field::FrameRate, Problem::Rule(error))],
-            ..Conflict::default()
-        });
+        let errors = settings.timing_errors().into_iter();
+        let errors = errors.map(|error| FieldError::new(Field::FrameRate, Problem::Rule(error)));
+        conflict.errors.extend(errors);
+        return if conflict.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(conflict)
+        };
     }
     let shortest_us = longest_exposure_us + AFTER_EXPOSURE_US;
     let lower = lower_rate(1e6 / shortest_us / share, limits);
