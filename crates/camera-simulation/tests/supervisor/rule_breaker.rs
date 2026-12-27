@@ -74,6 +74,13 @@ fn is_started_as_a_camera_process() {
                 });
             }
         }
+        "refuses then denies the board" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            let refusal = opened().refused(CameraError::failed("rate refused"));
+            send(FromCameras::Opened(Err(refusal)));
+            send(FromCameras::Closed(None));
+            return;
+        }
         "denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
             send(FromCameras::Opened(Ok(opened())));
@@ -363,12 +370,18 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         ("closes twice", Outputs::Unknown),
         ("closes and goes on", Outputs::Unknown),
         ("denies the board", Outputs::Unknown),
+        ("refuses then denies the board", Outputs::Unknown),
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
         process.open(request(2)).unwrap();
         let opened = next(&mut process).unwrap();
-        assert!(matches!(opened, Event::Opened(Ok(_))));
+        if case == "refuses then denies the board" {
+            assert!(matches!(opened, Event::Opened(Err(_))));
+            assert!(process.refusal().unwrap().readback.is_some());
+        } else {
+            assert!(matches!(opened, Event::Opened(Ok(_))));
+        }
         // Observe an unsolicited close before finish drains the rest.
         let first = process.next(Instant::now() + Duration::from_secs(5));
         assert!(first.is_err(), "{case}");
