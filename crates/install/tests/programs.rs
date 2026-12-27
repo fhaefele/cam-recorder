@@ -5,7 +5,6 @@
 
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::OnceLock,
@@ -204,7 +203,7 @@ fn installing_is_refused_with_a_way_out() {
 #[cfg(target_os = "linux")]
 mod installed {
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write},
         net::TcpListener,
         sync::{Arc, Mutex},
         thread,
