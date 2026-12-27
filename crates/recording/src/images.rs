@@ -12,7 +12,9 @@ pub(crate) const MAX_FRAME_BYTES: u64 = 32 << 20;
 /// Work for one frame, which can be much more than the frame if it shares its
 /// chunks with others.
 const MAX_DECODED_BYTES: u64 = 64 << 20;
-const MAX_CHUNKS_PER_FRAME: u64 = 4096;
+/// Reading that many takes a second or two. Images of up to a million samples can
+/// have one in every chunk.
+const MAX_CHUNKS_PER_FRAME: u64 = 1 << 20;
 const CHECKSUM_BYTES: usize = 4;
 /// Of images one after the other that are missing.
 const MAX_NAMED_RUNS: usize = 16;
@@ -158,7 +160,7 @@ impl Images {
         if chunks.is_none_or(|chunks| chunks > MAX_CHUNKS_PER_FRAME)
             || decoded.is_none_or(|bytes| bytes > MAX_DECODED_BYTES)
         {
-            return Err("reading one image would take more than 64 MiB or 4096 chunks".into());
+            return Err("reading one image would take more than 64 MiB or 1048576 chunks".into());
         }
         for (index, filter) in self.filters.iter().enumerate() {
             match filter {
@@ -542,7 +544,8 @@ mod tests {
             refused([3, 4096, 4096], [3, 4096, 4096], &ALL),
             "chunk rows"
         );
-        assert!(refused([3, 100, 100], [1, 1, 1], &ALL), "too many chunks");
+        assert!(!refused([3, 1024, 1024], [1, 1, 1], &ALL));
+        assert!(refused([3, 1024, 1025], [1, 1, 1], &ALL), "too many chunks");
         for filters in [
             vec![Filter::Lzf, Filter::Fletcher32],
             vec![Filter::Other(32001), Filter::Fletcher32],

@@ -355,6 +355,32 @@ fn a_changed_byte_order_does_not_change_the_samples() {
     assert!(copy.open().read_image(0, 0).is_err());
 }
 
+/// The Python recorder takes every chunk that fits into an image.
+#[test]
+fn a_chunk_can_be_a_single_sample() {
+    let samples: Vec<_> = (0..3 * 65 * 65).map(|i| (i % 251) as u8).collect();
+    let copy = Copy::of("bare.h5").edit(|root| {
+        let layout = Images::new([3, 65, 65], [1, 1, 1], 1);
+        let camera = root.at(CAMERA_1);
+        camera.images(&layout).write_raw_bytes(&samples).unwrap();
+        let settings = camera.at("settings");
+        settings.text("pixel_format", "Mono8");
+        settings.number("bit_depth", 8);
+        settings
+            .set_attr_array_numeric("roi", &[16_i64, 8, 65, 65])
+            .unwrap();
+        settings
+            .set_attr_array_numeric("image_shape", &[65_i64, 65])
+            .unwrap();
+    });
+    assert_eq!(copy.problems(), [""; 0]);
+    let recording = copy.open();
+    for (image, expected) in (0..).zip(samples.chunks(65 * 65)) {
+        let read = recording.read_image(0, image).unwrap();
+        assert_eq!(read, Samples::Eight(expected.to_vec()));
+    }
+}
+
 /// As from a writer that swaps bytes, or damage that a checksum covers.
 #[test]
 fn samples_above_the_bit_depth_are_refused() {
