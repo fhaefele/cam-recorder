@@ -552,6 +552,67 @@ mod installed {
     }
 
     #[test]
+    fn maintenance_refuses_another_installation() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = archive(directory.path(), "a");
+        let homes = ["one", "two"].map(|name| directory.path().join(name));
+        let command = ".local/bin/cam-recorder-install";
+        for home in &homes {
+            text(
+                &installer(INSTALLER, home)
+                    .args(["install", "--non-interactive"])
+                    .arg(&archive)
+                    .output()
+                    .unwrap(),
+            );
+        }
+        for args in [&["repair"][..], &["update"], &["uninstall", "--yes"]] {
+            let refused = installer(homes[0].join(command), &homes[1])
+                .args(args)
+                .output()
+                .unwrap();
+            let message = error(&refused);
+            assert!(
+                message.contains("XDG_DATA_HOME")
+                    && message.contains("one/")
+                    && message.contains("two/"),
+                "{message}"
+            );
+        }
+        assert!(homes.iter().all(|home| home.join(command).is_file()));
+    }
+
+    #[test]
+    fn maintenance_names_its_own_program_when_another_is_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home with space");
+        let archive = archive(directory.path(), "a");
+        text(
+            &installer(INSTALLER, &home)
+                .args(["install", "--non-interactive"])
+                .arg(archive)
+                .output()
+                .unwrap(),
+        );
+        let name = "cam-recorder-install";
+        let program = home.join(".local/bin").join(name);
+        let other = directory.path().join(name);
+        write_program(&other, "#!/bin/sh\nexit 9\n");
+        fs::remove_file(home.join(".local/share/cam-recorder-install/current/LICENSE")).unwrap();
+        let output = installer(&program, &home)
+            .env("PATH", directory.path())
+            .arg("status")
+            .output()
+            .unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        let path = program.canonicalize().unwrap();
+        assert!(
+            report.contains(&format!("'{}' repair", path.display())),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn removing_needs_consent_and_previews_change_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
@@ -650,7 +711,10 @@ mod installed {
         let intact = fs::read(&license).unwrap();
         fs::write(&license, "changed").unwrap();
         let (is_good, text) = status();
-        let next = "Restore it with `cam-recorder-install repair`";
+        let next = &format!(
+            "Restore it with `'{}' repair`",
+            Path::new(INSTALLER).canonicalize().unwrap().display()
+        );
         assert!(!is_good && text.contains(next), "{text}");
         fs::write(&license, intact).unwrap();
         let manifest = active.join("manifest.json");

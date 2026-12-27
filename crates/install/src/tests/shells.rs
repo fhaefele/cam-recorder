@@ -111,6 +111,13 @@ fn a_new_shell_starts_no_program_of_somebody_else() {
     let script = format!("#!/bin/sh\necho \"$*\" >>'{}'\n", called.display());
     write_program(&foreign, script);
     scene.installation().install(&release, &all()).unwrap();
+    for file in startup_files(&scene) {
+        let written = fs::read_to_string(file).unwrap();
+        assert!(
+            written.contains("/current/cam-recorder-install' uninstall"),
+            "{written}"
+        );
+    }
     for shell in installed_shells(&scene) {
         let printed = start(&scene, shell);
         let expected = format!("completed cam-recorder-viewer in {shell}\n");

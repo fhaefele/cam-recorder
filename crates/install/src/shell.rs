@@ -254,11 +254,11 @@ fn text(setup: ShellSetup, commands: &Path, programs: &Path) -> Result<String, E
         };
         format!("'{text}'")
     };
-    let mut lines = vec![
-        "# `cam-recorder self uninstall` removes this. It leaves the lines alone if you \
-         change them."
-            .to_owned(),
-    ];
+    let directory = shown(programs, &['\n'])?;
+    let installer = quoted(&format!("{directory}/cam-recorder-install"));
+    let mut lines = vec![format!(
+        "# `{installer} uninstall` removes this. It leaves the lines alone if you change them."
+    )];
     if setup.search_path {
         let directory = quoted(&shown(commands, &['\n', ':'])?);
         lines.push(if is_fish {
@@ -278,7 +278,6 @@ fn text(setup: ShellSetup, commands: &Path, programs: &Path) -> Result<String, E
             );
         }
         // Every new shell runs this, so it must not start a program of somebody else.
-        let directory = shown(programs, &['\n'])?;
         for name in COMPLETED {
             let command = quoted(&format!("{directory}/{name}"));
             let shell = setup.shell;

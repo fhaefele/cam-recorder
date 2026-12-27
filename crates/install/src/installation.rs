@@ -188,7 +188,19 @@ impl Installation {
         let home = &computer.home;
         let data = computer::absolute("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
         let commands = home.join(".local/bin");
-        Ok(Self::new(&data, &commands, computer, Disk::default()))
+        let installation = Self::new(&data, &commands, computer, Disk::default());
+        let program = running::this_program()?;
+        if let Some(own) = program.parent().and_then(running::installation_root)
+            && !is_same(own, installation.directory())
+        {
+            return Err(Error::Choice(format!(
+                "this program belongs to {}, but HOME and XDG_DATA_HOME select {}. Restore the \
+                 environment of the installation or run its own program",
+                own.display(),
+                installation.directory().display()
+            )));
+        }
+        Ok(installation)
     }
 
     /// An installation that keeps its files in a directory of its own in `data`

@@ -14,7 +14,7 @@ use crate::{
     disk::HeldLock,
     installation::LOCK,
     manifest::{CAMERA_PROGRAM, CameraProgram, Manifest},
-    ownership::{is_file_with, open_directory},
+    ownership::{is_empty_file, is_file_with, open_directory},
     versions::{VERSIONS, is_count, is_version_name, read_manifest},
 };
 
@@ -37,8 +37,18 @@ impl InstalledVersion {
     }
 
     pub(crate) fn in_directory(directory: &Path) -> Result<Option<Self>, Error> {
-        if !is_installed(directory) {
+        let Some(root) = installation_root(directory) else {
             return Ok(None);
+        };
+        let lock = root.join(LOCK);
+        if !is_empty_file(&lock) {
+            return Err(Error::Damaged {
+                version: directory.display().to_string(),
+                problem: format!(
+                    "{} is missing or invalid. Run the installer again",
+                    lock.display()
+                ),
+            });
         }
         Ok(Some(Self {
             manifest: read_manifest(directory)?,
@@ -70,23 +80,21 @@ impl InstalledVersion {
     }
 }
 
-fn this_program() -> Result<PathBuf, Error> {
+pub(crate) fn this_program() -> Result<PathBuf, Error> {
     env::current_exe()
         .and_then(fs::canonicalize)
         .map_err(|error| Error::disk("find", "the running program", error))
 }
 
-/// Whether this is the directory of a version in an installation.
-fn is_installed(directory: &Path) -> bool {
-    let name = directory.file_name().and_then(|name| name.to_str());
-    let versions = directory.parent();
-    name.is_some_and(|name| is_version_name(name, is_count))
-        && versions
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == VERSIONS)
-        && versions
-            .and_then(Path::parent)
-            .is_some_and(|root| root.join(LOCK).is_file())
+/// The layout identifies an installed program even if its files are damaged.
+pub(crate) fn installation_root(directory: &Path) -> Option<&Path> {
+    let name = directory.file_name()?.to_str()?;
+    let versions = directory.parent()?;
+    if versions.file_name()? == VERSIONS && is_version_name(name, is_count) {
+        versions.parent()
+    } else {
+        None
+    }
 }
 
 /// The version that this program holds.
@@ -120,7 +128,7 @@ pub fn keep_version_in_use() {
     let Some(directory) = this_program()
         .ok()
         .and_then(|program| program.parent().map(Path::to_owned))
-        .filter(|directory| is_installed(directory))
+        .filter(|directory| installation_root(directory).is_some())
     else {
         return;
     };

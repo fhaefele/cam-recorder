@@ -366,3 +366,12 @@ fn a_link_in_the_place_of_a_version_is_not_used() {
     scene.assert_runs(OLD);
     assert_eq!(installation.status().unwrap().active.unwrap().name, real);
 }
+
+#[test]
+fn a_missing_lock_does_not_turn_an_installed_recorder_into_a_development_one() {
+    let scene = Scene::with_old();
+    fs::remove_file(scene.root().join("lock")).unwrap();
+    let error = InstalledVersion::in_directory(&scene.active()).unwrap_err();
+    assert!(matches!(error, Error::Damaged { .. }), "{error}");
+    assert!(error.to_string().contains("lock"), "{error}");
+}

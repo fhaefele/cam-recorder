@@ -118,6 +118,8 @@ mod linux {
     use super::{CameraArguments, Maintenance, UpdateArguments};
     use crate::{
         BlockState, Cameras, Change, Error, Installation, Options, Owner, Status, Update, Version,
+        commands::{first_program, is_same},
+        error::quoted,
         running,
     };
 
@@ -144,6 +146,15 @@ mod linux {
 
         fn report(&self, program: &str) -> Report {
             let installation = Installation::of_this_user()?;
+            let executable = running::this_program()?;
+            let name = program.trim_end_matches(" self");
+            let recommendation =
+                if first_program(name).is_some_and(|first| is_same(&first, &executable)) {
+                    program.to_owned()
+                } else {
+                    format!("{}{}", quoted(&executable), &program[name.len()..])
+                };
+            let program = &recommendation;
             match self {
                 Self::Status => status(&installation, program),
                 Self::Update(arguments) => update(&installation, arguments, program),
