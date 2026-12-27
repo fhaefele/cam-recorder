@@ -64,11 +64,14 @@ pub(crate) fn file(shell: Shell, computer: &Computer) -> PathBuf {
 
 impl Block {
     /// Describes the block for a file without changing it. A block that is
-    /// already there is refused, unless `before` says that it is from here.
+    /// already there is refused, unless `before` says that it is from here. Shells
+    /// look in `commands`, where others can have programs too. The active version is
+    /// in `programs`.
     pub fn new(
         setup: ShellSetup,
         computer: &Computer,
         commands: &Path,
+        programs: &Path,
         before: Option<&Self>,
     ) -> Result<Self, Error> {
         let file = file(setup.shell, computer);
@@ -90,7 +93,7 @@ impl Block {
             text: format!(
                 "{}{}",
                 if is_open { "\n" } else { "" },
-                text(setup, commands)?
+                text(setup, commands, programs)?
             ),
             shell: setup.shell,
             file,
@@ -229,12 +232,14 @@ pub(crate) fn is_used(shell: Shell, computer: &Computer) -> bool {
     computer.has_program(&shell.to_string())
 }
 
-fn text(setup: ShellSetup, commands: &Path) -> Result<String, Error> {
-    let shown = commands.to_str().filter(|path| !path.contains(['\n', ':']));
-    let directory = shown.ok_or_else(|| Error::ShellFile {
-        path: commands.to_owned(),
-        problem: "shells cannot use a directory with this name".to_owned(),
-    })?;
+fn text(setup: ShellSetup, commands: &Path, programs: &Path) -> Result<String, Error> {
+    let shown = |path: &Path, forbidden: &[char]| {
+        let text = path.to_str().filter(|text| !text.contains(forbidden));
+        text.map(str::to_owned).ok_or_else(|| Error::ShellFile {
+            path: path.to_owned(),
+            problem: "shells cannot use a directory with this name".to_owned(),
+        })
+    };
     let is_fish = setup.shell == Shell::Fish;
     let quoted = |text: &str| {
         let text = if is_fish {
@@ -250,7 +255,7 @@ fn text(setup: ShellSetup, commands: &Path) -> Result<String, Error> {
             .to_owned(),
     ];
     if setup.search_path {
-        let directory = quoted(directory);
+        let directory = quoted(&shown(commands, &['\n', ':'])?);
         lines.push(if is_fish {
             format!("contains -- {directory} $PATH; or set -gx PATH {directory} $PATH")
         } else {
@@ -267,6 +272,8 @@ fn text(setup: ShellSetup, commands: &Path) -> Result<String, Error> {
                     .to_owned(),
             );
         }
+        // Every new shell runs this, so it must not start a program of somebody else.
+        let directory = shown(programs, &['\n'])?;
         for name in COMPLETED {
             let command = quoted(&format!("{directory}/{name}"));
             let shell = setup.shell;

@@ -14,7 +14,6 @@ use crate::{
     probe,
     release::Release,
     settings::Settings,
-    shell::Block,
     versions::{parts_of_name, read_manifest},
 };
 
@@ -346,7 +345,8 @@ impl Installation {
             !settings.shells.iter().any(|block| {
                 block.shell == setup.shell
                     && block.state().is_ok_and(|state| state == BlockState::Intact)
-                    && Block::new(*setup, &self.computer, &settings.commands, Some(block))
+                    && self
+                        .block(*setup, settings, Some(block))
                         .is_ok_and(|new| new == *block)
             })
         });

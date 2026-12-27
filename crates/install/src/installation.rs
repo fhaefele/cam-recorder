@@ -734,6 +734,16 @@ impl Installation {
         notes
     }
 
+    fn block(
+        &self,
+        setup: ShellSetup,
+        settings: &Settings,
+        before: Option<&Block>,
+    ) -> Result<Block, Error> {
+        let programs = self.versions().current_link();
+        Block::new(setup, &self.computer, &settings.commands, &programs, before)
+    }
+
     /// Writes the block of a shell. The settings come first, so that a block that
     /// exists is always known.
     fn set_up_shell(&self, setup: ShellSetup, settings: &mut Settings) -> Result<PathBuf, Error> {
@@ -742,7 +752,7 @@ impl Installation {
             .iter()
             .position(|block| block.shell == setup.shell);
         let before = old.map(|index| settings.shells[index].clone());
-        let block = Block::new(setup, &self.computer, &settings.commands, before.as_ref())?;
+        let block = self.block(setup, settings, before.as_ref())?;
         let file = block.file.clone();
         let changed = {
             let mut changed = settings.clone();

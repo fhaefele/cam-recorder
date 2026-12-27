@@ -151,8 +151,7 @@ impl Installation {
                 .shells
                 .iter()
                 .find(|block| block.shell == setup.shell);
-            let block = Block::new(setup, &self.computer, &settings.commands, old);
-            plan.push(match block {
+            plan.push(match self.block(setup, settings, old) {
                 Ok(block) => format!("set up {} in {}", setup.shell, block.file.display()),
                 Err(error) => format!("say that {} was not set up: {error}", setup.shell),
             });

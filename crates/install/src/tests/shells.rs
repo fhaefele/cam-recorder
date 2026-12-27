@@ -91,8 +91,33 @@ fn a_new_shell_finds_and_completes_the_commands() {
     }
     // Shells still start if the programs are gone.
     fs::remove_dir_all(scene.path("it's $HOME \"b\\in\"")).unwrap();
+    fs::remove_dir_all(scene.root()).unwrap();
     for shell in installed_shells(&scene) {
         assert_eq!(start(&scene, shell), "", "{shell}");
+    }
+}
+
+/// The directory for the commands can also have a recorder from elsewhere.
+#[test]
+fn a_new_shell_starts_no_program_of_somebody_else() {
+    let scene = Scene::new();
+    fs::write(scene.path(".hushlogin"), "").unwrap();
+    let release = release(&scene, OLD);
+    fs::remove_file(release.join("cam-recorder")).unwrap();
+    write_manifest(&release, OLD, &["cam-recorder-viewer"]);
+    let called = scene.path("called");
+    let foreign = scene.path("bin/cam-recorder");
+    fs::create_dir(scene.path("bin")).unwrap();
+    let script = format!("#!/bin/sh\necho \"$*\" >>'{}'\n", called.display());
+    write_program(&foreign, script);
+    scene.installation().install(&release, &all()).unwrap();
+    for shell in installed_shells(&scene) {
+        let printed = start(&scene, shell);
+        let expected = format!("completed cam-recorder-viewer in {shell}\n");
+        assert_eq!(printed, expected);
+        // Only the test itself has called it, without any arguments.
+        assert_eq!(fs::read_to_string(&called).unwrap(), "\n", "{shell}");
+        fs::remove_file(&called).unwrap();
     }
 }
 
