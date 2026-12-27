@@ -420,6 +420,7 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             "front GPIO bank 0",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
+            "write 0 TriggerOutSelectFrontGPO0 GND",
             "write 0 TriggerOutSelectFrontGPO1 GND",
             "close 0",
         ]
@@ -436,12 +437,34 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         ];
         // Without the first answer nobody knows what ground means.
         let expected = [
-            [2, 3].contains(&number),
-            [1, 4].contains(&number),
-            number == 5,
+            [2, 3, 4].contains(&number),
+            [1, 5].contains(&number),
+            number == 6,
         ];
         assert_eq!(failed, expected, "{}", calls[number]);
     }
+}
+
+/// Devices that listen to it can still see a high level, although no pulse comes any more.
+#[test]
+fn an_output_for_the_pulses_that_is_not_at_ground_is_not_safe() {
+    let check = |error: CameraError| {
+        let text = error.to_string();
+        assert!(text.contains("TriggerOutSelectFrontGPO0"), "{text}");
+    };
+    // The opening ends after this output has got its signal.
+    let fake = Fake::new(&SERIALS);
+    fake.put(0, p::RESULTING_TRANSFER_FRAME_RATE, 105.0);
+    fake.state().trigger_output_stays = true;
+    let report = error(open(&fake)).released.unwrap();
+    assert!(!report.outputs_are_safe());
+    check(report.triggers_stopped.unwrap_err());
+
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    fake.state().trigger_output_stays = true;
+    cameras.stop_triggers().unwrap();
+    check(cameras.ground_trigger_output().unwrap_err());
 }
 
 /// With inverted outputs ground is a high level.

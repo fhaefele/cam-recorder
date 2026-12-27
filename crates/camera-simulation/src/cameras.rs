@@ -827,6 +827,10 @@ impl Cameras for SimulatedCameras {
         })
     }
 
+    fn ground_trigger_output(&self) -> Result<(), CameraError> {
+        self.hardware.call(Step::GroundTriggerOutput, || Ok(()))
+    }
+
     fn close(self) -> Result<(), CameraError> {
         self.hardware.call(Step::Close, || {
             self.hardware.board.note(CLOSED);

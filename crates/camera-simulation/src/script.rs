@@ -130,6 +130,7 @@ pub enum Step {
     ReadLinkErrors {
         camera: CameraName,
     },
+    GroundTriggerOutput,
     Close,
     CleanUp,
 }
@@ -254,6 +255,7 @@ wire_enum!(Step {
     15 => ReadLostImages { camera },
     16 => ReadPulseCount,
     17 => ReadLinkErrors { camera },
+    18 => GroundTriggerOutput,
 });
 wire_struct!(PlannedFault {
     step,

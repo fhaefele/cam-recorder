@@ -662,7 +662,7 @@ pub struct Switched {
 /// The result of each step that makes the hardware safe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseReport {
-    /// The generator is stopped, which was read back.
+    /// The generator is stopped and the output for its pulses is low, which was read back.
     pub triggers_stopped: Result<(), CameraError>,
     /// The acknowledgement is low, which was read back.
     pub acknowledgement_low: Result<(), CameraError>,

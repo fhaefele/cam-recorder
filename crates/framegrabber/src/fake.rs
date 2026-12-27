@@ -59,6 +59,8 @@ pub struct State {
     /// The counters of each camera, of which `None` cannot be read. A camera that is not
     /// here does not answer.
     pub link_errors: BTreeMap<u32, Vec<(&'static str, Option<u64>)>>,
+    /// The output for the pulses does not go to ground any more.
+    pub trigger_output_stays: bool,
     pub closed: bool,
 }
 
@@ -68,6 +70,21 @@ pub fn fault(message: &str) -> Fault {
         library: Library::Fglib5,
         code: -7,
         message: message.to_owned(),
+    }
+}
+
+/// [`FrontOutput::Ground`] as errors show it.
+fn ground() -> Value {
+    Value::Text("GND".to_owned())
+}
+
+fn not_grounded() -> Error {
+    Error::Readback {
+        channel: 0,
+        parameter: p::FRONT_OUTPUT_0.name(),
+        requested: ground(),
+        actual: Value::Text("Other".to_owned()),
+        tolerance: None,
     }
 }
 
@@ -140,6 +157,7 @@ impl Fake {
             acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
             link_errors: BTreeMap::new(),
+            trigger_output_stays: false,
             closed: false,
         })));
         for channel in 0..4 {
@@ -217,6 +235,11 @@ impl State {
         value.downcast_ref::<T::Reading>().cloned()
     }
 
+    /// Whether this output cannot be put to ground.
+    fn stays(&self, name: &str) -> bool {
+        self.trigger_output_stays && name == p::FRONT_OUTPUT_0.name()
+    }
+
     /// What the library does when it opens the board and when it closes it.
     fn stop_and_ground(&mut self) {
         for channel in 0..4 {
@@ -225,6 +248,9 @@ impl State {
                 .insert((channel, p::TRIGGER_STATE.name()), stopped);
         }
         for output in [p::FRONT_OUTPUT_0, p::FRONT_OUTPUT_1] {
+            if self.stays(output.name()) {
+                continue;
+            }
             let ground = Box::new(Reading::Known(FrontOutput::Ground));
             self.values.insert((0, output.name()), ground);
         }
@@ -329,6 +355,9 @@ impl FrameGrabber for Fake {
                 requested,
                 fault: fault("refused"),
             });
+        }
+        if self.state().stays(name) && requested == ground() {
+            return Err(not_grounded());
         }
         let value = reading(value);
         let actual = match trouble {
@@ -435,6 +464,9 @@ impl FrameGrabber for Fake {
         let mut state = self.state();
         state.stop_and_ground();
         state.closed = true;
+        if state.trigger_output_stays {
+            return Err(not_grounded());
+        }
         drop(state);
         closed
     }

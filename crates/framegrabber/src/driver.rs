@@ -5,7 +5,7 @@ use std::time::Duration;
 use basler_framegrabber::{
     Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
     parameter::{
-        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator,
+        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
         LINK_CONFIGURATION_STATUS, PULSE_GENERATOR_WIDTH, RESULTING_ACQUISITION_FRAME_RATE,
         RESULTING_TRANSFER_FRAME_RATE, ReadOnly, SENSOR_READOUT_TIME, TRIGGER_OUTPUT_FREQUENCY,
         TRIGGER_STATE, TriggerState,
@@ -367,7 +367,7 @@ fn give_back(
     channels: &Channels,
     bank: Result<(), CameraError>,
 ) -> ReleaseReport {
-    let triggers_stopped = stop_generators(&grabber);
+    let triggers_stopped = stop_generators(&grabber).and(ground_trigger_output(&grabber));
     let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
@@ -384,6 +384,12 @@ pub fn stop_generators(grabber: &impl FrameGrabber) -> Result<(), Error> {
     let cameras = grabber.cameras();
     let stop = |camera: Camera| grabber.write(camera.dma, TRIGGER_STATE, TriggerState::SyncStop);
     cameras.into_iter().map(stop).fold(Ok(()), Result::and)
+}
+
+/// The library does this as well when it gives the board back, but its error does not say
+/// whether an output or something else failed.
+pub fn ground_trigger_output(grabber: &impl FrameGrabber) -> Result<(), Error> {
+    grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_0, FrontOutput::Ground)
 }
 
 /// Takes ground for low.

@@ -433,6 +433,10 @@ impl<D: CameraDriver> Session<D> {
             let _ = thread.join();
         }
         let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
+        let grounded = open.cameras.ground_trigger_output();
+        if grounded.is_err() {
+            self.shared.alarm.raise(ExitReason::OutputsUnknown);
+        }
         outputs.disconnect();
         let mut shared = open.cameras;
         // Only a guard of the outputs or a thread that reads something for a capture can
@@ -448,7 +452,7 @@ impl<D: CameraDriver> Session<D> {
         };
         let released = cameras.close();
         Some(ReleaseReport {
-            triggers_stopped,
+            triggers_stopped: triggers_stopped.and(grounded),
             acknowledgement_low,
             released: acquisition.and(released),
         })

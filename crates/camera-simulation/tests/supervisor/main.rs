@@ -283,6 +283,26 @@ fn a_crash_at_any_step_is_reported() {
     });
 }
 
+/// The pulses are stopped then, but the other devices may still see a high level.
+#[test]
+fn an_output_for_the_pulses_that_is_not_at_ground_is_cleaned_up() {
+    let bench = Bench::new();
+    let step = Step::GroundTriggerOutput;
+    let script = Script {
+        faults: vec![PlannedFault::new(step, Fault::Fail("still high".into()))],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    whole_session(&mut process).unwrap();
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::OutputsUnknown));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    let error = end.release.unwrap().triggers_stopped.unwrap_err();
+    assert_eq!(error.to_string(), "still high");
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
 #[test]
 fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let bench = Bench::new();
