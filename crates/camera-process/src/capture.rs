@@ -365,8 +365,9 @@ impl<C: Cameras> Capture<C> {
     /// Waits until the first pulses are answered, which are running now. An error of
     /// the capture until then is the answer to the request to start.
     pub fn await_first_pulses(&self) -> Result<(), CameraError> {
-        // Five images take nine periods if only every second pulse is answered.
-        let limit = Duration::try_from_secs_f64(12.0 / self.context.frame_rate_hz);
+        // If only every second pulse is answered, the fifth image belongs to the ninth pulse,
+        // which comes eight periods after the first.
+        let limit = Duration::try_from_secs_f64(8.0 / self.context.frame_rate_hz);
         let limit = limit.map_or(FIRST_PULSES_LIMIT, |limit| {
             (limit + Duration::from_millis(100)).min(FIRST_PULSES_LIMIT)
         });
