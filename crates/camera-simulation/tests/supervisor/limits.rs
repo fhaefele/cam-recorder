@@ -365,7 +365,8 @@ fn a_stop_may_take_two_quiet_times_more_while_leases_hold_all_slots() {
     assert_ends_well(process);
 }
 
-/// A recorder that does not stay here for long still has to notice a hang.
+/// A recorder that does not stay here for long still has to notice a hang. The time for it
+/// begins with the last group.
 #[test]
 fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
     let tests = [100, 700].map(|pause| {
@@ -380,14 +381,17 @@ fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
             };
             with(hang, |mut process| {
                 capture(&mut process, &request(2), 4, START).unwrap();
-                let begin = Instant::now();
+                let mut last = Instant::now();
                 let failure = loop {
                     match process.next(Instant::now()) {
+                        // Nothing would hang after a start that was refused.
+                        Ok(Some(Event::Started(started))) => drop(started.unwrap()),
+                        Ok(Some(Event::Group(_))) => last = Instant::now(),
                         Ok(Some(_)) => {}
                         Ok(None) => thread::sleep(Duration::from_millis(pause)),
                         Err(failure) => break failure,
                     }
-                    assert!(begin.elapsed() < Duration::from_secs(9), "{pause} ms");
+                    assert!(last.elapsed() < Duration::from_secs(9), "{pause} ms");
                 };
                 assert_eq!(failure, Failure::TimedOut(Operation::DeliverGroup));
             });
