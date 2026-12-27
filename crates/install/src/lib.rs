@@ -43,6 +43,8 @@ pub mod manifest;
 pub use choices::{Channel, Shell};
 
 #[cfg(target_os = "linux")]
+mod camera;
+#[cfg(target_os = "linux")]
 mod commands;
 #[cfg(target_os = "linux")]
 mod computer;
