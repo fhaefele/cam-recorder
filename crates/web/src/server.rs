@@ -66,7 +66,8 @@ impl Server {
         self,
         answer: impl Fn(&Request) -> Response + Send + Sync + 'static,
     ) -> io::Result<RunningServer> {
-        let port = self.port;
+        // A stop must work even when no new connection can be opened.
+        self.listener.set_nonblocking(true)?;
         let connections = Arc::new(Connections::default());
         connections.lock().is_accepting = true;
         let accepting = Arc::clone(&connections);
@@ -78,7 +79,7 @@ impl Server {
                 accepting.lock().is_accepting = false;
                 accepting.changed.notify_all();
             })?;
-        Ok(RunningServer { port, connections })
+        Ok(RunningServer { connections })
     }
 
     /// Returns when the server is stopped.
@@ -87,17 +88,28 @@ impl Server {
         answer: &Arc<impl Fn(&Request) -> Response + Send + Sync + 'static>,
         connections: &Arc<Connections>,
     ) {
-        loop {
-            let accepted = self.listener.accept();
-            if connections.lock().is_stopping {
-                return;
-            }
-            let Ok((stream, _)) = accepted else {
-                // Either this connection is gone already, or the system has no
-                // free descriptor. Both pass.
-                thread::sleep(Duration::from_millis(20));
-                continue;
+        while !connections.lock().is_stopping {
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    let delay = if error.kind() == io::ErrorKind::WouldBlock {
+                        Duration::from_millis(5)
+                    } else {
+                        // A connection went away or the system has no free descriptor.
+                        Duration::from_millis(20)
+                    };
+                    let _ = connections.changed.wait_timeout_while(
+                        connections.lock(),
+                        delay,
+                        |state| !state.is_stopping,
+                    );
+                    continue;
+                }
             };
+            // Some systems inherit the listener's nonblocking mode.
+            if stream.set_nonblocking(false).is_err() {
+                continue;
+            }
             let stream = Arc::new(stream);
             let Some(place) = Place::take(connections, &stream) else {
                 refuse(&stream);
@@ -119,7 +131,6 @@ impl Server {
 /// A server that answers requests in the background, also if this is dropped.
 #[cfg(unix)]
 pub struct RunningServer {
-    port: u16,
     connections: Arc<Connections>,
 }
 
@@ -132,16 +143,14 @@ impl RunningServer {
     /// is still being worked on, which only its `answer` can end.
     pub fn stop(self, grace: Duration) -> bool {
         self.connections.lock().is_stopping = true;
-        // Whoever waits for a connection looks up only when there is one.
-        let address = (Ipv4Addr::LOCALHOST, self.port).into();
-        let _ = TcpStream::connect_timeout(&address, CUT_TIME / 2);
+        self.connections.changed.notify_all();
         if self.connections.wait_for_end(grace) {
             return true;
         }
         for stream in self.connections.lock().open.values() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        self.connections.wait_for_end(CUT_TIME / 2)
+        self.connections.wait_for_end(CUT_TIME)
     }
 }
 
@@ -216,7 +225,7 @@ struct Place {
 impl Place {
     fn take(connections: &Arc<Connections>, stream: &Arc<TcpStream>) -> Option<Self> {
         let mut state = connections.lock();
-        if state.open.len() == MAX_CONNECTIONS {
+        if state.is_stopping || state.open.len() == MAX_CONNECTIONS {
             return None;
         }
         state.last_id += 1;
@@ -234,4 +243,16 @@ impl Drop for Place {
         self.connections.lock().open.remove(&self.id);
         self.connections.changed.notify_all();
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_idle_server_can_stop_without_connecting_to_itself() {
+    let mut server = Server::bind(0).unwrap();
+    let port = server.port();
+    // The listener still works, but its advertised port cannot be dialled.
+    server.port = 0;
+    let running = server.start(|_| Response::json(&())).unwrap();
+    assert!(running.stop(Duration::ZERO));
+    assert!(Server::bind(port).is_ok());
 }
