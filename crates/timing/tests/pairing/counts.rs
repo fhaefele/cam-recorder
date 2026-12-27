@@ -64,7 +64,11 @@ proptest! {
                 began: now,
                 ended: now,
             });
-            let counted = counted.ok().map(|counted| counted.into_parts().0);
+            let counted = counted.ok().map(|counted| {
+                let (pulses, contradiction) = counted.into_parts();
+                assert_eq!(contradiction, None);
+                pulses
+            });
             prop_assert_eq!(counted, (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;

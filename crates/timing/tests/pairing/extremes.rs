@@ -61,7 +61,8 @@ proptest! {
                 number,
                 timestamp_ns: Some(DeviceNanos(ns)),
             })), time(group[1].0));
-            groups.push(received.unwrap().into_parts().0);
+            let (name, _fault, _contradiction) = received.unwrap().into_parts();
+            groups.push(name);
             if let Some((pulse_count, began, ended)) = readings.next() {
                 let (began, ended) = (time(began), time(ended));
                 let _ = run.read_pulses(PulseReading { capture: CAPTURE, pulse_count, began, ended });
