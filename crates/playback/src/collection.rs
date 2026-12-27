@@ -40,7 +40,7 @@ pub struct Sources {
 /// [list](Self::overview).
 pub struct Collection {
     /// Tells this collection from the one of an earlier program.
-    id: String,
+    id: Arc<str>,
     watch: bool,
     entries: Arc<Mutex<Entries>>,
     /// Held while a recording is opened, because that can take much memory. A
@@ -62,7 +62,7 @@ impl Collection {
         }
         let (wake, woken) = mpsc::sync_channel(1);
         let collection = Self {
-            id: new_id(),
+            id: new_id().into(),
             watch: sources.watch,
             entries: Arc::new(Mutex::new(entries)),
             opening: Mutex::new(()),
@@ -152,7 +152,8 @@ impl Collection {
         };
         // From before the attempt, so that a change during it is noticed.
         let found = Found::at(&path);
-        let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path));
+        let origin = (Arc::clone(&self.id), id);
+        let opened = clip::check(&path).and_then(|checked| Clip::new(checked, &path, origin));
         let clip = opened.map(Arc::new);
         let file = clip.as_ref().map(|clip| (clip.file(), clip.content()));
         let file = file.map_err(String::clone);
@@ -167,7 +168,10 @@ impl Collection {
     /// Keeps a recording open whose images are wanted, in place of the one that was
     /// not used for the longest time.
     pub fn keep_open(&self, id: RecordingId, clip: &Arc<Clip>) {
-        lock(&self.entries).keep_open(id, clip);
+        let (collection, recording) = &clip.origin;
+        if Arc::ptr_eq(collection, &self.id) && *recording == id {
+            lock(&self.entries).keep_open(id, clip);
+        }
     }
 
     /// What tells this recording from all others in the list.

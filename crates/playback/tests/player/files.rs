@@ -328,6 +328,33 @@ fn a_recording_that_contradicts_itself_since_is_another_one() {
     assert!(browser.frame(&new, 1, "timestamps").is_err());
 }
 
+#[test]
+fn keeping_a_clip_open_cannot_give_it_another_recordings_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5"].map(|name| directory.path().join(name));
+    Recording::simple(1).write_with_log(&paths[0]);
+    Recording::simple(2).write(&paths[1]);
+    let open = |files| {
+        Collection::open(Sources {
+            files,
+            ..Sources::default()
+        })
+        .unwrap()
+    };
+    let collection = open(paths.to_vec());
+    let first = collection.selected().unwrap();
+    let second = collection.overview().recordings[1].id;
+    let wrong = collection.clip(first).unwrap();
+    collection.keep_open(second, &wrong);
+
+    let other = open(vec![paths[1].clone(), paths[0].clone()]);
+    collection.keep_open(second, &other.clip(second).unwrap());
+    let browser = Browser {
+        player: cam_recorder_playback::Player::new(collection),
+    };
+    assert_eq!(shade(&browser, &second.0.to_string()), Ok(2));
+}
+
 /// The log arrives while a request that opened the recording before still works.
 #[test]
 fn a_request_from_before_the_log_does_not_take_the_alignment_back() {

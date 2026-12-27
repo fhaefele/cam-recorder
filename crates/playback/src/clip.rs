@@ -1,6 +1,7 @@
 //! An open recording as it is shown.
 
 use crate::{
+    RecordingId,
     alignment::{Alignment, Cell, align},
     identity::{AlignmentKey, ContentKey},
     render::{self, Size},
@@ -102,6 +103,7 @@ pub struct ClipCamera {
 /// A recording whose images can be shown.
 #[derive(Clone)]
 pub struct Clip {
+    pub(crate) origin: (Arc<str>, RecordingId),
     recording: Arc<Recording>,
     content: ContentKey,
     /// The log of the session before it was read. It is not there if the
@@ -158,7 +160,11 @@ pub(crate) fn check(path: &Path) -> Result<Checked, String> {
 impl Clip {
     /// `path` is where the recording was found, because the log of its session
     /// lies beside it.
-    pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
+    pub(crate) fn new(
+        checked: Checked,
+        path: &Path,
+        origin: (Arc<str>, RecordingId),
+    ) -> Result<Self, String> {
         let Checked {
             recording,
             observed,
@@ -176,6 +182,7 @@ impl Clip {
         let log = session_log::state(path);
         let timestamps = align_cameras(&recording, &observed, path);
         Ok(Self {
+            origin,
             recording: Arc::new(recording),
             content,
             log,
@@ -368,7 +375,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a.h5");
         fs::write(&path, fs::read(data.join("valid.h5")).unwrap()).unwrap();
-        let clip = Clip::new(check(&path).unwrap(), &path).unwrap();
+        let clip = Clip::new(
+            check(&path).unwrap(),
+            &path,
+            ("test".into(), RecordingId(1)),
+        )
+        .unwrap();
         assert!(clip.read_image(0, 0).is_ok());
 
         std::thread::sleep(std::time::Duration::from_millis(30));
