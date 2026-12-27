@@ -93,6 +93,8 @@ pub struct Session<S> {
     writers: Writers,
     work: Receiver<Work>,
     has_log_failed: bool,
+    /// The capture loop holds the process while control uses this session.
+    in_control: bool,
 }
 
 /// What is left of the cameras once they are closed.
@@ -163,6 +165,7 @@ impl<S: EventSink> Session<S> {
             writers: writers.map_err(PlanError::Thread)?,
             work,
             has_log_failed: false,
+            in_control: false,
         })
     }
 
@@ -312,7 +315,7 @@ impl<S: EventSink> Session<S> {
     ///
     /// This does not wait for the writers, so the hardware is safe before the disk is.
     pub fn capture(&mut self, process: CameraProcess<'_>, inputs: &Receiver<Input>) -> Ended {
-        self.capture_using(process, Inputs::new(inputs, None))
+        self.capture_using(process, Inputs::new(inputs, None), None)
     }
 
     /// Like [`capture`](Self::capture), with the signals that own this receiver. Their
@@ -326,10 +329,35 @@ impl<S: EventSink> Session<S> {
         self.capture_using(
             process,
             Inputs::new(inputs, Some(&|| signals.is_stopping())),
+            None,
         )
     }
 
-    fn capture_using(&mut self, mut process: CameraProcess<'_>, mut inputs: Inputs<'_>) -> Ended {
+    /// Like [capture_with_signals](Self::capture_with_signals), servicing the
+    /// owner before the first Start and before each turn's input decisions.
+    /// A pending stop takes precedence. The callback must do bounded,
+    /// nonblocking work. Announcements and camera orders are delivered in
+    /// order after it returns, while the loop still owns the live process.
+    pub fn capture_with_control(
+        &mut self,
+        process: CameraProcess<'_>,
+        inputs: &Receiver<Input>,
+        signals: &StopSignals,
+        mut control: impl FnMut(&mut Self),
+    ) -> Ended {
+        self.capture_using(
+            process,
+            Inputs::new(inputs, Some(&|| signals.is_stopping())),
+            Some(&mut control),
+        )
+    }
+
+    fn capture_using(
+        &mut self,
+        mut process: CameraProcess<'_>,
+        mut inputs: Inputs<'_>,
+        control: Option<&mut dyn FnMut(&mut Self)>,
+    ) -> Ended {
         let run = AssertUnwindSafe(|| {
             if self.launch.as_ref() != Some(process.launch())
                 || !self.core.may_start(process.id())
@@ -339,7 +367,7 @@ impl<S: EventSink> Session<S> {
                 self.reject_process("Unexpected camera process or image pool");
                 return;
             }
-            self.run(&mut process, &mut inputs)
+            self.run(&mut process, &mut inputs, control)
         });
         if let Err(panic) = catch_unwind(run) {
             let reason = format!("internal error: {}", message(&*panic));
@@ -361,9 +389,20 @@ impl<S: EventSink> Session<S> {
         Ended { process: end }
     }
 
-    fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &mut Inputs<'_>) {
+    fn run(
+        &mut self,
+        process: &mut CameraProcess<'_>,
+        inputs: &mut Inputs<'_>,
+        mut control: Option<&mut dyn FnMut(&mut Self)>,
+    ) {
         // A stop that came during the start counts.
-        let mut can_wait = self.take_work(inputs, true);
+        self.check_log();
+        self.take_answers();
+        if let Some(action) = &mut control {
+            self.control_turn(inputs, action);
+            self.perform_effects(Some(process));
+        }
+        let mut can_wait = inputs.take(&mut self.core, true, now);
         self.perform(Some(process));
         while !self.core.can_close_cameras() {
             let turn = if !can_wait {
@@ -373,41 +412,75 @@ impl<S: EventSink> Session<S> {
             } else {
                 TURN
             };
-            let next = process.next(Instant::now() + turn);
-            let cameras_idle = matches!(next, Ok(None));
-            match next {
-                Ok(Some(event)) => {
-                    if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
-                        self.sink.offer(&group.images, group.finished);
-                    }
-                    self.core.camera(event, now());
-                }
-                Ok(None) => {}
-                Err(failure) => {
-                    self.core
-                        .camera_failed(&failure.to_string(), lost_delivery(&failure), now())
-                }
-            }
+            let mut cameras_idle = self.next_camera(process, turn);
             self.perform(Some(process));
             self.check_log();
+            if let Some(action) = &mut control
+                && self.control_turn(inputs, action)
+            {
+                self.perform_effects(Some(process));
+                // Even a nonblocking callback may have been preempted. Do
+                // not commit against an empty queue observed before it ran.
+                if cameras_idle && !self.core.can_close_cameras() {
+                    cameras_idle = self.next_camera(process, Duration::ZERO);
+                }
+            }
             can_wait = inputs.take(&mut self.core, cameras_idle, now) && cameras_idle;
             self.take_answers();
             self.perform(Some(process));
         }
     }
 
+    /// Whether no camera message was waiting when this returned.
+    fn next_camera(&mut self, process: &mut CameraProcess<'_>, turn: Duration) -> bool {
+        match process.next(Instant::now() + turn) {
+            Ok(Some(event)) => {
+                if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
+                    self.sink.offer(&group.images, group.finished);
+                }
+                self.core.camera(event, now());
+            }
+            Ok(None) => return true,
+            Err(failure) => {
+                self.core
+                    .camera_failed(&failure.to_string(), lost_delivery(&failure), now());
+            }
+        }
+        false
+    }
+
+    fn control_turn(&mut self, inputs: &Inputs<'_>, control: &mut dyn FnMut(&mut Self)) -> bool {
+        if inputs.stop_pending()
+            || self.disposition() == Disposition::Stopping
+            || self.core.camera_lost()
+        {
+            return false;
+        }
+        self.in_control = true;
+        let result = catch_unwind(AssertUnwindSafe(|| control(self)));
+        self.in_control = false;
+        if let Err(panic) = result {
+            // The cameras still work. Finish any accepted post window and
+            // acknowledgement before closing them in the usual way.
+            self.core.failed(
+                Problem {
+                    kind: ErrorType::Internal,
+                    message: format!("Session control failed: {}", message(&*panic)),
+                },
+                now(),
+            );
+        }
+        true
+    }
+
     /// One nonblocking turn while waiting to open, or for the answer to an open.
     pub fn service(&mut self, inputs: &Receiver<Input>) -> Disposition {
-        self.take_work(&mut Inputs::new(inputs, None), false);
+        self.check_log();
+        self.take_answers();
+        Inputs::new(inputs, None).take(&mut self.core, false, now);
         self.core.service(now());
         self.perform(None);
         self.disposition()
-    }
-
-    fn take_work(&mut self, inputs: &mut Inputs<'_>, cameras_idle: bool) -> bool {
-        self.check_log();
-        self.take_answers();
-        inputs.take(&mut self.core, cameras_idle, now)
     }
 
     fn check_log(&mut self) {
@@ -437,6 +510,11 @@ impl<S: EventSink> Session<S> {
 
     /// Does what the session wants to have done, in this order.
     fn perform(&mut self, process: Option<&mut CameraProcess<'_>>) {
+        // announce() and fail() normally flush immediately between captures.
+        // Inside control they must leave even earlier orders for the live process.
+        if self.in_control {
+            return;
+        }
         if let Some(failure) = self.sink.update() {
             self.core
                 .announce(EventBody::PreviewFailure(failure), now());
@@ -779,6 +857,10 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    fn stop_pending(&self) -> bool {
+        self.stopping.is_some_and(|stop| stop())
+    }
+
     /// Return whether the loop can wait. A full batch yields to cameras and files first.
     pub fn take(
         &mut self,
@@ -792,7 +874,7 @@ impl<'a> Inputs<'a> {
             // first could leave the camera inbox stale again.
             if index == 0 && cameras_idle {
                 let clear = match &input {
-                    Err(TryRecvError::Empty) => self.stopping.is_none_or(|stop| !stop()),
+                    Err(TryRecvError::Empty) => !self.stop_pending(),
                     // A plain receiver cannot rule out a stop behind this key.
                     Ok(Input::Request(_)) => self.stopping.is_some_and(|stop| !stop()),
                     _ => false,
@@ -948,5 +1030,76 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
             output: Default::default(),
         };
         assert!(!safe_release(died, Outputs::Unknown, None, Some(&failed)));
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use cam_recorder_events::NoFacts;
+    use cam_recorder_requests::{StopCause, StopRequest};
+    use std::cell::Cell;
+
+    fn with_session(test: impl FnOnce(&mut Session<&SessionLog>)) {
+        let (core, run, log, _root) = crate::tests::for_control_turn();
+        let mut session = Session::with_core(core, run, LaunchId::default(), None, &log).unwrap();
+        test(&mut session);
+        let limit = Duration::from_secs(20);
+        assert!(session.files.close(limit).is_some());
+        assert!(log.close(limit).failure.is_none());
+    }
+
+    #[test]
+    fn announcing_a_file_result_in_control_leaves_the_stop_for_the_live_process() {
+        with_session(|session| {
+            let (_sender, queue) = mpsc::channel();
+            let inputs = Inputs::new(&queue, None);
+            assert!(session.control_turn(&inputs, &mut |owner| {
+                owner.begin_tuning();
+                assert!(owner.retire_for_tuning(RestartPurpose::Lock, "test-lock".into()));
+                owner.announce(EventBody::TuningReload(NoFacts {}));
+            }));
+            assert_eq!(
+                session.disposition(),
+                Disposition::Replacing(RestartPurpose::Lock)
+            );
+            let mut effects = std::iter::from_fn(|| session.core.next_effect());
+            assert!(effects.any(|effect| matches!(effect, Effect::Cameras(CameraOrder::Stop(_)))));
+            assert!(effects.any(|effect| matches!(effect, Effect::Log(event) if matches!(event.body, EventBody::TuningReload(_)))));
+        });
+    }
+
+    #[test]
+    fn the_stop_flag_and_then_the_stop_message_each_suppress_controls() {
+        with_session(|session| {
+            let (sender, queue) = mpsc::channel();
+            let pending = Cell::new(true);
+            let stopping = || pending.get();
+            let mut inputs = Inputs::new(&queue, Some(&stopping));
+            assert!(!session.control_turn(&inputs, &mut |_| panic!("pending stop")));
+            sender
+                .send(Input::Stop(StopRequest {
+                    cause: StopCause::CtrlC,
+                    detected: cam_recorder_requests::MonotonicNanos::now(),
+                }))
+                .unwrap();
+            inputs.take(&mut session.core, true, now);
+            pending.set(false);
+            assert_eq!(session.disposition(), Disposition::Stopping);
+            assert!(!session.control_turn(&inputs, &mut |_| panic!("already stopping")));
+        });
+    }
+
+    #[test]
+    fn a_control_panic_stops_capture_without_claiming_camera_loss() {
+        with_session(|session| {
+            let (_sender, queue) = mpsc::channel();
+            let inputs = Inputs::new(&queue, None);
+            assert!(session.control_turn(&inputs, &mut |_| panic!("control fault")));
+            assert_eq!(session.disposition(), Disposition::Stopping);
+            assert!(!session.core.camera_lost());
+            let mut effects = std::iter::from_fn(|| session.core.next_effect());
+            assert!(effects.any(|effect| matches!(effect, Effect::Cameras(CameraOrder::Stop(_)))));
+        });
     }
 }

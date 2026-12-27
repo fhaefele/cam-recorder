@@ -79,6 +79,8 @@ pub enum Command {
     RefuseCommit,
     ExpectDraining,
     ExpectUnlocked,
+    /// Hand off a running session before the next trigger decision.
+    ControlTurn,
 }
 
 #[derive(Default)]
@@ -306,6 +308,18 @@ pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
     bench.finish(directory, root)
 }
 
+pub(crate) fn for_control_turn() -> (Core, RunDirectory, SessionLog, tempfile::TempDir) {
+    let (bench, root) = captured(
+        &Story {
+            tuning: vec![(350, Command::ControlTurn)],
+            ..Story::default()
+        },
+        true,
+        true,
+    );
+    (bench.core, bench.run, bench.log, root)
+}
+
 fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
@@ -488,6 +502,7 @@ impl Bench {
                     }
                     Command::ExpectDraining => assert!(!self.core.tuning_drained()),
                     Command::ExpectUnlocked => assert!(self.core.tuning_drained()),
+                    Command::ControlTurn => return self,
                 }
             }
             controls.take(&mut self.core, idle, || HostNanos(self.now));
