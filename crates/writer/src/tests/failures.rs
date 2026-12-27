@@ -25,7 +25,7 @@ use cam_recorder_recording::{CompletionState, Playback, Recording};
 use rustix::process::{Resource, Rlimit, Signal, getpid, getrlimit, kill_process, setrlimit};
 
 use super::{
-    contents::{ONE, THREE, assert_samples},
+    contents::{ONE, THREE, assert_images, assert_samples},
     rig::{Rig, Setup, names},
 };
 use crate::{
@@ -38,7 +38,7 @@ use crate::{
 const PUBLISHED: &str = "take-000001.h5";
 const INCOMPLETE: &str = "take-000001.incomplete.h5";
 /// Every step before the recording has its final name, in order.
-const STEPS: [Step; 9] = [
+const STEPS: [Step; 10] = [
     Step::Created,
     Step::MetadataWritten,
     Step::ChunkWritten,
@@ -46,6 +46,7 @@ const STEPS: [Step; 9] = [
     Step::Verified,
     Step::Copied,
     Step::RoomMade,
+    Step::Overwriting,
     Step::MarkedComplete,
     Step::ReadyToSync,
 ];
@@ -389,33 +390,47 @@ fn assert_all_images(path: &Path) {
     assert_eq!(recovered(&Recording::open(path).unwrap()), [5, 5]);
 }
 
-/// The outcome changes after the recording was compared, and the process ends
-/// while the file is adapted to that.
+/// The outcome changes twice after the recording was compared, and the process
+/// ends while the file is adapted to that. The list of losses is long.
 #[test]
 fn a_killed_process_costs_no_image_of_a_recording_that_was_compared() {
+    const LOST: u32 = 1000;
     let test = "a_killed_process_costs_no_image_of_a_recording_that_was_compared";
-    // The first change says that the recording is complete.
-    let kills = [
-        (Step::RoomMade, 2),
-        (Step::Verified, 2),
-        (Step::RoomMade, 3),
-        (Step::MarkedComplete, 2),
-    ];
+    // Three marks with one write each, and two changes with two.
+    let writes = (1..=7).map(|count| (Step::Overwriting, count));
+    let changes = (1..=5).map(|count| (Step::RoomMade, count));
+    let others = [(Step::Verified, 2), (Step::MarkedComplete, 2)];
+    let mut kills = writes.chain(changes).chain(others);
     if let Ok(argument) = env::var(CHILD) {
-        let (step, count) = kills[argument.parse::<usize>().unwrap()];
+        let (step, count) = kills.nth(argument.parse().unwrap()).unwrap();
         let killed = At {
             step,
             count: AtomicU32::new(count),
             act: kill,
         };
-        store_with_late_fault(&mut Rig::new(Setup::small()), Arc::new(killed), || ());
+        let mut rig = Rig::new(Setup::long(LOST));
+        let (reservation, handoff) = rig.record_losses();
+        let (segment, outcome) = (handoff.segment, handoff.provisional_outcome);
+        let session = Arc::clone(&rig.session);
+        let killed = Arc::new(killed);
+        let written =
+            write_segment_with(reservation, segment, outcome, session, rig.threads, killed);
+        let (slot, written) = rig.rewrite(handoff.slot, written.unwrap(), "first");
+        let _never = rig.rewrite(slot, written, "second");
         return;
     }
-    for (index, kill) in kills.iter().enumerate() {
+    for (index, kill) in kills.enumerate() {
         let directory = tempfile::tempdir().unwrap();
         let output = child(test, &index.to_string(), directory.path());
         assert_eq!(output.status.signal(), Some(9), "{kill:?}: {output:?}");
-        assert_all_images(&run_of(directory.path()).join(INCOMPLETE));
+        let recording = Recording::open(&run_of(directory.path()).join(INCOMPLETE)).unwrap();
+        let groups: Vec<_> = (0..2 + u64::from(LOST)).collect();
+        assert_images(&recording, ONE, &groups[..2], PixelFormat::Mono8);
+        assert_images(&recording, THREE, &groups, PixelFormat::Mono8);
+        let contents = recording.contents();
+        assert_eq!(contents.valid(), Some(false), "{kill:?}");
+        let losses = contents.losses.as_ref().unwrap().len();
+        assert!(losses >= LOST as usize, "{kill:?}: {losses}");
     }
 }
 
@@ -554,7 +569,7 @@ fn a_full_disk_costs_no_image_of_a_recording_that_was_compared() {
         setrlimit(Resource::Fsize, limit).unwrap();
     };
     let (mut stored, mut unmarked) = (0, 0);
-    for room in [0, 1, 50, 114, 200, 1000] {
+    for room in [0, 1, 50, 114, 200, 1000, 5000, 20_000] {
         for failing in [None, Some(Step::Verified), Some(Step::ReadyToSync)] {
             let mut rig = Rig::new(Setup::small());
             let path = rig.path(INCOMPLETE);

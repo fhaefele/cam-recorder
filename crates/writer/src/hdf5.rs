@@ -24,9 +24,10 @@ use hdf5_metno_sys::{
         H5F_ACC_RDWR, H5F_ACC_TRUNC, H5F_LIBVER_EARLIEST, H5F_LIBVER_LATEST, H5F_SCOPE_LOCAL,
         H5Fclose, H5Fcreate, H5Fflush, H5Fopen,
     },
-    h5g::{H5Gclose, H5Gcreate2, H5Gopen2},
+    h5g::{H5Gclose, H5Gcreate_anon, H5Gcreate2, H5Gopen2},
     h5i::hid_t,
     h5l::{H5Lcreate_hard, H5Ldelete},
+    h5o::H5Olink,
     h5p::{
         H5P_CLS_DATASET_CREATE, H5P_CLS_FILE_ACCESS, H5P_DEFAULT, H5Pclose, H5Pcreate,
         H5Pset_chunk, H5Pset_deflate, H5Pset_fapl_stdio, H5Pset_file_locking, H5Pset_fletcher32,
@@ -341,6 +342,16 @@ impl File {
         })
     }
 
+    /// Creates a group that is lost if [`Group::enter`] does not give it a name.
+    pub fn create_unnamed_group(&self) -> Result<Group> {
+        let action = "create a group";
+        locked(|| {
+            // SAFETY: the file is open.
+            let id = unsafe { H5Gcreate_anon(self.0.id, H5P_DEFAULT, H5P_DEFAULT) };
+            Id::new(id, H5Gclose, action).map(Group)
+        })
+    }
+
     pub fn group(&self, path: &str) -> Result<Group> {
         let action = format!("open {path}");
         let path = name(path, &action)?;
@@ -410,6 +421,23 @@ impl Group {
         let member = name(member, &action)?;
         // SAFETY: as in `remove_attribute`.
         let status = || unsafe { H5Ldelete(self.0.id, member.as_ptr(), H5P_DEFAULT) };
+        locked(|| check(status(), &action))
+    }
+
+    /// Makes this group a member of `parent`.
+    pub fn enter(&self, parent: &Self, member: &str) -> Result<()> {
+        let action = format!("add {member}");
+        let member = name(member, &action)?;
+        // SAFETY: both groups are open and the name ends with a zero byte.
+        let status = || unsafe {
+            H5Olink(
+                self.0.id,
+                parent.0.id,
+                member.as_ptr(),
+                H5P_DEFAULT,
+                H5P_DEFAULT,
+            )
+        };
         locked(|| check(status(), &action))
     }
 
@@ -500,12 +528,21 @@ impl Group {
 
     /// Gives a dataset of this group a second name in it. Paths are relative.
     pub fn link(&self, target: &str, link: &str) -> Result<()> {
+        self.link_from(self, target, link)
+    }
+
+    /// Makes a member of another group also one of this group.
+    pub fn share(&self, other: &Self, member: &str) -> Result<()> {
+        self.link_from(other, member, member)
+    }
+
+    fn link_from(&self, other: &Self, target: &str, link: &str) -> Result<()> {
         let action = format!("link {link} to {target}");
         let (target, link) = (name(target, &action)?, name(link, &action)?);
-        // SAFETY: the group is open and the names end with a zero byte.
+        // SAFETY: both groups are open and the names end with a zero byte.
         let status = || unsafe {
             H5Lcreate_hard(
-                self.0.id,
+                other.0.id,
                 target.as_ptr(),
                 self.0.id,
                 link.as_ptr(),

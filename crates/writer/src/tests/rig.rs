@@ -51,6 +51,16 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// Many tiny images.
+    pub fn long(post: u32) -> Self {
+        Self {
+            cameras: vec![(CameraName::Camera1, 16, 4), (CameraName::Camera3, 16, 4)],
+            post,
+            capacity: 1,
+            ..Self::small()
+        }
+    }
+
     /// Two equal cameras with images of two chunks, the second one padded.
     pub fn small() -> Self {
         Self {
@@ -442,6 +452,30 @@ impl Rig {
         let reservation = self.trigger();
         self.groups(self.setup.post);
         (reservation, self.selector.hand_over().unwrap())
+    }
+
+    /// Lets the first camera lose every frame after the trigger.
+    pub fn record_losses(&mut self) -> (SegmentReservation, Handoff<CapturedImage>) {
+        self.arm();
+        let reservation = self.trigger();
+        let first = self.setup.cameras[0].0;
+        for _ in 0..self.setup.post {
+            self.group(|camera| match camera == first {
+                true => Delivered::Lost(damage(DamageKind::Corrupt)),
+                false => Delivered::Image,
+            });
+        }
+        (reservation, self.selector.hand_over().unwrap())
+    }
+
+    /// Finds out that something was wrong with a written recording, and lets it
+    /// say so.
+    pub fn rewrite(&mut self, slot: Slot, written: Written, reason: &str) -> (Slot, Written) {
+        self.fault(reason, 0);
+        match self.selector.clear_for_publication(slot, written.outcome()) {
+            Err(NotCleared::Changed { slot, outcome }) => (slot, written.rewrite(outcome).unwrap()),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Stores a valid segment while `probe` interferes.

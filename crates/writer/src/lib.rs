@@ -64,7 +64,10 @@
 //! A file that was compared once is changed only to say `complete`, another
 //! outcome or that something failed. What a change adds is safe on the disk
 //! before anything else in the file is different, and without room for it the
-//! file stays as it is. Then only a few bytes are replaced and synced at once.
+//! file stays as it is. Then the file gets its new end, and after that a single
+//! page is written that leads to the new parts. So if the process is killed at
+//! any time, all images can be read, and the file says either what it said
+//! before or what it should say now.
 //!
 //! # Threads and memory
 //!

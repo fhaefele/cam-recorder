@@ -1,9 +1,11 @@
 //! What happens between writing a recording and giving it its final name.
 
 use std::{
-    io,
+    fs, io,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
 };
@@ -21,6 +23,7 @@ use crate::{
     Publication, Written,
     probe::{Probe, Production, Step},
     store::write_segment_with,
+    write::PAGE,
 };
 
 const INCOMPLETE: &str = "take-000001.incomplete.h5";
@@ -80,17 +83,7 @@ fn an_outcome_can_change_more_than_once() {
     let length = |rig: &Rig| rig.path(INCOMPLETE).metadata().unwrap().len();
     let first_length = length(&rig);
     for reason in ["first ".repeat(500), "second ".repeat(500)] {
-        rig.fault(&reason, 0);
-        let cleared = rig.selector.clear_for_publication(slot, written.outcome());
-        let Err(NotCleared::Changed {
-            slot: same,
-            outcome,
-        }) = cleared
-        else {
-            panic!("{cleared:?}");
-        };
-        slot = same;
-        written = written.rewrite(outcome).unwrap();
+        (slot, written) = rig.rewrite(slot, written, &reason);
         assert!(length(&rig) > first_length + 3000);
     }
     let (_, recording) = complete(rig.publish(slot, Ok(written)));
@@ -99,6 +92,206 @@ fn an_outcome_can_change_more_than_once() {
     assert!(losses.iter().any(|loss| loss.contains("second second")));
     for camera in [ONE, THREE] {
         assert_images(&recording, camera, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
+    }
+}
+
+/// Keeps the file as it is on the disk at every step after its first check.
+struct States {
+    path: PathBuf,
+    files: Mutex<Vec<(Step, Vec<u8>)>>,
+}
+
+impl States {
+    fn of(rig: &Rig) -> Arc<Self> {
+        Arc::new(Self {
+            path: rig.path(INCOMPLETE),
+            files: Mutex::default(),
+        })
+    }
+
+    /// Each change wrote into one page of what was in use, apart from the end of
+    /// the file.
+    #[track_caller]
+    fn assert_changes(&self, changes: usize) {
+        let files = self.files.lock().unwrap();
+        let is_whole = |(step, _): &&(Step, _)| *step != Step::Overwriting;
+        let whole: Vec<_> = files.iter().filter(is_whole).collect();
+        let changed = whole.windows(2).filter_map(|files| match files {
+            [(Step::RoomMade, before), (_, after)] => Some(changed_pages(before, after)),
+            _ => None,
+        });
+        assert_eq!(changed.collect::<Vec<_>>(), vec![1; changes]);
+    }
+}
+
+impl Probe for States {
+    fn reached(&self, step: Step) -> io::Result<()> {
+        if step >= Step::Verified {
+            let file = fs::read(&self.path)?;
+            self.files.lock().unwrap().push((step, file));
+        }
+        Ok(())
+    }
+}
+
+fn end_of(file: &[u8]) -> usize {
+    u64::from_le_bytes(file[40..48].try_into().unwrap()) as usize
+}
+
+/// The pages that both files use and that are different. The end of the file
+/// does not count, because it is written before.
+fn changed_pages(before: &[u8], after: &[u8]) -> usize {
+    let shared = end_of(before).min(end_of(after));
+    let page = PAGE as usize;
+    let page_differs = |start: &usize| {
+        let bytes = *start..shared.min(start + page);
+        let mut before = before[bytes.clone()].to_vec();
+        if *start == 0 {
+            before[40..48].copy_from_slice(&after[40..48]);
+        }
+        before != after[bytes]
+    };
+    (0..shared).step_by(page).filter(page_differs).count()
+}
+
+/// Whatever a kill or a power failure leaves of a compared recording has all of
+/// its images and says what was known about it at some time.
+#[test]
+fn every_state_of_a_changed_recording_is_readable_and_true() {
+    let [long, other_long] = ["x", "y"].map(|text| text.repeat(20_000));
+    for (lost, is_stopped, reasons) in [
+        (0, false, ["first", "second", "third"]),
+        (1000, false, ["first", "second", "third"]),
+        (1000, false, [&*long, "second", &*other_long]),
+        (30, true, ["first", &*long, "third"]),
+    ] {
+        let mut rig = Rig::new(Setup::long(if lost == 0 { 1000 } else { lost + 10 }));
+        let (reservation, handoff) = match (lost, is_stopped) {
+            (0, _) => rig.record(),
+            (_, false) => rig.record_losses(),
+            (_, true) => {
+                rig.arm();
+                let reservation = rig.trigger();
+                rig.groups(lost);
+                rig.stop_capture();
+                (reservation, rig.selector.hand_over().unwrap())
+            }
+        };
+        let images = |camera: usize| {
+            let cameras = handoff.segment.cameras()[camera].frames.iter();
+            let groups = (0..).zip(cameras);
+            let groups = groups.filter_map(|(group, frame)| frame.as_ref().ok().map(|_| group));
+            groups.collect::<Vec<u64>>()
+        };
+        let images = [(ONE, images(0)), (THREE, images(1))];
+        let path = rig.path(INCOMPLETE);
+        // Whether it is a state that the recording was meant to have.
+        let look = |path: &Path| {
+            let recording = Recording::open(path).unwrap();
+            for (camera, groups) in &images {
+                assert_images(&recording, *camera, groups, PixelFormat::Mono8);
+            }
+            let contents = recording.contents();
+            assert!(contents.completion_state().is_some());
+            assert!(matches!(recording.playback(), Playback::Unpublished(_)));
+            let findings = recording.findings().iter().map(|finding| &finding.problem);
+            let findings = findings.filter(|text| {
+                // Both are true.
+                !text.starts_with("Frame positions are unknown")
+                    && !text.contains("it was not published")
+            });
+            assert_eq!(findings.collect::<Vec<_>>(), Vec::<&String>::new());
+            let recording = &contents.recording;
+            format!(
+                "{recording:?} {:?} {:?}",
+                contents.losses, contents.evidence
+            )
+            .replace("\"complete\"", "\"incomplete\"")
+        };
+
+        let states = States::of(&rig);
+        let session = Arc::clone(&rig.session);
+        let mut slot = handoff.slot;
+        let (segment, outcome) = (handoff.segment, handoff.provisional_outcome);
+        let probe = Arc::clone(&states) as Arc<dyn Probe>;
+        let threads = rig.threads;
+        let written = write_segment_with(reservation, segment, outcome, session, threads, probe);
+        let mut written = written.unwrap();
+        let mut outcomes = vec![look(&path)];
+        for reason in reasons {
+            (slot, written) = rig.rewrite(slot, written, reason);
+            outcomes.push(look(&path));
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let partial = scratch.path().join("partial.incomplete.h5");
+        // Every outcome is written, and marked as complete if it is.
+        states.assert_changes(if is_stopped { 3 } else { 7 });
+        let files = std::mem::take(&mut *states.files.lock().unwrap());
+        let mut files: Vec<_> = files.into_iter().map(|(_, file)| file).collect();
+        files.dedup();
+        let mut outcome = 0;
+        for (index, file) in files.iter().enumerate() {
+            fs::write(&partial, file).unwrap();
+            let seen = look(&partial);
+            let of_file = outcomes.iter().position(|known| *known == seen);
+            let of_file = of_file.expect("the file says something that was never true");
+            assert!(of_file == outcome || of_file == outcome + 1);
+            outcome = of_file;
+            let Some(next) = files.get(index + 1) else {
+                continue;
+            };
+            // What is written behind the end may be there only in part.
+            let end = end_of(file);
+            if file[end..] == next[end..] {
+                continue;
+            }
+            for missing in 0..2 {
+                let mut torn = next.clone();
+                torn[..end].copy_from_slice(&file[..end]);
+                let pages = torn[end..].chunks_mut(PAGE as usize);
+                pages.skip(missing).step_by(2).for_each(|page| page.fill(0));
+                fs::write(&partial, torn).unwrap();
+                assert_eq!(look(&partial), seen);
+            }
+        }
+        assert_eq!(outcome, reasons.len());
+
+        // The mark of a recording that is not published after all.
+        let before = fs::read(&path).unwrap();
+        rig.fault("too late", 0);
+        let cleared = rig.selector.clear_for_publication(slot, written.outcome());
+        let Err(NotCleared::Changed { slot, outcome }) = cleared else {
+            panic!("{cleared:?}");
+        };
+        let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+        failure(written.publish(&clearance).finish());
+        assert_failed(&rig, INCOMPLETE);
+        assert_eq!(changed_pages(&before, &fs::read(&path).unwrap()), 1);
+    }
+}
+
+/// What a mark changes must not lie on both sides of the border of two pages.
+#[test]
+fn a_change_needs_one_page_wherever_the_file_ends() {
+    for images in (1..=61).step_by(5) {
+        let mut rig = Rig::new(Setup::long(images));
+        let (reservation, handoff) = rig.record();
+        let states = States::of(&rig);
+        let written = write_segment_with(
+            reservation,
+            handoff.segment,
+            handoff.provisional_outcome,
+            Arc::clone(&rig.session),
+            NonZeroUsize::MIN,
+            Arc::clone(&states) as Arc<dyn Probe>,
+        );
+        let (mut slot, mut written) = (handoff.slot, written.unwrap());
+        for reason in ["first", "second"] {
+            (slot, written) = rig.rewrite(slot, written, reason);
+        }
+        complete(rig.publish(slot, Ok(written)));
+        states.assert_changes(5);
     }
 }
 

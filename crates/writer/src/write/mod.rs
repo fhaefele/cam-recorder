@@ -5,9 +5,13 @@ mod chunk;
 mod images;
 mod metadata;
 
+#[cfg(test)]
+pub(crate) use change::PAGE;
 pub(crate) use images::CHUNK_ROWS;
 
 use std::{fs, num::NonZeroUsize, ops::Range, path::Path};
+
+use change::{Start, change};
 
 use crate::{
     Failure,
@@ -75,7 +79,7 @@ pub(crate) fn replace_outcome(
     content: &Content,
     probe: &dyn Probe,
 ) -> Result<(), Failure> {
-    change::change(path, images, probe, |file| {
+    change(path, images, Start::OnANewPage, probe, |file| {
         metadata::replace_outcome(file, content)
     })
 }
@@ -87,7 +91,7 @@ pub(crate) fn mark(
     state: CompletionState,
     probe: &dyn Probe,
 ) -> Result<(), Failure> {
-    change::change(path, images, probe, |file| {
+    change(path, images, Start::AtTheEnd, probe, |file| {
         let recording = file.group(metadata::RECORDING)?;
         Ok(recording.replace("completion_state", Value::Text(state.as_str()))?)
     })

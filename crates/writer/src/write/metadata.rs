@@ -14,6 +14,7 @@ use crate::{
     timing::TRANSFER_CLOCK,
 };
 
+const VIDEO: &str = "/Video";
 pub(super) const RECORDING: &str = "/Video/recording";
 const SOURCE: &str = "cam-recorder";
 const SCHEMA_VERSION: i64 = 4;
@@ -26,7 +27,7 @@ const UNKNOWN_TIME: i64 = -1;
 
 /// Writes all metadata and returns the empty image datasets of the cameras.
 pub(super) fn write_metadata(file: &File, content: &Content) -> Result<Vec<Images>, Failure> {
-    let video = file.create_group("/Video")?;
+    let video = file.create_group(VIDEO)?;
     video.set("source", Value::Text(SOURCE))?;
     video.set(
         "cam_recorder_schema_version",
@@ -43,21 +44,21 @@ pub(super) fn write_metadata(file: &File, content: &Content) -> Result<Vec<Image
 }
 
 fn write_recording(file: &File, content: &Content) -> Result<(), Failure> {
-    let recording = file.create_group(RECORDING)?;
+    write_outcome(&file.create_group(RECORDING)?, content)
+}
+
+/// Writes the attributes and columns of the recording itself. They have what can
+/// change after the capture.
+fn write_outcome(recording: &Group, content: &Content) -> Result<(), Failure> {
     // Frames received until then are from before the trigger. The time of the
     // request stands with the trigger.
     let boundary = signed(content.segment.trigger.boundary.timestamp_ns.0)?;
     recording.set("trigger_timestamp_ns", Value::Integer(boundary))?;
-    write_outcome(&recording, content)
-}
-
-/// Writes what the outcome of the segment says. This is the only part of a
-/// recording that can change after the capture.
-fn write_outcome(recording: &Group, content: &Content) -> Result<(), Failure> {
     let state = CompletionState::Incomplete.as_str();
     recording.set("completion_state", Value::Text(state))?;
     recording.set("valid", Value::Boolean(content.outcome.is_valid()))?;
     recording.set("capture_complete", Value::Boolean(content.is_complete()))?;
+    // It can be long, so the ones before it stay close together.
     recording.set("failure_cause", Value::Text(&content.failure_cause))?;
     recording.write_texts("losses", &content.losses.texts)?;
     recording.write_texts("evidence", &content.losses.evidence)?;
@@ -65,20 +66,23 @@ fn write_outcome(recording: &Group, content: &Content) -> Result<(), Failure> {
 }
 
 /// Replaces what [`write_outcome`] has written before.
+///
+/// This makes a new group of the recording and leaves the old one as it is. So
+/// one place in the group above decides which outcome the file has, and that
+/// place changes last.
 pub(super) fn replace_outcome(file: &File, content: &Content) -> Result<(), Failure> {
-    let recording = file.group(RECORDING)?;
-    for attribute in [
-        "completion_state",
-        "valid",
-        "capture_complete",
-        "failure_cause",
-    ] {
-        recording.remove_attribute(attribute)?;
+    let new = file.create_unnamed_group()?;
+    write_outcome(&new, content)?;
+    let old = file.group(RECORDING)?;
+    for member in ["configuration", "recording_trigger", "rejected_triggers"] {
+        new.share(&old, member)?;
     }
-    for dataset in ["losses", "evidence"] {
-        recording.remove(dataset)?;
-    }
-    write_outcome(&recording, content)
+    drop(old);
+    let video = file.group(VIDEO)?;
+    // The library reuses the space of the old one, so nothing may be written
+    // after this but the name.
+    video.remove("recording")?;
+    Ok(new.enter(&video, "recording")?)
 }
 
 fn write_rejections(file: &File, content: &Content) -> Result<(), Failure> {

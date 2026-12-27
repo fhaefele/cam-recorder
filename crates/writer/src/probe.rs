@@ -14,9 +14,11 @@ pub(crate) enum Step {
     Verified,
     /// A change of the file has its copy in memory, and the file is as before.
     Copied,
-    /// A change of the file has room behind its end, and nothing else is different
-    /// yet.
+    /// What a change adds is behind the end of the file, and nothing else is
+    /// different yet.
     RoomMade,
+    /// A change is about to write a part of the file that is in use.
+    Overwriting,
     MarkedComplete,
     /// The file was compared a second time.
     ReadyToSync,
