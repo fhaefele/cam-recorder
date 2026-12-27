@@ -3,7 +3,7 @@
 use super::connected::{Result, hardware, resources};
 use crate::{HardwareFindings, RecordError, RecordProblem, required_comparisons};
 use cam_recorder_budget::{Available, Budget, ThisMachine, file_size_limit, slot_layout};
-use cam_recorder_camera_protocol::{CameraFacts, CameraLimits, Opened};
+use cam_recorder_camera_protocol::{CameraFacts, Opened};
 use cam_recorder_config::{AppliedSession, LoadedSession};
 use cam_recorder_events::{
     AcknowledgementRoute, Capacity, EventBody, FrontGpio, HardwareConfiguration, Machine,
@@ -116,14 +116,10 @@ pub(super) fn read_back(
     }
     for (&name, camera) in &settings.cameras {
         let facts = camera_facts(opened, name)?;
-        CameraLimits {
-            sensor_hz: facts.highest_acquisition_rate_hz,
-            link_hz: facts.highest_transfer_rate_hz,
-            exposure_us: camera.settings.exposure_time_us,
-            readout_us: facts.sensor_readout_us,
-        }
-        .check(name, settings.hardware.frame_rate_hz)
-        .map_err(hardware)?;
+        facts
+            .limits(camera.settings.exposure_time_us)
+            .check(name, settings.hardware.frame_rate_hz)
+            .map_err(hardware)?;
     }
     Ok(applied)
 }

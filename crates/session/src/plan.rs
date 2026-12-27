@@ -156,7 +156,8 @@ impl Cameras {
                 .cameras
                 .get(name)
                 .ok_or(PlanError::OtherCameras(*name))?;
-            if old.model != new.model
+            if old.serial != new.serial
+                || old.model != new.model
                 || old.connector != new.connector
                 || old.channel != new.channel
                 || old.driver_buffers != new.driver_buffers
@@ -187,6 +188,13 @@ impl Cameras {
                 .cameras
                 .get(&name)
                 .ok_or(PlanError::OtherCameras(name))?;
+            if facts.serial != camera.hardware_id {
+                return Err(PlanError::OtherHardware {
+                    camera: name,
+                    opened: facts.serial.clone(),
+                    planned: camera.hardware_id.clone(),
+                });
+            }
             let exposure_us = camera.settings.exposure_time_us;
             let timing = CameraTiming::new(exposure_us, facts.sensor_readout_us)?;
             cameras.names.push(name);

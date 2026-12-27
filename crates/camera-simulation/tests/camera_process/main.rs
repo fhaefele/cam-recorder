@@ -13,7 +13,8 @@ use std::{collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, ti
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
-    InputSample, MonotonicNanos, Role, StartCapture, SwitchError, ToCameras, VERSION, encode,
+    InputSample, MonotonicNanos, OpenRefusal, Role, StartCapture, SwitchError, ToCameras, VERSION,
+    encode,
 };
 use cam_recorder_camera_simulation::{
     DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault, Script,
@@ -381,7 +382,10 @@ fn two_names_for_one_camera_are_refused_before_the_board_is_used() {
 fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
     let mut recorder = Recorder::start(Script::default());
     let refused = |message| match message {
-        FromCameras::Opened(Err(CameraError::NotPossibleNow(text)))
+        FromCameras::Opened(Err(OpenRefusal {
+            error: CameraError::NotPossibleNow(text),
+            readback: None,
+        }))
         | FromCameras::Started(Err(CameraError::NotPossibleNow(text)))
         | FromCameras::Stopped(Err(CameraError::NotPossibleNow(text)))
         | FromCameras::PoolReturned {

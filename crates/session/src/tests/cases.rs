@@ -960,6 +960,14 @@ fn settings_that_the_open_cameras_do_not_have_are_refused() {
     let revision = revision.unwrap();
     assert!(Cameras::new(&revision, &opened(&names, readback.clone())).is_ok());
 
+    let mut swapped = opened(&names, readback.clone());
+    let second = swapped.cameras[&names[1]].serial.clone();
+    swapped.cameras.get_mut(&names[0]).unwrap().serial = second;
+    assert!(matches!(
+        Cameras::new(&revision, &swapped),
+        Err(PlanError::OtherHardware { .. })
+    ));
+
     let mut other = readback;
     let camera = other.cameras.values_mut().next().unwrap();
     camera.settings.gain_db += 1.0;
@@ -1186,7 +1194,7 @@ fn restart_requires_the_same_board_cameras_and_readback() {
     next.warnings.push("diagnostic".into());
     next.cameras.get_mut(&names[0]).unwrap().sensor_readout_us += 1.0;
     assert!(Cameras::reopened(&revision, &first, &next).is_ok());
-    for change in 0..10 {
+    for change in 0..11 {
         let mut next = first.clone();
         let camera = next.cameras.get_mut(&names[0]).unwrap();
         match change {
@@ -1198,6 +1206,7 @@ fn restart_requires_the_same_board_cameras_and_readback() {
             5 => camera.driver_buffers += 1,
             6 => camera.connector += 1,
             7 => camera.model.push('2'),
+            9 => camera.serial.push('2'),
             8 => {
                 next.cameras.remove(&names[1]);
             }

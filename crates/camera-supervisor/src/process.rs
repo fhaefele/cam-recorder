@@ -14,8 +14,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup, CounterReport, ExitReason,
     Frame, FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
-    OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture,
-    SwitchError, Switched, ToCameras, encode, send_all,
+    OpenRefusal, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture,
+    StopCapture, SwitchError, Switched, ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -265,7 +265,7 @@ pub struct CameraProcess<'a> {
     failure: Option<Failure>,
     /// The actual request, including output settings absent from the readback.
     open_request: Option<OpenRequest>,
-    opened: Option<Opened>,
+    opening: Option<Result<Opened, OpenRefusal>>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
     /// The times of the capture that was started last.
@@ -327,7 +327,7 @@ impl<'a> CameraProcess<'a> {
             expected: Expectations::default(),
             failure: None,
             open_request: None,
-            opened: None,
+            opening: None,
             is_capturing: false,
             running: CaptureTimes::default(),
             requested: None,
@@ -367,7 +367,13 @@ impl<'a> CameraProcess<'a> {
 
     /// The successful open response from this process, once received.
     pub fn opened(&self) -> Option<&Opened> {
-        self.opened.as_ref()
+        self.opening.as_ref()?.as_ref().ok()
+    }
+
+    /// The unsuccessful open response, including whatever was read back.
+    /// The process must still be closed and its release checked.
+    pub fn refusal(&self) -> Option<&OpenRefusal> {
+        self.opening.as_ref()?.as_ref().err()
     }
 
     /// Lets the process fill the slots of the pool until it is requested back.
@@ -722,17 +728,21 @@ impl<'a> CameraProcess<'a> {
         Ok(Some(match message {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
-                // A search or a setting readback also proves board access,
-                // even if the group could not be opened for capture.
-                self.has_used_board |= matches!(
-                    &result,
-                    Ok(_)
-                        | Err(
-                            CameraError::CamerasMissing { .. } | CameraError::SettingDiffers { .. }
-                        )
-                );
-                self.opened = result.as_ref().ok().cloned();
-                Event::Opened(result)
+                self.has_used_board |= match &result {
+                    Ok(_) => true,
+                    // Both a scan for missing cameras and a setting read
+                    // require the board, even without a complete readback.
+                    Err(refusal) => {
+                        refusal.readback.is_some()
+                            || matches!(
+                                refusal.error,
+                                CameraError::SettingDiffers { .. }
+                                    | CameraError::CamerasMissing { .. }
+                            )
+                    }
+                };
+                self.opening = Some(result.clone());
+                Event::Opened(result.map_err(|refusal| refusal.error))
             }
             FromCameras::PoolTaken { handover } => {
                 self.check_handover(Some(handover))?;
@@ -821,7 +831,7 @@ impl<'a> CameraProcess<'a> {
             }
             // Capture reports can precede Started, but never a successful
             // Opened. This also applies while draining a failed open.
-            _ if self.opened.is_none() => {
+            _ if self.opened().is_none() => {
                 return Err("a capture report before the cameras opened".to_owned());
             }
             FromCameras::Group(group) => {

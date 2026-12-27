@@ -84,28 +84,35 @@ fn is_started_as_a_camera_process() {
             assert!(matches!(next(), ToCameras::Open(_)));
             send(FromCameras::Opened(Err(CameraError::CamerasMissing {
                 missing: vec!["synthetic".into()],
-            })));
+            }
+            .into())));
             assert_eq!(next(), ToCameras::Close);
             let error = CameraError::failed("capture failed");
             send(FromCameras::Fault(error.into()));
             send(FromCameras::Closed(Some(safe())));
             return;
         }
-        "missing then denies the board" | "differs then denies the board" => {
+        "refuses then denies the board"
+        | "differs then denies the board"
+        | "missing then denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
-            let error = if case == "missing then denies the board" {
-                CameraError::CamerasMissing {
-                    missing: vec!["synthetic".into()],
+            let refusal = match case.as_str() {
+                "refuses then denies the board" => {
+                    opened().refused(CameraError::failed("rate refused"))
                 }
-            } else {
-                CameraError::SettingDiffers {
+                "missing then denies the board" => CameraError::CamerasMissing {
+                    missing: vec!["synthetic-2".into()],
+                }
+                .into(),
+                _ => CameraError::SettingDiffers {
                     camera: Some(Camera1),
                     setting: "Width".into(),
                     requested: "120".into(),
                     actual: "124".into(),
                 }
+                .into(),
             };
-            send(FromCameras::Opened(Err(error)));
+            send(FromCameras::Opened(Err(refusal)));
             send(FromCameras::Closed(None));
             return;
         }
@@ -150,6 +157,7 @@ fn is_started_as_a_camera_process() {
 fn opened() -> Opened {
     let synthetic = || "synthetic".to_owned();
     Opened {
+        board_hz: None,
         board: BoardFacts {
             serial: synthetic(),
             model: synthetic(),
@@ -429,8 +437,9 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         ("closes twice", Outputs::Unknown),
         ("closes and goes on", Outputs::Unknown),
         ("denies the board", Outputs::Unknown),
-        ("missing then denies the board", Outputs::Unknown),
+        ("refuses then denies the board", Outputs::Unknown),
         ("differs then denies the board", Outputs::Unknown),
+        ("missing then denies the board", Outputs::Unknown),
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
@@ -438,6 +447,10 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         let opened = next(&mut process).unwrap();
         if case.ends_with("then denies the board") {
             assert!(matches!(opened, Event::Opened(Err(_))));
+            assert_eq!(
+                process.refusal().unwrap().readback.is_some(),
+                case == "refuses then denies the board"
+            );
         } else {
             assert!(matches!(opened, Event::Opened(Ok(_))));
         }

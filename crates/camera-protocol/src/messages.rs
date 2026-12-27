@@ -4,7 +4,7 @@ use cam_recorder_config::{CameraSettings, Hardware, Readback, Settings};
 use cam_recorder_images::{FilledSlot, Grant, ImageShape, SlotLayout};
 use cam_recorder_model::{CameraName, PixelFormat};
 
-use crate::{Discovery, MonotonicNanos, wire_enum, wire_struct};
+use crate::{CameraLimits, Discovery, MonotonicNanos, wire_enum, wire_struct};
 
 /// What the recorder sends.
 ///
@@ -70,7 +70,7 @@ pub enum ToCameras {
 /// What the camera process sends.
 #[derive(Debug, PartialEq)]
 pub enum FromCameras {
-    Opened(Result<Opened, CameraError>),
+    Opened(Result<Opened, OpenRefusal>),
     PoolTaken {
         handover: u64,
     },
@@ -192,11 +192,47 @@ impl OpenRequest {
     }
 }
 
+/// Why the opening failed, with measurements made before giving the board back.
+/// An opening with measurements still needs the release report in [`FromCameras::Closed`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenRefusal {
+    pub error: CameraError,
+    pub readback: Option<Box<RejectedSettings>>,
+}
+
+impl From<CameraError> for OpenRefusal {
+    fn from(error: CameraError) -> Self {
+        Self {
+            error,
+            readback: None,
+        }
+    }
+}
+
+impl fmt::Display for OpenRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// Settings that were read back after writing the whole group. Only the cameras
+/// whose speeds were read successfully are present in [`Self::cameras`].
+/// This evidence can explain a refusal. It never authorizes a capture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RejectedSettings {
+    pub applied: Readback,
+    pub cameras: BTreeMap<CameraName, CameraFacts>,
+    pub board_hz: Option<f64>,
+}
+
 /// The cameras are set up, the pulses are stopped, the acknowledgement is low,
 /// and all of this was read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
     pub board: BoardFacts,
+    /// Highest rate for the actual image shapes and negotiated PCIe connection.
+    /// Unknown when the operating system cannot report the connection.
+    pub board_hz: Option<f64>,
     pub applied: Readback,
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
@@ -217,6 +253,8 @@ pub struct BoardFacts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraFacts {
+    /// Read from the camera connected to this DMA channel.
+    pub serial: String,
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,
@@ -236,7 +274,32 @@ pub struct CameraFacts {
     pub link: Result<String, CameraError>,
 }
 
+impl CameraFacts {
+    /// The speeds and readout time measured with this exposure.
+    pub fn limits(&self, exposure_us: f64) -> CameraLimits {
+        CameraLimits {
+            sensor_hz: self.highest_acquisition_rate_hz,
+            link_hz: self.highest_transfer_rate_hz,
+            exposure_us,
+            readout_us: self.sensor_readout_us,
+        }
+    }
+}
+
 impl Opened {
+    /// Keep the measurements from an unsuccessful inspection apart from any
+    /// settings that a capture can use.
+    pub fn refused(self, error: CameraError) -> OpenRefusal {
+        OpenRefusal {
+            error,
+            readback: Some(Box::new(RejectedSettings {
+                applied: self.applied,
+                cameras: self.cameras,
+                board_hz: self.board_hz,
+            })),
+        }
+    }
+
     /// The shortest [`StartCapture::quiet`]: exposure and readout, each of the
     /// camera that needs longest, and one period for the transfer.
     pub fn shortest_quiet(&self) -> Duration {
@@ -847,14 +910,22 @@ wire_struct!(BoardFacts {
     applet,
     sdk_version,
 });
+wire_struct!(OpenRefusal { error, readback });
+wire_struct!(RejectedSettings {
+    applied,
+    cameras,
+    board_hz
+});
 wire_struct!(Opened {
     board,
+    board_hz,
     applied,
     cameras,
     generator,
     warnings,
 });
 wire_struct!(CameraFacts {
+    serial,
     model,
     connector,
     channel,
