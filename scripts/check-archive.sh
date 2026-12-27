@@ -8,7 +8,7 @@
 set -eu
 
 old=$1 new=$2
-home=$HOME
+home=$(printf %s "$HOME" | sed 's/[].[*^$\\]/\\&/g')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export HOME="$work/home"
@@ -32,13 +32,22 @@ done
 tar -xzf "$old" -C "$work/old"
 tar -xzf "$new" -C "$work/new"
 release=$(echo "$work"/old/*)
-if grep -r -l -e fglib5 -e siso_genicam -e Fg_Init "$release"; then
-    fail "these files use the camera SDK"
-fi
+# Names the files that match. Without -F, because that option of busybox ignores
+# everything after a zero byte.
+find_text() {
+    grep -r -l -e "$@"
+}
+printf 'program\000 /home/somebody/\n' >"$work/sample"
+find_text /home/ "$work/sample" >/dev/null || fail "grep cannot search programs here"
+for name in fglib5 siso_genicam Fg_Init; do
+    if find_text "$name" "$release"; then
+        fail "these files use the camera SDK"
+    fi
+done
 # The home directory of this computer, and those of the usual build computers. In
 # a container the first one is not where the programs were built.
-for path in "$home/" /home/ /Users/ "\\Users\\"; do
-    if [ "$path" != // ] && grep -r -l -F -e "$path" "$work/old" "$work/new"; then
+for path in "$home/" /home/ /Users/ "\\\\Users\\\\"; do
+    if [ "$path" != // ] && find_text "$path" "$work/old" "$work/new"; then
         fail "these files contain the path $path of a build computer"
     fi
 done

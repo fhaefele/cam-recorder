@@ -10,7 +10,7 @@ use std::{
     error::Error,
     fs::{self, File},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{MAIN_SEPARATOR, Path, PathBuf},
     process::{Command, ExitCode},
 };
 
@@ -52,6 +52,9 @@ struct Arguments {
     /// The directory for the archive
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
+    /// A directory of this computer whose path no program may contain
+    #[arg(long, value_name = "DIRECTORY")]
+    private: Vec<String>,
     #[arg(required = true, value_name = "PROGRAM")]
     programs: Vec<PathBuf>,
 }
@@ -71,10 +74,21 @@ fn main() -> ExitCode {
 }
 
 fn package(arguments: &Arguments) -> Result<PathBuf, Box<dyn Error>> {
+    // Windows accepts both separators.
+    let private: Vec<_> = arguments
+        .private
+        .iter()
+        .map(|directory| directory.trim_end_matches(MAIN_SEPARATOR))
+        .filter(|directory| !directory.is_empty())
+        .map(|directory| format!("{directory}{MAIN_SEPARATOR}"))
+        .flat_map(|directory| [directory.replace(MAIN_SEPARATOR, "/"), directory])
+        .collect();
+    let private: Vec<_> = private.iter().map(String::as_str).collect();
     let mut contents = BTreeMap::new();
     let mut version = None;
     for path in &arguments.programs {
-        let program = read_program(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let program =
+            read_program(path, &private).map_err(|error| format!("{}: {error}", path.display()))?;
         if version.get_or_insert(program.version.clone()) != &program.version {
             return Err("the programs have different versions".into());
         }
@@ -121,18 +135,20 @@ struct Built {
     content: Vec<u8>,
 }
 
-fn read_program(path: &Path) -> Result<Built, Box<dyn Error>> {
+fn read_program(path: &Path, private: &[&str]) -> Result<Built, Box<dyn Error>> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| is_program(name))
         .ok_or("this is not a program of cam-recorder")?;
     let content = fs::read(path)?;
-    let vendor = vendor_name(&content);
-    if let Some(vendor) = vendor {
+    if let Some(vendor) = find_any(&content, &VENDOR_NAMES) {
         return Err(
             format!("it uses the camera SDK ({vendor}), which must not be passed on").into(),
         );
+    }
+    if let Some(directory) = find_any(&content, private) {
+        return Err(format!("it contains the path {directory} of this computer").into());
     }
     let command = name.strip_suffix(EXE_SUFFIX).unwrap_or(name);
     if command == CAMERA_PROGRAM {
@@ -155,16 +171,17 @@ fn read_program(path: &Path) -> Result<Built, Box<dyn Error>> {
     })
 }
 
-fn vendor_name(content: &[u8]) -> Option<&'static str> {
+fn find_any<'n>(content: &[u8], names: &[&'n str]) -> Option<&'n str> {
     // Few bytes begin a name, and only there the names are compared.
-    let begins = |byte: u8| VENDOR_NAMES.iter().any(|name| name.as_bytes()[0] == byte);
+    let begins = |byte: u8| names.iter().any(|name| name.as_bytes()[0] == byte);
     let is_first: [bool; 256] = std::array::from_fn(|byte| begins(byte as u8));
     (0..content.len())
         .filter(|&at| is_first[usize::from(content[at])])
         .find_map(|at| {
             let rest = &content[at..];
-            VENDOR_NAMES
-                .into_iter()
+            names
+                .iter()
+                .copied()
                 .find(|name| rest.starts_with(name.as_bytes()))
         })
 }
