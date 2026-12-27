@@ -588,12 +588,12 @@ fn a_session_must_fit_to_the_last_byte() {
         let available = Available::measure(&machine, Path::new("/srv")).unwrap();
         budget.require(&available, takes)
     };
-    assert_eq!(require(1_204_748_288, 39_771_136), Ok(()));
+    assert_eq!(require(1_741_619_200, 39_771_136), Ok(()));
     assert_eq!(
-        require(1_204_748_287, 39_771_135).unwrap_err().to_string(),
+        require(1_741_619_199, 39_771_135).unwrap_err().to_string(),
         "Cannot record to /srv/takes: \
          record estimate exceeds available memory \
-         (1204748288 B required, 1204748287 B available), \
+         (1741619200 B required, 1741619199 B available), \
          record estimate exceeds free disk space \
          (39771136 B required, 39771135 B available)"
     );
