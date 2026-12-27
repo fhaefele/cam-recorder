@@ -5,6 +5,8 @@ mod chunk;
 mod images;
 mod metadata;
 
+pub(crate) use images::CHUNK_ROWS;
+
 use std::{fs, num::NonZeroUsize, ops::Range, path::Path};
 
 use crate::{

@@ -2,10 +2,12 @@ use std::{error::Error, fmt};
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
 use cam_recorder_images::{CameraImage, ImageShape};
-use cam_recorder_recording::layout::{MAX_GROUP_BYTES, MAX_IMAGE_BYTES};
+use cam_recorder_recording::layout::{
+    MAX_CHUNKS, MAX_GROUP_BYTES, MAX_ID_CHARACTERS, MAX_IMAGE_BYTES,
+};
 use cam_recorder_timing::FrameRate;
 
-use crate::text::MAX_ATTRIBUTE_BYTES;
+use crate::{text::MAX_ATTRIBUTE_BYTES, write::CHUNK_ROWS};
 
 /// The largest text that readers of recordings accept.
 const MAX_TEXT_BYTES: usize = 4 << 20;
@@ -69,8 +71,15 @@ impl SessionRecord {
         let settings = applied.settings();
         let timing = settings.check_timing();
         timing.map_err(|error| UnstorableSession(error.to_string()))?;
-        let mut group_bytes = 0;
+        let (mut group_bytes, mut group_chunks) = (0, 0);
         for (camera, declared) in &settings.cameras {
+            let characters = declared.hardware_id.chars().count();
+            if characters > MAX_ID_CHARACTERS {
+                return Err(UnstorableSession(format!(
+                    "the hardware identity of {camera} has {characters} characters, but a \
+                     recording can only hold {MAX_ID_CHARACTERS}"
+                )));
+            }
             let region = declared.settings.readout_region;
             let shape = ImageShape::new(region, settings.pixel_format)
                 .map_err(|error| UnstorableSession(format!("{camera}: {error}")))?;
@@ -82,11 +91,20 @@ impl SessionRecord {
                 )));
             }
             group_bytes += bytes;
+            group_chunks += shape.height().div_ceil(CHUNK_ROWS) as u64;
         }
         if group_bytes > MAX_GROUP_BYTES {
             return Err(UnstorableSession(format!(
                 "one image of every camera takes {group_bytes} bytes together, but a recording \
                  can only hold {MAX_GROUP_BYTES}"
+            )));
+        }
+        let groups = u64::from(settings.recording.window.total_frames());
+        let chunks = groups * group_chunks;
+        if chunks > MAX_CHUNKS {
+            return Err(UnstorableSession(format!(
+                "the images of a recording are stored in {chunks} parts of up to {CHUNK_ROWS} \
+                 rows, but it can only hold {MAX_CHUNKS}"
             )));
         }
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)

@@ -3,7 +3,7 @@
 use crate::{
     budget::MetadataUse,
     consistency::{self, DerivedCounts, Rows, slot},
-    container::{Container, Element, Filter, MAX_CHUNKS, Storage, Unreadable, product},
+    container::{Container, Element, Filter, Storage, Unreadable, product},
     contents::{
         Camera, Compression, Configuration, Contents, Counts, Observations, Omitted, Rejections,
         StoredImages, StoredJson, Trigger,
@@ -11,7 +11,7 @@ use crate::{
     findings::Impact,
     images::{self, Images},
     json,
-    layout::{self, Column, MAX_GROUP_BYTES},
+    layout::{self, Column, MAX_CHUNKS, MAX_GROUP_BYTES, MAX_ID_CHARACTERS},
     loader::{DictionaryColumn, Loader, MAX_ROWS},
     session_file, timeline,
     value::{Attributes, Value},
@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 const VIDEO: &str = "/Video";
-const MAX_ID_CHARACTERS: usize = 512;
 
 /// Reads everything but the images of an indexed file that has the marker of a
 /// recording. The second part says where the images of each camera are.

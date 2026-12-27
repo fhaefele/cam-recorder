@@ -73,7 +73,8 @@ impl Setup {
         }
     }
 
-    fn toml(&self) -> String {
+    /// The session file.
+    pub fn toml(&self) -> String {
         let mut text = format!(
             "schema_version = 2\n\
              [hardware]\nboard_serial = \"SYN-BOARD\"\nframe_rate_hz = 125\npulse_width_us = 7\n\
@@ -100,15 +101,15 @@ pub fn hardware_id(camera: CameraName) -> String {
 const EXPOSURE_US: f64 = 1498.5;
 
 /// The cameras report values that differ a little from the requested ones.
-pub fn session_record(setup: &Setup, exposure_us: f64) -> Result<SessionRecord, UnstorableSession> {
-    let declared = DeclaredSession::parse(setup.toml().as_bytes()).unwrap();
+pub fn session_record(toml: &str, exposure_us: f64) -> Result<SessionRecord, UnstorableSession> {
+    let declared = DeclaredSession::parse(toml.as_bytes()).unwrap();
     let requested = declared.with_directory(Path::new("/srv/takes")).unwrap();
     let settings = requested.settings();
+    let pixel_format = settings.pixel_format;
     let cameras = settings.cameras.iter().map(|(&name, camera)| {
         let mut settings = camera.settings.clone();
         settings.gain_db = 0.24 + name as u8 as f64 / 1000.0;
         settings.exposure_time_us = exposure_us;
-        let pixel_format = setup.format;
         (
             camera.hardware_id.clone(),
             CameraReadback {
@@ -189,7 +190,7 @@ impl Rig {
     }
 
     pub fn in_directory(setup: Setup, directory: tempfile::TempDir) -> Self {
-        let session = session_record(&setup, EXPOSURE_US).unwrap();
+        let session = session_record(&setup.toml(), EXPOSURE_US).unwrap();
         let settings = session.applied.settings();
         let shapes: BTreeMap<_, _> = settings
             .cameras

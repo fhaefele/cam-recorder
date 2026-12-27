@@ -156,7 +156,7 @@ fn a_session_of_which_no_recording_can_be_stored_is_refused() {
     let refused = |cameras: &[CameraName], (width, height), format, exposure_us| {
         let mut setup = Setup::with(format);
         setup.cameras = cameras.iter().map(|&name| (name, width, height)).collect();
-        let error = session_record(&setup, exposure_us).err();
+        let error = session_record(&setup.toml(), exposure_us).err();
         error.map_or(String::new(), |error| error.to_string())
     };
     let (two, three) = ([Camera1, Camera2], [Camera1, Camera2, Camera3]);
@@ -168,6 +168,42 @@ fn a_session_of_which_no_recording_can_be_stored_is_refused() {
     assert!(error.contains("an image of camera1 takes"), "{error}");
     let error = refused(&two, (24, 260), mono8, 9000.0);
     assert!(error.contains("exposure"), "{error}");
+}
+
+#[test]
+fn a_session_whose_recordings_have_too_many_parts_is_refused() {
+    use CameraName::*;
+    let refused = |height, frames: u32| {
+        let mut setup = Setup::small();
+        setup.cameras = [Camera1, Camera2, Camera3, Camera4]
+            .map(|camera| (camera, 16, height))
+            .into();
+        (setup.pre, setup.post) = (1, frames - 1);
+        let error = session_record(&setup.toml(), 1500.0).err();
+        error.map_or(String::new(), |error| error.to_string())
+    };
+    // The last chunk of an image counts even if it has only a few rows.
+    let error = refused(2564, 100_000);
+    assert!(error.contains("4400000 parts"), "{error}");
+    assert_eq!(refused(2560, 100_000), "");
+    // The limit is 4194304 = 4 * 16 * 65536.
+    assert_eq!(refused(4096, 65_536), "");
+    assert_ne!(refused(4096, 65_537), "");
+}
+
+#[test]
+fn a_session_with_a_camera_identity_that_is_too_long_is_refused() {
+    // Counted in characters, not in bytes.
+    for character in ["A", "Ä"] {
+        let session = |characters| {
+            let id = character.repeat(characters);
+            let toml = Setup::small().toml().replace(&hardware_id(THREE), &id);
+            session_record(&toml, 1500.0)
+        };
+        session(512).unwrap();
+        let error = session(513).unwrap_err().to_string();
+        assert!(error.contains("camera3 has 513 characters"), "{error}");
+    }
 }
 
 /// The reader has a limit for the memory that the list of the losses needs.

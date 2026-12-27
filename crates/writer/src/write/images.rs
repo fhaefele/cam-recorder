@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// The rows of a chunk, unless the images have fewer.
-const CHUNK_ROWS: usize = 256;
+pub(crate) const CHUNK_ROWS: usize = 256;
 /// Compressed chunks that may wait for the disk, for each thread.
 const CHUNKS_PER_THREAD: usize = 2;
 /// After so many chunks the images so far can be found in the file.

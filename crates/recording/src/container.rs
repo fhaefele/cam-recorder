@@ -37,7 +37,7 @@ use std::{
 };
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
-pub(crate) use chunks::{Chunk, Index, Listed, MAX_CHUNKS};
+pub(crate) use chunks::{Chunk, Index, Listed};
 
 /// Members of all groups together. The recorder writes about 40 per camera.
 const MAX_MEMBERS: usize = 4096;
@@ -651,6 +651,7 @@ fn refuse<'a>(nodes: impl Iterator<Item = &'a mut Node>, problems: &BTreeMap<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::MAX_CHUNKS;
     use rust_hdf5::{
         FilterPipeline, H5Dataset, H5File,
         format::{LibverBound, checksum::checksum_metadata, messages::datatype::BitPad},

@@ -8,6 +8,12 @@
 pub const MAX_IMAGE_BYTES: u64 = 32 << 20;
 /// The same for one image of every camera together.
 pub const MAX_GROUP_BYTES: u64 = 2 * MAX_IMAGE_BYTES;
+/// Chunks of the images of all cameras together. 100,000 images of four cameras
+/// with 2048 lines have 3.2 million. A list of them needs 64 MiB, whether they
+/// were written or not.
+pub const MAX_CHUNKS: u64 = 4 << 20;
+/// The longest hardware identity of a camera, in characters.
+pub const MAX_ID_CHARACTERS: usize = 512;
 
 /// The type of a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

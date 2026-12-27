@@ -14,10 +14,6 @@ use rust_hdf5::format::{
 };
 use std::{num::NonZeroU32, ops::Range};
 
-/// Chunks of all datasets of a file together. 100,000 images of four cameras
-/// with 2048 lines have 3.2 million. A list of them needs 64 MiB, whether they
-/// were written or not.
-pub(crate) const MAX_CHUNKS: u64 = 4 << 20;
 /// Larger pages would be read before their size is known to be right.
 const MAX_PAGE_BITS: u8 = 16;
 
