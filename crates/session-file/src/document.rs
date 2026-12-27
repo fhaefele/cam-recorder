@@ -9,6 +9,10 @@ use toml_parser::{
 
 type Span = Range<usize>;
 
+const LAST_EDIT: &str = "# last edited: ";
+/// Marks a line that only stays for its comment.
+const MOVED: &str = " was here";
+
 /// Where the parts of a session file are.
 ///
 /// The text must be a valid session file. So there are only tables of the top level
@@ -190,29 +194,59 @@ impl<'a> Document<'a> {
         }
     }
 
-    /// Takes the key away. Comments of it and in it stay.
+    /// Takes the key away.
+    ///
+    /// If somebody wrote a comment for it, a comment with the old line stays. Otherwise
+    /// the remark would seem to belong to the next key.
     pub(crate) fn remove(&mut self, table: &str, key: &str) {
         let Some(index) = self.entry(table, key) else {
             return;
         };
         let entry = &self.entries[index];
+        let line_start = self.line_start(entry.key_start);
         let line_end = self.line_end(entry.value.end);
-        let rest = self.text[entry.value.end..line_end].trim();
+        let behind = self.text[entry.value.end..line_end].trim();
         let comments: Vec<&str> = entry
             .comments
             .iter()
             .map(|comment| &self.text[comment.clone()])
-            .chain((!rest.is_empty()).then_some(rest))
+            .chain((!behind.is_empty()).then_some(behind))
             .collect();
-        let line_start = self.line_start(entry.key_start);
-        let edit = if comments.is_empty() {
+        let is_explained = self.own_lines().any(|comment| {
+            let text = &self.text[comment.clone()];
+            self.next_line(self.line_end(comment.end)) == line_start
+                && !is_last_edit(text)
+                && !(text.contains(" = ") && text.contains(MOVED))
+        });
+        let edit = if comments.is_empty() && !is_explained {
             (line_start..self.next_line(line_end), String::new())
         } else {
-            let indent = &self.text[line_start..entry.key_start];
-            let between = format!("{}{indent}", self.newline());
-            (entry.key_start..line_end, comments.join(&between))
+            let name = self.text[entry.key_start..entry.value.start].trim_end();
+            let name = name.strip_suffix('=').unwrap_or(name).trim_end();
+            let value = if entry.items.is_empty() {
+                // A string can go over several lines, a comment cannot.
+                let words = self.text[entry.value.clone()].split_whitespace();
+                words.collect::<Vec<_>>().join(" ")
+            } else {
+                let items = entry.items.iter().map(|item| &self.text[item.clone()]);
+                format!("[{}]", items.collect::<Vec<_>>().join(", "))
+            };
+            let mut line = format!("# {name} = {value}{MOVED}");
+            for comment in comments {
+                line += " ";
+                line += comment;
+            }
+            (entry.key_start..line_end, line)
         };
         self.edits.push(edit);
+    }
+
+    /// The comments that have a line of their own.
+    fn own_lines(&self) -> impl Iterator<Item = &Span> {
+        self.comments.iter().filter(|span| {
+            let before = &self.text[self.line_start(span.start)..span.start];
+            before.trim().is_empty()
+        })
     }
 
     fn add(&mut self, table: &str, key: &str, value: &str) {
@@ -254,20 +288,15 @@ impl<'a> Document<'a> {
         self.edits.push((at..at, line));
     }
 
-    /// Replaces the first line with a comment that starts with `start`, or puts
-    /// `comment` on a new first line.
-    pub(crate) fn set_comment(&mut self, start: &str, comment: &str) {
+    /// Notes the time of this change in place of the last one, or on a new first line.
+    pub(crate) fn set_last_edit(&mut self, time: &str) {
+        let comment = format!("{LAST_EDIT}{time}");
         let old = self
-            .comments
-            .iter()
-            .filter(|span| {
-                let before = &self.text[self.line_start(span.start)..span.start];
-                before.trim().is_empty()
-            })
-            .find(|span| self.text[(*span).clone()].starts_with(start));
+            .own_lines()
+            .find(|span| is_last_edit(&self.text[(*span).clone()]));
         let edit = match old {
-            Some(old) => (old.clone(), comment.to_owned()),
-            None => (0..0, format!("{comment}{}", self.newline())),
+            Some(old) => (old.clone(), comment),
+            None => (0..0, comment + self.newline()),
         };
         self.edits.push(edit);
     }
@@ -338,4 +367,27 @@ fn spaced(value: &str) -> String {
     } else {
         value.to_owned()
     }
+}
+
+/// Whether a comment is the one that a save writes, and not a remark of somebody that
+/// begins with the same words.
+fn is_last_edit(comment: &str) -> bool {
+    let is_like = |text: &str, form: &str| {
+        text.len() == form.len()
+            && text
+                .bytes()
+                .zip(form.bytes())
+                .all(|(byte, form)| match form {
+                    b'0' => byte.is_ascii_digit(),
+                    _ => byte == form,
+                })
+    };
+    let Some((time, zone)) = comment
+        .strip_prefix(LAST_EDIT)
+        .and_then(|text| text.split_at_checked("0000-00-00T00:00:00".len()))
+    else {
+        return false;
+    };
+    // Earlier recorders wrote the local time.
+    is_like(time, "0000-00-00T00:00:00") && (is_like(zone, "+00:00") || is_like(zone, "-00:00"))
 }

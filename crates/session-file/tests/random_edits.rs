@@ -3,9 +3,9 @@
 
 mod support;
 
-use std::{fs, time::SystemTime};
+use std::{collections::BTreeMap, fs, time::SystemTime};
 
-use cam_recorder_config::TunedValues;
+use cam_recorder_config::{AppliedSession, TunedValues};
 use cam_recorder_model::PixelFormat;
 use cam_recorder_session_file::SessionFile;
 use proptest::{prelude::*, sample::select};
@@ -203,13 +203,13 @@ const TUNED: [&str; 11] = [
     "_trigger_frames",
 ];
 
-/// All comments without the one about the last edit, sorted.
+/// The text of all comments, sorted, without what a save adds.
 fn comments(text: &str) -> Vec<&str> {
     let mut comments: Vec<&str> = text
         .lines()
-        .filter(|line| !line.starts_with("# last edited:"))
-        .filter_map(|line| Some(&line[line.rfind("# ")?..]))
-        .filter(|comment| !comment.starts_with("# 7"))
+        .flat_map(|line| line.split("# ").skip(1).map(str::trim))
+        .filter(|comment| !comment.starts_with("7\""))
+        .filter(|comment| !comment.starts_with("last edited:") && !comment.ends_with(" was here"))
         .collect();
     comments.sort_unstable();
     comments
@@ -224,20 +224,31 @@ fn unrelated(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The keys below each `[table]`.
-fn written_keys(text: &str) -> Vec<(String, String)> {
+/// The lines below each `[table]` by their key, without the line of the key itself.
+type Lines = BTreeMap<(String, String), String>;
+
+fn written_lines(text: &str) -> Lines {
     let mut table = String::new();
-    let mut keys = Vec::new();
+    let mut lines = Lines::new();
+    let mut last = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix('[') {
             table = rest.split(']').next().unwrap().to_owned();
-        } else if let Some((key, _)) = line.split_once(" = ")
+            last = None;
+        } else if let Some((key, value)) = line.split_once(" = ")
             && !key.starts_with('#')
         {
-            keys.push((table.clone(), key.trim_matches('"').to_owned()));
+            let key = (table.clone(), key.trim_matches('"').to_owned());
+            lines.insert(key.clone(), value.to_owned());
+            last = Some(key);
+        } else if line.starts_with([' ', ']'])
+            && let Some(key) = &last
+        {
+            // The next line of a region.
+            *lines.get_mut(key).unwrap() += line;
         }
     }
-    keys
+    lines
 }
 
 proptest! {
@@ -252,11 +263,11 @@ proptest! {
         let mut file = SessionFile::read(&path).unwrap();
         for change in changes {
             let applied = applied(file.session(), |values| change.make(values));
-            let changed = applied.canonical_json() != file.session().canonical_json();
-            file = file.save(&applied, SystemTime::now()).unwrap().file;
+            let before = fs::read_to_string(&path).unwrap();
+            let next = file.save(&applied, SystemTime::now()).unwrap().file;
             let saved = fs::read_to_string(&path).unwrap();
             let read = SessionFile::read(&path).unwrap();
-            prop_assert_eq!(&read, &file);
+            prop_assert_eq!(&read, &next);
             prop_assert_eq!(read.session().canonical_json(), applied.canonical_json());
 
             prop_assert_eq!(comments(&saved), comments(&text), "{}", saved);
@@ -265,20 +276,53 @@ proptest! {
                 prop_assert!(lines.any(|other| other == line), "{} is missing in {}", line, saved);
             }
             prop_assert_eq!(saved.contains("\r\n"), text.contains("\r\n"));
-            if headers_only && changed {
-                let compact = applied.compact_tables();
-                let keys = written_keys(&saved);
-                for (name, values) in applied.tables() {
-                    if !name.starts_with("camera") || name == "camera" {
-                        continue;
-                    }
-                    for key in values.keys() {
-                        let is_written = keys.contains(&(name.to_owned(), (*key).to_owned()));
-                        let needed = compact[name].contains_key(key);
-                        prop_assert_eq!(is_written, needed, "{}.{} in {}", name, key, saved);
-                    }
-                }
+            if headers_only {
+                check_places(&file, &applied, &before, &saved)?;
             }
+            file = next;
         }
     }
+}
+
+/// Settings without a change stay as they are, and the others follow the majority.
+fn check_places(
+    file: &SessionFile,
+    applied: &AppliedSession,
+    before: &str,
+    saved: &str,
+) -> Result<(), TestCaseError> {
+    let (old, new) = (file.session().tables(), applied.tables());
+    let compact = applied.compact_tables();
+    let (before, after) = (written_lines(before), written_lines(saved));
+    let cameras: Vec<&str> = applied
+        .settings()
+        .cameras
+        .keys()
+        .map(|name| name.as_str())
+        .collect();
+    let mut tables = cameras.clone();
+    tables.push("camera");
+    for key in new["camera1"].keys().copied() {
+        let is_changed = cameras
+            .iter()
+            .any(|camera| old[camera][key] != new[camera][key]);
+        for table in &tables {
+            let line = |lines: &Lines| lines.get(&((*table).to_owned(), key.to_owned())).cloned();
+            let (was, is) = (line(&before), line(&after));
+            if !is_changed {
+                prop_assert_eq!(was, is, "{}.{} in {}", table, key, saved);
+                continue;
+            }
+            let needed = compact[table].contains_key(key);
+            // What applies as the default already is not written for a camera or for all.
+            prop_assert!(
+                is.is_some() == needed || (was.is_none() && is.is_none()),
+                "{}.{} in {}",
+                table,
+                key,
+                saved
+            );
+        }
+    }
+    Ok(())
 }

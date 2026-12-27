@@ -118,16 +118,92 @@ fn only_changed_values_are_written() {
 }
 
 #[test]
-fn a_shared_value_moves_to_the_common_table_and_its_comments_stay() {
+fn a_shared_value_moves_to_the_common_table_as_it_was_written() {
     let content = saved(SESSION, |values| {
         for camera in [Camera2, Camera4] {
             gain(values, camera, 6.0);
         }
     });
     assert!(content.contains(
-        "  hardware_id = \"cam-left\"\n  # the lens of this one is dark\n  # measured\n\n[camera2]"
+        "  # the lens of this one is dark\n  # gain_db = \"6 dB\" was here # measured\n\n[camera2]"
     ));
-    assert!(content.contains("\"2.5 ms\" # bright enough\ngain_db = 6.0\n\n  [camera1]"));
+    assert!(content.contains("\"2.5 ms\" # bright enough\ngain_db = \"6 dB\"\n\n  [camera1]"));
+}
+
+/// The common table and three cameras, each with these lines.
+fn with_tables(tables: [&str; 3]) -> String {
+    let [common, first, second] = tables;
+    format!(
+        "schema_version = 2
+[hardware]
+board_serial = \"b\"
+frame_rate_hz = 50
+pulse_width_us = 5
+[camera]
+roi = [0, 0, 64, 32]
+{common}[camera1]
+hardware_id = \"cam-left\"
+{first}[camera2]
+hardware_id = \"cam-right\"
+{second}[recording]
+directory = \"/srv\"
+pre_trigger_frames = 1
+post_trigger_frames = 1
+"
+    )
+}
+
+/// Saves another gain of a camera and returns the content without the first line, which
+/// has the time.
+fn with_gain(content: &str, camera: CameraName, gain_db: f64) -> String {
+    let content = saved(content, |values| gain(values, camera, gain_db));
+    content.split_once('\n').unwrap().1.to_owned()
+}
+
+#[test]
+fn a_value_that_nobody_changed_stays_where_and_how_it_is() {
+    // Both cameras have the same exposure, which could be a common one.
+    let exposure = "exposure_time_us = \"2 ms\" # left lamp, measured 12 May\n";
+    let left = format!("{exposure}gain_db = 1\n");
+    let before = with_tables(["", &left, exposure]);
+    let expected = before.replace("gain_db = 1\n", "gain_db = 3.5\n");
+    assert_eq!(with_gain(&before, Camera1, 3.5), expected);
+
+    // Only half of the cameras use the common exposure, and one gamma is the default.
+    let common = "exposure_time_us = \"4 ms\"\n";
+    let right = "exposure_time_us = \"5 ms\"\ngamma = 0.5\ngain_db = 1\n";
+    let before = with_tables([common, "", right]);
+    let expected = before.replace("gain_db = 1\n", "gain_db = 3.5\n");
+    assert_eq!(with_gain(&before, Camera2, 3.5), expected);
+}
+
+#[test]
+fn a_default_is_not_written_for_the_other_cameras() {
+    let before = with_tables(["", "", ""]);
+    let right = "hardware_id = \"cam-right\"\n";
+    let expected = before.replace(right, &format!("{right}gain_db = 3.5\n"));
+    assert_eq!(with_gain(&before, Camera2, 3.5), expected);
+}
+
+#[test]
+fn a_comment_of_a_value_that_moves_still_says_what_it_is_about() {
+    // The common value goes to the only camera that still has it, with its unit.
+    let before = with_tables(["gain_db = \"6 dB\" # both lamps\ngamma = 1\n", "", ""]);
+    let after = with_gain(&before, Camera2, 3.5);
+    let common = "# gain_db = \"6 dB\" was here # both lamps\ngamma = 1\n";
+    let expected = with_tables([common, "gain_db = \"6 dB\"\n", "gain_db = 3.5\n"]);
+    assert_eq!(after, expected);
+
+    // Without a comment nothing stays, and an older note does not become another one.
+    let after = with_gain(&after, Camera2, 6.0);
+    let common = "# gain_db = \"6 dB\" was here # both lamps\ngamma = 1\ngain_db = \"6 dB\"\n";
+    assert_eq!(after, with_tables([common, "", ""]));
+
+    // A comment above a value would seem to belong to the next one.
+    let above = "# weak lamp\ngain_db = 6\nexposure_time_us = 900\n";
+    let after = with_gain(&with_tables(["", above, "gain_db = 1\n"]), Camera2, 6.0);
+    let above = "# weak lamp\n# gain_db = 6 was here\nexposure_time_us = 900\n";
+    assert_eq!(after, with_tables(["gain_db = 6\n", above, ""]));
 }
 
 #[test]
@@ -141,7 +217,10 @@ fn a_value_without_a_majority_is_written_for_every_camera() {
         }
     });
     // The comment inside of the region that went away is still there.
-    assert!(content.contains("[camera]\n# corner\nexposure_time_us"));
+    assert!(
+        content
+            .contains("[camera]\n# roi = [16, 32, 800, 600] was here # corner\nexposure_time_us")
+    );
     assert!(content.contains("gain_db = \"6 dB\" # measured\n  roi = [48, 32, 800, 600]\n"));
     assert!(content.contains(&region("right", 64)));
     assert!(content.contains(&region("back", 80)));
@@ -160,7 +239,8 @@ fn a_tie_is_no_majority() {
     let tie = with_gains([1.0, 1.0, 2.0, 2.0]);
     assert_eq!(tie.matches("gain_db = ").count(), 4);
     let majority = with_gains([1.0, 1.0, 1.0, 2.0]);
-    assert_eq!(majority.matches("gain_db = ").count(), 2);
+    assert_eq!(majority.matches("\ngain_db = ").count(), 2);
+    assert!(!majority.contains("\n  gain_db = "));
     assert!(majority.contains("bright enough\ngain_db = 1.0\n"));
     assert!(majority.contains("\"cam-back\"\ngain_db = 2.0\n"));
 }
@@ -268,10 +348,14 @@ post_trigger_frames = 1";
             camera.gamma = 0.75;
         }
     });
-    assert!(content.contains("[camera1]\r\nhardware_id = \"cam-left\"\r\n[camera2]"));
-    assert!(content.ends_with(
-        "post_trigger_frames = 1\r\n\r\n[camera]\r\ngain_db = 2.0\r\ngamma = 0.75\r\nroi = [0, 0, 64, 32]\r\n"
-    ), "{content}");
+    let left = "[camera1]\r\nhardware_id = \"cam-left\"\r\nroi = [0, 0, 64, 32]\r\n[camera2]";
+    assert!(content.contains(left));
+    assert!(
+        content.ends_with(
+            "post_trigger_frames = 1\r\n\r\n[camera]\r\ngain_db = 2.0\r\ngamma = 0.75\r\n"
+        ),
+        "{content}"
+    );
     assert_eq!(
         content.matches('\n').count(),
         content.matches("\r\n").count()
@@ -279,12 +363,27 @@ post_trigger_frames = 1";
 }
 
 #[test]
-fn the_time_of_the_last_edit_is_replaced() {
-    let old = SESSION.replace("[camera2]", "# last edited: yesterday\n[camera2]");
-    let content = saved(&old, |values| gain(values, Camera2, 1.0));
-    assert!(content.starts_with("# rig"));
-    assert_eq!(content.matches("# last edited: ").count(), 1);
-    assert!(content.contains("# last edited: 2023-11-14T22:13:20+00:00\n[camera2]"));
+fn only_the_note_of_an_earlier_save_is_replaced() {
+    let new = "# last edited: 2023-11-14T22:13:20+00:00";
+    for old in ["2023-11-13T01:02:03+00:00", "2020-02-29T23:59:59-05:30"] {
+        let old = SESSION.replace("[camera2]", &format!("# last edited: {old}\n[camera2]"));
+        let content = saved(&old, |values| gain(values, Camera4, 1.0));
+        assert!(content.starts_with("# rig"));
+        assert_eq!(content.matches("# last edited: ").count(), 1);
+        assert!(content.contains(&format!("{new}\n[camera2]")));
+    }
+    // Remarks of somebody stay, also one behind a value.
+    for remark in [
+        "# last edited: by Jo, swapped the lens of camera2\n[camera2]",
+        "# last edited: 2023-11-13\n[camera2]",
+        "# last edited: 2023-11-13T01:02:03+00:00 by Jo\n[camera2]",
+        "[camera2] # last edited: 2023-11-13T01:02:03+00:00",
+    ] {
+        let old = SESSION.replace("[camera2]", remark);
+        let content = saved(&old, |values| gain(values, Camera4, 1.0));
+        assert!(content.starts_with(&format!("{new}\n# rig")), "{content}");
+        assert!(content.contains(remark), "{content}");
+    }
 }
 
 #[test]

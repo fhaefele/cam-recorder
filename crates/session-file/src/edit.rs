@@ -1,6 +1,9 @@
 //! Which values of a session file have to change.
 
-use std::{collections::BTreeSet, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::SystemTime,
+};
 
 use cam_recorder_config::{AppliedSession, Session, Tables};
 use cam_recorder_model::UtcTime;
@@ -8,7 +11,7 @@ use cam_recorder_model::UtcTime;
 use crate::document::Document;
 
 const COMMON: &str = "camera";
-const LAST_EDITED: &str = "# last edited:";
+const FORMAT: &str = "pixel_format";
 
 /// The file `text`, which means `before`, changed so that it means `applied`.
 ///
@@ -43,43 +46,79 @@ pub(crate) fn updated(
             document.set(table, key, value);
         }
     }
-    document.set_comment(LAST_EDITED, &format!("{LAST_EDITED} {}", shown(at)));
+    document.set_last_edit(&shown(at));
     document.finish()
 }
 
+/// Writes the keys whose value changed for a camera, and leaves all others alone.
+///
+/// The value that more than half of the cameras share goes to the common table, and
+/// every camera with another one has its own.
 fn camera_tables(document: &mut Document<'_>, before: &Tables, applied: &AppliedSession) {
     let all = applied.tables();
     let compact = applied.compact_tables();
-    let cameras = || applied.settings().cameras.keys().map(|name| name.as_str());
-    let keys = cameras()
+    let cameras: Vec<&str> = applied
+        .settings()
+        .cameras
+        .keys()
+        .map(|name| name.as_str())
+        .collect();
+    if before[COMMON][FORMAT] != all[COMMON][FORMAT] {
+        document.set(COMMON, FORMAT, &all[COMMON][FORMAT]);
+    }
+    let keys: BTreeSet<&str> = cameras
+        .iter()
         .flat_map(|camera| all[camera].keys().copied())
-        .chain(["pixel_format"])
-        .filter(|key| *key != "hardware_id")
-        .collect::<BTreeSet<_>>();
+        .filter(|key| {
+            cameras
+                .iter()
+                .any(|camera| before[camera][key] != all[camera][key])
+        })
+        .collect();
 
     for key in keys {
         // What a camera without a value of its own gets, if there is such a camera.
-        let inherited = match before[COMMON].get(key) {
-            Some(format) => Some(format),
-            None => cameras()
-                .find(|camera| document.value(camera, key).is_none())
-                .map(|camera| &before[camera][key]),
+        let inherited = cameras
+            .iter()
+            .find(|camera| document.value(camera, key).is_none())
+            .map(|camera| &before[camera][key]);
+        // The value goes to another table as somebody wrote it, such as `"4 ms"`.
+        let written: BTreeMap<&str, &str> = cameras
+            .iter()
+            .filter_map(|camera| Some((before[camera][key].as_str(), document.value(camera, key)?)))
+            .chain(
+                inherited
+                    .map(String::as_str)
+                    .zip(document.value(COMMON, key)),
+            )
+            .filter(|(_, text)| !text.contains(['[', '\n']))
+            .collect();
+        let spelled = |value: &str| (*written.get(value).unwrap_or(&value)).to_owned();
+
+        let shared = compact[COMMON].get(key);
+        let inherited = match shared {
+            Some(value) => {
+                if inherited != Some(value) {
+                    document.set(COMMON, key, &spelled(value));
+                }
+                shared
+            }
+            None if document.has_own_line(COMMON, key) => {
+                document.remove(COMMON, key);
+                None
+            }
+            None => inherited,
         };
-        match compact[COMMON].get(key) {
-            Some(value) if inherited == Some(value) => {}
-            Some(value) => document.set(COMMON, key, value),
-            None if document.has_own_line(COMMON, key) => document.remove(COMMON, key),
-            None => {}
-        }
-        for camera in cameras().filter(|_| key != "pixel_format") {
-            let is_written = document.value(camera, key).is_some();
-            let needed = compact[camera].contains_key(key);
-            if is_written && !needed && document.has_own_line(camera, key) {
+        for camera in &cameras {
+            let value = &all[camera][key];
+            if document.value(camera, key).is_none() {
+                if inherited != Some(value) {
+                    document.set(camera, key, &spelled(value));
+                }
+            } else if shared == Some(value) && document.has_own_line(camera, key) {
                 document.remove(camera, key);
-            } else if (is_written || needed)
-                && !(is_written && before[camera][key] == all[camera][key])
-            {
-                document.set(camera, key, &all[camera][key]);
+            } else if before[camera][key] != *value {
+                document.set(camera, key, value);
             }
         }
     }
