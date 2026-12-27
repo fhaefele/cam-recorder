@@ -331,7 +331,8 @@ fn left_out(omitted: &Omitted, history: &History) -> String {
         format!(" of {}", named(&cameras))
     };
     format!(
-        "Not shown: {} more {}{kind}{cameras}, the last at {} (line {})",
+        "Not shown: {}{} more {}{kind}{cameras}, the last at {} (line {})",
+        if omitted.can_be_fewer { "up to " } else { "" },
         omitted.count,
         omitted.event,
         shown(history.since_start(omitted.last_time)),

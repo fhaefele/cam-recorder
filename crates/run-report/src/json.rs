@@ -427,6 +427,8 @@ struct OmittedFailures<'a> {
     kind: Option<&'a str>,
     camera_ids: &'a [String],
     count: u64,
+    /// Repeated ones were not recognised, so it is only an upper limit.
+    can_be_fewer: bool,
     last_line: u64,
     last_monotonic_ns: u64,
 }
@@ -511,6 +513,7 @@ impl<'a> OmittedFailures<'a> {
             kind: omitted.kind.as_deref(),
             camera_ids: &omitted.cameras,
             count: omitted.count,
+            can_be_fewer: omitted.can_be_fewer,
             last_line: omitted.last_line,
             last_monotonic_ns: omitted.last_time.0,
         }

@@ -74,7 +74,7 @@ runtime.configuration_revisions: configuration_revision configuration_sha256 fps
     post_trigger_frames pre_trigger_frames requested_configuration_sha256
 runtime.failures: acquisition_index camera_ids count event event_id kind last_line
     last_monotonic_ns line message monotonic_ns
-runtime.failures_omitted: camera_ids count event kind last_line last_monotonic_ns
+runtime.failures_omitted: camera_ids can_be_fewer count event kind last_line last_monotonic_ns
 ";
 
 /// Scripts depend on the keys. Who changes this list also has to change the

@@ -21,7 +21,8 @@ const MAX_OF_GROUP: usize = 32;
 /// Groups of their own for a camera. A damaged log can name ever more cameras,
 /// which then share the group without a camera.
 const MAX_CAMERA_GROUPS: usize = 64;
-/// Conditions that are remembered to recognise a repeated one.
+/// Conditions that are remembered to recognise a repeated one, besides those in
+/// the list.
 const MAX_KNOWN: usize = 4096;
 
 /// Kinds of faults that this version does not know, in [`Omitted::kind`].
@@ -60,6 +61,9 @@ pub struct Omitted {
     pub kind: Option<String>,
     pub cameras: Vec<String>,
     pub count: u64,
+    /// There were too many to recognise a repeated one, so there can be fewer
+    /// than `count`.
+    pub can_be_fewer: bool,
     /// The last line that tells of one of them.
     pub last_line: u64,
     pub last_time: HostNanos,
@@ -73,8 +77,8 @@ pub struct Incidents {
     group_of: HashMap<Kind, usize>,
     /// Where a condition is told, by its hash.
     known: HashMap<u64, Place>,
-    /// The same for the irregular frames of a camera.
-    irregular: HashMap<(NonZeroU64, String), Irregular>,
+    /// The same for the irregular frames of a camera in an acquisition.
+    irregular: HashMap<u64, Irregular>,
     by_camera: BTreeMap<String, Tally>,
     cameras_omitted: bool,
     serious: bool,
@@ -202,7 +206,7 @@ impl Incidents {
         camera: &str,
         now: Irregularity,
     ) {
-        let key = (record.acquisition_index, camera.to_owned());
+        let key = hash(&(record.acquisition_index, camera));
         if let Some(known) = self.irregular.get_mut(&key)
             && !now.is_news_after(&known.first)
         {
@@ -219,8 +223,7 @@ impl Incidents {
             cameras: vec![camera.to_owned()],
             ..Incident::new(line, record, body, now.describe(&now, camera))
         });
-        let has_room = self.irregular.len() < MAX_KNOWN && camera.len() <= 512;
-        if has_room || self.irregular.contains_key(&key) {
+        if self.irregular.contains_key(&key) || self.can_remember(place, self.irregular.len()) {
             let entry = Irregular {
                 place,
                 first: now,
@@ -245,9 +248,19 @@ impl Incidents {
             return self.repeat(place, incident.line, incident.time);
         }
         let place = self.keep(incident);
-        if self.known.len() < MAX_KNOWN {
+        if self.can_remember(place, self.known.len()) {
             self.known.insert(condition, place);
         }
+    }
+
+    /// There is always room for what is in the list, because that is limited.
+    fn can_remember(&mut self, place: Place, known: usize) -> bool {
+        let Place::Omitted(group) = place else {
+            return true;
+        };
+        let has_room = known < MAX_KNOWN;
+        self.groups[group].omitted.can_be_fewer |= !has_room;
+        has_room
     }
 
     fn repeat(&mut self, place: Place, line: u64, time: HostNanos) {
@@ -308,6 +321,7 @@ impl Incidents {
                 kind,
                 cameras,
                 count: 0,
+                can_be_fewer: false,
                 last_line: incident.line,
                 last_time: incident.time,
             },
@@ -337,10 +351,8 @@ impl Incident {
 
     /// The same for two events that say the same.
     fn condition(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
         let about = (&self.kind, &self.cameras, &self.recording);
-        (self.acquisition, self.event, about, &self.description).hash(&mut hasher);
-        hasher.finish()
+        hash(&(self.acquisition, self.event, about, &self.description))
     }
 
     fn shortened(self) -> Self {
@@ -353,6 +365,12 @@ impl Incident {
             ..self
         }
     }
+}
+
+fn hash(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Many problems are kept, and each can name many cameras. A copy, because the

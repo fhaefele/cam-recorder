@@ -333,3 +333,25 @@ fn the_recording_and_the_camera_separate_problems() {
         .collect();
     assert_eq!(by_camera, [("SYN-A", 1), ("SYN-C", 2)]);
 }
+
+/// The memory for conditions is limited, but a long list of one kind must not
+/// turn the repeats of another one into new problems.
+#[test]
+fn a_repeated_problem_is_recognised_after_very_many_others() {
+    let mut run = Run::start();
+    for state in 0..4200 {
+        run.event("lifecycle", json!({"state": format!("state-{state}")}));
+    }
+    for _ in 0..40 {
+        cleanup_failure(&mut run, "cannot close the camera");
+    }
+    run.stop();
+    let report = run.report();
+    let closing = of(&report, "cleanup-failure");
+    assert_eq!(closing.len(), 1);
+    assert_eq!(closing[0].count, 40);
+    let omitted: Vec<_> = report.incidents().omitted().collect();
+    assert_eq!(omitted.len(), 1);
+    assert_eq!((omitted[0].count, omitted[0].can_be_fewer), (4168, true));
+    assert!(report.text().contains("up to 4168 more lifecycle"));
+}
