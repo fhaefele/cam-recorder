@@ -1,6 +1,10 @@
 use crate::{Segment, SegmentOutcome, claim::Claim};
 use cam_recorder_events::SegmentRef;
-use std::{fmt, sync::Weak};
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+    sync::Weak,
+};
 
 /// A segment whose capture ended and that was not handed over yet, see
 /// [`Selector::captured`](crate::Selector::captured).
@@ -36,6 +40,14 @@ impl PartialEq for HandoffId {
 }
 
 impl Eq for HandoffId {}
+
+impl Hash for HandoffId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Like Weak::ptr_eq, this still identifies the allocation after the
+        // writer has dropped the segment and its images.
+        self.0.as_ptr().hash(state);
+    }
+}
 
 /// A segment for the writer.
 #[derive(Debug)]

@@ -755,7 +755,7 @@ impl Core {
         let selector = self.selector.as_ref();
         let is_ready = !self.gate_closed() && self.capture.watches_input();
         let eligible = is_ready && selector.is_some_and(Selector::is_eligible);
-        if has_input && self.pending.is_none() && eligible != self.eligible {
+        if has_input && eligible != self.eligible {
             self.eligible = eligible;
             let outstanding_segments = self.capacity().outstanding_segments;
             self.log(EventBody::TriggerEligibility(TriggerEligibility {

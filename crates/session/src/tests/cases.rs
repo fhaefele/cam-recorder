@@ -89,6 +89,33 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
     }
 }
 
+#[test]
+fn a_pending_filename_closes_eligibility_until_the_request_expires() {
+    let done = play(&Story {
+        requests_ms: vec![400, 500],
+        boundary_timeout_ms: 300,
+        disk_hangs_ms: Some(300),
+        stop_ms: 1000,
+        ..Story::default()
+    });
+    assert_eq!(
+        rejections(&done),
+        [
+            RejectionReason::BoundaryProcessing,
+            RejectionReason::FilenameUnavailable,
+        ]
+    );
+    let changes = done.events.iter().filter_map(|event| match &event.body {
+        EventBody::TriggerEligibility(state) => Some(if state.eligible { "ready" } else { "busy" }),
+        EventBody::Request(_) => Some("refused"),
+        _ => None,
+    });
+    assert_eq!(
+        changes.collect::<Vec<_>>(),
+        ["ready", "busy", "refused", "refused", "ready", "busy"]
+    );
+}
+
 /// Case d of the second review of #41, for the name of a file.
 #[test]
 fn a_disk_that_does_not_find_a_name_prevents_no_stop() {

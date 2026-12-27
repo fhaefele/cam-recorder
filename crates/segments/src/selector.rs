@@ -12,7 +12,11 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU64,
+    sync::Arc,
+};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -113,7 +117,7 @@ pub struct Selector<H> {
     captured: VecDeque<Capture<H>>,
     handed_over: Vec<Outstanding>,
     /// The released segments of this acquisition. Something can still speak against them.
-    released: Vec<Outstanding>,
+    released: HashMap<HandoffId, Standing>,
     accepted: u64,
     output: Output,
     rejections: RejectionHistory,
@@ -165,7 +169,7 @@ impl<H> Selector<H> {
             capture: None,
             captured: VecDeque::new(),
             handed_over: Vec::new(),
-            released: Vec::new(),
+            released: HashMap::new(),
             accepted: 0,
             output: Output::Ready,
             rejections: RejectionHistory::default(),
@@ -736,9 +740,15 @@ impl<H> Selector<H> {
     /// This is no permission to publish it, see
     /// [`clear_for_publication`](Self::clear_for_publication).
     pub fn outcome_of(&self, segment: &HandoffId) -> Option<SegmentOutcome> {
-        let mut segments = self.handed_over.iter().chain(&self.released);
-        let segment = segments.find(|outstanding| outstanding.id == *segment)?;
-        Some(match &segment.standing {
+        // A late fault can require a decision for every published segment
+        // before the recorder can stop the cameras. Only active slots are bounded.
+        let standing = self.released.get(segment).or_else(|| {
+            self.handed_over
+                .iter()
+                .find(|item| item.id == *segment)
+                .map(|item| &item.standing)
+        })?;
+        Some(match standing {
             Standing::Current(claim) => self.acquisition.evidence.judge(claim, &self.camera_ids),
             Standing::Settled(outcome) => outcome.clone(),
         })
@@ -766,7 +776,7 @@ impl<H> Selector<H> {
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
     pub fn release(&mut self, clearance: Clearance) -> Result<(), NotReleased<Clearance>> {
         let released = self.free(clearance, Clearance::handoff_id)?;
-        self.released.push(released);
+        self.released.insert(released.id, released.standing);
         Ok(())
     }
 
