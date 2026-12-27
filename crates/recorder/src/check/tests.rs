@@ -86,7 +86,7 @@ fn inventory() -> Inventory {
         },
         connection: Some(BoardConnection {
             current: link,
-            highest: link,
+            highest: Some(link),
         }),
         cameras: vec![camera("left", 0), camera("right", 1)],
     }
@@ -238,9 +238,21 @@ fn an_unknown_pcie_connection_only_warns_but_an_insufficient_one_fails() {
         note.contains("PCIe") && note.contains("slot speed") && note.contains("lane count"),
         "{note}"
     );
+    connection.highest = None;
+    found.connection = Some(connection);
+    let partial = comparison(&settings, &found, name);
+    assert!(partial.passed && partial.actual["maximum"].is_number());
+    assert!(
+        partial
+            .note
+            .unwrap()
+            .contains("maximum link speed or lane count is unknown")
+    );
     connection.current.lanes = 1;
     found.connection = Some(connection);
-    assert!(!comparison(&settings, &found, name).passed);
+    let insufficient = comparison(&settings, &found, name);
+    assert!(!insufficient.passed);
+    assert!(insufficient.note.unwrap().contains("at most 815 MB/s"));
 }
 
 #[test]
