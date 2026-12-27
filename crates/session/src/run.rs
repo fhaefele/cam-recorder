@@ -466,6 +466,8 @@ impl<S: EventSink> Session<S> {
             Some("The camera process broke the protocol, so acquisition cannot restart")
         } else if attempt && (end.failure.is_some() || end.pool.is_some()) {
             Some("Unexpected process failure or image pool during recovery open")
+        } else if let Some(reason) = clean_up.and_then(|end| end.exit_error.as_deref()) {
+            Some(reason)
         } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")
         } else if !attempt && self.disposition() == Disposition::Recovering && !reusable {
@@ -811,6 +813,7 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
     };
     let cleanup = CleanUpEnd {
         launch: None,
+        exit_error: None,
         report: Ok(report.clone()),
         output: Default::default(),
     };
@@ -853,6 +856,7 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
         ));
         let failed = CleanUpEnd {
             launch: None,
+            exit_error: None,
             report: Ok(bad),
             output: Default::default(),
         };

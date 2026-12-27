@@ -323,8 +323,10 @@ impl Child {
         let message = next(deadline).ok().flatten();
         let rest = deadline.saturating_duration_since(Instant::now());
         let mut exit = self.wait(rest);
-        let timed_out = exit == Exit::StillRunning;
-        if timed_out {
+        // A final poll after the deadline, or a race with kill, can still
+        // observe a normal exit. Neither establishes timely completion.
+        let timed_out = exit == Exit::StillRunning || Instant::now() >= deadline;
+        if exit == Exit::StillRunning {
             exit = self.kill(kill);
         }
         // The connection has ended with the process.
@@ -391,7 +393,11 @@ pub struct Report {
 }
 
 impl Report {
-    /// Why there is no message, for the operator.
+    pub fn finished(&self) -> bool {
+        !self.timed_out && self.exit == Exit::Reason(ExitReason::Finished)
+    }
+
+    /// Why the operation failed, even if a report arrived.
     pub fn failure(&self, work: &str) -> String {
         if self.is_contradicted {
             format!("{work} contradicts its own report: {}", self.exit)

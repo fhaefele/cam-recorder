@@ -806,6 +806,7 @@ mod tests {
         supervisor.keep_device();
         let complete = CleanUpEnd {
             launch: None,
+            exit_error: None,
             report: Ok(cam_recorder_camera_protocol::ReleaseReport {
                 triggers_stopped: Ok(()),
                 acknowledgement_low: Ok(()),

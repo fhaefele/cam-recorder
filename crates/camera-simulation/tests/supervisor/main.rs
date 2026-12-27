@@ -710,6 +710,55 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
     }
 }
 
+#[test]
+fn a_cleanup_must_finish_normally_in_time_even_after_reporting_safe_outputs() {
+    let panic = ExitReason::Panicked;
+    for (after_report, expected, released) in [
+        (format!("exit {}", panic.code()), panic.to_string(), Ok(())),
+        ("exec sleep 60".into(), "did not end in time".into(), Ok(())),
+        (
+            format!("exit {}", panic.code()),
+            panic.to_string(),
+            Err(CameraError::failed("still held")),
+        ),
+    ] {
+        let bench = Bench::new();
+        let file = bench.path("messages");
+        fs::write(&file, Hello::of_this_process().into_bytes()).unwrap();
+        let report = ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low: Ok(()),
+            released,
+        };
+        fs::write(
+            bench.path("cleaned"),
+            encode(FromCameras::CleanedUp(report.clone())).unwrap(),
+        )
+        .unwrap();
+        let script = format!(
+            r#"cat "$0" >&0; case "$1" in serve) exit {};; *) cat "$(dirname "$0")/cleaned" >&0; {after_report};; esac"#,
+            ExitReason::OutputsUnknown.code(),
+        );
+        let limits = Limits {
+            clean_up: Duration::from_secs(2),
+            ..long_limits()
+        };
+        let mut supervisor = bench.supervisor(shell(&script, &file), limits);
+        assert_eq!(
+            supervisor.start().unwrap().finish().outputs,
+            Outputs::Unknown
+        );
+        let end = supervisor.settle().unwrap();
+        assert_eq!(end.report.as_ref().unwrap(), &report);
+        assert!(end.outputs_are_safe() && !end.is_complete(), "{end:?}");
+        assert!(
+            end.exit_error.as_ref().unwrap().contains(&expected),
+            "{end:?}"
+        );
+        assert!(supervisor.recheck().is_err());
+    }
+}
+
 /// The process waits as long as the recorder needs its slots.
 #[test]
 fn leases_that_hold_all_slots_are_not_a_failure() {

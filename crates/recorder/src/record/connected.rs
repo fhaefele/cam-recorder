@@ -173,6 +173,20 @@ pub(crate) fn record(
             if let Some(end) = supervisor.settle() {
                 log.status.camera_output(&end.output.text, true);
                 warning = problem(end);
+                if let Some(reason) = &end.exit_error {
+                    if !error.reason.is_empty() {
+                        error.reason.push_str("; ");
+                    }
+                    error.reason.push_str(reason);
+                }
+                if let Some(failure) = end
+                    .report
+                    .as_ref()
+                    .ok()
+                    .and_then(super::log::release_failure)
+                {
+                    log.emit(failure);
+                }
                 outputs = if end.outputs_are_safe() {
                     Outputs::Safe
                 } else {
