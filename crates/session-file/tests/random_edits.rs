@@ -339,15 +339,16 @@ proptest! {
             let errors = settings.timing_errors();
             errors.iter().map(|error| error.field().to_owned()).collect()
         };
+        // The settings of the cameras are the ones that count, also if they break a limit.
         let allowed = broken(applied.settings());
         let found = broken(read.session().settings());
-        prop_assert!(found.iter().all(|field| allowed.contains(field)), "{:?}", found);
+        prop_assert_eq!(&found, &allowed);
 
         // The rate is written only if it is needed.
         let mut with_old_rate = applied.settings().clone();
         with_old_rate.hardware.frame_rate_hz = rate;
         let is_kept = read.session().settings().hardware.frame_rate_hz == rate;
-        if noise < 1e-9 && broken(&with_old_rate).iter().all(|field| allowed.contains(field)) {
+        if noise < 1e-9 && broken(&with_old_rate) == allowed {
             prop_assert!(is_kept);
         } else {
             prop_assert_eq!(is_kept, rate == reported);

@@ -39,7 +39,7 @@ impl fmt::Display for NotSynced {
         write!(
             f,
             "{}: the settings are saved, but the disk did not confirm it: {}. After a power \
-             failure the file could be the old one again. Check it then, or use Export for a \
+             failure the file could be the old one again. Save again, or use Export for a \
              second copy",
             self.path.display(),
             self.error
@@ -86,6 +86,28 @@ pub enum SaveProblem {
     /// Replacing the file failed, and it has neither the old nor the new content or
     /// cannot be read.
     Uncertain(io::Error),
+}
+
+impl SaveProblem {
+    /// Whether the file is certainly as it was last read or saved. If not, only reading
+    /// it again shows what it says.
+    pub const fn is_file_as_known(&self) -> bool {
+        match self {
+            Self::ReadOnly
+            | Self::Rights(_)
+            | Self::Write(_)
+            | Self::TooLong
+            | Self::ReadAgain(_)
+            | Self::Unreadable(_)
+            | Self::Differs => true,
+            Self::Gone
+            | Self::OtherFile(_)
+            | Self::Path(_)
+            | Self::Changed
+            | Self::Read(_)
+            | Self::Uncertain(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for SaveError {
@@ -173,7 +195,8 @@ impl SessionFile {
     /// Writes the applied settings to the file and returns its new state.
     ///
     /// `at` is the time for the comment about the last edit. A file that gives these
-    /// settings already is not written.
+    /// settings already is not written, but the disk has to confirm it again. An earlier
+    /// save may have ended without that.
     pub fn save(&self, applied: &AppliedSession, at: SystemTime) -> Result<Saved, SaveError> {
         self.save_with(applied, at, || (), |new, path| fs::rename(new, path))
     }
@@ -204,9 +227,10 @@ impl SessionFile {
         let path = self.path();
         let old = self.unchanged()?;
         if self.has(applied) {
+            let synced = old.sync_all().and_then(|()| self.sync_directory());
             return Ok(Saved {
                 file: self.clone(),
-                not_synced: None,
+                not_synced: self.not_synced(synced),
             });
         }
         let cameras = |session: &Session| -> Vec<CameraName> {
@@ -223,13 +247,12 @@ impl SessionFile {
             return Err(SaveProblem::TooLong);
         }
 
-        let directory = path.parent().unwrap_or(Path::new("/"));
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let mut new = tempfile::Builder::new()
             .prefix(&format!(".{name}."))
             .suffix(".tmp")
             // Its own way to create a file adds the temporary name to every error.
-            .make_in(directory, |path| {
+            .make_in(self.directory(), |path| {
                 let mut options = File::options();
                 options.read(true).write(true).create_new(true);
                 options.mode(0o600).open(path)
@@ -264,7 +287,6 @@ impl SessionFile {
                 self.check_replaced(&written, error)?;
             }
         }
-        let synced = File::open(directory).and_then(|directory| directory.sync_all());
         let loaded = LoadedSession {
             path: path.to_owned(),
             opened: self.loaded.opened.clone(),
@@ -273,11 +295,22 @@ impl SessionFile {
         };
         Ok(Saved {
             file: loaded.into(),
-            not_synced: synced.err().map(|error| NotSynced {
-                path: self.loaded.opened.clone(),
-                error,
-            }),
+            not_synced: self.not_synced(self.sync_directory()),
         })
+    }
+
+    /// Without this, a power failure can bring back the file from before a save.
+    fn sync_directory(&self) -> io::Result<()> {
+        File::open(self.directory())?.sync_all()
+    }
+
+    fn directory(&self) -> &Path {
+        self.path().parent().unwrap_or(Path::new("/"))
+    }
+
+    fn not_synced(&self, synced: io::Result<()>) -> Option<NotSynced> {
+        let path = self.loaded.opened.clone();
+        synced.err().map(|error| NotSynced { path, error })
     }
 
     /// Whether the path of the operator still leads to the file.

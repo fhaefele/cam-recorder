@@ -26,7 +26,7 @@ pub(crate) fn updated(
     let before = session.tables();
     camera_tables(&mut document, &before, applied);
 
-    let rate_changed = !applied.can_have_frame_rate(session.settings().hardware.frame_rate_hz);
+    let rate_changed = !applied.has_frame_rate(session.settings().hardware.frame_rate_hz);
     let applied = applied.tables();
     for (table, key) in [
         ("hardware", "frame_rate_hz"),
