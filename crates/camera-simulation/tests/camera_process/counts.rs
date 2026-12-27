@@ -992,11 +992,43 @@ fn an_image_that_cannot_be_used_ends_the_groups_with_its_facts() {
         assert_eq!(recorder.fault(), fault);
         let (groups, end) = stop(&mut recorder, &pool);
         assert_eq!(groups, 0);
-        assert_eq!(end.boundaries.later.cameras[&camera].received, 7);
+        assert_eq!(end.boundaries.later.cameras[&camera].received, 8);
     }
 }
 
-/// A failed image is in no count, so each one has to be in a message.
+/// The pulse was answered, so nothing is missing. A recording from before would otherwise
+/// look incomplete.
+#[test]
+fn the_last_counts_contain_an_image_that_cannot_be_used() {
+    let (camera, pulse) = (Camera2, 15);
+    for incident in [
+        Incident::CorruptImage { camera, pulse },
+        Incident::ShortImage { camera, pulse },
+    ] {
+        let mut recorder = Recorder::start(Script {
+            pace: Pace::RealTime,
+            incidents: vec![incident],
+            ..Script::default()
+        });
+        let pool = recorder.capture(&request(2), 40, START);
+        loop {
+            match recorder.next() {
+                FromCameras::Fault(_) => break,
+                FromCameras::Group(group) => drop(accept(&pool, group)),
+                FromCameras::Started(Ok(_)) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let (_, end) = stop(&mut recorder, &pool);
+        for (camera, counted) in &end.boundaries.later.cameras {
+            assert_eq!(counted.received, 15, "{camera}");
+            let known = counted.received + counted.queued.clone().unwrap();
+            assert_eq!(known, pulses(&end), "{camera}");
+        }
+    }
+}
+
+/// Nothing but the counts says when a failed image came, so each one is in a message.
 #[test]
 fn a_fault_names_every_image_of_the_group_that_failed() {
     let corrupt = [Camera1, Camera2].map(|camera| Incident::CorruptImage { camera, pulse: 8 });
