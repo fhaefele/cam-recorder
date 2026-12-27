@@ -14,10 +14,10 @@ use std::{
 
 /// A tool that only looks at the board can be gone a moment later.
 const PATIENCE: Duration = Duration::from_millis(500);
-const PAUSE: Duration = Duration::from_millis(20);
+const PAUSE: Duration = Duration::from_millis(10);
 /// So often in a row the board has to look free, because others open and close it at any
 /// moment.
-const FREE_LOOKS: usize = 3;
+const FREE_LOOKS: usize = 10;
 
 /// The names of other programs that have the device open. `file` is that of this
 /// supervisor, whose lock keeps out all others of this recorder.
@@ -42,13 +42,23 @@ pub(crate) fn others(file: &File, device: &Path) -> Option<String> {
 fn is_free(mut look: impl FnMut() -> Look, mut pause: impl FnMut() -> Duration) -> bool {
     let mut free = 0;
     let mut waited = Duration::ZERO;
+    // Whoever opens the board during a look makes one opening seem to count more.
+    let mut one = u64::MAX;
     loop {
         match look() {
-            Look::Free => free += 1,
-            Look::Shared if waited > PATIENCE => return false,
+            Look::Clear { users, added } => {
+                one = one.min(added);
+                if users <= one {
+                    free += 1;
+                } else if waited > PATIENCE {
+                    return false;
+                } else {
+                    free = 0;
+                }
+            }
             // The last other one may just have left.
             Look::Unclear if waited > 2 * PATIENCE => return false,
-            Look::Shared | Look::Unclear => free = 0,
+            Look::Unclear => free = 0,
         }
         if free == FREE_LOOKS {
             return true;
@@ -76,14 +86,14 @@ fn read(count: &Path) -> io::Result<u64> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Look {
-    Free,
-    Shared,
+    /// The count, and what one more opening added to it.
+    Clear { users: u64, added: u64 },
     /// The count changed in the meantime, or could not be read.
     Unclear,
 }
 
-/// Compares the count with that of one opening. How much one counts depends on the
-/// driver, so this opens the device once more for a moment.
+/// How much one opening counts depends on the driver, so this opens the device once more
+/// for a moment.
 fn look<T>(count: impl Fn() -> io::Result<u64>, open: impl FnOnce() -> io::Result<T>) -> Look {
     let counts = || -> io::Result<_> {
         let before = count()?;
@@ -93,13 +103,10 @@ fn look<T>(count: impl Fn() -> io::Result<u64>, open: impl FnOnce() -> io::Resul
         Ok((before, with_it, count()?))
     };
     match counts() {
-        Ok((before, with_it, after)) if before == after && with_it > before => {
-            if before > with_it - before {
-                Look::Shared
-            } else {
-                Look::Free
-            }
-        }
+        Ok((users, with_it, after)) if users == after && with_it > users => Look::Clear {
+            users,
+            added: with_it - users,
+        },
         _ => Look::Unclear,
     }
 }
@@ -147,19 +154,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_second_user_counts() {
-        // One opening counts once or twice.
-        for each in [1, 2] {
-            for others in [0, 1, 2] {
-                let before = each * (1 + others);
-                let expected = if others == 0 {
-                    Look::Free
-                } else {
-                    Look::Shared
-                };
-                assert_eq!(look_at([before, before + each, before]), expected);
-            }
-        }
+    fn a_look_tells_the_count_and_the_share_of_one_opening() {
+        let clear = |users, added| Look::Clear { users, added };
+        assert_eq!(look_at([2, 4, 2]), clear(2, 2));
+        assert_eq!(look_at([3, 4, 3]), clear(3, 1));
     }
 
     #[test]
@@ -188,24 +186,38 @@ mod tests {
         (is_free, waited)
     }
 
+    const FREE: Look = Look::Clear { users: 2, added: 2 };
+    const SHARED: Look = Look::Clear { users: 4, added: 2 };
+    const LAST: u32 = FREE_LOOKS as u32 - 1;
+
     #[test]
     fn a_board_is_free_after_several_looks_in_a_row() {
-        use Look::{Free, Shared, Unclear};
-        assert_eq!(decide(&[], Free), (true, 2 * PAUSE));
-        for in_between in [Shared, Unclear] {
-            let looks = [Free, Free, in_between];
-            assert_eq!(decide(&looks, Free), (true, 5 * PAUSE));
+        assert_eq!(decide(&[], FREE), (true, LAST * PAUSE));
+        // One opening counts once with another driver.
+        let once = Look::Clear { users: 1, added: 1 };
+        assert!(decide(&[], once).0);
+        for in_between in [SHARED, Look::Unclear] {
+            let looks = [FREE, FREE, in_between];
+            assert_eq!(decide(&looks, FREE), (true, (3 + LAST) * PAUSE));
             assert!(
-                !decide(&looks, Shared).0,
-                "one look by chance is not enough"
+                !decide(&looks, SHARED).0,
+                "some looks by chance are not enough"
             );
         }
         // Whoever leaves at the last moment is not in the way.
-        let mut looks = vec![Shared; 26];
-        looks.push(Unclear);
-        assert!(decide(&looks, Free).0);
-        assert_eq!(decide(&[], Shared), (false, PATIENCE + PAUSE));
-        assert_eq!(decide(&[], Unclear), (false, 2 * PATIENCE + PAUSE));
+        let mut looks = vec![SHARED; 51];
+        looks.push(Look::Unclear);
+        assert!(decide(&looks, FREE).0);
+        assert_eq!(decide(&[], SHARED), (false, PATIENCE + PAUSE));
+        assert_eq!(decide(&[], Look::Unclear), (false, 2 * PATIENCE + PAUSE));
+    }
+
+    /// Another one that opens the board during a look and closes it before the end.
+    #[test]
+    fn one_that_comes_and_goes_cannot_hide_another_one() {
+        let hidden = Look::Clear { users: 4, added: 4 };
+        assert!(!decide(&[SHARED], hidden).0);
+        assert!(!decide(&[hidden; FREE_LOOKS - 1], SHARED).0);
     }
 
     #[test]
