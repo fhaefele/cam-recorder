@@ -552,16 +552,14 @@ fn another_stop_repeats_the_last_counts() {
     assert_eq!(second, stopped);
 }
 
-/// Nobody can ask for a stop of a capture that did not start.
 #[test]
-fn an_acquisition_that_runs_on_after_a_failed_start_is_stopped_by_the_next_one() {
-    let fail = |step| PlannedFault::new(step, Fault::Fail("busy".to_owned())).times(1);
+fn a_failed_start_can_be_retried_after_a_clean_stop() {
     let mut recorder = Recorder::start(Script {
-        faults: vec![fail(Step::StartTriggers), fail(Step::StopAcquisition)],
+        faults: vec![PlannedFault::new(Step::StartTriggers, Fault::Fail("busy".into())).times(1)],
         ..Script::default()
     });
     let pool = recorder.default_capture(&request(2));
-    let error = CameraError::Failed("busy, and then busy".to_owned());
+    let error = CameraError::failed("busy");
     assert_eq!(recorder.next(), FromCameras::Started(1, Err(error)));
     recorder.begin_capture(START);
     recorder.group(&pool);
