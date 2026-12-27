@@ -1129,6 +1129,49 @@ fn a_log_that_arrives_later_can_be_used_in_the_recorded_order() {
     assert_eq!(browser.run(is_hidden), true);
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_reason_alignment_failed_stays_visible_as_playback_continues() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let mut browser = Chromium::start();
+    with_answers(
+        &mut browser,
+        "(() => {
+        const gate = new Promise(done => { window.resumeFrames = done; });
+        return async (url, load) => {
+          if (/position=[1-9]/.test(url)) await gate;
+          return load();
+        };
+      })()",
+    );
+    browser.open(&serve(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    }));
+    browser.click("#show-recorded");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#about");
+    browser.click("#play");
+    browser.click("#align-again");
+    browser.wait_for("!document.querySelector('#align-again').disabled");
+    browser.run("window.resumeFrames()");
+    status(&mut browser, "Paused · position 10 · trigger-relative 7");
+    let reason = text(&mut browser, "alignment-error");
+    assert!(reason.contains("runtime.jsonl"), "{reason}");
+    assert_eq!(
+        browser.run("document.querySelector('#alignment-error').checkVisibility()"),
+        true
+    );
+
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    browser.click("#align-again");
+    browser.wait_for("document.querySelector('#alignment').textContent === 'Timestamp estimate'");
+    assert_eq!(text(&mut browser, "alignment-error"), "");
+}
+
 /// Somebody looks at the tab again before it knows its recording.
 #[test]
 #[ignore = "needs a Chromium"]

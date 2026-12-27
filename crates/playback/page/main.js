@@ -143,7 +143,13 @@ async function loadNext() {
   showRecording();
   if (!problem) return;
   if (isOldOutdated) playhead.refresh();
-  complain(`Cannot change playback alignment: ${problem.message}`);
+  alignmentFailed(`Cannot change playback alignment: ${problem.message}`);
+}
+
+/** Playback updates the status with every frame. Keep the reason beside the control. */
+function alignmentFailed(reason) {
+  $('alignment-error').textContent = reason;
+  complain(reason);
 }
 
 /**
@@ -165,13 +171,13 @@ async function tryAgain() {
       // The recorded positions stay as they are until there is something better.
       recording = again;
       showRecording();
-      if (again.timestamps.error) complain(`Timestamp alignment unavailable: ${again.timestamps.error}`);
+      if (again.timestamps.error) alignmentFailed(`Timestamp alignment unavailable: ${again.timestamps.error}`);
       else changeOrder('timestamps');
     }
   } catch (problem) {
     if (signal.aborted) return;
     if (recording === null) showMissing(problem);
-    else complain(`Cannot open recording: ${problem.message}`);
+    else alignmentFailed(`Cannot open recording: ${problem.message}`);
     collection.refresh();
   } finally {
     for (const button of buttons) button.disabled = false;
@@ -210,6 +216,7 @@ function showRecording() {
   $('align').disabled = order === null || change !== null || Boolean(timestamps.error ?? recorded.error);
   $('align-label').title = timestamps.error ?? recorded.error ?? '';
   $('align-again').hidden = !(isDiagnostic && timestamps.error);
+  $('alignment-error').textContent = '';
   $('alignment-text').textContent = order === null ? $('notice-text').textContent
     : EXPLANATIONS[order] + (isDiagnostic ? DIFFERENT_PULSES : '');
   $('validity').textContent = {true: '', false: 'Recording marked invalid.'}[recording.valid]
