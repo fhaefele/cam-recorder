@@ -69,6 +69,40 @@ fn all_gaps_have(part: &str) -> String {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn operator_status_stays_readable_beside_the_rate_clock_and_jpeg_indicator() {
+    let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut status = crate::recorder::status("writer_busy");
+    status.last_decline = Some("The previous recording is still being published".into());
+    recorder.reporter.report(status);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    browser.resize(810, 800);
+    browser.click("#low-bandwidth");
+    browser.wait_for("!document.querySelector('#bandwidth-status').hidden");
+    browser.wait_for(
+        "document.querySelector('#status').textContent.includes('still being published')",
+    );
+    let visible = "(() => {
+        const bar = document.querySelector('#status-bar');
+        const status = document.querySelector('#status');
+        return !document.querySelector('#adjustments').hidden
+          && bar.scrollWidth <= bar.clientWidth && bar.getBoundingClientRect().right <= innerWidth
+          && status.clientWidth >= 200 && status.scrollWidth <= status.clientWidth
+          && status.scrollHeight <= status.clientHeight
+          && document.querySelector('main').clientHeight >= 400;
+      })()";
+    assert_eq!(browser.run(visible), true);
+
+    browser.run(
+        "window.answer = () => new Response(JSON.stringify({
+            error: 'The recorder refused this connection. Close another live page and try again.'
+         }), {status: 503}); 0",
+    );
+    browser.wait_for("document.querySelector('#status').textContent.includes('try again.')");
+    assert_eq!(browser.run(visible), true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "?layout=large");
