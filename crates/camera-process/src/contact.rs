@@ -77,6 +77,11 @@ impl Contact {
         }
     }
 
+    /// Whether a request to stop has no answer yet.
+    pub fn is_stopping(&self) -> bool {
+        self.open.contains(&Request::Stop)
+    }
+
     /// Call this before the recorder can read the message.
     pub fn sending(&mut self, message: &FromCameras, now: Instant) {
         if self.read == self.sent {
