@@ -172,6 +172,17 @@ impl Cameras {
     pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
         let settings = revision.settings();
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
+        // The link can renegotiate on every opening. As in the driver,
+        // allow for the generator rounding the requested rate either way.
+        let required = settings
+            .hardware
+            .frame_rate_hz
+            .max(revision.requested.settings().hardware.frame_rate_hz);
+        if let Some(limit) = opened.board_hz
+            && (!limit.is_finite() || limit < required)
+        {
+            return Err(PlanError::BoardRate { limit, required });
+        }
         let mut cameras = Self {
             names: Vec::new(),
             ids: Vec::new(),
@@ -231,6 +242,11 @@ impl Cameras {
 pub enum PlanError {
     Timing(InvalidTiming),
     ChangedHardware,
+    /// The reported link cannot carry the requested and applied frame rates.
+    BoardRate {
+        limit: f64,
+        required: f64,
+    },
     NotRecovering,
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
@@ -249,6 +265,10 @@ pub enum PlanError {
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::BoardRate { limit, required } => write!(
+                f,
+                "the frame grabber reports a limit of {limit} Hz for a session requiring {required} Hz"
+            ),
             Self::ChangedHardware => {
                 f.write_str("the board, camera group or acknowledgement route changed")
             }

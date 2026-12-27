@@ -1184,6 +1184,33 @@ fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
 }
 
 #[test]
+fn each_opening_must_fit_the_reported_board_rate() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let applied = requested.applied(&readback).unwrap();
+    let required = applied.settings().hardware.frame_rate_hz;
+    let revision = Revision::new(0, requested, applied).unwrap();
+    let mut first = opened(&names, readback);
+    first.board_hz = Some(required * 2.0);
+    let mut next = first.clone();
+    for limit in [None, Some(required), Some(required * 1.5)] {
+        next.board_hz = limit;
+        assert!(Cameras::reopened(&revision, &first, &next).is_ok());
+    }
+    for limit in [required - 1.0, 0.0, f64::NAN, f64::INFINITY] {
+        next.board_hz = Some(limit);
+        assert!(matches!(
+            Cameras::new(&revision, &next),
+            Err(PlanError::BoardRate { .. })
+        ));
+        assert!(matches!(
+            Cameras::reopened(&revision, &first, &next),
+            Err(PlanError::BoardRate { .. })
+        ));
+    }
+}
+
+#[test]
 fn restart_requires_the_same_board_cameras_and_readback() {
     let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
     let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
