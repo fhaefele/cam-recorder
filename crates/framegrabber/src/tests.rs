@@ -1074,14 +1074,26 @@ fn a_stop_reaches_every_camera_although_one_fails() {
     assert_eq!(state(1), Some(Reading::Known(TriggerState::Active)));
     assert_eq!(state(0), Some(Reading::Known(TriggerState::SyncStop)));
 
-    let fail_next = || {
+    let fail_after = |successful: usize| {
         let mut state = fake.state();
-        state.trouble = Some((state.calls.len(), Trouble::Error));
+        state.trouble = Some((state.calls.len() + successful, Trouble::Error));
     };
-    fail_next();
+    let before = fake.state().calls.len();
+    fail_after(0);
+    assert!(cameras.stop_triggers().is_err());
+    assert_eq!(
+        &fake.state().calls[before..],
+        [
+            "write 1 TriggerState SyncStop",
+            "write 0 TriggerState SyncStop"
+        ]
+    );
+    assert_eq!(state(1), Some(Reading::Known(TriggerState::Active)));
+    // A second stop reaches the active generator before trouble on the idle one.
+    fail_after(1);
     assert!(cameras.stop_triggers().is_err());
     assert_eq!(state(1), Some(Reading::Known(TriggerState::SyncStop)));
-    fail_next();
+    fail_after(0);
     assert!(cameras.stop_acquisition().is_err());
     assert!(fake.state().acquiring.keys().eq([&0]));
     cameras.stop_acquisition().unwrap();

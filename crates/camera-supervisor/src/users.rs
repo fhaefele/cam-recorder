@@ -24,31 +24,35 @@ const PAUSE: Duration = Duration::from_millis(10);
 /// moment.
 const FREE_LOOKS: usize = 10;
 
-/// The names of other programs that have the device open. `file` is that of this
-/// supervisor, whose lock keeps out all others of this recorder.
-///
-/// `None` if there are none, or if the driver does not tell.
-pub(crate) fn others(file: &File, device: &Path) -> Option<String> {
-    let free = exclusive(file).ok()?;
-    (!free).then(|| names(device))
+/// Verify the locked device and name other users on the first opening,
+/// before any of the recorder's helpers have inherited the lock.
+pub(crate) fn initial(file: Arc<File>, device: PathBuf) -> io::Result<Option<String>> {
+    within_limit(move || {
+        let free = same_and_free(&file, &device)?;
+        Ok((!free).then(|| names(&device)))
+    })
 }
 
 /// Only the device which was locked at startup may be used for recovery.
 pub(crate) fn recheck(file: Arc<File>, device: PathBuf) -> io::Result<bool> {
-    within_limit(move || {
-        let free = exclusive(&file)?;
-        let locked = file.metadata()?;
-        let current = fs::metadata(device)?;
-        if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
-            return Err(io::Error::other("the device file has changed"));
-        }
-        Ok(free)
-    })
+    within_limit(move || same_and_free(&file, &device))
+}
+
+fn same_and_free(file: &File, device: &Path) -> io::Result<bool> {
+    let free = exclusive(file)?;
+    let locked = file.metadata()?;
+    let current = fs::metadata(device)?;
+    if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
+        return Err(io::Error::other("the device file has changed"));
+    }
+    Ok(free)
 }
 
 /// The driver may block on any operation, even opening the file for a
 /// moment. A stalled worker keeps the lock and can never authorize a restart.
-fn within_limit(check: impl FnOnce() -> io::Result<bool> + Send + 'static) -> io::Result<bool> {
+fn within_limit<T: Send + 'static>(
+    check: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let deadline = Instant::now() + 2 * PATIENCE;
     let (answer, result) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -79,8 +83,11 @@ fn exclusive(file: &File) -> io::Result<bool> {
     if !locked.file_type().is_char_device() {
         return Err(io::Error::other("expected a frame grabber device"));
     }
-    let count = driver_count(locked.rdev());
-    if read(&count)? == 0 {
+    counted(file, &driver_count(locked.rdev()))
+}
+
+fn counted(file: &File, count: &Path) -> io::Result<bool> {
+    if read(count)? == 0 {
         return Err(io::Error::other(
             "the driver does not count the locked device",
         ));
@@ -90,7 +97,7 @@ fn exclusive(file: &File) -> io::Result<bool> {
     let locked_path = format!("/proc/self/fd/{}", file.as_raw_fd());
     let begin = Instant::now();
     Ok(is_free(
-        || look(|| read(&count), || File::open(&locked_path)),
+        || look(|| read(count), || File::open(&locked_path)),
         || {
             thread::sleep(PAUSE);
             begin.elapsed()
@@ -325,10 +332,31 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_without_a_count_stops_nobody() {
-        for device in ["/dev/null", "/proc/self/exe"] {
-            let file = File::open(device).unwrap();
-            assert_eq!(others(&file, Path::new(device)), None);
-        }
+    fn opening_requires_the_driver_to_count_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let count = root.path().join("count");
+        let file = tempfile::tempfile().unwrap();
+        assert_eq!(
+            counted(&file, &count).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(&count, "0").unwrap();
+        assert!(
+            counted(&file, &count)
+                .unwrap_err()
+                .to_string()
+                .contains("locked device")
+        );
+        fs::write(&count, "unknown").unwrap();
+        assert!(counted(&file, &count).is_err());
+    }
+
+    #[test]
+    fn only_a_regular_simulator_file_can_start_without_a_count() {
+        let path = PathBuf::from("/dev/null");
+        assert!(initial(Arc::new(File::open(&path).unwrap()), path).is_err());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let opened = Arc::new(file.reopen().unwrap());
+        assert_eq!(initial(opened, file.path().to_owned()).unwrap(), None);
     }
 }
