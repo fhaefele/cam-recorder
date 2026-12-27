@@ -233,7 +233,15 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 occupancy(startup.capacity, settings.limit, pending.len())?;
                 revisions.insert(revision, settings);
             }
-            EventBody::AcknowledgementStartup(route) => announced = Some((acquisition, route)),
+            EventBody::FrontGpioStartup(gpio) if !gpio.front_gpi1_high => {
+                return Err("front GPIO reference input was low");
+            }
+            EventBody::AcknowledgementStartup(route) => {
+                if !route.validated || !route.details.gpio.front_gpi1_high {
+                    return Err("unsound acknowledgement route");
+                }
+                announced = Some((acquisition, route));
+            }
             EventBody::ConfigurationApplied(change) => {
                 let settings = Settings::read(&change.resolved_configuration)
                     .ok_or("missing or invalid recording settings")?;
@@ -253,7 +261,6 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                             return Err("missing acknowledgement route");
                         };
                         if *index != acquisition
-                            || !route.validated
                             || matches!(&request.route, RequestRoute::Changed(new) if new.as_ref() != Some(route))
                         {
                             return Err("unconfirmed acknowledgement route");
@@ -531,6 +538,20 @@ mod tests {
         let mut session = trial("keyboard", true);
         let announcement = session.place("acknowledgement-startup");
         session.events.remove(announcement);
+        fails(&session);
+    }
+
+    #[test]
+    fn a_low_reference_in_either_startup_event_disqualifies_the_run() {
+        let mut session = trial("front-gpi0", true);
+        let gpio = session.place("front-gpio-startup");
+        session.events[gpio]["front_gpi1_high"] = json!(false);
+        fails(&session);
+
+        let mut session = trial("keyboard", true);
+        let route = session.place("acknowledgement-startup");
+        assert_eq!(session.events[route]["validated"], json!(true));
+        session.events[route]["details"]["front_gpi1_high"] = json!(false);
         fails(&session);
     }
 
