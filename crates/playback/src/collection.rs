@@ -10,7 +10,7 @@ use crate::{
 };
 use entries::{Entries, Found};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
 };
@@ -119,8 +119,17 @@ impl Collection {
         let Some(path) = path.filter(|path| clip.has_new_log(path)) else {
             return Ok(clip);
         };
+        self.align_with_log(id, &clip, &path)
+    }
+
+    fn align_with_log(
+        &self,
+        id: RecordingId,
+        clip: &Clip,
+        path: &Path,
+    ) -> Result<Arc<Clip>, String> {
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
-        let clip = Arc::new(clip.with_new_log(&path));
+        let clip = Arc::new(clip.with_new_log(path)?);
         let mut entries = lock(&self.entries);
         entries.align(id, clip.alignment())?;
         entries.renew(id, &clip);
@@ -227,7 +236,38 @@ fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_added_while_aligning_does_not_use_up_the_new_log() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.h5");
+        std::fs::copy(data.join("valid.h5"), &path).unwrap();
+        let collection = Collection::open(Sources {
+            files: vec![path.clone()],
+            ..Sources::default()
+        })
+        .unwrap();
+        let id = collection.selected().unwrap();
+        let clip = collection.clip(id).unwrap();
+        std::fs::write(path.with_file_name("runtime.jsonl"), "").unwrap();
+        assert!(clip.has_new_log(&path));
+
+        // Between noticing the log and reading the transfer times.
+        let link = path.with_file_name("link.h5");
+        let start = std::time::Instant::now();
+        while clip.is_untouched() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::fs::hard_link(&path, &link).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(collection.align_with_log(id, &clip, &path).is_err());
+        assert!(collection.clip(id).unwrap().has_new_log(&path));
+        assert!(!collection.select(id).unwrap().has_new_log(&path));
+    }
 
     /// Opening a large recording takes long enough to be seen.
     #[test]

@@ -135,11 +135,7 @@ impl Checked {
             Playback::Ready(_) | Playback::PositionsUnknown(_) => {
                 let cameras = cameras(recording.contents())?;
                 render::check_memory(&sizes(&recording, &cameras))?;
-                let observed = transfer_times::observed(&recording);
-                // It would be a reason in place of the times.
-                if !recording.is_untouched() {
-                    return Err("the file changed while it was opened".into());
-                }
+                let observed = transfer_times::observed(&recording)?;
                 let content = ContentKey::of(&recording, &observed);
                 Ok(Self {
                     recording,
@@ -200,14 +196,14 @@ impl Clip {
     }
 
     /// The same recording aligned with the log that is beside `path` now.
-    pub(crate) fn with_new_log(&self, path: &Path) -> Self {
-        let observed = transfer_times::observed(&self.recording);
-        Self {
+    pub(crate) fn with_new_log(&self, path: &Path) -> Result<Self, String> {
+        let observed = transfer_times::observed(&self.recording)?;
+        Ok(Self {
             // From before it is read, so that a change during it is noticed.
             log: session_log::state(path),
             timestamps: align_cameras(&self.recording, &observed, path),
             ..self.clone()
-        }
+        })
     }
 
     pub fn cameras(&self) -> &[ClipCamera] {
