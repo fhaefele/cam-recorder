@@ -7,7 +7,7 @@ use cam_recorder_camera_protocol::{CameraFacts, Opened, board_serial};
 use cam_recorder_config::{AppliedSession, LoadedSession, RequestedSession};
 use cam_recorder_events::{
     AcknowledgementRoute, Capacity, ConfigurationApplied, EventBody, FrontGpio,
-    HardwareConfiguration, Machine, ResourcePreflight, RouteDetails, Startup,
+    HardwareConfiguration, Machine, ResourcePreflight, RouteDetails, Startup, TuningRoiContext,
 };
 use cam_recorder_images::ImagePool;
 use cam_recorder_model::{CameraName, RunId};
@@ -120,7 +120,10 @@ pub(super) fn read_back(
     Ok(applied)
 }
 
-fn checked_readback(requested: &RequestedSession, opened: &Opened) -> Result<AppliedSession> {
+pub(super) fn checked_readback(
+    requested: &RequestedSession,
+    opened: &Opened,
+) -> Result<AppliedSession> {
     let applied = requested.applied(&opened.applied).map_err(hardware)?;
     let settings = applied.settings();
     if let Some(error) = settings.timing_errors().first() {
@@ -375,6 +378,49 @@ impl Facts {
         Ok(candidate)
     }
 
+    /// Full-sensor images are temporary. Retain the recording revision and
+    /// its snapshot for restoration and any intervening recovery.
+    pub(super) fn preview(
+        &self,
+        camera: CameraName,
+        requested: &RequestedSession,
+        applied: &AppliedSession,
+        opened: &Opened,
+    ) -> Result<(AcknowledgementRoute, Vec<EventBody>, Revision)> {
+        let target = camera_facts(opened, camera)?;
+        if checked_readback(requested, opened)? != *applied {
+            return Err(hardware(
+                "the temporary settings differ from the camera readback",
+            ));
+        }
+        let mut allowed = self.applied.tuned_values();
+        allowed.frame_rate_hz = requested.settings().hardware.frame_rate_hz;
+        let selected = allowed
+            .cameras
+            .get_mut(&camera)
+            .ok_or_else(|| hardware("the preview target is not in this session"))?;
+        selected.readout_region = requested.tuned_values().cameras[&camera].readout_region;
+        if !self
+            .applied
+            .with_tuned_values(&allowed)
+            .is_ok_and(|session| session == *requested)
+        {
+            return Err(hardware(
+                "the preview changes more than the selected region and frame rate",
+            ));
+        }
+        let revision = Revision::new(self.number.into(), requested.clone(), applied.clone())
+            .map_err(|error| RecordError::new(RecordProblem::Configuration, error.to_string()))?;
+        let context = TuningRoiContext {
+            camera_id: target.serial.clone(),
+            temporary_configuration: serde_json::from_str(applied.canonical_json())
+                .map_err(resources)?,
+        };
+        let (route, events) =
+            opening_events(opened, applied, EventBody::TuningRoiContext(context))?;
+        Ok((route, events, revision))
+    }
+
     /// Build these after `read_back`. Announce them only once the session has
     /// accepted the new camera process, readback and acknowledgement route.
     pub(super) fn replacement(
@@ -398,29 +444,37 @@ impl Facts {
     ) -> Result<(AcknowledgementRoute, Vec<EventBody>)> {
         let mut startup = self.startup.clone();
         startup.capacity = capacity;
-        // These are the conditions of a successful Opened reply from the driver.
-        let gpio = FrontGpio {
-            signal_mode: "single-ended".into(),
-            input_bias: "pull-up".into(),
-            output_inversion: "not-inverted".into(),
-            front_gpi1_high: true,
-            front_gpo1_source: "GND".into(),
-        };
-        let route = AcknowledgementRoute {
-            validated: true,
-            details: RouteDetails {
-                adapter: opened.board.model.clone(),
-                gpio: gpio.clone(),
-            },
-        };
-        let events = vec![
-            EventBody::FrontGpioStartup(gpio),
-            EventBody::Startup(Box::new(startup)),
-            EventBody::HardwareConfiguration(configuration(&self.applied, opened)?),
-            EventBody::AcknowledgementStartup(route.clone()),
-        ];
-        Ok((route, events))
+        opening_events(opened, &self.applied, EventBody::Startup(Box::new(startup)))
     }
+}
+
+fn opening_events(
+    opened: &Opened,
+    applied: &AppliedSession,
+    context: EventBody,
+) -> Result<(AcknowledgementRoute, Vec<EventBody>)> {
+    // These are the conditions of a successful Opened reply from the driver.
+    let gpio = FrontGpio {
+        signal_mode: "single-ended".into(),
+        input_bias: "pull-up".into(),
+        output_inversion: "not-inverted".into(),
+        front_gpi1_high: true,
+        front_gpo1_source: "GND".into(),
+    };
+    let route = AcknowledgementRoute {
+        validated: true,
+        details: RouteDetails {
+            adapter: opened.board.model.clone(),
+            gpio: gpio.clone(),
+        },
+    };
+    let events = vec![
+        EventBody::FrontGpioStartup(gpio),
+        context,
+        EventBody::HardwareConfiguration(configuration(applied, opened)?),
+        EventBody::AcknowledgementStartup(route.clone()),
+    ];
+    Ok((route, events))
 }
 
 /// For each recording that is written. All together leave half of the processors to the
@@ -551,6 +605,68 @@ mod tests {
             .unwrap();
         assert_eq!(first.events.len(), 4);
         (first.facts, opened)
+    }
+
+    #[test]
+    fn a_full_sensor_preview_keeps_the_recording_snapshot_and_uses_actual_readback() {
+        let (current, original) = initial();
+        let camera = CameraName::Camera1;
+        let mut values = current.applied.tuned_values();
+        values.cameras.get_mut(&camera).unwrap().readout_region = [0.0, 0.0, 1024.0, 768.0];
+        values.frame_rate_hz = 30.0;
+        let request = current.applied.with_tuned_values(&values).unwrap();
+        let mut opened = original.clone();
+        opened.applied.frame_rate_hz = 30.0;
+        let readback = &mut opened.applied.cameras.get_mut("cam-left").unwrap().settings;
+        readback.readout_region = request.settings().cameras[&camera].settings.readout_region;
+        readback.gain_db = 6.0005;
+        let applied = request.applied(&opened.applied).unwrap();
+        let (route, events, _) = current
+            .preview(camera, &request, &applied, &opened)
+            .unwrap();
+        let [
+            EventBody::FrontGpioStartup(_),
+            EventBody::TuningRoiContext(context),
+            EventBody::HardwareConfiguration(hardware),
+            EventBody::AcknowledgementStartup(ack),
+        ] = events.as_slice()
+        else {
+            panic!("missing or out-of-order preview events")
+        };
+        assert_eq!(route, *ack);
+        assert_eq!(context.camera_id, opened.cameras[&camera].serial);
+        assert_eq!(
+            context.temporary_configuration["camera1"]["gain_db"],
+            6.0005
+        );
+        assert_eq!(
+            hardware.cameras["cam-left"]["camera"]["roi"],
+            json!([0, 0, 1024, 768])
+        );
+        assert!(
+            current
+                .preview(CameraName::Camera2, &request, &applied, &opened)
+                .is_err()
+        );
+        assert!(
+            current
+                .preview(camera, &request, &current.applied, &opened)
+                .is_err()
+        );
+        values.pre_trigger_frames += 1.0;
+        let changed = current.applied.with_tuned_values(&values).unwrap();
+        let altered = changed.applied(&opened.applied).unwrap();
+        assert!(
+            current
+                .preview(camera, &changed, &altered, &opened)
+                .is_err()
+        );
+        let capacity = current.startup.capacity;
+        assert!(current.replacement(&applied, &opened, capacity).is_err());
+        let (_, events) = current
+            .replacement(&current.applied, &original, capacity)
+            .unwrap();
+        assert!(matches!(&events[1], EventBody::Startup(startup) if **startup == current.startup));
     }
 
     #[test]
