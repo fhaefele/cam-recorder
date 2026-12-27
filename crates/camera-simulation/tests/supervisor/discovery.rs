@@ -28,16 +28,16 @@ fn a_search_reports_what_is_there_and_leaves_the_board_to_the_next_process() {
             ..bench.script()
         };
         let mut supervisor = bench.supervisor(simulated(script), long_limits());
-        assert_eq!(supervisor.discover().unwrap(), expected);
+        assert_eq!(supervisor.discover().found.unwrap(), expected);
         // No cleanup was necessary.
         assert_eq!(supervisor.settle(), None);
         let board = bench.board();
         assert!(board.is_safe() && !board.has_begun(Step::Open));
         assert!(!board.has_begun(Step::StartTriggers));
-        assert_eq!(supervisor.discover().unwrap(), expected);
+        assert_eq!(supervisor.discover().found.unwrap(), expected);
     }
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
-    supervisor.discover().unwrap();
+    supervisor.discover().found.unwrap();
     let mut process = supervisor.start().unwrap();
     open(&mut process, &request(2)).unwrap();
     assert_eq!(process.finish().outputs, Outputs::Safe);
@@ -53,7 +53,7 @@ fn a_search_that_fails_says_why_and_the_outputs_are_made_safe() {
             ..bench.script()
         };
         let mut supervisor = bench.supervisor(simulated(script), limits);
-        let error = supervisor.discover().unwrap_err();
+        let error = supervisor.discover().found.unwrap_err();
         let text = error.to_string();
         if let DiscoverError::Cameras(_) = error {
             assert_eq!(supervisor.settle(), None);
@@ -96,7 +96,7 @@ fn a_search_makes_the_outputs_safe_after_a_failed_cleanup() {
     open(&mut process, &request(2)).unwrap();
     drop(process);
     assert!(!supervisor.settle().unwrap().outputs_are_safe());
-    supervisor.discover().unwrap();
+    supervisor.discover().found.unwrap();
     assert_eq!(supervisor.settle(), None);
     assert!(bench.board().is_safe());
 }
@@ -112,12 +112,12 @@ fn only_the_answer_to_a_search_is_one() {
     // It cannot be asked for a cleanup either.
     let program = shell("cat \"$0\" >&0", &answer);
     let mut supervisor = bench.supervisor(program, long_limits());
-    let error = supervisor.discover().unwrap_err();
-    assert!(matches!(error, DiscoverError::NoAnswer { .. }), "{error}");
+    let error = supervisor.discover().found.unwrap_err();
+    assert!(matches!(error, DiscoverError::NoAnswer(_)), "{error}");
     assert!(supervisor.settle().unwrap().report.is_err());
 
     std::fs::write(&answer, "").unwrap();
-    let error = supervisor.discover().unwrap_err();
+    let error = supervisor.discover().found.unwrap_err();
     let started = matches!(error, DiscoverError::Start(StartError::NoAnswer { .. }));
     assert!(started, "{error}");
 }
@@ -151,7 +151,7 @@ fn a_search_that_contradicts_itself_is_no_answer() {
         std::fs::write(&answer, bytes).unwrap();
         let script = format!("cat \"$0\" >&0; exit {}", reason.code());
         let mut supervisor = bench.supervisor(shell(&script, &answer), long_limits());
-        let result = supervisor.discover();
+        let result = supervisor.discover().found;
         assert_eq!(result.is_ok(), is_answer, "{result:?}");
         assert_eq!(supervisor.settle().is_some(), !is_answer);
     }
@@ -179,7 +179,48 @@ fn a_search_killed_during_the_greeting_is_followed_by_a_cleanup() {
         ..long_limits()
     };
     let mut supervisor = bench.supervisor(program, limits);
-    let error = supervisor.discover().unwrap_err();
+    let error = supervisor.discover().found.unwrap_err();
     assert!(matches!(error, DiscoverError::Start(_)), "{error}");
     assert_cleaned_up(&bench, &mut supervisor);
+}
+
+/// The errors of the vendor's library often say less than the lines that it prints.
+#[test]
+fn what_the_program_prints_reaches_the_caller_whatever_the_search_finds() {
+    let released = None;
+    let failed = Err(CameraError::Failed("synthetic reason".to_owned()));
+    for (found, code) in [(Some(Ok(inventory())), 0), (Some(failed), 0), (None, 9)] {
+        let bench = Bench::new();
+        let answer = bench.path("answer");
+        let mut bytes = Hello::of_this_process().into_bytes().to_vec();
+        let expected = found.as_ref().map(Result::is_ok);
+        if let Some(found) = found {
+            bytes.extend(
+                encode(FromCameras::Found(Discovery {
+                    found,
+                    released: released.clone(),
+                }))
+                .unwrap(),
+            );
+        }
+        std::fs::write(&answer, bytes).unwrap();
+        let script = format!("echo printed >&2; cat \"$0\" >&0; exit {code}");
+        let mut supervisor = bench.supervisor(shell(&script, &answer), long_limits());
+        let search = supervisor.discover();
+        assert_eq!(search.output.text, "printed\n");
+        assert_eq!(search.found.is_ok(), expected == Some(true));
+        if let Err(error) = search.found {
+            assert!(!error.to_string().contains("printed"), "{error}");
+        }
+    }
+    // Even its version is missing.
+    let bench = Bench::new();
+    let program = shell("echo printed; exit 7", &bench.path(""));
+    let search = bench.supervisor(program, long_limits()).discover();
+    assert_eq!(search.output.text, "printed\n");
+    let error = search.found.unwrap_err().to_string();
+    assert!(
+        error.contains("code 7") && !error.contains("printed"),
+        "{error}"
+    );
 }

@@ -52,7 +52,8 @@
 //! # Looking for cameras
 //!
 //! [`Supervisor::discover`] uses a process of its own that ends by itself. It needs no
-//! session and changes no setting.
+//! session and writes no setting of a camera. Opening the board stops its pulses, sets its
+//! outputs to ground and resets its trigger settings.
 //!
 //! # The device file
 //!
@@ -79,7 +80,7 @@ use std::{
     error::Error,
     fmt,
     fs::{File, TryLockError},
-    io,
+    io, mem,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::Arc,
@@ -214,13 +215,24 @@ impl Supervisor {
     }
 
     /// Looks for the board and its cameras with a process of its own, and waits for
-    /// it. No pulse is sent and no setting is changed, but opening the board stops
-    /// pulses and lowers the outputs.
+    /// it. No pulse is sent, see [the module](self#looking-for-cameras) for what changes.
     ///
-    /// If the board was not given back, [`Self::settle`] says what a cleanup reached.
-    pub fn discover(&mut self) -> Result<Inventory, DiscoverError> {
-        let launched = self.launch(Role::Discover);
-        let (mut child, socket) = launched.map_err(DiscoverError::Start)?;
+    /// Call [`Self::settle`] afterwards, also if cameras were found. Only that tells whether
+    /// the outputs are safe and the board was given back.
+    pub fn discover(&mut self) -> Search {
+        let (mut child, socket) = match self.launch(Role::Discover) {
+            Ok(launched) => launched,
+            Err(mut error) => {
+                let output = match &mut error {
+                    StartError::NoAnswer { output, .. } => mem::take(output),
+                    _ => Output::default(),
+                };
+                return Search {
+                    found: Err(DiscoverError::Start(error)),
+                    output,
+                };
+            }
+        };
         let deadline = Instant::now() + self.limits.discover;
         let mut report = child.report(&socket, deadline, self.limits.kill);
         let output = child.output();
@@ -245,13 +257,13 @@ impl Supervisor {
             self.keep_device();
             self.begin_clean_up();
         }
-        match discovery {
+        let found = match discovery {
             Some(discovery) => discovery.found.map_err(DiscoverError::Cameras),
-            None => Err(DiscoverError::NoAnswer {
-                reason: report.failure("the search for cameras"),
-                output,
-            }),
-        }
+            None => Err(DiscoverError::NoAnswer(
+                report.failure("the search for cameras"),
+            )),
+        };
+        Search { found, output }
     }
 
     /// Starts a process for `role` and exchanges the versions with it.
@@ -357,7 +369,7 @@ impl Drop for Supervisor {
         self.settle();
         if self.stuck.is_some() {
             // The file stays open until the recorder ends.
-            std::mem::forget(Arc::clone(&self.device));
+            mem::forget(Arc::clone(&self.device));
         }
         if let Some(at) = self.settled_at {
             thread::sleep(at.saturating_duration_since(Instant::now()));
@@ -453,17 +465,23 @@ impl fmt::Display for StartError {
 
 impl Error for StartError {}
 
+/// What [`Supervisor::discover`] has reached.
+#[derive(Debug)]
+pub struct Search {
+    pub found: Result<Inventory, DiscoverError>,
+    /// The library of the vendor prints here what its errors leave out. No error in `found`
+    /// repeats it.
+    pub output: Output,
+}
+
 /// Why [`Supervisor::discover`] found nothing.
 #[derive(Debug)]
 pub enum DiscoverError {
     Start(StartError),
     /// The board or the cameras could not be read.
     Cameras(CameraError),
-    /// The process ended without an answer.
-    NoAnswer {
-        reason: String,
-        output: Output,
-    },
+    /// The process ended without an answer, for this reason.
+    NoAnswer(String),
 }
 
 impl fmt::Display for DiscoverError {
@@ -471,13 +489,7 @@ impl fmt::Display for DiscoverError {
         match self {
             Self::Start(error) => error.fmt(f),
             Self::Cameras(error) => error.fmt(f),
-            Self::NoAnswer { reason, output } => {
-                f.write_str(reason)?;
-                match output.text.trim() {
-                    "" => Ok(()),
-                    text => write!(f, "\n{text}"),
-                }
-            }
+            Self::NoAnswer(reason) => f.write_str(reason),
         }
     }
 }
