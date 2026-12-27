@@ -183,7 +183,7 @@ fn record_after_lock(bench: Bench, root: tempfile::TempDir, revision: u64, rejec
     done
 }
 
-fn preview() -> (Bench, tempfile::TempDir) {
+pub(super) fn preview() -> (Bench, tempfile::TempDir) {
     let (mut bench, root) = retiring(PREVIEW, vec![]);
     let committed = bench.core.plan.clone();
     stage(&mut bench);

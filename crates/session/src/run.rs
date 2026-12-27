@@ -472,7 +472,10 @@ impl<S: EventSink> Session<S> {
     }
 
     fn control_turn(&mut self, inputs: &Inputs<'_>, control: &mut dyn FnMut(&mut Self)) -> bool {
+        // The controller still sees the preview until the process retires.
+        // Do not let a queued EndRegionEdit compete with automatic recovery.
         if inputs.stop_pending()
+            || (self.disposition() == Disposition::Recovering && self.previewing())
             || self.disposition() == Disposition::Stopping
             || self.core.camera_lost()
         {
@@ -1230,6 +1233,26 @@ mod control_tests {
             assert!(effects.any(|effect| matches!(effect, Effect::Cameras(CameraOrder::Stop(_)))));
             assert!(effects.any(|effect| matches!(effect, Effect::Log(event, _) if matches!(event.body, EventBody::TuningReload(_)))));
         });
+    }
+
+    #[test]
+    fn a_preview_fault_takes_precedence_over_a_queued_return_before_stop() {
+        use cam_recorder_camera_protocol::{CameraError, CaptureFault};
+
+        let (core, run, log, _root) = crate::tests::preview_for_control_turn();
+        let mut session = Session::with_core(core, run, LaunchId::default(), None, &log).unwrap();
+        let (_sender, queue) = mpsc::channel();
+        let inputs = Inputs::new(&queue, None);
+        let fault = CaptureFault::Other(CameraError::failed("sensor preview interrupted"));
+        session.core.camera(CameraEvent::Fault(fault), now());
+        assert_eq!(session.disposition(), Disposition::Recovering);
+        assert!(session.previewing());
+        assert!(!session.core.camera_lost());
+        assert!(!session.control_turn(&inputs, &mut |_| panic!("queued EndRegionEdit")));
+        assert_eq!(session.disposition(), Disposition::Recovering);
+        let limit = Duration::from_secs(20);
+        assert!(session.files.close(limit).is_some());
+        assert!(log.close(limit).failure.is_none());
     }
 
     #[test]

@@ -328,6 +328,11 @@ pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
     bench.finish(directory, root)
 }
 
+pub(crate) fn preview_for_control_turn() -> (Core, RunDirectory, SessionLog, tempfile::TempDir) {
+    let (bench, root) = change::preview();
+    (bench.core, bench.run, bench.log, root)
+}
+
 pub(crate) fn for_control_turn() -> (Core, RunDirectory, SessionLog, tempfile::TempDir) {
     let (bench, root) = captured(
         &Story {
