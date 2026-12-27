@@ -373,7 +373,7 @@ impl Container {
     ) -> Result<Self> {
         let mut reader = Reader::new(Allocated::whole(file), used);
         let root = reader
-            .root()
+            .root(recover)
             .and_then(|address| reader.object(address, Origin::Anybody))
             .map_err(|error| Unreadable(format!("cannot read this as an HDF5 file: {error}")))?;
         let structure::Content::Group(root) = root.content else {
@@ -389,6 +389,14 @@ impl Container {
             nodes: BTreeMap::new(),
             extents: Extents::default(),
         })
+    }
+
+    pub(crate) fn cut_off(&self) -> Option<String> {
+        self.file.cut_off()
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.recover
     }
 
     fn reader<'a>(&'a self, used: &'a mut MetadataUse) -> Reader<'a> {
