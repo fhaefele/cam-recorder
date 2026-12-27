@@ -648,7 +648,8 @@ impl<H> Selector<H> {
     /// A segment is invalid and stays so if nothing has proven it when a group comes
     /// more than [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait)
     /// after its last one. Otherwise it could block the only recording slot for as long
-    /// as the pulses run. This needs a group after every capture deadline, see
+    /// as the pulses run. After a pause in the good readings of the pulse counter this time
+    /// begins again, for at most five seconds more. This needs a group after every capture deadline, see
     /// [`observe`](Self::observe). During a recovery or a stop, and always after
     /// [`stop_generator`](Self::stop_generator), it waits for the counts of the end
     /// instead. So always call [`end_acquisition`](Self::end_acquisition), also if they
