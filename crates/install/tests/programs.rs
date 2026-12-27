@@ -85,10 +85,16 @@ fn nothing_of_the_vendor_gets_into_an_archive() {
 fn no_path_of_the_build_computer_gets_into_an_archive() {
     let directory = tempfile::tempdir().unwrap();
     let private = directory.path().join("somebody");
-    let shown = private.display().to_string();
-    // Windows accepts both separators.
-    for path in [shown.clone(), shown.replace('\\', "/")] {
-        let program = with_addition(directory.path(), &format!("\0{path}/source.rs\0"));
+    fs::create_dir(&private).unwrap();
+    // On Windows, the first one can have short names and the last one the prefix
+    // `\\?\`. Elsewhere it can be the target of a link.
+    let paths = [
+        private.join("source.rs").display().to_string(),
+        format!("{}/source.rs", private.display()),
+        private.canonicalize().unwrap().display().to_string(),
+    ];
+    for path in paths {
+        let program = with_addition(directory.path(), &format!("\0{path}\0"));
         let output = Command::new(PACKAGER)
             .args(["--commit", &"a".repeat(40), "--output"])
             .arg(directory.path())

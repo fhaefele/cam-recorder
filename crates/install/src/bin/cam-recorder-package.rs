@@ -10,7 +10,7 @@ use std::{
     error::Error,
     fs::{self, File},
     io::{self, Write},
-    path::{MAIN_SEPARATOR, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
 
@@ -74,16 +74,16 @@ fn main() -> ExitCode {
 }
 
 fn package(arguments: &Arguments) -> Result<PathBuf, Box<dyn Error>> {
-    // Windows accepts both separators.
     let private: Vec<_> = arguments
         .private
         .iter()
-        .map(|directory| directory.trim_end_matches(MAIN_SEPARATOR))
-        .filter(|directory| !directory.is_empty())
-        .map(|directory| format!("{directory}{MAIN_SEPARATOR}"))
-        .flat_map(|directory| [directory.replace(MAIN_SEPARATOR, "/"), directory])
+        .map(|directory| {
+            let canonical = fs::canonicalize(directory).ok();
+            let canonical = canonical.as_deref().and_then(Path::to_str);
+            let forms = forms_of(directory, canonical, cfg!(windows));
+            (directory.as_str(), forms)
+        })
         .collect();
-    let private: Vec<_> = private.iter().map(String::as_str).collect();
     let mut contents = BTreeMap::new();
     let mut version = None;
     for path in &arguments.programs {
@@ -135,7 +135,7 @@ struct Built {
     content: Vec<u8>,
 }
 
-fn read_program(path: &Path, private: &[&str]) -> Result<Built, Box<dyn Error>> {
+fn read_program(path: &Path, private: &[(&str, Vec<String>)]) -> Result<Built, Box<dyn Error>> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -147,8 +147,12 @@ fn read_program(path: &Path, private: &[&str]) -> Result<Built, Box<dyn Error>> 
             format!("it uses the camera SDK ({vendor}), which must not be passed on").into(),
         );
     }
-    if let Some(directory) = find_any(&content, private) {
-        return Err(format!("it contains the path {directory} of this computer").into());
+    let comparable = comparable(&content, cfg!(windows));
+    for (directory, forms) in private {
+        let forms: Vec<_> = forms.iter().map(String::as_str).collect();
+        if find_any(&comparable, &forms).is_some() {
+            return Err(format!("it contains the path {directory} of this computer").into());
+        }
     }
     let command = name.strip_suffix(EXE_SUFFIX).unwrap_or(name);
     if command == CAMERA_PROGRAM {
@@ -169,6 +173,49 @@ fn read_program(path: &Path, private: &[&str]) -> Result<Built, Box<dyn Error>> 
         version: version.to_owned(),
         content,
     })
+}
+
+/// What a program contains if the path of a directory is in it, as [`comparable`]
+/// gives it. The canonical path also has the long names of Windows where the given
+/// one has short ones like `RUNNER~1`.
+fn forms_of(directory: &str, canonical: Option<&str>, is_windows: bool) -> Vec<String> {
+    let mut forms = Vec::new();
+    for path in [Some(directory), canonical].into_iter().flatten() {
+        // This prefix can also be missing in the program.
+        let path = if is_windows {
+            path.strip_prefix(r"\\?\").unwrap_or(path)
+        } else {
+            path
+        };
+        let path = comparable(path.as_bytes(), is_windows);
+        let path = String::from_utf8_lossy(&path);
+        let path = path.trim_end_matches('/');
+        // The root of a disk says nothing about the computer.
+        if path.contains('/') {
+            // Something in the directory, or the directory itself.
+            forms.extend([format!("{path}/"), format!("{path}\0")]);
+        }
+    }
+    forms
+}
+
+/// Makes the different ways to write a path on Windows equal: both separators, also
+/// mixed or doubled as in a quoted text, and upper and lower case.
+fn comparable(content: &[u8], is_windows: bool) -> Vec<u8> {
+    if !is_windows {
+        return content.to_owned();
+    }
+    let mut comparable = Vec::with_capacity(content.len());
+    for byte in content {
+        let byte = match byte {
+            b'\\' => b'/',
+            byte => byte.to_ascii_lowercase(),
+        };
+        if byte != b'/' || comparable.last() != Some(&b'/') {
+            comparable.push(byte);
+        }
+    }
+    comparable
 }
 
 fn find_any<'n>(content: &[u8], names: &[&'n str]) -> Option<&'n str> {
@@ -210,4 +257,78 @@ fn write_archive(
         add(name, content)?;
     }
     archive.into_inner()?.finish()?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the path of the directory is found in a program with this text.
+    fn is_found(text: &str, directory: &str, canonical: Option<&str>, is_windows: bool) -> bool {
+        let program = comparable(format!("before\0{text}\0after").as_bytes(), is_windows);
+        let forms = forms_of(directory, canonical, is_windows);
+        let forms: Vec<_> = forms.iter().map(String::as_str).collect();
+        find_any(&program, &forms).is_some()
+    }
+
+    #[test]
+    fn every_form_of_a_path_on_windows_is_found() {
+        for directory in [
+            r"C:\Users\Some One\work",
+            r"C:\Users\Some One\work\",
+            r"\\?\C:\Users\Some One\work",
+            "C:/Users/Some One/work",
+        ] {
+            for text in [
+                r"C:\Users\Some One\work\src\main.rs",
+                r"C:\Users\Some One\work/src/main.rs",
+                "C:/Users/Some One/work/src/main.rs",
+                r"C:/Users\Some One/work\src/main.rs",
+                r"\\?\C:\Users\Some One\work\src\main.rs",
+                r"C:\\Users\\Some One\\work\\src\\main.rs",
+                r"c:\users\some one\WORK\program.pdb",
+                r"C:\Users\Some One\work",
+            ] {
+                assert!(is_found(text, directory, None, true), "{directory}: {text}");
+            }
+            for text in [
+                r"C:\Users\Some One\workshop\main.rs",
+                r"D:\Users\Some One\work\main.rs",
+                r"\cam-recorder\src\main.rs",
+            ] {
+                assert!(
+                    !is_found(text, directory, None, true),
+                    "{directory}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_long_names_are_found() {
+        let short = r"C:\Users\RUNNER~1\work";
+        let long = r"\\?\C:\Users\runneradmin\work";
+        for text in [
+            r"C:\Users\RUNNER~1\work\main.rs",
+            r"C:\Users\runneradmin\work/main.rs",
+        ] {
+            assert!(is_found(text, short, Some(long), true), "{text}");
+        }
+    }
+
+    #[test]
+    fn elsewhere_only_the_exact_path_is_found() {
+        let is_found = |text| is_found(text, "/home/somebody/", None, false);
+        assert!(is_found("/home/somebody/src/main.rs"));
+        assert!(is_found("/home/somebody"));
+        assert!(!is_found("/home/somebody-else/main.rs"));
+        assert!(!is_found("/HOME/somebody/main.rs"));
+        assert!(!is_found(r"\home\somebody\main.rs"));
+    }
+
+    #[test]
+    fn the_root_of_a_disk_is_not_searched() {
+        assert_eq!(forms_of("/", Some("/"), false), [""; 0]);
+        assert_eq!(forms_of(r"C:\", Some(r"\\?\C:\"), true), [""; 0]);
+    }
 }
