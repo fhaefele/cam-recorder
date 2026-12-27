@@ -1,5 +1,7 @@
 //! The record command with a separate camera process and real recording files.
 
+mod lifetime;
+
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
@@ -742,10 +744,8 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     rig.trigger();
     let child = rig.start();
     wait_for(&rig.session, "request");
-    let id = child.id();
-    let children = fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
-    let camera = Pid::from_raw(children.trim().parse().unwrap()).unwrap();
-    kill_process(camera, Signal::KILL).unwrap();
+    let camera = lifetime::watch(&child, CAMERAS).expect("camera process");
+    rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
     let last = rig.finish(child, 1);
     assert_eq!(last["code"], "acquisition_failed");
     assert_eq!(last["summary"]["saved_valid"], 0);

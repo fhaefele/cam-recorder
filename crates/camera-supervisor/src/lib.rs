@@ -5,6 +5,11 @@
 //! [`Event`], and limits every wait with the clock of the recorder. Whatever the
 //! process does, its [`End`] has the groups that it finished and the image pool.
 //!
+//! For a real board, the executable must handle [`KEEPER_ARGUMENT`] before
+//! parsing operator options. Call [`keep_device`] with the same camera program
+//! and device path, then exit with its result. The supervisor starts this
+//! copy of the executable to hold the device lock across a camera crash.
+//!
 //! ```no_run
 //! # use std::{path::Path, time::{Duration, Instant}};
 //! # use cam_recorder_camera_protocol::{OpenRequest, StartCapture};
@@ -60,7 +65,11 @@
 //! If the last process that has the device file of a frame grabber open dies during
 //! a transfer, the driver can free memory that the board still writes to. The
 //! supervisor therefore has the file open for its whole life, and after an unclear
-//! end for some time longer.
+//! end for some time longer. For a real device a second process must also
+//! hold the same file before any camera program can run. It survives the
+//! recorder, waits for actual camera process exit and attempts cleanup if
+//! the recorder did not confirm a safe release. A process that never exits
+//! keeps the lock. Killing all holders together cannot be made safe here.
 //!
 //! The driver lets any number of programs open the board, and each opening stops the pulses
 //! of the others. So the supervisor locks the file, and its processes share the lock. It
@@ -74,6 +83,7 @@ mod clean_up;
 mod connection;
 mod expectations;
 mod inbox;
+mod keeper;
 mod output;
 mod process;
 mod pulses;
@@ -98,10 +108,13 @@ use cam_recorder_camera_protocol::{
 use crate::{
     child::{Child, GreetError, Stuck},
     clean_up::CleanUp,
+    keeper::Keeper,
 };
 
 pub use child::{CameraProgram, Exit};
 pub use clean_up::CleanUpEnd;
+#[doc(hidden)]
+pub use keeper::{ARGUMENT as KEEPER_ARGUMENT, serve as keep_device};
 pub use output::Output;
 pub use process::{
     CameraProcess, End, Event, Failure, Group, HandOverRefused, LaunchId, Operation, Outputs,
@@ -180,14 +193,18 @@ pub struct Supervisor {
     limits: Limits,
     /// Open and locked.
     device: Arc<File>,
+    keeper: Option<Arc<Keeper>>,
     device_path: PathBuf,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
     /// A process still starting or ending after its deadline.
     stuck: Option<Stuck>,
-    /// When the board has surely stopped writing.
-    settled_at: Option<Instant>,
+    /// A cleanup has yet to confirm release of the board.
+    needs_cleanup: bool,
+    /// Even a successful cleanup cannot shorten the delay after an
+    /// uncertain stop. The recorder must not unlock before then.
+    unlock_after: Instant,
 }
 
 /// After an unbounded wait, another program that ignores our lock may own
@@ -209,6 +226,25 @@ impl Supervisor {
     /// Opens the device file of the board and keeps it open and locked. Fails if another
     /// supervisor or one of its processes has it, or any other program.
     pub fn new(program: CameraProgram, device: &Path, limits: Limits) -> Result<Self, DeviceError> {
+        Self::open(program, device, limits, false)
+    }
+
+    /// The recorder uses the same independent holder for simulated devices.
+    /// Its entry point must dispatch [`KEEPER_ARGUMENT`] to [`keep_device`].
+    pub fn guarded(
+        program: CameraProgram,
+        device: &Path,
+        limits: Limits,
+    ) -> Result<Self, DeviceError> {
+        Self::open(program, device, limits, true)
+    }
+
+    fn open(
+        program: CameraProgram,
+        device: &Path,
+        limits: Limits,
+        guarded: bool,
+    ) -> Result<Self, DeviceError> {
         let failed = |problem| DeviceError {
             path: device.to_owned(),
             problem,
@@ -221,18 +257,32 @@ impl Supervisor {
                 TryLockError::Error(error) => DeviceProblem::Lock(error),
             })
         })?;
-        if let Some(program) = users::others(&file, device) {
+        let file = Arc::new(file);
+        if let Some(program) = users::initial(Arc::clone(&file), device.to_owned())
+            .map_err(|error| failed(DeviceProblem::Check(error)))?
+        {
             return Err(failed(DeviceProblem::Shared(program)));
         }
+        // Only a regular file in a stand-alone simulator needs no keeper.
+        let keeper = if guarded || !file.metadata().is_ok_and(|m| m.is_file()) {
+            Some(
+                Keeper::start(Arc::clone(&file), device.to_owned(), limits.hello)
+                    .map_err(|error| failed(DeviceProblem::Keeper(error)))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             program,
             limits,
-            device: Arc::new(file),
+            keeper,
+            device: file,
             device_path: device.to_owned(),
             clean_up: None,
             last_clean_up: None,
             stuck: None,
-            settled_at: None,
+            needs_cleanup: false,
+            unlock_after: Instant::now(),
         })
     }
 
@@ -244,7 +294,7 @@ impl Supervisor {
     pub fn recheck(&self) -> Result<(), DeviceError> {
         if self.stuck.is_some()
             || self.clean_up.is_some()
-            || self.settled_at.is_some()
+            || self.needs_cleanup
             || self
                 .last_clean_up
                 .as_ref()
@@ -311,6 +361,8 @@ impl Supervisor {
             self.stuck = Some(Stuck::Running(child));
         } else if !given_back {
             self.begin_clean_up(None);
+        } else {
+            self.retired(true);
         }
         let found = match discovery {
             Some(discovery) => search_result(discovery.found, report.exit),
@@ -333,13 +385,13 @@ impl Supervisor {
         }
         // A new search can make the outputs safe after a failed cleanup,
         // but must not bypass a refusal to open the board for that cleanup.
-        if self.settled_at.is_some() {
+        if self.needs_cleanup {
             check_access(&self.device, &self.device_path)
                 .map_err(|error| StartError::Program(io::Error::other(error)))?;
         }
 
         let deadline = Instant::now() + self.limits.hello;
-        let started = Child::start_until(&self.program, role, &self.device, deadline);
+        let started = Child::start_until(&self.program, role, &self.device, None, deadline);
         let (mut child, socket) = started.map_err(|(error, stuck)| {
             if stuck.is_some() {
                 self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
@@ -348,7 +400,11 @@ impl Supervisor {
             StartError::Program(error)
         })?;
         let mut may_have_begun = false;
-        let error = match child.greet(&socket, deadline) {
+        let error = match child.greet(&socket, deadline, self.keeper.as_deref()) {
+            Err(GreetError::Keeper(error)) => {
+                child.kill(self.limits.kill);
+                StartError::Program(error)
+            }
             Ok(()) => return Ok((child, socket)),
             Err(GreetError::Wrong(wrong)) => {
                 child.kill(self.limits.kill);
@@ -379,6 +435,9 @@ impl Supervisor {
             self.stuck = Some(Stuck::Running(child));
         } else if may_have_begun {
             self.begin_clean_up(None);
+        } else if !matches!(error, StartError::Program(_)) {
+            // The process could not have used the board.
+            self.retired(true);
         }
         Err(error)
     }
@@ -397,8 +456,10 @@ impl Supervisor {
                     Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
                 self.stuck = Some(stuck);
             } else if matches!(stuck, Stuck::Running(_)) {
+                // Only now is the stuck process known to have exited.
+                self.keep_device();
                 if let Err(error) = check_access(&self.device, &self.device_path) {
-                    self.keep_device();
+                    self.retired(false);
                     self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
                 } else {
                     self.begin_clean_up(None);
@@ -412,24 +473,42 @@ impl Supervisor {
     fn wait_for_clean_up(&mut self) {
         if let Some(clean_up) = self.clean_up.take() {
             let (end, stuck) = clean_up.wait();
-            if end.is_complete() {
-                self.settled_at = None;
-            } else {
-                self.keep_device();
-            }
-            self.last_clean_up = Some(end);
-            self.stuck = stuck;
+            self.cleaned_up(end, stuck);
+        }
+    }
+
+    fn cleaned_up(&mut self, end: CleanUpEnd, stuck: Option<Stuck>) {
+        if end.is_complete() && stuck.is_none() {
+            self.needs_cleanup = false;
+        } else {
+            self.keep_device();
+        }
+        self.last_clean_up = Some(end);
+        self.stuck = stuck;
+    }
+
+    fn retired(&self, released: bool) {
+        if let Some(keeper) = &self.keeper {
+            keeper.retired(released);
         }
     }
 
     /// A process has ended without giving the board back.
     fn keep_device(&mut self) {
-        self.settled_at = Some(Instant::now() + BOARD_SETTLES);
+        self.needs_cleanup = true;
+        self.unlock_after = Instant::now() + BOARD_SETTLES;
     }
 
     /// The previous process has ended. Until the cleanup is complete the device stays open.
     fn begin_clean_up(&mut self, launch: Option<LaunchId>) {
-        match CleanUp::start(&self.program, &self.limits, &self.device, launch) {
+        match CleanUp::start(
+            &self.program,
+            &self.limits,
+            &self.device,
+            &self.device_path,
+            self.keeper.clone(),
+            launch,
+        ) {
             Ok(clean_up) => self.clean_up = Some(clean_up),
             Err(end) => {
                 self.keep_device();
@@ -447,16 +526,20 @@ impl Drop for Supervisor {
             let limits = self.limits.clone();
             let device = Arc::clone(&self.device);
             let path = self.device_path.clone();
+            let keeper = self.keeper.clone();
             let worker = thread::Builder::new().name("wait for cameras".into());
             let waiting = worker.spawn(move || {
                 child.reap();
                 // Only now can another process touch the board. Try once, even
                 // if the process that was stuck was itself a cleanup.
                 if check_access(&device, &path).is_ok() {
-                    let (_, stuck) = clean_up::run(&program, &limits, &device);
+                    let (_, stuck) =
+                        clean_up::run(&program, &limits, &device, &path, keeper.as_deref());
                     if let Some(Stuck::Running(cleaner)) = stuck {
                         cleaner.reap();
                     }
+                } else if let Some(keeper) = keeper.as_ref() {
+                    keeper.retired(false);
                 }
                 thread::sleep(BOARD_SETTLES);
                 drop(device);
@@ -467,9 +550,7 @@ impl Drop for Supervisor {
             }
             return;
         }
-        if let Some(at) = self.settled_at {
-            thread::sleep(at.saturating_duration_since(Instant::now()));
-        }
+        thread::sleep(self.unlock_after.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -484,6 +565,7 @@ pub struct DeviceError {
 enum DeviceProblem {
     Open(io::Error),
     Lock(io::Error),
+    Keeper(io::Error),
     Check(io::Error),
     InUse,
     /// With a program that does not know the lock.
@@ -512,6 +594,10 @@ impl fmt::Display for DeviceError {
                  that you have access"
             ),
             DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
+            DeviceProblem::Keeper(error) => write!(
+                f,
+                "cannot protect the frame grabber if the recorder dies: {error}"
+            ),
             DeviceProblem::Check(error) => write!(
                 f,
                 "cannot verify exclusive access to the frame grabber {path}: {error}"
@@ -537,6 +623,7 @@ impl Error for DeviceError {
         match &self.problem {
             DeviceProblem::Open(error)
             | DeviceProblem::Lock(error)
+            | DeviceProblem::Keeper(error)
             | DeviceProblem::Check(error) => Some(error),
             DeviceProblem::InUse | DeviceProblem::Shared(_) => None,
         }
@@ -710,6 +797,29 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_can_allow_recovery_without_releasing_the_device_early() {
+        let device = tempfile::NamedTempFile::new().unwrap();
+        let mut supervisor =
+            Supervisor::new(CameraProgram::default(), device.path(), Limits::default()).unwrap();
+        let exit = Instant::now();
+        supervisor.keep_device();
+        let complete = CleanUpEnd {
+            launch: None,
+            report: Ok(cam_recorder_camera_protocol::ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }),
+            output: Output::default(),
+        };
+        supervisor.cleaned_up(complete, None);
+        supervisor.recheck().unwrap();
+        drop(supervisor);
+        assert!(exit.elapsed() >= BOARD_SETTLES);
+        device.as_file().try_lock().unwrap();
+    }
+
+    #[test]
     fn a_stalled_spawn_does_not_hold_up_a_start_or_cleanup() {
         for cleanup in [false, true] {
             let device = tempfile::NamedTempFile::new().unwrap();
@@ -771,7 +881,7 @@ mod tests {
         };
         let mut supervisor = Supervisor::new(program, device, limits).unwrap();
         let (child, input) =
-            Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
+            Child::start(&supervisor.program, Role::Serve, &supervisor.device, None).unwrap();
         // Stand in for a process still in the driver after SIGKILL.
         supervisor.stuck = Some(Stuck::Running(child));
         (supervisor, input)
