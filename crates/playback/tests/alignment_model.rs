@@ -242,10 +242,14 @@ fn model(jitter: impl Strategy<Value = f64>) -> impl Strategy<Value = Model> {
     let trouble = prop_oneof![Just(0.0), Just(0.02), Just(0.1), Just(0.3)];
     (rate, trouble, jitter, 2..5_usize, 1..60_usize, slow_ppm()).prop_flat_map(
         |(rate_hz, trouble, jitter, cameras, frames, slow_ppm)| {
-            let camera = (
-                0..4_usize,
-                answers(3 * frames + 20, rate_hz, jitter, trouble),
-            );
+            // The camera can have skipped almost everything, but every one has its
+            // frames.
+            let answers = answers(3 * frames + 20, rate_hz, jitter, trouble);
+            let answers = answers.prop_map(move |mut answers| {
+                answers.extend(vec![Answer::Frame(0); frames + 4]);
+                answers
+            });
+            let camera = (0..4_usize, answers);
             let cameras = prop::collection::vec(camera, cameras);
             (cameras, 0..frames).prop_map(move |(cameras, trigger)| Model {
                 rate_hz,
