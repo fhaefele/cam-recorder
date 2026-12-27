@@ -6,7 +6,7 @@ use crate::{
     evidence::{describe, is_frame_loss, reported_losses},
     json::Object,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Losses can stretch a recording over its window, but not without end.
 const MAX_POSITIONS: i128 = 4 << 20;
@@ -198,15 +198,14 @@ fn explains_jumps(evidence: &[Object], camera: &Camera, ids: &[u64], counter: &C
     // The recorder saw that these numbers do not follow each other.
     let mismatches = of_camera().filter(|entry| !entry.contains_key("expected_frame_id"));
     let mismatches: BTreeSet<_> = mismatches.filter_map(neighbours).collect();
-    let losses = || of_camera().filter(|entry| entry["kind"].as_str().is_some_and(is_frame_loss));
-    let lost = losses().filter_map(lost_frame_id);
+    let losses = of_camera().filter(|entry| entry["kind"].as_str().is_some_and(is_frame_loss));
+    let lost = losses.filter_map(lost_frame_id);
     let lost: BTreeSet<_> = lost.filter(|&id| counter.has(id)).collect();
     let lost: Vec<_> = lost.into_iter().collect();
     // A counter can wrap at every image, so the losses are not walked for each.
     let lost_before = |id: u64| lost.partition_point(|&lost| lost < id);
-    let lost_without_id = losses().filter(|entry| lost_frame_id(entry).is_none());
-    let mut lost_without_id = lost_without_id.count() as i128;
-    ids.windows(2).all(|pair| {
+    let lost_without_id = losses_without_id(evidence, camera, ids);
+    (1..).zip(ids.windows(2)).all(|(next, pair)| {
         if mismatches.contains(&(pair[0], pair[1])) {
             return true;
         }
@@ -219,9 +218,29 @@ fn explains_jumps(evidence: &[Object], camera: &Camera, ids: &[u64], counter: &C
         } else {
             lost.len() - after_first + lost_before(pair[1])
         };
-        lost_without_id -= (step - 1 - between as i128).max(0);
-        lost_without_id >= 0
+        let without_id = lost_without_id.get(&next).copied().unwrap_or(0);
+        step - 1 - between as i128 <= without_id
     })
+}
+
+/// How many frames were lost without a number just before each of the known
+/// numbers, by its index.
+fn losses_without_id(evidence: &[Object], camera: &Camera, ids: &[u64]) -> BTreeMap<u64, i128> {
+    let known: HashSet<_> = ids.iter().copied().collect();
+    let hardware_id = camera.hardware_id.as_deref().unwrap_or_default();
+    let losses = reported_losses(evidence, hardware_id).map(|(_, entry)| entry);
+    // These are frames that count for the position, but not among the numbers.
+    let unlisted =
+        losses.filter(|entry| lost_frame_id(entry).is_none_or(|id| !known.contains(&id)));
+    let mut counts = BTreeMap::new();
+    for (unlisted_before, entry) in (0..).zip(unlisted) {
+        let position = entry.get("expected_position").and_then(|row| row.as_u64());
+        let next = position.and_then(|position| position.checked_sub(unlisted_before));
+        if let (None, Some(next)) = (lost_frame_id(entry), next) {
+            *counts.entry(next).or_default() += 1;
+        }
+    }
+    counts
 }
 
 /// The numbers of the frames around a gap or another jump.
@@ -609,8 +628,10 @@ mod tests {
             contents.cameras[0].accounting = Some(Attributes::default());
             first_order(&contents)
         };
-        let unnumbered = json!({"kind": "failed_buffer", "source": "framegrabber_sdk",
-            "camera_id": "SYN-0"});
+        let unnumbered = |position: u64| {
+            json!({"kind": "failed_buffer", "source": "framegrabber_sdk",
+                   "camera_id": "SYN-0", "expected_position": position})
+        };
         let mismatch = json!({"kind": "counter_mismatch", "source": "framegrabber_sdk",
             "camera_id": "SYN-0", "previous_frame_id": 502, "next_frame_id": 9});
         let elsewhere = lost(0, 400);
@@ -620,7 +641,12 @@ mod tests {
                 vec![501, 503, 506],
                 json!([lost(0, 502), lost(0, 504), gap(0, 505, 503, 506)]),
             ),
-            (vec![501, 504], json!([unnumbered, lost(0, 503)])),
+            (vec![501, 504], json!([unnumbered(1), lost(0, 503)])),
+            (vec![501, 504, 505], json!([lost(0, 502), unnumbered(2)])),
+            (
+                vec![501, 503, 505, 506],
+                json!([unnumbered(1), unnumbered(3)]),
+            ),
             (vec![502, 9], json!([mismatch])),
             (vec![501, 502, 9, 10], json!([mismatch])),
         ];
@@ -630,10 +656,14 @@ mod tests {
         let unexplained = [
             (vec![501, 503], json!([elsewhere])),
             (vec![501, 503], json!([lost(1, 502)])),
-            (vec![501, 504], json!([unnumbered])),
+            (vec![501, 504], json!([unnumbered(1)])),
+            // These frames were lost before and after the jump.
+            (vec![501, 502, 504, 505], json!([unnumbered(1)])),
+            (vec![501, 502, 504, 505], json!([unnumbered(3)])),
+            (vec![501, 503], json!([unnumbered(0)])),
             // This explains the first jump only.
             (vec![501, 503, 506], json!([gap(0, 502, 501, 503)])),
-            (vec![501, 503, 505], json!([unnumbered])),
+            (vec![501, 503, 505], json!([unnumbered(1)])),
             // So does this.
             (vec![500, 502, 9], json!([mismatch])),
             (vec![502, 9, 11], json!([mismatch])),

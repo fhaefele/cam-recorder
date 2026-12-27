@@ -1,5 +1,5 @@
 use crate::{
-    browser::Browser,
+    browser::{Browser, Picture},
     synthetic::{Camera, PERIOD_NS, Recording},
 };
 use serde_json::json;
@@ -386,6 +386,26 @@ fn a_frame_number_without_a_reason_is_no_evidence() {
 }
 
 /// One changed bit makes camera 2 seem almost a whole period late.
+/// It says that a frame is missing before the second one, not before the last.
+#[test]
+fn an_earlier_loss_cannot_explain_a_later_jump() {
+    let mut recording = Recording::new(vec![Camera::new(1, 1..11), Camera::new(2, 0..10)]);
+    let frames = &mut recording.cameras[1].frames;
+    (frames[0].is_lost, frames[0].has_no_id) = (true, true);
+    (frames[8].late_ns, frames[9].late_ns) = (5_050_000, 5_000_000);
+    frames[9].id_error = 1;
+    let (_directory, browser) = written(&recording);
+    let id = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shown = browser.frame(&id, 9, "timestamps");
+    let wrong = recording.cameras[1].samples(0, 9);
+    let is_shown = |picture: Picture| picture.samples == wrong;
+    let problem = shown.map(|shown| shown.picture(1).is_ok_and(is_shown));
+    assert_ne!(problem, Ok(true));
+}
+
 #[test]
 fn an_exposure_time_that_something_else_contradicts_is_no_evidence() {
     let mut recording = Recording::simple(0);
