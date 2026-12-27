@@ -331,6 +331,7 @@ fn an_exposure_time_that_something_else_contradicts_is_no_evidence() {
             true,
             "exposure_time_us contradicts the applied configuration",
         ),
+        (false, "exposure_time_us contradicts the session log"),
     ] {
         recording.configured = configured;
         let (_directory, browser) = written(&recording);
