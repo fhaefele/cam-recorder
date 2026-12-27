@@ -29,8 +29,10 @@ export class Connection {
     this.version = 0;
     this.seen = 0;
     this.cameras = [];
-    /** When something of an answer came last, or `null` before the first one. */
-    this.heard = null;
+    /** When the last answer was complete, or `null` before the first one. */
+    this.answered = null;
+    /** When something came of the answer that is on its way, or `null`. */
+    this.arriving = null;
     /** Why the recorder does not answer with images, if it said so. */
     this.problem = null;
     /** Why the newest images are not shown, or `null`. */
@@ -39,8 +41,14 @@ export class Connection {
     this.isOver = false;
     // A tab in the background asks for nothing, and that is no silence.
     document.addEventListener('visibilitychange', () => {
-      if (this.heard !== null) this.heard = performance.now();
+      if (this.answered !== null) this.answered = performance.now();
     });
+  }
+
+  /** When there was the last sign of the recorder, or `null` before the first. */
+  get heard() {
+    // Before the first answer it can be any program.
+    return this.answered === null ? null : Math.max(this.answered, this.arriving ?? 0);
   }
 
   async run() {
@@ -79,11 +87,11 @@ export class Connection {
       await new Promise(() => {});
     }
     this.session = header.session;
-    this.heard = performance.now();
+    this.answered = performance.now();
     this.problem = null;
     // How long the answer was on its way is not known, only how long at most.
-    const onItsWay = this.heard - asked - header.waited_ms;
-    return {header, parts, wish, made: this.heard - Math.max(0, onItsWay)};
+    const onItsWay = this.answered - asked - header.waited_ms;
+    return {header, parts, wish, made: this.answered - Math.max(0, onItsWay)};
   }
 
   /** The whole answer. Ends if nothing comes any more, or no end. */
@@ -113,10 +121,12 @@ export class Connection {
         if (length > LARGEST_ANSWER) throw Error('the answer has no end');
         hear();
         // On a slow connection one answer can take a while.
-        if (this.heard !== null) this.heard = performance.now();
+        this.arriving = performance.now();
       }
     } finally {
       end.abort();
+      // An answer that breaks off or makes no sense was no sign of the recorder.
+      this.arriving = null;
       clearTimeout(limit);
       clearTimeout(silence);
     }

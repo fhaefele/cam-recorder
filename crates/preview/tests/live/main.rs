@@ -6,6 +6,7 @@ mod simulation;
 
 mod browser;
 mod clients;
+mod disturbed;
 mod end;
 mod images;
 mod recorder;

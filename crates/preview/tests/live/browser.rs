@@ -11,7 +11,7 @@ use cam_recorder_preview::{Ending, Outcome, Warning};
 use serde_json::{Value, json};
 
 /// The size and the samples of what each camera shows.
-const SHOWN: &str = "[...document.querySelectorAll('.card')].map(card => {
+pub const SHOWN: &str = "[...document.querySelectorAll('.card')].map(card => {
     const canvas = card.querySelector('canvas');
     if (canvas.hidden) return null;
     const {width, height} = canvas;
@@ -20,7 +20,7 @@ const SHOWN: &str = "[...document.querySelectorAll('.card')].map(card => {
   })";
 
 /// What is said about each camera instead of or beside its image.
-const GAPS: &str =
+pub const GAPS: &str =
     "[...document.querySelectorAll('.gap')].map(gap => gap.hidden ? '' : gap.textContent)";
 
 fn open(recorder: &Recorder, query: &str) -> Chromium {
@@ -29,20 +29,20 @@ fn open(recorder: &Recorder, query: &str) -> Chromium {
     browser
 }
 
-fn wait_for_images(browser: &mut Chromium) {
+pub fn wait_for_images(browser: &mut Chromium) {
     browser.wait_for(
         "document.querySelector('.card') && [...document.querySelectorAll('.card')].every(card =>
            !card.querySelector('canvas').hidden && card.querySelector('.gap').hidden)",
     );
 }
 
-fn text(browser: &mut Chromium, selector: &str) -> String {
+pub fn text(browser: &mut Chromium, selector: &str) -> String {
     let text = browser.run(&format!("document.querySelector({selector:?}).textContent"));
     text.as_str().unwrap().into()
 }
 
 /// The same in every group, so that a test can compare whole images.
-fn still(_: u64, camera: CameraName, x: usize, y: usize) -> u16 {
+pub fn still(_: u64, camera: CameraName, x: usize, y: usize) -> u16 {
     let mixed = camera as u64 * 7919 + y as u64 * 4099 + x as u64;
     (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as u16
 }

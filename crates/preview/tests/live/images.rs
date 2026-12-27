@@ -135,6 +135,7 @@ fn display_settings_hold_for_all_pages_and_one_camera() {
         // The one after an image that was in work already.
         page.images();
         let (header, files) = page.images();
+        assert!(header["display_version"].as_u64() >= Some(version));
         assert_eq!(decode(&files[0], 1).samples[0], 255);
         let colours = decode(&files[1], 3).samples;
         assert_eq!(colours[..3], [255, 40, 40]);

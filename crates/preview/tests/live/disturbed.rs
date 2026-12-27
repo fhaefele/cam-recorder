@@ -1,0 +1,312 @@
+//! The page in a real browser that gets answers it does not expect, or none.
+
+use crate::{
+    browser::{GAPS, SHOWN, still, text, wait_for_images},
+    chromium::Chromium,
+    recorder::Recorder,
+};
+use cam_recorder_model::{CameraName, PixelFormat};
+use serde_json::json;
+use std::{thread, time::Duration};
+
+const SMALL: [(u8, u64, u64, u16); 2] = [(1, 64, 48, 0), (2, 64, 48, 0)];
+
+/// `window.answer(url, load)` can be set to change what the page gets.
+/// `withHeader` changes the header of images and nothing else.
+const TOOLS: &str = "{
+  const load = window.fetch;
+  window.asked = 0;
+  window.wait = time => new Promise(done => setTimeout(done, time));
+  window.fetch = (url, options) => {
+    window.asked += 1;
+    const next = () => load(url, options);
+    return window.answer ? window.answer(url, next, options) : next();
+  };
+  window.withHeader = change => async (url, next) => {
+    const answer = await next();
+    if (!url.startsWith('/api/live') || !answer.ok) return answer;
+    const old = await answer.arrayBuffer();
+    const start = 4 + new DataView(old).getUint32(0);
+    const header = JSON.parse(new TextDecoder().decode(new Uint8Array(old, 4, start - 4)));
+    if (header.number !== null) change(header);
+    const text = new TextEncoder().encode(JSON.stringify(header));
+    const length = new Uint8Array(4);
+    new DataView(length.buffer).setUint32(0, text.length);
+    return new Response(new Blob([length, text, new Uint8Array(old, start)]));
+  };
+  window.open = 0;
+  window.stuck = null;
+  const decode = window.createImageBitmap;
+  window.createImageBitmap = async (...given) => {
+    if (window.stuck) await new Promise(done => window.stuck.push(done));
+    const bitmap = await decode(...given);
+    const close = bitmap.close;
+    window.open += 1;
+    bitmap.close = () => { window.open -= 1; close.call(bitmap); };
+    return bitmap;
+  };
+}";
+
+fn start(recorder: &Recorder, query: &str) -> Chromium {
+    let mut browser = Chromium::start();
+    browser.prepare(TOOLS);
+    browser.open(&format!("{}{query}", recorder.preview.url()));
+    wait_for_images(&mut browser);
+    browser
+}
+
+fn link(state: &str) -> String {
+    format!("document.querySelector('#connection').dataset.state === '{state}'")
+}
+
+fn all_gaps_have(part: &str) -> String {
+    format!("{GAPS}.every(text => text.includes({part:?}))")
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_answer_that_contradicts_the_request_is_not_shown() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    let shown = browser.run(SHOWN);
+    for (change, problem) in [
+        ("header.cameras[1].name = 'camera9'", "other cameras"),
+        ("header.cameras[1].name = 'camera1'", "other cameras"),
+        ("header.cameras[1].image = 0", "the same image"),
+        ("header.cameras[1].image = 7", "an image is missing"),
+        ("header.cameras[1].step = 2", "the size of its camera"),
+        ("header.cameras[1].region.width = 32", "another part"),
+        ("header.cameras[1].age_ms = null", "the age of an image"),
+        ("header.cameras[1].age_ms = -5000", "the age of an image"),
+        ("header.number = 1", "old images"),
+    ] {
+        browser.run(&format!(
+            "window.answer = withHeader(header => {{ {change}; }}); 0"
+        ));
+        browser.wait_for(&all_gaps_have(problem));
+        assert_eq!(browser.run(&link("connected")), true, "{change}");
+        assert_eq!(browser.run(SHOWN), shown, "{change}");
+        browser.run("window.answer = null");
+        wait_for_images(&mut browser);
+    }
+    // Nothing is known about these answers, so they count as none.
+    for change in ["header.waited_ms = null", "delete header.session"] {
+        browser.run(&format!(
+            "window.answer = withHeader(header => {{ {change}; }}); 0"
+        ));
+        browser.wait_for(&link("lost"));
+        browser.run("window.answer = null");
+        wait_for_images(&mut browser);
+    }
+    // Another order is no contradiction.
+    browser.run("window.answer = withHeader(header => header.cameras.reverse()); 0");
+    thread::sleep(Duration::from_millis(1500));
+    wait_for_images(&mut browser);
+    assert_eq!(browser.run(SHOWN), shown);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_decoder_that_is_stuck_is_named_and_everything_else_goes_on() {
+    let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    browser.run("window.stuck = []; 0");
+    browser.wait_for(&all_gaps_have("does not decode the images"));
+    assert_eq!(browser.run(&link("connected")), true);
+    recorder
+        .reporter
+        .report(crate::recorder::status("disarmed"));
+    browser.wait_for("document.querySelector('#status').textContent.includes('disarmed')");
+    // One group at most waits for the decoder at a time.
+    let waiting = browser.run("window.stuck.length").as_u64().unwrap();
+    assert!((2..=8).contains(&waiting), "{waiting}");
+
+    browser.run("for (const go of window.stuck) go(); window.stuck = null");
+    wait_for_images(&mut browser);
+    recorder.stall(true);
+    // Also what came too late gives its memory back.
+    browser.wait_for("window.open === 0");
+}
+
+/// Every group has another brightness.
+#[test]
+#[ignore = "needs a Chromium"]
+fn images_that_cannot_be_drawn_leave_the_group_before_in_place() {
+    let shade = |group: u64, _: CameraName, _: usize, _: usize| 20 * group as u16 + 10;
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", shade);
+    let mut browser = start(&recorder, "");
+    browser.run(
+        "window.mixed = 0;
+         window.looks = 0;
+         (function look() {
+           const [first, second] = [...document.querySelectorAll('.card canvas')]
+             .map(canvas => canvas.getContext('2d').getImageData(5, 5, 1, 1).data[0]);
+           window.looks += 1;
+           if (first !== second) window.mixed += 1;
+           requestAnimationFrame(look);
+         })();
+         window.draw = CanvasRenderingContext2D.prototype.drawImage;
+         window.count = 0;
+         CanvasRenderingContext2D.prototype.drawImage = function (...given) {
+           window.count += 1;
+           if (window.count % 2 === 0) throw new DOMException('no memory', 'InvalidStateError');
+           return window.draw.apply(this, given);
+         }; 0",
+    );
+    browser.wait_for(&all_gaps_have("no memory"));
+    browser.run("CanvasRenderingContext2D.prototype.drawImage = window.draw; 0");
+    wait_for_images(&mut browser);
+    browser.wait_for("window.looks > 100");
+    assert_eq!(browser.run("window.mixed"), 0);
+    recorder.stall(true);
+    browser.wait_for("window.open === 0");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_answer_that_stops_is_given_up_and_a_slow_one_is_not() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    // Every answer takes 2.4 seconds, but something of it comes all the time.
+    browser.run(
+        "window.links = new Set();
+         setInterval(() => window.links.add(document.querySelector('#connection').dataset.state), 20);
+         window.slow = 0;
+         window.answer = async (url, next) => {
+           const bytes = new Uint8Array(await (await next()).arrayBuffer());
+           const size = Math.ceil(bytes.length / 8);
+           let start = 0;
+           return new Response(new ReadableStream({async pull(stream) {
+             await wait(300);
+             stream.enqueue(bytes.slice(start, start += size));
+             if (start >= bytes.length) { window.slow += 1; stream.close(); }
+           }}));
+         }; 0",
+    );
+    browser.wait_for("window.slow >= 3");
+    assert_eq!(browser.run("[...window.links]"), json!(["connected"]));
+    let gaps = browser.run(GAPS);
+    let gap = gaps[0].as_str().unwrap();
+    assert!(gap.starts_with("Not live · no new images"), "{gap}");
+
+    // One that stops in the middle holds up nothing for long.
+    browser.run(
+        "window.ended = 0;
+         window.answer = async (url, next, {signal}) => new Response(new ReadableStream({start(stream) {
+           stream.enqueue(new Uint8Array(9));
+           signal.addEventListener('abort', () => { window.ended += 1; stream.error(signal.reason); });
+         }})); 0",
+    );
+    browser.wait_for(&link("lost"));
+    browser.wait_for("window.ended > 0");
+    browser.run("window.answer = null");
+    wait_for_images(&mut browser);
+    browser.wait_for(&link("connected"));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_tab_in_the_background_asks_for_nothing_and_comes_back_without_a_false_alarm() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    browser.run(
+        "window.isHidden = true;
+         Object.defineProperty(document, 'hidden', {get: () => window.isHidden});
+         document.dispatchEvent(new Event('visibilitychange'))",
+    );
+    thread::sleep(Duration::from_millis(600));
+    let asked = browser.run("window.asked");
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(browser.run("window.asked"), asked);
+    assert_eq!(recorder.state()["clients"], 0, "its place is free");
+    let back = browser.run(&format!(
+        "(() => {{ window.isHidden = false;
+           document.dispatchEvent(new Event('visibilitychange'));
+           return [document.querySelector('#connection').dataset.state, {GAPS}[0]]; }})()"
+    ));
+    assert_eq!(back[0], "connected");
+    let gap = back[1].as_str().unwrap();
+    assert!(
+        gap.starts_with("Not live · no new images · last image "),
+        "{gap}"
+    );
+    wait_for_images(&mut browser);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_enlarged_image_does_not_pass_for_native_pixels() {
+    let cameras = [(1, 1600, 1500, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "?layout=large");
+    browser.run(
+        "window.answer = async (url, next) => {
+           if (url.includes('crop=')) await wait(1500);
+           return next();
+         }; 0",
+    );
+    browser.click("#native");
+    let gap = "document.querySelector('.card[data-selected] .gap').textContent";
+    browser.wait_for(&format!("/nlarged, not 1:1/.test({gap})"));
+    browser.run("window.answer = null");
+    let width = "document.querySelector('.card[data-selected] canvas').width";
+    browser.wait_for(&format!("{width} === 1600 && {gap} === ''"));
+
+    // The keyboard moves the image, and its pixels follow.
+    let view = "document.querySelector('.card[data-selected] .view')";
+    browser.run(&format!("{view}.scrollTo(0, 0); {view}.focus()"));
+    for _ in 0..12 {
+        browser.press("d");
+        browser.press("s");
+    }
+    let corner = i32::from(still(0, CameraName::Camera1, 1599, 1499) & 255);
+    browser.wait_for(&format!(
+        "document.querySelector('.card[data-selected] canvas').getContext('2d')
+           .getImageData(1599, 1499, 1, 1).data[0] === {corner}"
+    ));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn images_without_the_last_display_settings_are_named() {
+    let dark = |_: u64, _: CameraName, _: usize, _: usize| 5;
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", dark);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    browser.run(
+        "window.answer = async (url, next) => {
+           if (url.startsWith('/api/display')) await wait(400);
+           return next();
+         };
+         window.wrong = 0;
+         window.named = 0;
+         (function look() {
+           const isOn = document.querySelector('[name=hdrEnabled]').checked;
+           const isNamed = document.querySelector('#display-progress').textContent !== '';
+           const sample = document.querySelector('canvas:not(#histogram)').getContext('2d')
+             .getImageData(5, 5, 1, 1).data[0];
+           if (isNamed) window.named += 1;
+           else if (isOn !== sample > 5) window.wrong += 1;
+           requestAnimationFrame(look);
+         })(); 0",
+    );
+    browser.click("[name=hdrEnabled]");
+    browser.wait_for(
+        "window.named > 5 && document.querySelector('#display-progress').textContent === ''",
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(browser.run("window.wrong"), 0);
+
+    // A lost request is named, and the form shows what holds.
+    browser.run("window.answer = (url, next) => url.startsWith('/api/display') ? Promise.reject(TypeError('gone')) : next(); 0");
+    browser.click("[name=hdrEnabled]");
+    browser.wait_for("document.querySelector('#display-problem').textContent !== ''");
+    let problem = text(&mut browser, "#display-problem");
+    assert_eq!(
+        problem,
+        "The change was not accepted: the recorder does not answer"
+    );
+    assert_eq!(
+        browser.run("document.querySelector('[name=hdrEnabled]').checked"),
+        true
+    );
+}
