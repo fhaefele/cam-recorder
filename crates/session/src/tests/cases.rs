@@ -420,6 +420,18 @@ fn a_request_is_not_accepted_after_its_time() {
     assert_eq!(done.outcome.summary.accepted(), 0);
 }
 
+#[test]
+fn the_problem_names_the_camera_and_the_counter() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        troubles: vec![Trouble::BoardLoss { camera: 1, ms: 415 }],
+        ..Story::default()
+    });
+    let message = done.outcome.problem.unwrap().message;
+    let is_named = message.starts_with("Camera SYN-1: ") && message.contains("(overflow_count +1)");
+    assert!(is_named, "{message}");
+}
+
 /// Nobody else says that no more readings come. The camera process can hang in one.
 #[test]
 fn counters_that_are_not_read_any_more_end_the_session() {

@@ -66,10 +66,14 @@ fn a_camera_that_answers_every_second_pulse_ends_the_session_with_a_clear_messag
 
 #[test]
 fn a_trigger_that_does_not_reach_a_camera_asks_for_its_cable() {
-    let done = fails(with(vec![Incident::SkippedPulse {
-        camera: Camera2,
-        pulse: 60,
-    }]));
+    // The window has to be open when it happens. A recording from before that is right.
+    let done = fails(Setup {
+        post: 100,
+        ..with(vec![Incident::SkippedPulse {
+            camera: Camera2,
+            pulse: 60,
+        }])
+    });
     let problem = done.outcome.problem.as_ref().unwrap();
     let advice = "Check cable, connector and port of camera SYN-2.";
     assert!(problem.message.contains(advice), "{}", problem.message);
@@ -96,28 +100,43 @@ fn nothing_is_accepted_from_cameras_that_never_deliver() {
 #[test]
 fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
     let incidents = [
-        Incident::LostImage {
-            camera: Camera2,
-            pulse: 50,
-        },
-        Incident::CorruptImage {
-            camera: Camera1,
-            pulse: 50,
-        },
-        Incident::ShortImage {
-            camera: Camera1,
-            pulse: 50,
-        },
-        Incident::Silent {
-            camera: Camera2,
-            from_pulse: 50,
-        },
-        Incident::SkippedPulse {
-            camera: Camera1,
-            pulse: 50,
-        },
+        (
+            "SYN-2",
+            Incident::LostImage {
+                camera: Camera2,
+                pulse: 50,
+            },
+        ),
+        (
+            "SYN-1",
+            Incident::CorruptImage {
+                camera: Camera1,
+                pulse: 50,
+            },
+        ),
+        (
+            "SYN-1",
+            Incident::ShortImage {
+                camera: Camera1,
+                pulse: 50,
+            },
+        ),
+        (
+            "SYN-2",
+            Incident::Silent {
+                camera: Camera2,
+                from_pulse: 50,
+            },
+        ),
+        (
+            "SYN-1",
+            Incident::SkippedPulse {
+                camera: Camera1,
+                pulse: 50,
+            },
+        ),
     ];
-    for incident in incidents {
+    for (serial, incident) in incidents {
         // The pairing has settled after about 34 groups, and the window is open for long.
         let done = fails(Setup {
             post: 100,
@@ -125,6 +144,8 @@ fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
         });
         assert_eq!(done.outcome.summary.accepted(), 1, "{}", done.log());
         assert_eq!(done.outcome.summary.saved_valid, 0);
+        let problem = &done.outcome.problem.as_ref().unwrap().message;
+        assert!(problem.contains(serial), "{problem}");
     }
 }
 
@@ -212,6 +233,54 @@ fn a_front_input_that_nobody_looks_at_makes_no_session_eligible() {
         problem.message.starts_with("The front input"),
         "{problem:?}"
     );
+}
+
+/// Somebody has to look at the hardware, whatever else went wrong.
+#[test]
+fn outputs_that_may_be_switched_on_are_the_first_problem() {
+    let fail = |step| PlannedFault::new(step, Fault::Fail("synthetic refusal".into()));
+    let damaged = Incident::CorruptImage {
+        camera: Camera1,
+        pulse: 60,
+    };
+    let clean_up = Step::CleanUp;
+    for (step, incidents, earlier) in [
+        (Step::GroundTriggerOutput, vec![], None),
+        (
+            Step::GroundTriggerOutput,
+            vec![damaged],
+            Some("Camera SYN-1: failed frame observation ("),
+        ),
+        (Step::LowerAcknowledgement, vec![], None),
+    ] {
+        let mut faults = vec![fail(step), fail(clean_up.clone())];
+        if earlier.is_none() {
+            faults.push(fail(Step::MakeSafe).after(1));
+        }
+        let done = Setup {
+            faults,
+            incidents,
+            ..Setup::default()
+        }
+        .run(|operator| {
+            operator.wait_until_armed();
+            operator.press();
+            operator.wait_for("request");
+            std::thread::sleep(Duration::from_millis(600));
+            operator.stop(StopCause::CtrlC);
+        });
+        done.assert_sound();
+        let problem = done.outcome.problem.as_ref().unwrap();
+        assert_eq!(problem.kind.as_str(), "hardware", "{problem:?}");
+        assert!(problem.message.contains("outputs"), "{}", problem.message);
+        if let Some(earlier) = earlier {
+            assert!(problem.message.contains(earlier), "{}", problem.message);
+        }
+        let is_logged = done.events.iter().any(|event| {
+            matches!(&event.body, EventBody::Failure(failure) if failure.message == problem.message)
+        });
+        assert!(is_logged, "{}", done.log());
+    }
 }
 
 /// Case a of the second review of #41, for the camera process.

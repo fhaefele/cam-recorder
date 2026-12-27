@@ -75,6 +75,17 @@ pub(crate) struct Closed {
     pub acknowledgement: AcknowledgementOutput,
 }
 
+impl Closed {
+    /// Whether nothing is switched on any more, or never was.
+    pub fn is_safe(&self) -> bool {
+        match self.acknowledgement {
+            AcknowledgementOutput::NotOpened => true,
+            AcknowledgementOutput::Low => self.frame_triggers_stopped == Some(true),
+            _ => false,
+        }
+    }
+}
+
 /// How a session ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
