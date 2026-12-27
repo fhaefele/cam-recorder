@@ -11,20 +11,23 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitStatus},
+    thread,
     time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{ExitReason, Hello, Role, WrongHello, send_all};
 use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
-    process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open, setsid},
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 
 use crate::output::{Output, OutputReader};
 
 /// How long somebody waits once more for a process that was killed before.
 pub const LAST_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// How often a wait for the end of a process looks at it.
+const CHECK_INTERVAL: Duration = Duration::from_millis(1);
 
 /// The program that calls the library of the camera vendor.
 #[derive(Clone, Debug, Default)]
@@ -81,8 +84,6 @@ impl From<ExitStatus> for Exit {
 pub struct Child {
     process: std::process::Child,
     id: Pid,
-    /// Becomes readable when the process ends.
-    end: OwnedFd,
     output: OutputReader,
     exit: Option<Exit>,
 }
@@ -104,27 +105,12 @@ impl Child {
         // SAFETY: The closure only makes system calls, which are allowed between
         // fork and exec.
         unsafe { command.pre_exec(separate) };
-        let mut process = command.spawn()?;
+        let process = command.spawn()?;
         // It has no copy of the pipe or the socket after this.
         drop(command);
-        let opened = i32::try_from(process.id())
-            .ok()
-            .and_then(Pid::from_raw)
-            .ok_or(Errno::SRCH)
-            .and_then(|id| Ok((id, pidfd_open(id, PidfdFlags::empty())?)));
-        let (id, end) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                // It has done nothing yet, so this does not take long.
-                let _ = process.kill();
-                let _ = process.wait();
-                return Err(error.into());
-            }
-        };
         let child = Self {
+            id: Pid::from_child(&process),
             process,
-            id,
-            end,
             output,
             exit: None,
         };
@@ -145,19 +131,30 @@ impl Child {
             return exit;
         }
         let deadline = Instant::now() + limit;
+        // Asks again and again, because nothing that waits can be had for certain. It leaves
+        // the process as it is, so that its id stays its own.
+        let ended = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         loop {
-            let rest = deadline.saturating_duration_since(Instant::now());
-            // The conversion fails only for a time that nobody waits for.
-            let rest = Timespec::try_from(rest).ok();
-            let mut sources = [PollFd::new(&self.end, PollFlags::IN)];
-            match poll(&mut sources, rest.as_ref()) {
-                Ok(0) => return Exit::StillRunning,
-                Err(Errno::INTR) => {}
+            match waitid(WaitId::Pid(self.id), ended) {
+                Ok(Some(_)) => break,
+                Err(Errno::INTR) => continue,
+                Err(Errno::CHILD) => {
+                    // Somebody else has reaped it, so nothing is known but its end. Its id
+                    // can belong to another process now.
+                    let exit = Exit::Code(Errno::CHILD.raw_os_error());
+                    self.output.finish();
+                    self.exit = Some(exit);
+                    return exit;
+                }
                 // Not known is treated like not ended, because nobody may take the
-                // slots back too early or wait here without a limit.
-                Err(_) => return Exit::StillRunning,
-                Ok(_) => break,
+                // slots back too early.
+                Ok(None) | Err(_) => {}
             }
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return Exit::StillRunning;
+            }
+            thread::sleep(rest.min(CHECK_INTERVAL));
         }
         // The group still exists, because the process is not reaped.
         let _ = kill_process_group(self.id, Signal::KILL);
@@ -242,5 +239,28 @@ impl Read for ReadUntil<'_> {
         }
         self.socket.set_read_timeout(Some(rest))?;
         self.socket.read(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the system has left for it, no wait is without a limit.
+    #[test]
+    fn a_process_that_does_not_end_holds_nobody_up() {
+        let program = CameraProgram {
+            path: "/bin/sh".into(),
+            arguments: ["-c", "exec sleep 1000"].map(Into::into).into(),
+            environment: vec![],
+        };
+        let begin = Instant::now();
+        let (mut child, _socket) = Child::start(&program, Role::Serve).unwrap();
+        assert_eq!(child.wait(Duration::ZERO), Exit::StillRunning);
+        assert_eq!(child.wait(Duration::from_millis(100)), Exit::StillRunning);
+        assert!(begin.elapsed() < Duration::from_secs(10));
+        let killed = child.kill(Duration::from_secs(10));
+        assert_eq!(killed, Exit::Signal(Signal::KILL.as_raw()));
+        assert_eq!(child.wait(Duration::ZERO), killed);
     }
 }

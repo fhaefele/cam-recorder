@@ -31,6 +31,9 @@ const BATCH_BYTES: usize = 64 * 1024;
 /// The share of the socket's buffer that unread messages may take before
 /// [`Outbox::is_crowded`]. The rest is for messages that must not be lost.
 const CROWDED_SHARE: usize = 4;
+/// How long a message may be in this process before [`Outbox::is_crowded`]. The thread
+/// that sends it needs some microseconds.
+const A_MOMENT: Duration = Duration::from_millis(5);
 
 /// Sends messages without ever waiting for the recorder.
 ///
@@ -170,10 +173,11 @@ impl Outbox {
     ///
     /// The socket keeps what the recorder has not read when this process ends, but only
     /// as much as fits. What the queue still has is lost then. So it would be too late to
-    /// wait until messages stay in the queue.
+    /// wait only until messages stay in the queue.
     pub fn is_crowded(&self) -> bool {
         // Without an answer nothing is known, and then nothing is left out.
-        unread(&self.socket).is_ok_and(|(unread, room)| unread > room / CROWDED_SHARE)
+        self.oldest() > A_MOMENT
+            || unread(&self.socket).is_ok_and(|(unread, room)| unread > room / CROWDED_SHARE)
     }
 
     /// Whether the recorder does not live or does not read any more.
@@ -200,4 +204,25 @@ fn unread(socket: &UnixStream) -> io::Result<(usize, usize)> {
     }
     let room = sockopt::socket_send_buffer_size(socket)?;
     Ok((usize::try_from(unread).unwrap_or(0), room))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody sends here, as if the thread for it did not get its turn.
+    #[test]
+    fn messages_that_stay_in_the_process_leave_no_room() {
+        let (socket, _theirs) = UnixStream::pair().unwrap();
+        let out = Outbox {
+            socket: Arc::new(socket),
+            queue: Arc::default(),
+            contact: Arc::new(Mutex::new(Contact::new(Instant::now()))),
+            alarm: Arc::new(Alarm::new().unwrap()),
+        };
+        assert!(!out.is_crowded());
+        out.send(FromCameras::PoolTaken);
+        std::thread::sleep(2 * A_MOMENT);
+        assert!(out.is_crowded());
+    }
 }

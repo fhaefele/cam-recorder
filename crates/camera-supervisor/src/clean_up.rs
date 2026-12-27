@@ -3,7 +3,9 @@ use std::{
     time::Instant,
 };
 
-use cam_recorder_camera_protocol::{FromCameras, MessageReader, ReleaseReport, Role};
+use cam_recorder_camera_protocol::{
+    ExitReason, FromCameras, MessageReader, ReadError, ReleaseReport, Role,
+};
 
 use crate::{
     CameraProgram, Exit, Limits, Output, StartError,
@@ -79,13 +81,20 @@ fn clean_up(program: &CameraProgram, limits: &Limits) -> (CleanUpEnd, Option<Chi
             return (CleanUpEnd::failed(error.to_string()), None);
         }
     };
-    let message = child.greet(&socket, deadline).ok().and_then(|()| {
+    let has_answered = child.greet(&socket, deadline).is_ok();
+    let mut reader = MessageReader::new();
+    let mut next = |deadline| {
         let source = ReadUntil {
             socket: &socket,
             deadline,
         };
-        MessageReader::new().read(source).ok().flatten()
-    });
+        match reader.read(source) {
+            Ok(message) => message.map(Ok),
+            Err(ReadError::Io(_) | ReadError::CutOff) => None,
+            Err(error) => Some(Err(error)),
+        }
+    };
+    let message = if has_answered { next(deadline) } else { None };
     let rest = deadline.saturating_duration_since(Instant::now());
     let mut exit = child.wait(rest);
     let killed = exit == Exit::StillRunning;
@@ -93,7 +102,19 @@ fn clean_up(program: &CameraProgram, limits: &Limits) -> (CleanUpEnd, Option<Chi
         exit = child.kill(limits.kill);
     }
     let report = match message {
-        Some(FromCameras::CleanedUp(report)) => Ok(report),
+        Some(Ok(FromCameras::CleanedUp(report))) => {
+            // The connection has ended with the process.
+            let is_last = next(Instant::now() + limits.exit).is_none();
+            let is_denied =
+                report.outputs_are_safe() && exit == Exit::Reason(ExitReason::OutputsUnknown);
+            if is_last && !is_denied {
+                Ok(report)
+            } else {
+                Err(format!(
+                    "the cleanup of the cameras contradicts its own report: {exit}"
+                ))
+            }
+        }
         _ if killed => Err("the cleanup of the cameras did not end in time".to_owned()),
         _ => Err(format!("the cleanup of the cameras failed: {exit}")),
     };

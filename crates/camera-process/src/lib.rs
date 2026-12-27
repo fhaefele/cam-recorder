@@ -25,7 +25,7 @@
 //!
 //! The process ends itself if the recorder ends, gives no sign of life or does not
 //! read for [`READING_LIMIT`], or sends something wrong, if a signal asks for it, if an
-//! output cannot be switched off, or if a thread panics. The guards then stop the
+//! output cannot be switched off within [`SWITCH_OFF_LIMIT`], or if a thread panics. The guards then stop the
 //! pulses and lower the acknowledgement at once, and the main thread gives the
 //! board back. After [`ENDING_LIMIT`] the process ends in any case, also if every
 //! call hangs. While the board is being opened this takes up to
@@ -73,6 +73,7 @@ pub use alarm::ENDING_LIMIT;
 pub use cameras::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 pub use link_errors::LinkErrorCounts;
 pub use outbox::READING_LIMIT;
+pub use outputs::SWITCH_OFF_LIMIT;
 pub use signals::tool;
 
 /// How long the first bytes of the recorder may take.
