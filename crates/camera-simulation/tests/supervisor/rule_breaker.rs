@@ -74,9 +74,19 @@ fn is_started_as_a_camera_process() {
                 });
             }
         }
-        "refuses then denies the board" => {
+        "refuses then denies the board" | "differs then denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
-            let refusal = opened().refused(CameraError::failed("rate refused"));
+            let refusal = if case == "refuses then denies the board" {
+                opened().refused(CameraError::failed("rate refused"))
+            } else {
+                CameraError::SettingDiffers {
+                    camera: Some(Camera1),
+                    setting: "Width".into(),
+                    requested: "120".into(),
+                    actual: "124".into(),
+                }
+                .into()
+            };
             send(FromCameras::Opened(Err(refusal)));
             send(FromCameras::Closed(None));
             return;
@@ -371,14 +381,18 @@ fn contradictory_last_messages_leave_the_outputs_unknown() {
         ("closes and goes on", Outputs::Unknown),
         ("denies the board", Outputs::Unknown),
         ("refuses then denies the board", Outputs::Unknown),
+        ("differs then denies the board", Outputs::Unknown),
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
         process.open(request(2)).unwrap();
         let opened = next(&mut process).unwrap();
-        if case == "refuses then denies the board" {
+        if case.ends_with("then denies the board") {
             assert!(matches!(opened, Event::Opened(Err(_))));
-            assert!(process.refusal().unwrap().readback.is_some());
+            assert_eq!(
+                process.refusal().unwrap().readback.is_some(),
+                case == "refuses then denies the board"
+            );
         } else {
             assert!(matches!(opened, Event::Opened(Ok(_))));
         }

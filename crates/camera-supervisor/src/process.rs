@@ -702,8 +702,15 @@ impl<'a> CameraProcess<'a> {
         Ok(Some(match message {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
-                self.has_used_board |=
-                    result.is_ok() || result.as_ref().is_err_and(|e| e.readback.is_some());
+                self.has_used_board |= match &result {
+                    Ok(_) => true,
+                    // Even a single difference proves a setting was read,
+                    // before readback of the whole group could finish.
+                    Err(refusal) => {
+                        refusal.readback.is_some()
+                            || matches!(refusal.error, CameraError::SettingDiffers { .. })
+                    }
+                };
                 self.opening = Some(result.clone());
                 Event::Opened(result.map_err(|refusal| refusal.error))
             }
