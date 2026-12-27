@@ -64,9 +64,8 @@ export class DisplayPanel {
       const [camera, settings] = this.wanted.entries().next().value;
       try {
         const version = await this.send(camera, settings);
-        this.accepted = version;
-        this.version = Math.max(this.version, version);
-        this.known = {...this.known, [camera]: settings};
+        // The live answers may already have brought another page's later change.
+        this.update({...this.known, [camera]: settings}, version);
       } catch (error) {
         this.problem.textContent = `The change was not accepted: ${error.message}`;
       }

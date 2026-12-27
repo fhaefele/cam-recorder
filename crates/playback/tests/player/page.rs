@@ -895,6 +895,42 @@ fn the_first_recording_that_is_finished_opens_by_itself() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn waiting_for_the_first_recording_survives_a_viewer_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let sources = Sources {
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: false,
+        }),
+        watch: true,
+        ..Sources::default()
+    };
+    let current = Arc::new(RwLock::new(viewer(sources.clone())));
+    let mut browser = Chromium::start();
+    browser.open(&serve_current(&current));
+    status(&mut browser, "Waiting for completed recordings");
+    *current.write().unwrap() = viewer(sources.clone());
+    let path = directory.path().join("clip.h5");
+    let recording = Recording::simple(4);
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    recording.write(&path);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    assert_eq!(text(&mut browser, "collection-error"), "");
+    assert_eq!(browser.run(SHOWN)[0], image(&recording.cameras[0], 4, 0));
+
+    // Now the tab belongs to this recording, like a tab that started with one.
+    *current.write().unwrap() = viewer(sources);
+    browser.wait_for(
+        "document.querySelector('#collection-error').textContent.includes('was started again')",
+    );
+    assert_eq!(
+        browser.run("document.querySelector('#recordings').value"),
+        ""
+    );
+}
+
 /// Every session numbers its recordings from one.
 #[test]
 #[ignore = "needs a Chromium"]
@@ -1127,6 +1163,49 @@ fn a_log_that_arrives_later_can_be_used_in_the_recorded_order() {
     status(&mut browser, "Paused · position 2 · trigger-relative -1");
     let is_hidden = "document.querySelector('#align-again').hidden";
     assert_eq!(browser.run(is_hidden), true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_reason_alignment_failed_stays_visible_as_playback_continues() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let mut browser = Chromium::start();
+    with_answers(
+        &mut browser,
+        "(() => {
+        const gate = new Promise(done => { window.resumeFrames = done; });
+        return async (url, load) => {
+          if (/position=[1-9]/.test(url)) await gate;
+          return load();
+        };
+      })()",
+    );
+    browser.open(&serve(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    }));
+    browser.click("#show-recorded");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#about");
+    browser.click("#play");
+    browser.click("#align-again");
+    browser.wait_for("!document.querySelector('#align-again').disabled");
+    browser.run("window.resumeFrames()");
+    status(&mut browser, "Paused · position 10 · trigger-relative 7");
+    let reason = text(&mut browser, "alignment-error");
+    assert!(reason.contains("runtime.jsonl"), "{reason}");
+    assert_eq!(
+        browser.run("document.querySelector('#alignment-error').checkVisibility()"),
+        true
+    );
+
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    browser.click("#align-again");
+    browser.wait_for("document.querySelector('#alignment').textContent === 'Timestamp estimate'");
+    assert_eq!(text(&mut browser, "alignment-error"), "");
 }
 
 /// Somebody looks at the tab again before it knows its recording.
@@ -1584,6 +1663,39 @@ fn an_image_that_is_never_decoded_ends_the_wait() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn pausing_after_the_view_grows_restores_detail_to_the_shown_frame() {
+    let mut camera = Camera::new(1, 0..4);
+    (camera.width, camera.height) = (2400, 1500);
+    // Keep the next frame in flight until playback is stopped.
+    let change = "(url, load) => /position=[1-9]/.test(url) ? new Promise(() => {}) : load()";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        &[Recording::new(vec![camera])],
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let width = "document.querySelector('canvas').width";
+    assert!(browser.run(width).as_u64().unwrap() < 2400);
+    // A playback tick sees the larger view before the layout notification.
+    browser.run(
+        "document.querySelector('#play').click();
+         void Object.defineProperty(window, 'devicePixelRatio', {value: 4})",
+    );
+    browser.wait_for(
+        "window.asked.some(url => /position=[1-9]/.test(url) && url.endsWith('reduction=1'))",
+    );
+    browser.run(
+        "document.querySelector('#grid').click();
+         document.querySelector('#play').click()",
+    );
+    browser.wait_for(
+        "window.asked.some(url => url.includes('position=0&') && url.endsWith('reduction=1'))",
+    );
+    browser.wait_for(&format!("{width} === 2400"));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn native_pixels_are_asked_for_again_after_a_failure() {
     let mut camera = Camera::new(1, 0..4);
     (camera.width, camera.height) = (2400, 1500);
@@ -1730,6 +1842,35 @@ fn a_failure_counts_only_until_the_same_position_is_shown() {
     seek(&mut browser, &[1]);
     status(&mut browser, "Paused · position 2 · trigger-relative -1");
     assert_eq!(browser.run(SHOWN), second);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn steps_while_paused_do_not_count_towards_the_viewing_rate() {
+    // Take the first rate reading immediately after starting playback.
+    let prepare = |browser: &mut Chromium| {
+        browser.prepare(
+            "window.setInterval = show => { window.showRate = show; };
+         window.now = 0;
+         performance.now = () => window.now;",
+        )
+    };
+    let (_directory, mut browser) = start(prepare, &[Recording::simple(0)]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    for position in 1..=2 {
+        browser.run("window.now += 100");
+        seek(&mut browser, &[position]);
+        browser.wait_for(&format!(
+            "document.querySelector('#counter').textContent === '{} / 10'",
+            position + 1
+        ));
+    }
+    let rate = browser.run(
+        "document.querySelector('#play').click();
+         window.showRate();
+         document.querySelector('.rate').textContent",
+    );
+    assert_eq!(rate, "Target 30.0 fps · Viewing 0.0 fps");
 }
 
 /// Playback at one image per second, while the same image is drawn many times.

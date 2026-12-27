@@ -6,8 +6,8 @@ use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
     Command, Committed, Field, FileContent, FileProblem, FileState, LastingTask, NoReport,
-    NotStarted, OperationState, Phase, RefusalReason, Request, RunId, SuggestionKind, Trial,
-    Tuning, Version, changes,
+    NotStarted, OperationState, Phase, RefusalReason, Request, SuggestionKind, Trial, Tuning,
+    Version, changes,
 };
 
 use crate::support::*;
@@ -1063,7 +1063,7 @@ fn a_delayed_or_repeated_takeover_changes_nothing() {
 
 #[test]
 fn nothing_from_an_earlier_run_counts() {
-    let (mut old, old_restart) = Rig::starting_as(RunId(7));
+    let (mut old, old_restart) = Rig::starting_as(OLD_RUN);
     let (mut rig, restart) = Rig::starting();
     assert!(!rig.tuning.ready(old_restart.id, HostNanos(2000)));
     assert!(!rig.can_record());
@@ -1097,6 +1097,7 @@ fn a_camera_that_the_session_does_not_have_is_refused() {
     let mut rig = Rig::unlocked();
     let gain = CameraField::Gain;
     for request in [
+        Request::EditRegion(Camera3),
         Request::Copy(Camera3, gain),
         Request::Reset(Field::Camera(Camera3, gain)),
     ] {
@@ -1323,4 +1324,201 @@ fn a_draft_can_always_go_back_to_the_values_in_effect() {
     rig.stage(|values| camera(values, Camera1).gain_db = 5.0);
     rig.accept(Request::Reset(Field::Camera(Camera1, CameraField::Gain)));
     assert!(!rig.tuning.status().has_unapplied_changes);
+}
+
+#[test]
+fn editing_a_region_shows_the_whole_sensor_without_changing_the_revision_or_draft() {
+    let mut rig = Rig::unlocked();
+    rig.stage(|values| values.frame_rate_hz = 80.0);
+    rig.apply();
+    rig.stage(|values| camera(values, Camera1).gain_db = 10.0);
+    let before = rig.tuning.status();
+    let revision = rig.tuning.current().clone();
+    let configure = rig.begin(Request::EditRegion(Camera2));
+    assert_eq!(rig.refused(Request::Lock), RefusalReason::Busy);
+    let mut expected = before.applied.clone();
+    expected.frame_rate_hz = 30.0;
+    camera(&mut expected, Camera2).readout_region = [0.0, 0.0, 2448.0, 2048.0];
+    assert_eq!(settings_to_write(&configure).tuned_values(), expected);
+    let start = rig.configure(configure, |_| ()).unwrap();
+    let CameraTask::Preview {
+        camera: Camera2,
+        settings,
+    } = start.task
+    else {
+        panic!("{start:?}");
+    };
+    assert_eq!(settings.tuned_values(), expected);
+    assert_eq!(rig.tuning.preview_started(start.id, Ok(())), None);
+    let status = rig.tuning.status();
+    assert_eq!(status.cameras, CameraState::Previewing(Camera2));
+    assert_eq!(status.applied, before.applied);
+    assert_eq!(status.draft, before.draft);
+    assert_eq!(status.saved, before.saved);
+    assert_eq!(status.last_apply, before.last_apply);
+    assert_eq!(status.operation.unwrap().state, OperationState::Complete);
+    assert!(!rig.can_record());
+    rig.accept(Request::Discard);
+    for request in [Request::Lock, Request::Apply, Request::EditRegion(Camera1)] {
+        assert_eq!(rig.refused(request), RefusalReason::PreviewActive);
+    }
+    let save = rig.begin_lasting(Request::Save);
+    assert_eq!(
+        save.task,
+        LastingTask::Save(Box::new(revision.applied.clone()))
+    );
+    rig.tuning
+        .file_done(save.id, in_file(revision.requested.clone()));
+    rig.stage(|values| camera(values, Camera2).readout_region[0] = 64.0);
+    let draft = rig.tuning.status().draft;
+    let restore = rig.begin(Request::EndRegionEdit);
+    assert_eq!(settings_to_write(&restore), revision.requested);
+    let resume = rig.configure(restore, |_| ()).unwrap();
+    assert_eq!(resume.task, CameraTask::Resume);
+    assert_eq!(rig.refused(Request::Lock), RefusalReason::Busy);
+    rig.tuning.resumed(resume.id, Ok(()));
+    let after = rig.tuning.status();
+    assert_eq!(after.operation.unwrap().state, OperationState::Complete);
+    assert_eq!(after.cameras, CameraState::Verified);
+    assert_eq!(after.draft, draft);
+    assert_eq!(after.last_apply, before.last_apply);
+    assert_eq!(*rig.tuning.current(), revision);
+    assert_eq!(rig.refused(Request::Lock), RefusalReason::UnappliedChanges);
+    rig.accept(Request::Discard);
+    let restart = rig.begin(Request::Lock);
+    assert!(!rig.can_record());
+    assert!(rig.tuning.ready(restart.id, HostNanos(2000)));
+}
+
+#[test]
+fn a_failed_preview_always_returns_to_the_verified_settings() {
+    for fault in 0..3 {
+        let mut rig = Rig::unlocked();
+        let configure = rig.begin(Request::EditRegion(Camera1));
+        let next = rig
+            .configure(configure, |trial| match fault {
+                0 => {
+                    report(trial, Camera1).readback.settings.readout_region =
+                        session().settings().cameras[&Camera1]
+                            .settings
+                            .readout_region
+                }
+                1 => report(trial, Camera4).speed.link_hz = 2.0,
+                _ => (),
+            })
+            .unwrap();
+        let restore = if fault == 2 {
+            assert!(matches!(next.task, CameraTask::Preview { .. }));
+            rig.tuning
+                .preview_started(next.id, Err("no image".into()))
+                .unwrap()
+        } else {
+            next
+        };
+        assert_eq!(settings_to_write(&restore), session());
+        let resume = rig.configure(restore, |_| ()).unwrap();
+        rig.tuning.resumed(resume.id, Ok(()));
+        let status = rig.tuning.status();
+        assert_eq!(status.cameras, CameraState::Verified);
+        assert!(matches!(
+            status.operation.unwrap().state,
+            OperationState::Failed(_)
+        ));
+        assert_eq!(status.last_apply, None);
+        assert_eq!(status.conflict, None);
+        assert!(!rig.can_record());
+    }
+}
+
+#[test]
+fn a_failed_return_from_preview_keeps_recording_disabled() {
+    let mut rig = Rig::unlocked();
+    let configure = rig.begin(Request::EditRegion(Camera1));
+    let start = rig.configure(configure, |_| ()).unwrap();
+    assert_eq!(rig.tuning.preview_started(start.id, Ok(())), None);
+    rig.take_over(TAB);
+    let restore = rig.begin(Request::EndRegionEdit);
+    assert_eq!(
+        rig.configure(restore, |trial| trial.trigger = Err("lost".into())),
+        None
+    );
+    assert_eq!(rig.refused(Request::Lock), RefusalReason::NotVerified);
+    let status = rig.tuning.status();
+    assert!(matches!(
+        status.operation.unwrap().state,
+        OperationState::Failed(_)
+    ));
+    assert_eq!(rig.apply(), 1);
+}
+
+#[test]
+fn a_preview_needs_the_exact_sensor_extent_and_an_unlocked_session() {
+    let mut limits = limits();
+    limits.cameras.remove(&Camera2);
+    limits.cameras.get_mut(&Camera4).unwrap().width.highest -= 1.0;
+    let (mut rig, start) = Rig::starting_with(RUN, limits);
+    assert!(rig.tuning.ready(start.id, HostNanos(1000)));
+    rig.take_over(TAB);
+    assert_eq!(
+        rig.refused(Request::EditRegion(Camera1)),
+        RefusalReason::NotUnlocked
+    );
+    let drain = rig.begin_lasting(Request::Unlock);
+    assert!(rig.tuning.drained(drain.id));
+    assert_eq!(
+        rig.refused(Request::EndRegionEdit),
+        RefusalReason::NoPreview
+    );
+    assert_eq!(
+        rig.refused(Request::EditRegion(Camera2)),
+        RefusalReason::UnknownSensorSize
+    );
+    assert_eq!(
+        rig.refused(Request::EditRegion(Camera4)),
+        RefusalReason::InvalidSettings
+    );
+    let configure = rig.begin(Request::EditRegion(Camera1));
+    let refused = Err(NotStarted("too little memory".into()));
+    assert_eq!(rig.tuning.configured(configure.id, refused), None);
+    let status = rig.tuning.status();
+    assert_eq!(status.cameras, CameraState::Verified);
+    assert!(matches!(
+        status.operation.unwrap().state,
+        OperationState::Failed(_)
+    ));
+    assert_eq!(status.last_apply, None);
+}
+
+#[test]
+fn a_fault_ends_a_preview_and_late_images_do_not_bring_it_back() {
+    for running in [false, true] {
+        let mut rig = Rig::unlocked();
+        rig.stage(|values| values.frame_rate_hz = 10.0);
+        rig.apply();
+        let before = rig.tuning.status();
+        let configure = rig.begin(Request::EditRegion(Camera2));
+        assert_eq!(
+            settings_to_write(&configure).tuned_values().frame_rate_hz,
+            10.0
+        );
+        let start = rig.configure(configure, |_| ()).unwrap();
+        if running {
+            assert_eq!(rig.tuning.preview_started(start.id, Ok(())), None);
+        }
+        let recovery = rig.lose();
+        let lost = rig.tuning.status();
+        assert_eq!(lost.cameras, CameraState::Recovering);
+        assert_eq!(lost.last_apply, before.last_apply);
+        assert_eq!(
+            rig.refused(Request::EditRegion(Camera2)),
+            RefusalReason::CamerasRecovering
+        );
+        end_every_way(&mut rig.tuning, &Action::Cameras(start));
+        assert_eq!(rig.tuning.status(), lost);
+        let resume = rig.recover(recovery).unwrap();
+        assert_eq!(resume.task, CameraTask::Resume);
+        rig.tuning.resumed(resume.id, Ok(()));
+        assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
+        assert!(!rig.can_record());
+    }
 }

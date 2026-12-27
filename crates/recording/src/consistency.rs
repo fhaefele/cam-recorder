@@ -269,9 +269,12 @@ pub(crate) fn times(
 /// [`Timeline`]: crate::Timeline
 pub(crate) fn reported(
     rows: Rows,
-    evidence: &[Object],
+    contents: &Contents,
     hardware_id: &str,
 ) -> Result<(), &'static str> {
+    let Some(evidence) = &contents.evidence else {
+        return Ok(());
+    };
     let ids = rows.frame_ids.iter().zip(rows.available);
     let mut failed = (0_u64..).zip(rows.statuses.iter()).zip(ids).filter_map(
         |((row, status), (&id, &available))| {
@@ -285,7 +288,21 @@ pub(crate) fn reported(
             return Err("evidence contradicts the observations without an image");
         }
     }
+    if failed.next().is_some() && !losses_shortened(contents) {
+        return Err("an observation without an image is missing from the evidence");
+    }
     Ok(())
+}
+
+/// The writer reserves the last place in a full list for this notice.
+fn losses_shortened(contents: &Contents) -> bool {
+    contents
+        .losses
+        .as_ref()
+        .and_then(|losses| losses.last())
+        .and_then(|last| last.strip_suffix(" more losses do not fit into the recording"))
+        .and_then(|count| count.parse::<u64>().ok())
+        .is_some_and(|count| count > 0)
 }
 
 /// Counters can contradict a recording with losses, but none counts below zero.

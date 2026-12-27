@@ -37,7 +37,7 @@ use std::{
 };
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
-pub(crate) use chunks::{Chunk, Index, Listed};
+pub(crate) use chunks::{Chunk, DAMAGED as DAMAGED_INDEX, Index, Listed};
 
 /// Members of all groups together. The recorder writes about 40 per camera.
 const MAX_MEMBERS: usize = 4096;
@@ -359,13 +359,18 @@ pub(crate) struct Container {
     root_blocks: Vec<Range<u64>>,
     group_blocks: Option<GroupBlocks>,
     chunk_node_children: Option<u64>,
+    recover: bool,
     nodes: BTreeMap<String, Node>,
     /// Without the chunks and their indexes.
     extents: Extents,
 }
 
 impl Container {
-    pub(crate) fn open(file: &Arc<PinnedFile>, used: &mut MetadataUse) -> Result<Self> {
+    pub(crate) fn open(
+        file: &Arc<PinnedFile>,
+        used: &mut MetadataUse,
+        recover: bool,
+    ) -> Result<Self> {
         let mut reader = Reader::new(Allocated::whole(file), used);
         let root = reader
             .root()
@@ -379,6 +384,7 @@ impl Container {
             root_blocks: reader.blocks,
             group_blocks: reader.group_blocks,
             chunk_node_children: reader.chunk_node_children,
+            recover,
             file: reader.file,
             nodes: BTreeMap::new(),
             extents: Extents::default(),
@@ -606,7 +612,14 @@ impl Container {
             return Err("the values are not stored in chunks".into());
         };
         let children = self.chunk_node_children;
-        index.list(&self.file, children, &dataset.shape, shape, left)
+        index.list(
+            &self.file,
+            children,
+            &dataset.shape,
+            shape,
+            left,
+            self.recover,
+        )
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
@@ -788,7 +801,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let file = Arc::new(PinnedFile::open(&path).unwrap());
         let mut used = MetadataUse::default();
-        let container = Container::open(&file, &mut used).and_then(|mut container| {
+        let container = Container::open(&file, &mut used, false).and_then(|mut container| {
             container.index(&mut used)?;
             Ok(container)
         });
@@ -871,7 +884,7 @@ mod tests {
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
                 let mut left = 2 * u64::from(rows);
-                let Listed { chunks, index } = container.chunks(dataset, &mut left).unwrap();
+                let Listed { chunks, index, .. } = container.chunks(dataset, &mut left).unwrap();
                 assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.
@@ -1012,6 +1025,55 @@ mod tests {
         let container = container(version, write, damage).unwrap();
         let dataset = container.dataset("/values").unwrap();
         container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap_err()
+    }
+
+    #[test]
+    fn a_tree_has_at_most_two_nodes_per_chunk_place() {
+        for count in [4, 5] {
+            let write = |file: &H5File| {
+                let dataset = checked_bytes(file, "values", [2, 3], [1, 3]);
+                dataset.write_raw(&[1, 2, 3, 4, 5, 6]).unwrap();
+            };
+            // A chain of nodes, each leading only to the next.
+            let damage = |bytes: &mut Vec<u8>| {
+                let mut node = position(bytes, b"TREE\x01");
+                bytes[node + 6..][..2].copy_from_slice(&1_u16.to_le_bytes());
+                let leaf = bytes[node..][..24 + 40 + 32].to_vec();
+                for level in (1..count).rev() {
+                    let child = bytes.len();
+                    bytes.extend_from_slice(&leaf);
+                    bytes[node + 5] = level;
+                    bytes[node + 56..][..8].copy_from_slice(&(child as u64).to_le_bytes());
+                    node = child;
+                }
+                let end = bytes.len() as u64;
+                bytes[40..48].copy_from_slice(&end.to_le_bytes());
+            };
+            let container = container(LibverBound::Earliest, write, damage).unwrap();
+            let dataset = container.dataset("/values").unwrap();
+            let result = container.chunks(dataset, &mut { MAX_CHUNKS });
+            let expected = (count > 4).then_some("the index of the chunks is damaged");
+            assert_eq!(result.err().map(|e| e.0).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn a_paged_array_reserves_its_entire_data_block() {
+        let write = |file: &H5File| {
+            let dataset = checked_bytes(file, "values", [2500, 3], [1, 3]);
+            dataset.write_chunk_at(&[0, 0], &[1, 2, 3]).unwrap();
+        };
+        let mut block = 0;
+        let container = container(LibverBound::V110, write, |bytes| {
+            block = position(bytes, b"FADB") as u64;
+        })
+        .unwrap();
+        let dataset = container.dataset("/values").unwrap();
+        let listed = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
+        // One byte for the page bitmap, 14 per entry and a checksum on
+        // each of three pages, even those without a chunk.
+        let end = block + 18 + 1 + 2500 * 14 + 3 * 4;
+        assert_eq!(listed.index[1], block..end);
     }
 
     #[test]

@@ -2,13 +2,13 @@
 
 use crate::{
     board::{Board, Crop, End, Frame, Sent},
-    handover::{Borrowed, Handover},
+    handover::Handover,
     limits::{Memory, ProcessorShare},
     picture::{Excerpt, Picture, Region, step},
 };
 use cam_recorder_config::{Preview as Limits, Settings};
 use cam_recorder_display::Settings as Display;
-use cam_recorder_images::Image;
+use cam_recorder_images::{Image, ImageLease};
 use cam_recorder_model::{CameraName, PixelFormat};
 use std::{
     any::Any,
@@ -110,7 +110,12 @@ impl ImageThread {
             };
             let work = self.share.start();
             let since = group.since;
-            excerpts.copy(&group, &self.cameras, &self.board.wanted_crops())?;
+            excerpts.copy(
+                group.images(),
+                &self.cameras,
+                &self.board.wanted_crops(),
+                || self.board.is_stopping(),
+            )?;
             drop(group);
             let (display_version, settings) = self.board.settings();
             match self.pictures(&excerpts, &settings) {
@@ -120,6 +125,7 @@ impl ImageThread {
                     cameras,
                     crops,
                 }),
+                None if self.board.is_stopping() => return Ok(()),
                 None => {
                     self.handover.count_dropped();
                     self.board.pause(MEMORY_PAUSE);
@@ -129,7 +135,7 @@ impl ImageThread {
         }
     }
 
-    /// Nothing if browsers hold too many pictures.
+    /// Nothing on stop or if browsers hold too many pictures.
     fn pictures(
         &self,
         excerpts: &Excerpts,
@@ -138,7 +144,7 @@ impl ImageThread {
         let make = |camera: &CameraName, excerpt: &Excerpt| {
             let pixels = excerpt.pixels() as f64;
             let bytes = (pixels * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
-            if !self.memory.has_room(bytes) {
+            if self.board.is_stopping() || !self.memory.has_room(bytes) {
                 return None;
             }
             let settings = settings.get(camera).copied().unwrap_or_default();
@@ -187,14 +193,14 @@ struct Excerpts {
 impl Excerpts {
     fn copy(
         &mut self,
-        group: &Borrowed,
+        images: &ImageLease,
         cameras: &BTreeMap<CameraName, Shown>,
         wanted: &[Crop],
+        is_stopping: impl Fn() -> bool,
     ) -> Result<(), String> {
-        let images = group.images();
         self.cameras
             .retain(|&camera, _| images.cameras().contains(&camera));
-        for (&name, camera) in cameras {
+        for (&name, camera) in cameras.iter().take_while(|_| !is_stopping()) {
             let Some(image) = images.image(name) else {
                 continue;
             };
@@ -205,16 +211,17 @@ impl Excerpts {
         }
         self.crops.clear();
         let mut pixels = 0;
-        for &crop in wanted {
+        for &crop in wanted.iter().take_while(|_| !is_stopping()) {
+            let Some(image) = images.image(crop.camera) else {
+                continue;
+            };
             pixels += crop.region.pixels();
             if pixels > MAX_CROP_PIXELS {
                 break;
             }
-            if let Some(image) = images.image(crop.camera) {
-                let mut excerpt = Excerpt::default();
-                excerpt.copy(&image, crop.region, 1);
-                self.crops.push((crop, excerpt));
-            }
+            let mut excerpt = Excerpt::default();
+            excerpt.copy(&image, crop.region, 1);
+            self.crops.push((crop, excerpt));
         }
         Ok(())
     }
@@ -291,6 +298,80 @@ mod tests {
             "preview stopped: internal error: expected by a test"
         );
         assert_eq!(feed.take_failure(), None);
+    }
+
+    #[test]
+    fn a_stop_skips_pictures_still_to_make() {
+        let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let cameras = Cameras::new(&settings, 1);
+        let group = cameras.group(|_, _, _| 7).unwrap();
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
+        let mut excerpts = Excerpts::default();
+        let copied_one = std::cell::Cell::new(false);
+        excerpts
+            .copy(&group, &images.cameras, &[], || copied_one.replace(true))
+            .unwrap();
+        assert_eq!(excerpts.cameras.len(), 1);
+        images.board.end(End::Session(None));
+        assert!(images.pictures(&excerpts, &BTreeMap::new()).is_none());
+    }
+
+    #[test]
+    fn an_absent_camera_costs_no_crop_pixels() {
+        let settings = settings(&[(2, 16, 8, 0), (3, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let cameras = Cameras::new(&settings, 1);
+        let group = cameras.group(|_, _, _| 7).unwrap();
+        let wanted = [
+            Crop {
+                camera: CameraName::Camera1,
+                region: Region::whole(3840, 2160),
+            },
+            Crop {
+                camera: CameraName::Camera2,
+                region: Region::whole(16, 8),
+            },
+        ];
+        let mut excerpts = Excerpts::default();
+        excerpts
+            .copy(&group, &BTreeMap::new(), &wanted, || false)
+            .unwrap();
+        assert_eq!(excerpts.crops.len(), 1);
+        assert_eq!(excerpts.crops[0].0, wanted[1]);
+    }
+
+    #[test]
+    fn the_image_thread_limits_its_measured_processor_share() {
+        use rustix::time::{ClockId, clock_gettime};
+        use std::time::Instant;
+
+        let preview = "worker_cpu_percent = 25";
+        let settings = settings(
+            &[(1, 16, 8, 0), (2, 16, 8, 0)],
+            PixelFormat::Mono8,
+            200,
+            preview,
+        );
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
+
+        // Measure the work in processor time. Waiting to be scheduled already
+        // counts towards the required rest on a busy machine.
+        let cpu = || Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap();
+        let start = Instant::now();
+        let before = cpu();
+        let work = images.share.start();
+        let busy = Duration::from_millis(5);
+        let until = cpu() + busy;
+        while cpu() < until {
+            std::hint::spin_loop();
+        }
+        let rest = images.share.rest(&work);
+        assert!(rest <= (cpu() - before) * 4);
+        images.board.pause(rest);
+        assert!(start.elapsed() >= busy * 4);
     }
 
     #[test]

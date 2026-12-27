@@ -1,6 +1,7 @@
 //! What a page shows.
 
 use cam_recorder_config::TunedValues;
+use cam_recorder_model::CameraName;
 
 use crate::{apply::ApplyReport, command::Version, limits::FieldError, rate::Conflict};
 
@@ -13,6 +14,8 @@ pub enum Phase {
     Draining,
     Unlocked,
     Applying,
+    /// Starting or ending a full-sensor preview.
+    ChangingPreview,
     /// The history is being filled again, or the cameras are not back yet.
     Locking,
     /// The recorder stops. No recording and no command is accepted any more.
@@ -24,8 +27,10 @@ pub enum Phase {
 pub enum CameraState {
     /// They have the settings of the current revision.
     Verified,
-    /// An Apply is changing them.
+    /// An Apply or a preview is changing them.
     Changing,
+    /// Live images use temporary settings with this camera's whole sensor.
+    Previewing(CameraName),
     /// They stopped and are being opened again.
     Recovering,
     /// They are stopped or have other settings, for this reason. An Apply is needed.

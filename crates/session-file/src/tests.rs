@@ -39,7 +39,9 @@ impl SessionFile {
         at: SystemTime,
         change: impl FnOnce(),
     ) -> Result<Saved, crate::SaveError> {
-        self.save_with(applied, at, change, |new, path| fs::rename(new, path))
+        self.save_with(applied, at, fs::File::sync_all, change, |new, path| {
+            fs::rename(new, path)
+        })
     }
 }
 
@@ -237,6 +239,37 @@ camera4.gamma = 1
     });
     let edited = "# last edited: 2023-11-14T22:13:20+00:00\ncamera4.gamma = 1\n";
     assert!(after.contains(edited), "{after}");
+}
+
+#[test]
+fn comments_inside_an_unused_default_stay_in_order() {
+    // When every camera overrides it, even a table is accepted as a default.
+    let own = "gain_db = 1\n";
+    for default in [
+        "{ old = [1, # first\n 2, # second\n] }",
+        "[1, # first\n 2, # second\n]",
+    ] {
+        let line = format!("gain_db = {default}");
+        let before = with_tables([&format!("{line}\n"), own, "gain_db = 2\n"]);
+        let inline = before
+            .replace(&format!("[camera]\nroi = [0, 0, 64, 32]\n{line}\n"), "")
+            .replace(
+                "[hardware]",
+                &format!("camera = {{ {line}, roi = [0, 0, 64, 32] }}\n[hardware]"),
+            );
+        for text in [before, inline] {
+            for gain in [1.0, 3.0] {
+                let after = with_gain(&text, Camera2, gain);
+                let (_, rest) = after
+                    .split_once("# first")
+                    .unwrap_or_else(|| panic!("{after}"));
+                assert!(rest.contains("# second"), "{after}");
+                for note in ["# first", "# second"] {
+                    assert_eq!(after.matches(note).count(), 1);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -978,7 +1011,7 @@ fn save_with_rename(
     let rig = Rig::new(SESSION);
     let file = rig.file();
     let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
-    let result = file.save_with(&applied, at(), || (), rename);
+    let result = file.save_with(&applied, at(), fs::File::sync_all, || (), rename);
     assert_eq!(
         names(&rig.root)
             .iter()
@@ -987,6 +1020,23 @@ fn save_with_rename(
         0
     );
     (rig, result.map_err(|error| error.problem))
+}
+
+#[test]
+fn a_failed_rename_removes_the_temporary_file_before_reading_the_session_file() {
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
+
+    let events = inotify::init(CreateFlags::NONBLOCK).unwrap();
+    let (_rig, result) = save_with_rename(|new, path| {
+        inotify::add_watch(&events, new.parent().unwrap(), WatchFlags::DELETE)?;
+        inotify::add_watch(&events, path, WatchFlags::OPEN)?;
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+    assert!(matches!(result, Err(SaveProblem::Write(_))));
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut reader = Reader::new(events, &mut buffer);
+    assert_eq!(reader.next().unwrap().events(), ReadFlags::DELETE);
+    assert_eq!(reader.next().unwrap().events(), ReadFlags::OPEN);
 }
 
 /// The server of a network file system can rename the file and lose the answer.
@@ -1029,6 +1079,19 @@ fn a_file_that_is_replaced_despite_an_error_is_saved() {
 }
 
 #[test]
+fn retrying_after_a_lost_reply_does_not_blame_another_program() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let _ = save(&file, &applied);
+    let written = rig.content();
+    let error = file.save(&applied, at()).unwrap_err();
+    assert!(matches!(error.problem, SaveProblem::Changed));
+    assert!(!error.to_string().contains("another program"), "{error}");
+    assert_eq!(rig.content(), written);
+}
+
+#[test]
 fn every_message_says_what_happened_and_what_to_do() {
     let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let wrong = || {
@@ -1066,7 +1129,7 @@ fn every_message_says_what_happened_and_what_to_do() {
         ),
         (
             SaveProblem::Changed,
-            "another program changed the file or its rights. The recorder did not change the \
+            "the file or its rights changed. This save did not change the \
              file. Reload it, or undo that change and save again, or use Export",
         ),
         (
@@ -1175,6 +1238,25 @@ fn a_directory_without_the_right_to_write_is_named_without_a_temporary_file() {
 }
 
 #[test]
+fn a_save_without_a_change_still_needs_confirmation_of_the_file_itself() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |_| ());
+    let fail = |old: &fs::File| {
+        assert_eq!(old.metadata()?.ino(), fs::metadata(&rig.path)?.ino());
+        Err(std::io::Error::other("file sync failed"))
+    };
+    let saved = file
+        .save_with(&applied, at(), fail, || panic!(), |_, _| panic!())
+        .unwrap();
+    assert_eq!(
+        saved.not_synced.unwrap().error.to_string(),
+        "file sync failed"
+    );
+    assert_eq!(saved.file, file);
+}
+
+#[test]
 fn a_save_without_a_change_asks_the_disk_again() {
     let rig = Rig::new(SESSION);
     let file = rig.file();
@@ -1254,7 +1336,11 @@ fn the_group_is_kept() {
     else {
         return;
     };
-    std::os::unix::fs::chown(&rig.path, None, Some(other)).unwrap();
+    // A user namespace can report a group with no usable mapping.
+    if let Err(error) = std::os::unix::fs::chown(&rig.path, None, Some(other)) {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        return;
+    }
     let file = rig.file();
     save(
         &file,
@@ -1282,11 +1368,11 @@ fn rights_are_kept_and_respected() {
     assert!(matches!(read_only, SaveProblem::ReadOnly), "{read_only:?}");
 }
 
-/// An access list that gives the user 4321 these rights, as Linux stores it.
-fn access_list(rights: u16) -> Vec<u8> {
+/// An access list that gives a named user these rights, as Linux stores it.
+fn access_list(user: u32, rights: u16) -> Vec<u8> {
     let entries: [(u16, u16, u32); 5] = [
         (0x01, 6, u32::MAX),
-        (0x02, rights, 4321),
+        (0x02, rights, user),
         (0x04, 0, u32::MAX),
         (0x10, 4, u32::MAX),
         (0x20, 0, u32::MAX),
@@ -1304,10 +1390,23 @@ fn access_list(rights: u16) -> Vec<u8> {
 fn further_users_have_the_same_rights_as_before() {
     use rustix::fs::{XattrFlags, getxattr, setxattr};
     let access = "system.posix_acl_access";
-    let set = |path: &Path, name| setxattr(path, name, &access_list(4), XattrFlags::empty());
+    let shared = Rig::new(SESSION);
+    let set =
+        |path: &Path, name, user| setxattr(path, name, &access_list(user, 4), XattrFlags::empty());
+    let user = match set(&shared.path, access, 4321) {
+        Ok(()) => 4321,
+        Err(rustix::io::Errno::NOTSUP) => return,
+        // The current user can be the only mapped user in a namespace.
+        Err(rustix::io::Errno::INVAL) => {
+            let user = rustix::process::getuid().as_raw();
+            set(&shared.path, access, user).unwrap();
+            user
+        }
+        Err(error) => panic!("{error}"),
+    };
     let listed = |path: &Path| {
         let mut list = [0; 256];
-        getxattr(path, access, &mut list).is_ok_and(|length| list[..length] == access_list(4))
+        getxattr(path, access, &mut list).is_ok_and(|length| list[..length] == access_list(user, 4))
     };
     let save_one = |rig: &Rig| {
         let file = rig.file();
@@ -1317,25 +1416,29 @@ fn further_users_have_the_same_rights_as_before() {
         );
     };
 
-    let shared = Rig::new(SESSION);
-    if set(&shared.path, access) == Err(rustix::io::Errno::NOTSUP) {
-        return;
-    }
     save_one(&shared);
     assert!(listed(&shared.path));
 
     // The directory gives such a list to every new file, but this one had none.
     let private = Rig::new(SESSION);
     fs::set_permissions(&private.path, Permissions::from_mode(0o640)).unwrap();
-    set(&private.root, "system.posix_acl_default").unwrap();
+    set(&private.root, "system.posix_acl_default", user).unwrap();
     save_one(&private);
     assert!(!listed(&private.path));
     assert_eq!(fs::metadata(&private.path).unwrap().mode() & 0o7777, 0o640);
 
     // Another program takes the right away again. The mode stays the same.
     changed_late(
-        |rig| set(&rig.path, access).unwrap(),
-        |rig| setxattr(&rig.path, access, &access_list(0), XattrFlags::empty()).unwrap(),
+        |rig| set(&rig.path, access, user).unwrap(),
+        |rig| {
+            setxattr(
+                &rig.path,
+                access,
+                &access_list(user, 0),
+                XattrFlags::empty(),
+            )
+            .unwrap()
+        },
     );
 }
 

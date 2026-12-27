@@ -65,7 +65,9 @@
 //! The driver lets any number of programs open the board, and each opening stops the pulses
 //! of the others. So the supervisor locks the file, and its processes share the lock. It
 //! ends with the last of them, also after the recorder was killed. The recorder that was
-//! written in Python and the tools of the vendor do not know this lock.
+//! written in Python and the tools of the vendor do not know this lock. The driver tells
+//! that one of them has the board, and then the supervisor does not open it either. They
+//! can still open it later.
 
 mod child;
 mod clean_up;
@@ -75,6 +77,7 @@ mod inbox;
 mod output;
 mod process;
 mod pulses;
+mod users;
 
 use std::{
     error::Error,
@@ -183,7 +186,7 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// Opens the device file of the board and keeps it open and locked. Fails if another
-    /// supervisor or one of its processes has it.
+    /// supervisor or one of its processes has it, or any other program.
     pub fn new(program: CameraProgram, device: &Path, limits: Limits) -> Result<Self, DeviceError> {
         let failed = |problem| DeviceError {
             path: device.to_owned(),
@@ -197,6 +200,9 @@ impl Supervisor {
                 TryLockError::Error(error) => DeviceProblem::Lock(error),
             })
         })?;
+        if let Some(program) = users::others(&file, device) {
+            return Err(failed(DeviceProblem::Shared(program)));
+        }
         Ok(Self {
             program,
             limits,
@@ -397,19 +403,25 @@ enum DeviceProblem {
     Open(io::Error),
     Lock(io::Error),
     InUse,
+    /// With a program that does not know the lock.
+    Shared(String),
 }
 
 impl DeviceError {
-    /// Whether another recorder or search has the board. It can be free a moment later.
+    /// Whether another recorder, search or program has the board. It can be free a moment
+    /// later.
     pub fn is_in_use(&self) -> bool {
-        matches!(self.problem, DeviceProblem::InUse)
+        matches!(
+            self.problem,
+            DeviceProblem::InUse | DeviceProblem::Shared(_)
+        )
     }
 }
 
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let path = self.path.display();
-        match self.problem {
+        match &self.problem {
             DeviceProblem::Open(_) => write!(
                 f,
                 "cannot open the frame grabber {path}, check that its driver is loaded and \
@@ -421,6 +433,11 @@ impl fmt::Display for DeviceError {
                 "the frame grabber {path} is in use by another recording or another search \
                  for cameras, try again when it has ended"
             ),
+            DeviceProblem::Shared(program) => write!(
+                f,
+                "the frame grabber {path} is in use by {program}. To open it as well would \
+                 stop a recording of that program, so try again when it has ended"
+            ),
         }
     }
 }
@@ -429,7 +446,7 @@ impl Error for DeviceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match &self.problem {
             DeviceProblem::Open(error) | DeviceProblem::Lock(error) => Some(error),
-            DeviceProblem::InUse => None,
+            DeviceProblem::InUse | DeviceProblem::Shared(_) => None,
         }
     }
 }

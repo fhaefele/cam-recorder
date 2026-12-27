@@ -693,3 +693,70 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
     assert!(matches!(next, Publication::Complete(_)), "{next:?}");
     assert_eq!(rig.retained(), 0);
 }
+
+/// Replay the writes of the fifth flush, as traced with pwrite64. By then the
+/// first camera is complete and the second has 64 images of two chunks each.
+#[test]
+fn interrupted_index_update() {
+    struct Snapshots {
+        path: PathBuf,
+        chunks: AtomicU32,
+        files: Mutex<Vec<Vec<u8>>>,
+    }
+    impl Probe for Snapshots {
+        fn reached(&self, step: Step) -> io::Result<()> {
+            if step == Step::ChunkWritten && matches!(self.chunks.fetch_add(1, Relaxed), 511 | 639)
+            {
+                self.files.lock().unwrap().push(fs::read(&self.path)?);
+            }
+            Ok(())
+        }
+    }
+
+    let mut setup = Setup::small();
+    setup.post = 190;
+    let mut rig = Rig::new(setup);
+    let snapshots = Arc::new(Snapshots {
+        path: rig.path(INCOMPLETE),
+        chunks: AtomicU32::new(0),
+        files: Mutex::default(),
+    });
+    rig.store_with(snapshots.clone());
+    let files = snapshots.files.lock().unwrap();
+    let [before, after] = files.as_slice() else {
+        panic!("missing flush")
+    };
+    // Two new leaves, one extended leaf and its parent. All other changes
+    // except the superblock are image data written before the index.
+    let nodes = after
+        .windows(5)
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == b"TREE\x01");
+    let mut cut = after.clone();
+    cut[..before.len()].copy_from_slice(before);
+    let mut writes = Vec::new();
+    for (at, _) in nodes {
+        let block = at..at + 3136;
+        if before.get(block.clone()) != Some(&after[block.clone()]) {
+            if at >= before.len() {
+                cut[block.clone()].fill(0);
+            }
+            writes.push(block);
+        }
+    }
+    assert_eq!(writes.len(), 4);
+    writes.push(0..96);
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join(INCOMPLETE);
+    for write in writes {
+        fs::write(&path, &cut).unwrap();
+        let recording = Recording::open(&path).unwrap();
+        assert!(!recording.is_published());
+        // The HDF5 library sees the new chunks only after the new end.
+        assert_eq!(recovered(&recording), [192, 64], "before {write:?}");
+        cut[write.clone()].copy_from_slice(&after[write]);
+    }
+    assert!(&cut == after);
+    fs::write(&path, &cut).unwrap();
+    assert_eq!(recovered(&Recording::open(&path).unwrap()), [192, 128]);
+}

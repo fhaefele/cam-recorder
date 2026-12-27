@@ -128,6 +128,7 @@ impl Keyboard {
             next_look: Instant::now(),
             keys: KeyReader::new(letter),
             is_closing: Arc::clone(&is_closing),
+            stop_on_hangup: signals.stop_on_hangup,
             inputs: signals.inputs.clone(),
         };
         reader.negotiate()?;
@@ -177,6 +178,7 @@ struct Reader {
     next_look: Instant,
     keys: KeyReader,
     is_closing: Arc<AtomicBool>,
+    stop_on_hangup: bool,
     inputs: Sender<Input>,
 }
 
@@ -322,10 +324,15 @@ impl Reader {
 
     fn closed(&mut self, detected: MonotonicNanos) {
         self.state = State::Ended;
-        self.send(Input::Stop(StopRequest {
-            cause: StopCause::TerminalClosed,
-            detected,
-        }));
+        if self.stop_on_hangup {
+            self.send(Input::Stop(StopRequest {
+                cause: StopCause::TerminalClosed,
+                detected,
+            }));
+        } else {
+            // The session continues, so do not wait for Keyboard::close.
+            self.is_closing.store(true, Ordering::Release);
+        }
     }
 
     fn fail(&mut self, error: &dyn fmt::Display) {
@@ -483,6 +490,7 @@ mod tests {
             next_look: Instant::now(),
             keys: KeyReader::new('r'),
             is_closing: Arc::default(),
+            stop_on_hangup: true,
             inputs,
         };
         // It ends when it is closed.
