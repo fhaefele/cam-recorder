@@ -4,14 +4,15 @@ use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
-    Capacity, Decision, EventBody, LifecycleState, PreviewFailure, RecordStatus, StopReason,
-    Validity,
+    Capacity, Decision, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
+    StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
 use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
 use cam_recorder_requests::Step;
 use cam_recorder_session::Disposition;
 use std::{
+    collections::HashSet,
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -30,6 +31,7 @@ enum Phase {
 pub(super) struct Live {
     started: Option<Started>,
     status: Status,
+    publishing: HashSet<EventId>,
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
@@ -52,6 +54,7 @@ impl Live {
                 warnings: Vec::new(),
                 omitted_warnings: 0,
             },
+            publishing: HashSet::new(),
             changed: false,
             last: None,
             phase: Phase::Recording,
@@ -153,21 +156,26 @@ impl Live {
                 };
             }
             EventBody::CapacityReleased(released) => status.capacity = released.capacity,
-            EventBody::WriterStart(_) | EventBody::SegmentIncompleteQueued(_) => {
-                status.publishing += 1
+            // One recording can have both notices. Only outstanding
+            // recordings hold slots, even across acquisition changes.
+            EventBody::WriterStart(start) => {
+                self.publishing.insert(start.segment.event_id.clone());
+            }
+            EventBody::SegmentIncompleteQueued(queued) => {
+                self.publishing.insert(queued.segment.event_id.clone());
             }
             EventBody::WriterComplete(written) => {
-                status.publishing = status.publishing.saturating_sub(1);
+                self.publishing.remove(&written.segment.event_id);
                 if let Validity::Invalid { cause } = &written.validity {
                     status.warn(cause, event.name());
                 }
             }
             EventBody::WriterFailure(failure) => {
-                status.publishing = status.publishing.saturating_sub(1);
+                self.publishing.remove(&failure.segment.event_id);
                 status.warn(&failure.error, event.name());
             }
             EventBody::SegmentIncomplete(incomplete) => {
-                status.publishing = status.publishing.saturating_sub(1);
+                self.publishing.remove(&incomplete.segment.event_id);
                 status.warn(&incomplete.failure_cause, event.name());
             }
             EventBody::ShutdownRequested(request) => {
@@ -202,6 +210,7 @@ impl Live {
             EventBody::CleanupFailure(failure) => status.warn(&failure.message, event.name()),
             _ => return,
         }
+        status.publishing = self.publishing.len() as u64;
         status.state = match self.phase {
             Phase::Recording => status.state,
             Phase::Recovering => "recovering",
@@ -356,7 +365,10 @@ mod page;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cam_recorder_events::{LogReader, ShutdownRequested, StatusStream};
+    use cam_recorder_events::{
+        LogReader, SegmentIncompleteQueued, SegmentRef, ShutdownRequested, StatusStream,
+        WriterFailure, WriterStart,
+    };
 
     #[test]
     fn panics_are_reported_once_and_leave_the_session_running() {
@@ -433,6 +445,50 @@ mod tests {
         assert_eq!(live.status.state, "terminal closed");
     }
 
+    fn start_writer(live: &mut Live, path: &str) -> SegmentRef {
+        let segment = SegmentRef {
+            event_id: EventId::new(path).unwrap(),
+            capture_acquisition_index: NonZeroU64::MIN,
+            configuration_revision: 0,
+        };
+        live.apply(&EventBody::WriterStart(WriterStart {
+            segment: segment.clone(),
+            path: path.into(),
+            outstanding_segments: live.status.publishing + 1,
+        }));
+        segment
+    }
+
+    #[test]
+    fn one_failed_writer_does_not_hide_another_save() {
+        let mut live = Live::new();
+        live.status.capacity.recording_capacity = NonZeroU64::new(2).unwrap();
+        let first = start_writer(&mut live, "/data/first.h5");
+        let second = start_writer(&mut live, "/data/second.h5");
+        live.apply(&EventBody::SegmentIncompleteQueued(
+            SegmentIncompleteQueued {
+                segment: second.clone(),
+                path: "/data/second.incomplete.h5".into(),
+            },
+        ));
+        assert_eq!(live.status.publishing, 2);
+        live.apply(&EventBody::ShutdownRequested(ShutdownRequested {
+            reason: StopReason::TerminalClosed,
+        }));
+        let failed = |segment| {
+            EventBody::WriterFailure(WriterFailure {
+                segment,
+                error: "disk full".into(),
+            })
+        };
+        live.apply(&failed(first));
+        assert_eq!(live.status.publishing, 1);
+        assert_eq!(live.status.state, "saving");
+        live.apply(&failed(second));
+        assert_eq!(live.status.publishing, 0);
+        assert_eq!(live.status.state, "terminal closed");
+    }
+
     #[test]
     fn the_page_follows_the_log_through_refusal_publication_and_a_fault() {
         let mut live = Live::new();
@@ -456,7 +512,7 @@ mod tests {
         }
         assert_eq!(refusals, 2);
         assert!(!live.status.warnings.is_empty());
-        live.status.publishing = 1;
+        start_writer(&mut live, "/data/last.h5");
         live.apply(&EventBody::ShutdownRequested(ShutdownRequested {
             reason: StopReason::IntegrityFault,
         }));
