@@ -14,7 +14,7 @@ use crate::{
 /// The errors of a region that the camera cannot read, one for each wrong number.
 pub(crate) fn check(
     camera: CameraName,
-    [x, y, width, height]: [i64; 4],
+    [x, y, width, height]: [f64; 4],
     ranges: &CameraRanges,
 ) -> Vec<FieldError> {
     let field = Field::Camera(camera, CameraField::ReadoutRegion);
@@ -25,17 +25,10 @@ pub(crate) fn check(
         ("width", width, ranges.width),
         ("height", height, ranges.height),
     ] {
-        let pixels = value as f64;
-        let problem = if !(range.lowest..=range.highest).contains(&pixels) {
-            Problem::OutOfRange {
-                value: pixels,
-                range,
-            }
-        } else if (pixels - range.lowest) % step(&range) != 0.0 {
-            Problem::OffStep {
-                value: pixels,
-                range,
-            }
+        let problem = if !(range.lowest..=range.highest).contains(&value) {
+            Problem::OutOfRange { value, range }
+        } else if (value - range.lowest) % step(&range) != 0.0 {
+            Problem::OffStep { value, range }
         } else {
             continue;
         };
@@ -43,10 +36,10 @@ pub(crate) fn check(
     }
     if errors.is_empty() {
         for (part, end, sensor) in [
-            ("width", x.saturating_add(width), ranges.width.highest),
-            ("height", y.saturating_add(height), ranges.height.highest),
+            ("width", x + width, ranges.width.highest),
+            ("height", y + height, ranges.height.highest),
         ] {
-            if end as f64 > sensor {
+            if end > sensor {
                 let problem = Problem::BeyondSensor { end, sensor };
                 errors.push(FieldError::new(format!("{field}.{part}"), problem));
             }

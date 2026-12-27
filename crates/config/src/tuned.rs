@@ -15,15 +15,15 @@ use crate::{
 
 /// A complete set of tunable settings that nobody has checked yet.
 ///
-/// The numbers have the types in which a browser sends them, so that a wrong one can
-/// be named instead of being cut to something valid.
-/// [`Session::with_tuned_values`] checks them.
+/// Every number is one as a browser sends it, also where only an integer is allowed. So
+/// [`Session::with_tuned_values`] can name a wrong one such as 1.5 frames. Integers are
+/// exact up to 2^53, far beyond every sensor and every recording.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunedValues {
     pub pixel_format: PixelFormat,
     pub frame_rate_hz: f64,
-    pub pre_trigger_frames: i64,
-    pub post_trigger_frames: i64,
+    pub pre_trigger_frames: f64,
+    pub post_trigger_frames: f64,
     /// All cameras of the session and no others.
     pub cameras: BTreeMap<CameraName, TunedCamera>,
 }
@@ -32,26 +32,25 @@ pub struct TunedValues {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunedCamera {
     /// x, y, width and height in pixels of the sensor.
-    pub readout_region: [i64; 4],
+    pub readout_region: [f64; 4],
     pub exposure_time_us: f64,
     pub gain_db: f64,
     pub black_level: f64,
     pub gamma: f64,
     pub reverse_horizontal: bool,
     pub reverse_vertical: bool,
-    pub orientation_degrees: i64,
+    pub orientation_degrees: f64,
 }
 
 impl Session {
     pub fn tuned_values(&self) -> TunedValues {
         let settings = self.settings();
         let camera = |camera: &crate::Camera| TunedCamera {
-            // A region never exceeds 63 bits.
             readout_region: camera
                 .settings
                 .readout_region
                 .to_array()
-                .map(|pixels| i64::try_from(pixels).unwrap_or(i64::MAX)),
+                .map(|pixels| pixels as f64),
             exposure_time_us: camera.settings.exposure_time_us,
             gain_db: camera.settings.gain_db,
             black_level: camera.settings.black_level,
@@ -113,7 +112,7 @@ impl Session {
                 reverse_horizontal,
                 reverse_vertical,
             } = &mut camera.settings;
-            let region = tuned.readout_region.map(Number::from_integer);
+            let region = tuned.readout_region.map(integer);
             keep(
                 readout_region,
                 parse::checked_region(&format!("{name}.roi"), &region),
@@ -161,7 +160,7 @@ fn keep<T>(setting: &mut T, checked: Result<T, ConfigError>, errors: &mut Vec<Co
 fn window(values: &TunedValues) -> Result<SegmentWindow, ConfigError> {
     let frames = |key: &str, frames, least| {
         IntegerLimits::at_least(least, "frames")
-            .check(&format!("recording.{key}"), &Number::from_integer(frames))
+            .check(&format!("recording.{key}"), &integer(frames))
     };
     parse::checked_window(
         frames("pre_trigger_frames", values.pre_trigger_frames, 0)?,
@@ -169,7 +168,18 @@ fn window(values: &TunedValues) -> Result<SegmentWindow, ConfigError> {
     )
 }
 
-fn orientation(path: &str, degrees: i64) -> Result<Orientation, ConfigError> {
-    let degrees = parse::ORIENTATION.check(path, &Number::from_integer(degrees))?;
+fn orientation(path: &str, degrees: f64) -> Result<Orientation, ConfigError> {
+    let degrees = parse::ORIENTATION.check(path, &integer(degrees))?;
     Orientation::try_from(degrees).map_err(|error| ConfigError::new(path, error))
+}
+
+/// A number for a setting that must be an integer. `40.0` is one here, because a
+/// browser has no other way to send 40.
+fn integer(value: f64) -> Number {
+    let limit = i64::MAX as f64;
+    if value.fract() == 0.0 && value.abs() < limit {
+        Number::from_integer(value as i64)
+    } else {
+        Number::from_float(value)
+    }
 }

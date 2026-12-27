@@ -332,7 +332,7 @@ fn settings_that_are_too_fast_are_taken_back_and_a_suggestion_helps() {
     let mut rig = Rig::unlocked();
     rig.stage(|values| {
         values.frame_rate_hz = 250.0;
-        camera(values, Camera1).readout_region = [0, 0, 2448, 2048];
+        camera(values, Camera1).readout_region = [0.0, 0.0, 2448.0, 2048.0];
     });
     let configure = rig.begin(Request::Apply);
     let restore = rig.configure(configure, |_| ()).unwrap();

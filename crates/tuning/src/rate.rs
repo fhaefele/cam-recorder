@@ -85,10 +85,7 @@ impl Suggestion {
             Self::SmallerRegion(regions) => {
                 for (name, region) in regions {
                     if let Some(camera) = values.cameras.get_mut(name) {
-                        // A region never exceeds 63 bits.
-                        camera.readout_region = region
-                            .to_array()
-                            .map(|pixels| i64::try_from(pixels).unwrap_or(i64::MAX));
+                        camera.readout_region = region.to_array().map(|pixels| pixels as f64);
                     }
                 }
             }

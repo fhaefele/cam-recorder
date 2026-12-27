@@ -67,13 +67,13 @@ fn request() -> impl Strategy<Value = Request> {
     let values = (
         select(&[50.0, 60.0, 80.0, 100.0, 240.0, 0.0][..]),
         select(&[3000.0, 3500.0, 4200.25, 9990.0][..]),
-        select(&[600, 604, 800, 2048, 601][..]),
+        select(&[600.0, 604.0, 800.0, 2048.0, 601.0][..]),
     )
         .prop_map(|(rate, exposure, height)| {
             Request::Stage(changed(|values| {
                 values.frame_rate_hz = rate;
                 camera(values, Camera2).exposure_time_us = exposure;
-                camera(values, Camera4).readout_region[1] = 0;
+                camera(values, Camera4).readout_region[1] = 0.0;
                 camera(values, Camera4).readout_region[3] = height;
             }))
         });

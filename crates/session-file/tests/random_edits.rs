@@ -173,10 +173,10 @@ impl Change {
             camera.gain_db = choose(random[1], &[3.5, 0.1 + 0.2], camera.gain_db);
             camera.black_level = choose(random[2], &[0.0, -0.0, 1e16], camera.black_level);
             if random[3] % 3 == 0 {
-                camera.readout_region = [8, 8, 256, i64::from(random[3] % 2) + 9];
+                camera.readout_region = [8.0, 8.0, 256.0, f64::from(random[3] % 2) + 9.0];
             }
             camera.reverse_vertical ^= random[4] % 4 == 0;
-            camera.orientation_degrees = i64::from(random[4] % 2) * 90;
+            camera.orientation_degrees = f64::from(random[4] % 2) * 90.0;
         }
         let [rate, window, format] = self.shared;
         values.frame_rate_hz = choose(rate, &[50.0, 119.880_119_88], values.frame_rate_hz);

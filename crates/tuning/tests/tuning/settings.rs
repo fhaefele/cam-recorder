@@ -43,13 +43,13 @@ fn refused(
 fn every_field_that_the_cameras_cannot_have_is_named() {
     let found = refused(|values| {
         values.frame_rate_hz = 20_000.0;
-        values.post_trigger_frames = 0;
+        values.post_trigger_frames = 0.0;
         values.pixel_format = PixelFormat::Mono10;
         camera(values, Camera1).gain_db = -1.0;
         camera(values, Camera2).exposure_time_us = 5.0;
-        camera(values, Camera2).readout_region = [8, 32, 800, 602];
+        camera(values, Camera2).readout_region = [8.0, 32.0, 800.0, 602.0];
         camera(values, Camera4).black_level = 64.0;
-        camera(values, Camera4).readout_region = [1664, 32, 800, 600];
+        camera(values, Camera4).readout_region = [1664.0, 32.0, 800.0, 600.0];
     });
     let found: Vec<(&str, &str)> = found
         .iter()
@@ -91,8 +91,8 @@ fn an_apply_changes_only_what_the_operator_changed() {
     let applied = applied(&session());
     let values = changed(|values| {
         values.frame_rate_hz = 50.0;
-        camera(values, Camera4).readout_region = [0, 0, 640, 480];
-        camera(values, Camera2).orientation_degrees = 180;
+        camera(values, Camera4).readout_region = [0.0, 0.0, 640.0, 480.0];
+        camera(values, Camera2).orientation_degrees = 180.0;
     });
     let draft = check_draft(&applied, &values, &limits()).unwrap();
     let changed: Vec<Field> = changes(&applied, &draft).into_iter().collect();
@@ -159,7 +159,7 @@ fn rate_conflict(values: &cam_recorder_config::TunedValues) -> Option<Conflict> 
 fn a_long_readout_can_be_avoided_with_a_lower_rate_or_a_smaller_region() {
     let values = changed(|values| {
         values.frame_rate_hz = 300.0;
-        camera(values, Camera2).readout_region = [0, 0, 2448, 2048];
+        camera(values, Camera2).readout_region = [0.0, 0.0, 2448.0, 2048.0];
     });
     let conflict = rate_conflict(&values).unwrap();
     assert_eq!(conflict.errors.len(), 1);
@@ -238,7 +238,7 @@ proptest! {
     fn every_suggestion_is_enough(
         rate in 20.0..900.0_f64,
         exposures in proptest::array::uniform3(6.0..20_000.0_f64),
-        heights in proptest::array::uniform3(2..512_i64),
+        heights in proptest::array::uniform3(2..512_u16),
     ) {
         let values = changed(|values| {
             values.frame_rate_hz = rate;
@@ -246,7 +246,7 @@ proptest! {
                 values.cameras.values_mut().zip(exposures).zip(heights)
             {
                 camera.exposure_time_us = exposure;
-                camera.readout_region = [0, 0, 2448, height * 4];
+                camera.readout_region = [0.0, 0.0, 2448.0, f64::from(height) * 4.0];
             }
         });
         let conflict_of = |values: &cam_recorder_config::TunedValues| {
@@ -267,7 +267,7 @@ proptest! {
                     },
                     Suggestion::SmallerRegion(regions) => for (name, region) in regions {
                         camera(&mut better, *name).readout_region =
-                            region.to_array().map(|pixels| pixels as i64);
+                            region.to_array().map(|pixels| pixels as f64);
                     },
                 }
                 check_draft(&applied(&session()), &better, &limits()).unwrap();
@@ -401,16 +401,16 @@ proptest! {
         let mut limits = limits();
         limits.cameras.insert(Camera2, ranges.clone());
         let found = nearest_region(drawn, &ranges).unwrap();
-        let place = |region: ReadoutRegion| region.to_array().map(|pixels| pixels as i64);
+        let place = |region: ReadoutRegion| region.to_array().map(|pixels| pixels as f64);
         let values = changed(|values| {
             camera(values, CameraName::Camera2).readout_region = place(found);
         });
         // The session file and the camera accept it, so it is inside of the sensor.
         check_draft(&applied(&session()), &values, &limits).unwrap();
         // A region that is possible already does not move.
-        prop_assert_eq!(nearest_region(place(found).map(|part| part as f64), &ranges), Some(found));
+        prop_assert_eq!(nearest_region(place(found), &ranges), Some(found));
         // Each part is within half a step, unless an edge is in the way.
-        let [x, y, w, h] = place(found).map(|part| part as f64);
+        let [x, y, w, h] = place(found);
         for (part, drawn, step, low, high) in [
             (w, drawn[2], steps[2], 32.0, width),
             (h, drawn[3], steps[3], 8.0, height),

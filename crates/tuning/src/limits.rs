@@ -98,7 +98,7 @@ pub enum Problem {
     },
     /// The region ends outside of the sensor.
     BeyondSensor {
-        end: i64,
+        end: f64,
         sensor: f64,
     },
     UnsupportedFormat(PixelFormat),

@@ -8,7 +8,7 @@ use std::{
     io,
     io::Read as _,
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
-    path::{Component, Path, PathBuf},
+    path::{self, Component, Path, PathBuf},
 };
 
 use crate::{
@@ -25,6 +25,8 @@ const MAX_SYMLINKS: usize = 40;
 pub struct LoadedSession {
     /// The absolute path of the file, without symbolic links.
     pub path: PathBuf,
+    /// The absolute path that was given, which can lead to the file through links.
+    pub opened: PathBuf,
     /// The exact content of the file.
     pub source: Vec<u8>,
     pub session: RequestedSession,
@@ -58,8 +60,9 @@ fn load_then(path: &Path, before_check: impl FnOnce()) -> Result<LoadedSession, 
     let resolved = check_utf8(path)
         .and_then(|()| fs::canonicalize(path))
         .map_err(|error| fail(path, error.into()))?;
+    let opened = path::absolute(path).map_err(|error| fail(path, error.into()))?;
     let (file, before) = open_regular(&resolved).map_err(|problem| fail(&resolved, problem))?;
-    let loaded = read_session(&resolved, file, &before);
+    let loaded = read_session(&resolved, opened, file, &before);
     before_check();
     // This comes last and also decides about errors, because a file in the
     // middle of an edit can have any mistake.
@@ -73,7 +76,12 @@ fn load_then(path: &Path, before_check: impl FnOnce()) -> Result<LoadedSession, 
 }
 
 /// Reads the opened file at `path` and finds its recording directory.
-fn read_session(path: &Path, file: File, before: &Metadata) -> Result<LoadedSession, LoadProblem> {
+fn read_session(
+    path: &Path,
+    opened: PathBuf,
+    file: File,
+    before: &Metadata,
+) -> Result<LoadedSession, LoadProblem> {
     let mut source = Vec::new();
     file.take(MAX_DOCUMENT_BYTES as u64 + 1)
         .read_to_end(&mut source)?;
@@ -87,6 +95,7 @@ fn read_session(path: &Path, file: File, before: &Metadata) -> Result<LoadedSess
         .map_err(|error| ConfigError::new("recording.directory", error))?;
     Ok(LoadedSession {
         path: path.to_owned(),
+        opened,
         source,
         session: declared.with_directory(&directory)?,
     })
