@@ -3,14 +3,14 @@
 use super::connected::{Result, hardware, resources};
 use crate::{HardwareFindings, RecordError, RecordProblem, required_comparisons};
 use cam_recorder_budget::{Available, Budget, ThisMachine, file_size_limit, slot_layout};
-use cam_recorder_camera_protocol::{CameraLimits, Opened};
+use cam_recorder_camera_protocol::{CameraFacts, CameraLimits, Opened};
 use cam_recorder_config::{AppliedSession, LoadedSession};
 use cam_recorder_events::{
     AcknowledgementRoute, Capacity, EventBody, FrontGpio, HardwareConfiguration, Machine,
     ResourcePreflight, RouteDetails, Startup,
 };
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::RunId;
+use cam_recorder_model::{CameraName, RunId};
 use cam_recorder_output::{RunDirectory, check_output};
 use cam_recorder_session::{Limits, Plan, Revision};
 use serde_json::json;
@@ -80,6 +80,13 @@ impl Space {
     }
 }
 
+fn camera_facts(opened: &Opened, name: CameraName) -> Result<&CameraFacts> {
+    opened
+        .cameras
+        .get(&name)
+        .ok_or_else(|| hardware(format!("{name} did not open")))
+}
+
 /// A search only has the exact rate for settings the camera already has.
 pub(super) fn read_back(
     loaded: &LoadedSession,
@@ -97,10 +104,7 @@ pub(super) fn read_back(
         ));
     }
     for (&name, camera) in &settings.cameras {
-        let facts = opened
-            .cameras
-            .get(&name)
-            .ok_or_else(|| hardware(format!("{name} did not open")))?;
+        let facts = camera_facts(opened, name)?;
         CameraLimits {
             sensor_hz: facts.highest_acquisition_rate_hz,
             link_hz: facts.highest_transfer_rate_hz,
@@ -207,7 +211,7 @@ pub(super) fn save(
 }
 
 impl Facts {
-    /// Build these after read_back. Announce them only once the session has
+    /// Build these after `read_back`. Announce them only once the session has
     /// accepted the new camera process, readback and acknowledgement route.
     pub(super) fn replacement(
         &self,
@@ -277,12 +281,9 @@ fn configuration(applied: &AppliedSession, opened: &Opened) -> Result<HardwareCo
         grab_strategy: "every-image".into(),
         cameras: Default::default(),
     };
-    for (name, camera) in &applied.settings().cameras {
+    for (&name, camera) in &applied.settings().cameras {
         let id = &camera.hardware_id;
-        let facts = opened
-            .cameras
-            .get(name)
-            .ok_or_else(|| hardware(format!("{name} did not open")))?;
+        let facts = camera_facts(opened, name)?;
         let settings = &camera.settings;
         configuration.camera_ids.push(id.clone());
         configuration
@@ -301,7 +302,7 @@ fn configuration(applied: &AppliedSession, opened: &Opened) -> Result<HardwareCo
                 "link": facts.link.as_ref().ok(),
             },
             "channel": facts.channel, "allocated_buffer_count": facts.driver_buffers,
-            "generator": *name == opened.generator,
+            "generator": name == opened.generator,
         }));
     }
     Ok(configuration)
