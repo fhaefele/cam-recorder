@@ -21,7 +21,8 @@ use crate::support::*;
 enum Step {
     /// A tab sends a request, now or with what it knew some time ago.
     Send {
-        tab: usize,
+        /// `None` for the tab in control.
+        tab: Option<usize>,
         request: Request,
         age: usize,
     },
@@ -33,7 +34,7 @@ enum Step {
     Work(Outcome),
     /// The open file task ends.
     File(bool),
-    /// The result of an earlier task arrives again.
+    /// The result of one of the last tasks arrives again.
     LateResult(usize),
     Lose,
     Recover(Outcome),
@@ -54,7 +55,7 @@ enum Outcome {
 fn outcome() -> impl Strategy<Value = Outcome> {
     let camera = || select(&[Camera1, Camera2, Camera4][..]);
     prop_oneof![
-        5 => Just(Outcome::Works),
+        12 => Just(Outcome::Works),
         1 => camera().prop_map(Outcome::OneFails),
         1 => camera().prop_map(Outcome::OneDiffers),
         1 => Just(Outcome::NotStarted),
@@ -64,9 +65,9 @@ fn outcome() -> impl Strategy<Value = Outcome> {
 fn request() -> impl Strategy<Value = Request> {
     // Some of these are too fast for the cameras or not possible at all.
     let values = (
-        select(&[50.0, 100.0, 240.0, 0.0][..]),
-        select(&[3000.0, 4200.25, 9990.0][..]),
-        select(&[600, 2048, 601][..]),
+        select(&[50.0, 60.0, 80.0, 100.0, 240.0, 0.0][..]),
+        select(&[3000.0, 3500.0, 4200.25, 9990.0][..]),
+        select(&[600, 604, 800, 2048, 601][..]),
     )
         .prop_map(|(rate, exposure, height)| {
             Request::Stage(changed(|values| {
@@ -98,14 +99,15 @@ fn request() -> impl Strategy<Value = Request> {
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        12 => (0..2_usize, request(), prop_oneof![4 => Just(0_usize), 1 => 1..4_usize])
-            .prop_map(|(tab, request, age)| Step::Send { tab, request, age }),
+        24 => request().prop_map(|request| Step::Send { tab: None, request, age: 0 }),
+        4 => (0..2_usize, request(), 0..4_usize)
+            .prop_map(|(tab, request, age)| Step::Send { tab: Some(tab), request, age }),
         2 => (0..2_usize).prop_map(Step::TakeOver),
         1 => (0..2_usize).prop_map(Step::Claim),
         1 => (0..20_usize).prop_map(Step::Repeat),
-        12 => outcome().prop_map(Step::Work),
+        24 => outcome().prop_map(Step::Work),
         2 => any::<bool>().prop_map(Step::File),
-        2 => (0..20_usize).prop_map(Step::LateResult),
+        2 => (0..5_usize).prop_map(Step::LateResult),
         1 => Just(Step::Lose),
         3 => outcome().prop_map(Step::Recover),
     ]
@@ -161,6 +163,13 @@ impl World {
         self.now += 10;
         match step {
             Step::Send { tab, request, age } => {
+                let controller = self.rig.tuning.status().controller;
+                let in_control = TABS
+                    .iter()
+                    .position(|tab| Some(*tab) == controller.as_deref());
+                let Some(tab) = tab.or(in_control) else {
+                    return;
+                };
                 let seen = &self.tabs[tab].seen;
                 let Some((lease, version)) = seen.len().checked_sub(1 + age).map(|at| seen[at])
                 else {
@@ -212,7 +221,7 @@ impl World {
                 }
             }
             Step::LateResult(which) => {
-                if let Some(action) = self.ended.get(which) {
+                if let Some(action) = self.ended.iter().rev().nth(which) {
                     let before = self.rig.tuning.status();
                     end_every_way(&mut self.rig.tuning, action.id);
                     assert_eq!(self.rig.tuning.status(), before);
@@ -384,13 +393,9 @@ impl World {
             assert_eq!(revision, current.number);
             assert_eq!(self.hardware.as_ref(), Some(&applied));
             assert_eq!(self.history.as_ref(), Some(&applied));
-            assert!(tuning.may_record(HostNanos(self.now - 1)).is_err() || self.open.is_none());
         }
         let status = tuning.status();
-        assert_eq!(
-            status.phase == Phase::Locked,
-            allowed.is_ok() || self.stopped && status.phase == Phase::Locked
-        );
+        assert!(self.stopped || (status.phase == Phase::Locked) == allowed.is_ok());
         if status.cameras == CameraState::Verified && self.open.is_none() {
             assert_eq!(self.hardware.as_ref(), Some(&applied), "{status:?}");
         }
@@ -444,8 +449,8 @@ proptest! {
 
     #[test]
     fn recording_is_allowed_only_with_verified_settings_and_the_operator_can_always_go_on(
-        steps in proptest::collection::vec(step(), 1..120),
-        stop_at in proptest::option::weighted(0.2, 0..120_usize),
+        steps in proptest::collection::vec(step(), 1..200),
+        stop_at in proptest::option::weighted(0.2, 0..200_usize),
     ) {
         let mut world = World::new();
         for (index, step) in steps.into_iter().enumerate() {

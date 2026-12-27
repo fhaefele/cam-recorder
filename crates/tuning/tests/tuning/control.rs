@@ -100,6 +100,13 @@ fn a_delayed_command_of_a_former_controller_is_refused() {
     // Knowing the new lease does not help another tab.
     assert_eq!(rig.refused(Request::Apply), RefusalReason::NotInControl);
     assert_eq!(rig.tuning.status(), before);
+    // Nor does it help that the first tab got control back in the meantime.
+    let old_lease = rig.lease;
+    rig.take_over(TAB);
+    rig.take_over("tab-b");
+    rig.take_over(TAB);
+    rig.lease = old_lease;
+    assert_eq!(rig.refused(Request::Apply), RefusalReason::NotInControl);
     // The draft is that of the recorder and survives the change.
     assert_eq!(before.draft.frame_rate_hz, 80.0);
 }
