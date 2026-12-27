@@ -437,6 +437,12 @@ fn nothing_from_another_acquisition_counts() {
     late_group.capture = old;
     assert_eq!(rig.selector.observe(late_group), Err(other));
     assert_eq!(rig.selector.read_pulses(reading), refusal);
+    // This count would be too low, but nobody asks any more.
+    let late_reading = PulseReading {
+        capture: rig.capture(),
+        ..reading
+    };
+    assert_eq!(rig.selector.read_pulses(late_reading), Ok(None));
 }
 
 /// Counts of other cameras decide nothing, so the right ones can still follow.

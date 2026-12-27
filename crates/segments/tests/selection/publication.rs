@@ -213,6 +213,17 @@ fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
     }
 }
 
+/// The timestamps show no fault up to the gap, but they are no proof.
+#[test]
+fn a_fault_refutes_a_segment_that_was_not_compared() {
+    let mut rig = unproven();
+    rig.lose(1, 1);
+    assert_eq!(rig.observe().faults.len(), 1);
+    let (_, outcome) = rig.publish();
+    let doubt = "Frame Trigger correspondence is not proven from position 0 on";
+    assert_eq!(loss_texts(&outcome), [doubt]);
+}
+
 /// The counts at the end can still prove it, and no request needs the slot.
 #[test]
 fn a_session_that_stops_waits_for_the_end() {

@@ -166,7 +166,11 @@ fn a_group_that_cannot_follow_ends_the_session() {
     type Change = fn(&mut Group<Image>);
     let cases: [(Change, &str); 2] = [
         (
-            |group| drop(group.frames.pop()),
+            // Nobody can tell that the damaged frame is not one of the first camera.
+            |group| {
+                group.frames[1].as_mut().unwrap().image = Err(damage(DamageKind::Corrupt));
+                drop(group.frames.remove(0));
+            },
             "expected frames of 2 cameras but got 1",
         ),
         (
