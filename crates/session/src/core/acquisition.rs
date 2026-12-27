@@ -13,7 +13,7 @@ use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
     ErrorType, EventBody, Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, HostNanos,
-    ObservationFault, ProcessResources,
+    ObservationFault, ProcessResources, StopReason,
 };
 use cam_recorder_model::CameraName;
 use cam_recorder_requests::{FrontInput, MonotonicNanos as RequestNanos};
@@ -387,7 +387,7 @@ impl Core {
                 if self.capture.phase == Phase::Starting {
                     self.capture.phase = Phase::Ended;
                 }
-                self.fail(
+                self.start_failed(
                     ErrorType::Hardware,
                     format!("The cameras cannot be started: {error}"),
                 );
@@ -410,7 +410,7 @@ impl Core {
                         "The cameras were started a second time, because {reason}."
                     ));
                 }
-                _ => self.fail(
+                _ => self.start_failed(
                     ErrorType::Acquisition,
                     format!("No recording could be proven to be complete, because {reason}."),
                 ),
@@ -423,6 +423,11 @@ impl Core {
         for event in mem::take(&mut self.capture.early) {
             self.capture_event(event);
         }
+    }
+
+    fn start_failed(&mut self, kind: ErrorType, message: String) {
+        self.request_shutdown(StopReason::IntegrityFault);
+        self.fail(kind, message);
     }
 
     /// Takes the counts from before the first pulse, or says why they are of no use.

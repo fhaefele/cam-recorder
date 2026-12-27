@@ -898,6 +898,39 @@ fn an_image_that_is_lost_after_another_fault_is_told_as_well() {
 }
 
 #[test]
+fn a_failed_start_or_lost_process_requests_shutdown_once_without_recovery() {
+    for trouble in [
+        Trouble::UnsettledStart { starts: 2 },
+        Trouble::Dies { ms: 0 },
+        Trouble::Dies { ms: 420 },
+    ] {
+        for managed in [false, true] {
+            let done = play(&Story {
+                auto_recovery: false,
+                replacements: if managed { vec![vec![]] } else { vec![] },
+                troubles: vec![trouble],
+                ..Story::default()
+            });
+            assert!(done.outcome.problem.is_some());
+            assert_eq!(done.count("recovery-started"), 0);
+            let reasons = done.events.iter().filter_map(|event| match &event.body {
+                EventBody::ShutdownRequested(request) => Some(request.reason.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                reasons.collect::<Vec<_>>(),
+                [cam_recorder_events::StopReason::IntegrityFault],
+                "{}",
+                done.log()
+            );
+            let mut events = done.events.iter().map(|event| event.body.name());
+            assert!(events.any(|name| name == "shutdown-requested"));
+            assert!(events.any(|name| name == "acquisition-stopped"));
+        }
+    }
+}
+
+#[test]
 fn process_loss_cancels_the_ticket_before_drain() {
     for before_ms in [1, 100] {
         let done = play(&Story {

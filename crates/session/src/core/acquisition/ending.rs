@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use cam_recorder_camera_protocol::{BoundaryReading, CameraError, CaptureEnd};
 use cam_recorder_events::{
     AcquisitionStopped, ErrorType, EventBody, Fault, FaultEvidence, FrameIdSource, Lifecycle,
-    LifecycleState, RequestGate, SkippedFrameTriggers,
+    LifecycleState, RequestGate, SkippedFrameTriggers, StopReason,
 };
 use cam_recorder_segments::NoFinalCounts;
 use cam_recorder_timing::{CaptureId, QuietBoundary};
@@ -32,6 +32,7 @@ impl Core {
         match (self.capture.phase, result) {
             // Somebody has stopped the session in the meantime. Nothing was accepted.
             (Phase::Restarting, Ok(end)) if self.is_stopping() => {
+                self.request_shutdown(StopReason::IntegrityFault);
                 self.capture.phase = Phase::Ended;
                 self.capture.queued = self.queued(&end.boundaries.later);
                 self.show_stop(&end.triggers_stopped);
@@ -64,7 +65,7 @@ impl Core {
             }
             (Phase::Restarting, _) => {
                 self.capture.phase = Phase::Ended;
-                self.fail(
+                self.start_failed(
                     ErrorType::Hardware,
                     "The cameras cannot be stopped to start them again.".into(),
                 );
@@ -268,6 +269,7 @@ impl Core {
             }
             self.end_acquisition(Err(reason), Vec::new());
         } else if let Some(reason) = reason {
+            self.request_shutdown(StopReason::IntegrityFault);
             self.fail(
                 ErrorType::Hardware,
                 format!("The cameras could not be closed as usual: {reason}"),

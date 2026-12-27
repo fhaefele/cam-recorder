@@ -2,7 +2,7 @@
 
 use cam_recorder_events::{
     ErrorType, EventBody, Fault, FaultEvidence, FrameLoss, IntegrityFault, ObservedLoss,
-    SegmentRef, ShutdownRequested, StopReason,
+    SegmentRef, StopReason,
 };
 use cam_recorder_segments::AfterFault;
 
@@ -126,7 +126,7 @@ impl Core {
         if found.is_empty() {
             return None;
         }
-        let first = self.faults.is_empty() && !self.is_stopping();
+        let first = self.faults.is_empty();
         let enabled = self.can_recover();
         let after = if found
             .iter()
@@ -202,9 +202,7 @@ impl Core {
             self.log(EventBody::FrameLoss(FrameLoss::Observed(loss)));
         }
         if let Some(after) = first {
-            self.log(EventBody::ShutdownRequested(ShutdownRequested {
-                reason: StopReason::IntegrityFault,
-            }));
+            self.request_shutdown(StopReason::IntegrityFault);
             if after == AfterFault::Recover {
                 self.start_recovery(self.faults[0].clone());
             }

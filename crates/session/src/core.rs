@@ -148,6 +148,9 @@ pub(crate) struct Core {
 
     /// The faults of this acquisition, each once.
     faults: Vec<Fault>,
+    /// Last acquisition for which we logged a shutdown request. A process loss closes
+    /// the gate earlier, while its queued events still have to be judged.
+    shutdown_requested: Option<NonZeroU64>,
     pub disposition: Disposition,
     /// The caller can replace an acquisition and wants interrupted windows cut.
     pub managed: bool,
@@ -204,6 +207,7 @@ impl Core {
             kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
+            shutdown_requested: None,
             disposition: Disposition::Recording,
             managed: false,
             recovery: None,
@@ -558,7 +562,12 @@ impl Core {
         }
         self.close_gate();
         self.cancel_recovery(&reason);
-        if self.faults.is_empty() || self.closed.is_some() {
+        self.request_shutdown(reason);
+    }
+
+    fn request_shutdown(&mut self, reason: StopReason) {
+        if self.shutdown_requested != Some(self.acquisition) {
+            self.shutdown_requested = Some(self.acquisition);
             self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
         }
     }

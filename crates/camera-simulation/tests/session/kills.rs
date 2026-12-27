@@ -105,6 +105,7 @@ fn a_camera_process_that_is_killed_at_any_moment_leaves_no_wrong_recording() {
             assert!(killing.join().unwrap().success());
         });
         done.assert_sound();
+        assert_eq!(done.count("shutdown-requested"), 1);
         assert!(done.outcome.problem.is_some());
         assert_eq!(done.report.outcome(), Outcome::Explained);
     }
