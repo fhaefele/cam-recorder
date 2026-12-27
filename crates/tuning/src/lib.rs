@@ -22,6 +22,69 @@
 //! the cameras get the settings of the current revision again, which are read back as
 //! well. In both cases recording stays locked out until the operator locks the settings
 //! and the history before a trigger holds only new images.
+//!
+//! # What the session has to do
+//!
+//! The session is the thread that owns the cameras. [`Tuning`] can only be right if the
+//! session follows these rules. The types cover the first group as far as they can.
+//!
+//! **Work and its results**
+//!
+//! - Do every [`Action`] and report its end with the method that its task names.
+//! - After a fault of the cameras, give up the open [`CameraAction`] and never report it.
+//!   A [`LastingAction`] always has to be reported, also if it failed. Otherwise every
+//!   later command is refused.
+//! - Report [`NotStarted`] only if nothing at all was stopped or written. After the first
+//!   change there is always a [`Trial`], if need be [`Trial::unknown`].
+//! - Check memory and disk space for new settings before [`CameraTask::Configure`]
+//!   changes anything.
+//! - Do not wait for a [`LastingAction`] on the thread that receives images.
+//!
+//! **What is read back**
+//!
+//! - Every value of a [`Trial`] comes from the hardware after everything was written. The
+//!   rates of the cameras are read after that, too. The hardware identifier is the one
+//!   that the camera itself reports.
+//! - [`Tuning::new`] gets such a trial as well. If it is refused, the session does not
+//!   start.
+//!
+//! **Faults**
+//!
+//! - Call [`Tuning::cameras_lost`] for every fault, also for one while the cameras are
+//!   being opened again. From then on the images of before belong to no new recording.
+//! - Then open the cameras with the settings of [`Tuning::current`], leave the images
+//!   stopped, and call [`Tuning::recovered`] with the identifier of that fault. The
+//!   returned action starts the images.
+//! - For another attempt call [`Tuning::cameras_lost`] again. To give up, report what was
+//!   read back, or [`Trial::unknown`]. The operator can then apply settings, so
+//!   [`CameraTask::Configure`] has to open cameras that are closed.
+//! - After [`Tuning::restart_failed`] without tuning, treat it as a fault: nothing else
+//!   brings the recorder back without an operator.
+//!
+//! **Images and recordings**
+//!
+//! - Ask [`Tuning::may_record`] for every request, with the time at which it was detected
+//!   and not at which it is handled.
+//! - Describe a recording with [`Tuning::current`] as it is when the recording is accepted.
+//! - [`CameraTask::Restart`] empties the history and forgets every request from before.
+//! - If the operator unlocks the settings while the history is filled, the images go on.
+//!   [`Tuning::restart_failed`] is still needed if they fail.
+//! - [`CameraTask::Commit`] writes the file of the revision before the images start. If its
+//!   number is taken, use a higher one and report that.
+//!
+//! **The session file**
+//!
+//! - Report the settings that the file has after a save, not those that were to be saved.
+//! - A reload changes only the draft. The cameras keep their settings until an Apply.
+//!
+//! **For the server**
+//!
+//! - Limit the length of the names of tabs and of the identifiers of commands. The last
+//!   128 are kept.
+//! - Send a new [`Status`] whenever its version rises. A tab sends the version with every
+//!   command.
+//! - Keep all digits of a number in JSON. A draft that comes back with another last digit
+//!   counts as changed.
 
 mod action;
 mod apply;

@@ -11,7 +11,7 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
-    LastingAction, LastingTask, NotStarted, Phase, RecoveryId, RefusalReason, Request,
+    LastingAction, LastingTask, NotStarted, Phase, RecoveryId, RefusalReason, Request, Status,
     SuggestionKind, Trial, judge,
 };
 use proptest::{prelude::*, sample::select};
@@ -128,6 +128,8 @@ struct Tab {
 
 struct World {
     rig: Rig,
+    /// After the last step.
+    status: Status,
     now: u64,
     /// The settings of the cameras, or `None` if they are mixed.
     hardware: Option<TunedValues>,
@@ -158,6 +160,7 @@ impl World {
         let (rig, action) = Rig::starting();
         let applied = applied(&session()).tuned_values();
         Self {
+            status: rig.tuning.status(),
             rig,
             now: 100,
             hardware: Some(applied),
@@ -179,10 +182,10 @@ impl World {
 
     fn step(&mut self, step: Step) {
         self.now += 10;
-        let before = self.rig.tuning.status();
+        let before = self.status.clone();
         match step {
             Step::Send { tab, request, age } => {
-                let controller = self.rig.tuning.status().controller;
+                let controller = before.controller.clone();
                 let in_control = TABS
                     .iter()
                     .position(|tab| Some(*tab) == controller.as_deref());
@@ -194,7 +197,7 @@ impl World {
                 else {
                     return;
                 };
-                let newest = self.rig.tuning.status().version;
+                let newest = before.version;
                 // Without a delay the tab has just looked at the state.
                 let version = if age == 0 { newest } else { version };
                 let command = Command::InControl {
@@ -232,7 +235,6 @@ impl World {
             }
             Step::Repeat(which) => {
                 if let Some((tab, id, command)) = self.sent.get(which).cloned() {
-                    let before = self.rig.tuning.status();
                     let handled = self.rig.tuning.command(TABS[tab], &id, command);
                     assert_eq!(handled.action, None);
                     handled.reply.unwrap();
@@ -263,7 +265,6 @@ impl World {
             }
             Step::LateResult(which) => {
                 if let Some(action) = self.ended.iter().rev().nth(which) {
-                    let before = self.rig.tuning.status();
                     end_every_way(&mut self.rig.tuning, action);
                     assert_eq!(self.rig.tuning.status(), before);
                 }
@@ -309,12 +310,13 @@ impl World {
             // A page that knows this version does not look again.
             assert_eq!(after, before);
         }
+        self.status = after;
         self.check();
     }
 
     /// Returns whether the command was accepted.
     fn send(&mut self, tab: usize, command: Command) -> bool {
-        let before = self.rig.tuning.status();
+        let before = self.status.clone();
         let controls = before.controller.as_deref() == Some(TABS[tab]);
         let id = self.rig.next_id();
         let handled = self.rig.tuning.command(TABS[tab], &id, command.clone());
@@ -472,7 +474,7 @@ impl World {
             assert_eq!(self.hardware.as_ref(), Some(&applied));
             assert_eq!(self.history.as_ref(), Some(&applied));
         }
-        let status = tuning.status();
+        let status = &self.status;
         assert!(self.stopped || (status.phase == Phase::Locked) == allowed.is_ok());
         if status.cameras == CameraState::Verified && self.open.is_none() {
             assert_eq!(self.hardware.as_ref(), Some(&applied), "{status:?}");
@@ -483,17 +485,17 @@ impl World {
     fn go_on(&mut self) {
         self.finish_everything();
         // Without an operator, the recorder comes back after the next fault.
-        if self.rig.tuning.status().phase != Phase::Unlocked {
+        if self.status.phase != Phase::Unlocked {
             self.step(Step::Lose);
             self.finish_everything();
             assert!(self.admission);
         }
         self.step(Step::TakeOver(0, 0));
-        if self.rig.tuning.status().phase != Phase::Unlocked {
+        if self.status.phase != Phase::Unlocked {
             self.request(Request::Unlock);
         }
         self.request(Request::Discard);
-        if self.rig.tuning.status().cameras != CameraState::Verified {
+        if self.status.cameras != CameraState::Verified {
             self.request(Request::Apply);
         }
         self.request(Request::Lock);
@@ -508,15 +510,15 @@ impl World {
 
     fn sent_now(&mut self, request: Request) -> bool {
         let (lease, _) = *self.tabs[0].seen.last().unwrap();
-        let version = self.rig.tuning.status().version;
-        self.send(
-            0,
-            Command::InControl {
-                lease,
-                version,
-                request,
-            },
-        )
+        let version = self.status.version;
+        let command = Command::InControl {
+            lease,
+            version,
+            request,
+        };
+        let accepted = self.send(0, command);
+        self.status = self.rig.tuning.status();
+        accepted
     }
 
     fn finish_everything(&mut self) {
