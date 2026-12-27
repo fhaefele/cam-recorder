@@ -1041,6 +1041,12 @@ fn no_command_of_the_acknowledgement_ends_before_it_starts() {
         let problem = format!("acknowledgement_{level}_completed_ns is before its start");
         assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
     }
+    let copy = Copy::of("valid.h5").edit(|root| {
+        let trigger = root.at(TRIGGER);
+        trigger.number("acknowledgement_high_completed_ns", 7_015_000_103);
+        trigger.number("acknowledgement_high_started_ns", 7_015_000_103);
+    });
+    assert_eq!(copy.problems(), [""; 0], "both at the same time");
     // Python writes this if the pulse still lasts when the file is written.
     let copy = Copy::of("valid.h5").edit(|root| {
         root.at(TRIGGER)
@@ -1099,4 +1105,8 @@ fn statistics_are_no_negative_numbers() {
     });
     let problem = "configuration: configuration_revision must be a nonnegative integer";
     assert_eq!(copy.problems(), [problem]);
+    let copy = Copy::of("valid.h5").edit(|root| {
+        root.at(CONFIGURATION).number("configuration_revision", 0);
+    });
+    assert_eq!(copy.problems(), [""; 0]);
 }

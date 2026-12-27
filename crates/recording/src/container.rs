@@ -645,7 +645,7 @@ mod tests {
     use super::*;
     use rust_hdf5::{
         FilterPipeline, H5Dataset, H5File,
-        format::{LibverBound, checksum::checksum_metadata},
+        format::{LibverBound, checksum::checksum_metadata, messages::datatype::BitPad},
     };
 
     /// Work for every overlap and every name would take minutes for a small file.
@@ -704,6 +704,46 @@ mod tests {
         extents.add(15..17, Use::Structure);
         let problem = extents.partners().unwrap_err();
         assert_eq!(problem.0, "two HDF5 objects share a part of the file");
+    }
+
+    #[test]
+    fn only_a_number_of_several_bytes_has_an_order() {
+        let number = |size: u32, byte_order| {
+            Element::of(&DatatypeMessage::FixedPoint {
+                size,
+                byte_order,
+                signed: false,
+                bit_offset: 0,
+                bit_precision: 8 * size as u16,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
+            })
+        };
+        let byte = Element::Unsigned { bytes: 1 };
+        assert_eq!(number(1, ByteOrder::BigEndian), byte);
+        assert_eq!(number(1, ByteOrder::LittleEndian), byte);
+        let two_bytes = Element::Unsigned { bytes: 2 };
+        assert_eq!(number(2, ByteOrder::LittleEndian), two_bytes);
+        let turned = number(2, ByteOrder::BigEndian);
+        assert!(matches!(turned, Element::Unsupported(_)), "{turned:?}");
+    }
+
+    /// The recorder fills text with zeros. Another padding would be read as a
+    /// part of the text.
+    #[test]
+    fn text_is_filled_with_zeros() {
+        let text = |padding| {
+            Element::of(&DatatypeMessage::FixedString {
+                size: 9,
+                padding,
+                charset: 1,
+            })
+        };
+        assert_eq!(text(1), Element::Text { bytes: 9 });
+        for padding in [0, 2] {
+            let other = text(padding);
+            assert!(matches!(other, Element::Unsupported(_)), "{other:?}");
+        }
     }
 
     const VERSIONS: [LibverBound; 6] = [

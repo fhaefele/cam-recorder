@@ -390,14 +390,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_name_is_that_of_the_file_with_the_content() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/valid.h5");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
         let directory = tempfile::tempdir().unwrap();
         let [unfinished, finished, link] =
             ["run.incomplete.h5", "other.h5", "current.h5"].map(|name| directory.path().join(name));
-        std::fs::copy(&fixture, &unfinished).unwrap();
-        std::fs::copy(&fixture, &finished).unwrap();
+        std::fs::copy(fixtures.join("dropped-frame.h5"), &unfinished).unwrap();
+        std::fs::copy(fixtures.join("valid.h5"), &finished).unwrap();
         std::os::unix::fs::symlink(&finished, &link).unwrap();
         let recording = Recording::open_resolved(&link, &unfinished).unwrap();
+        assert_eq!(recording.contents().valid(), Some(false));
+        assert_eq!(
+            Recording::open(&link).unwrap().contents().valid(),
+            Some(true)
+        );
         assert!(!recording.is_published());
         assert!(matches!(recording.playback(), Playback::Unpublished(_)));
 
