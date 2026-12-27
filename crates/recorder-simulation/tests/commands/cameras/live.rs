@@ -77,28 +77,74 @@ fn memory_for_recording_alone_is_enough() {
     );
 }
 
+/// The service itself is unlimited, but shares its parent with other users.
+fn service(rig: &Rig, command: Command, remaining: u64) -> Command {
+    let fixture = |name: &str, value: &str| {
+        let path = rig.session.directory.path().join(name);
+        fs::write(&path, value).unwrap();
+        path
+    };
+    fixture("waiting", "0::/slice/service\n");
+    let mut command = rig.stalled_command(command, "low memory limit");
+    command
+        .env(
+            "SLICE_MAX",
+            fixture("maximum", &format!("{}\n", (1 << 30) + remaining)),
+        )
+        .env("SLICE_CURRENT", fixture("used", "1073741824\n"))
+        .env("UNLIMITED", fixture("unlimited", "max\n"));
+    command
+}
+
+fn check_service(rig: &Rig, remaining: u64, ready: bool) -> Value {
+    let check = rig.command(&["check", "--json", "--config", &rig.session.config]);
+    let output = service(rig, check, remaining).output().unwrap();
+    assert_eq!(output.status.success(), ready, "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["recording_resources"]["available_memory_bytes"],
+        remaining
+    );
+    report
+}
+
+#[test]
+fn check_and_record_refuse_a_service_that_cannot_fit_recording_alone() {
+    for preview in ["enabled = false", "port = 0"] {
+        let rig = configured(preview);
+        let remaining = 1 << 30;
+        let report = check_service(&rig, remaining, false);
+        let reasons = &report["operations"]["record"]["reasons"];
+        assert!(
+            reasons.to_string().contains("exceeds available memory"),
+            "{report}"
+        );
+
+        let child = rig.spawn(service(&rig, start("", &rig.session), remaining));
+        let last = rig.finish(child, 1);
+        assert!(
+            last["message"]
+                .as_str()
+                .unwrap()
+                .contains("exceeds available memory"),
+            "{last}"
+        );
+        assert!(!rig.board().has_begun(Step::Open));
+        assert!(!rig.session.directory.path().join("recordings").exists());
+    }
+}
+
 #[test]
 fn check_and_record_skip_preview_at_the_same_service_memory_limit() {
-    // The limit and usage come from the same fixture, so no room remains.
     let mut rig = configured("port = 0");
     rig.trigger();
-    fs::write(
-        rig.session.directory.path().join("waiting"),
-        "10000000000\n",
-    )
-    .unwrap();
-    let check = rig.command(&["check", "--json", "--config", &rig.session.config]);
-    let output = rig
-        .stalled_command(check, "low memory limit")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let remaining = 1400 << 20;
+    let report = check_service(&rig, remaining, true);
     let resources = &report["recording_resources"];
     assert_eq!(resources["preview_worker_bytes"], 0);
     assert_eq!(resources["preview_worker_cpu_percent"], 0);
-    let child = rig.with_stall(start("", &rig.session), "low memory limit");
-    warning(&rig, child, "memory limits");
+    let child = rig.spawn(service(&rig, start("", &rig.session), remaining));
+    warning(&rig, child, "memory");
     let log = rig.log();
     assert_eq!(
         one(&log, "preview-failure")["message"],

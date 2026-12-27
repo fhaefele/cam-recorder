@@ -12,6 +12,7 @@
 
 mod available;
 mod estimate;
+mod limits;
 
 pub use available::{
     Available, MeasureError, ReplaceError, System, ThisMachine, file_size_limit, replace_pool,
@@ -20,3 +21,4 @@ pub use estimate::{
     Budget, CannotRecord, EstimateTooLarge, PoolTooLarge, Shortage, slot_layout,
     unknown_buffer_counts,
 };
+pub use limits::{address_space, require_free_tasks};

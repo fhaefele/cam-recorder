@@ -270,10 +270,16 @@ const STALLED_SYSTEM: &str = r#"
         if (is_stalled("low task limit") && name &&
             (!strcmp(name, "/pids.max") || !strcmp(name, "/pids.current")))
             return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
-        if (is_stalled("low memory limit") && name &&
-            (!strcmp(name, "/memory.max") || !strcmp(name, "/memory.current") ||
-             !strcmp(name, "/memory.limit_in_bytes") || !strcmp(name, "/memory.usage_in_bytes")))
-            return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
+        if (is_stalled("low memory limit") && name) {
+            if (!strcmp(path, "/proc/thread-self/cgroup"))
+                return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
+            if (!strcmp(path, "/sys/fs/cgroup/slice/memory.max"))
+                return openat(AT_FDCWD, getenv("SLICE_MAX"), flags, 0666);
+            if (!strcmp(path, "/sys/fs/cgroup/slice/memory.current"))
+                return openat(AT_FDCWD, getenv("SLICE_CURRENT"), flags, 0666);
+            if (!strcmp(name, "/memory.max") || !strcmp(name, "/memory.high"))
+                return openat(AT_FDCWD, getenv("UNLIMITED"), flags, 0666);
+        }
         if (is_stalled("small memory") && !strcmp(path, "/proc/meminfo"))
             return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
         if (is_stalled("session file") && name && !strcmp(name, "/session.toml")) stall();

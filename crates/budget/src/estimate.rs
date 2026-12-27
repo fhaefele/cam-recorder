@@ -177,8 +177,8 @@ impl Budget {
         })
     }
 
-    /// Budget for recording alone when preview would exceed host memory
-    /// or the remaining room under process and service limits.
+    /// Drop preview if the full session exceeds available memory or the
+    /// additional threads would leave too little address space.
     pub fn fit_preview(
         &mut self,
         available: u64,
