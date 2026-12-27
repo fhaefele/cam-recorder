@@ -1077,6 +1077,7 @@ fn a_repair_explains_how_to_keep_the_installed_sdk() {
     ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("unset BASLER_FG_SDK_DIR"), "{error}");
+        assert!(error.contains("set -e BASLER_FG_SDK_DIR"), "{error}");
     }
     scene.installation().repair().unwrap();
 }

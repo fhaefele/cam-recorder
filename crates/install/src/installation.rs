@@ -940,7 +940,10 @@ impl Installation {
             && self.computer.sdk.is_some()
             && let Error::Online(text) | Error::Choice(text) | Error::CameraBuild(text) = &mut error
         {
-            text.push_str(". To keep the installed camera program if it works, run `unset BASLER_FG_SDK_DIR` and try again");
+            text.push_str(
+                ". To keep the installed camera program if it works, run `unset BASLER_FG_SDK_DIR` \
+                 (in fish, `set -e BASLER_FG_SDK_DIR`) and try again",
+            );
         }
         error
     }
