@@ -44,6 +44,16 @@
 //! A fault can still speak against a recording that has its final name. The file stays, and
 //! the log and the [`Outcome`] name it.
 //!
+//! # When a counter is overdue
+//!
+//! The camera process can hang in a reading, and no message says so. So the images tell the
+//! time: a counter is overdue once groups show that the camera process has been at work for
+//! longer than the limit since the last good reading of that counter. This is checked with
+//! every group, before anything else is accepted or published. A longer pause between two
+//! groups only counts in part, and the pulse counter is not expected while the recorder is
+//! behind with reading, because the camera process leaves out its readings then. If no group
+//! comes at all, the camera process reports a fault or its supervisor ends it.
+//!
 //! # Faults
 //!
 //! The pulses are stopped at the first fault. What was accepted and can be proven is finished,

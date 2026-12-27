@@ -459,6 +459,72 @@ fn counters_that_are_not_read_any_more_end_the_session() {
     }
 }
 
+/// The session is so busy with other messages that it seldom finds none left.
+#[test]
+fn a_counter_that_is_not_read_any_more_is_noticed_among_other_messages() {
+    let done = play(&Story {
+        front: true,
+        requests_ms: vec![400],
+        stop_ms: 8000,
+        pauses_us: vec![1000],
+        busy_ms: 1100,
+        troubles: vec![Trouble::NoReports { ms: 300 }],
+        ..Story::default()
+    });
+    let problem = done.outcome.problem.as_ref().unwrap();
+    let name = "the counters of the board";
+    assert!(problem.message.starts_with(name), "{}", problem.message);
+    let started = done.events[0].monotonic_ns.0;
+    assert!(time_of(&done, "shutdown-requested") < started + 1_500_000_000);
+}
+
+/// In every report one counter has no value, but each one has a value in every second report.
+#[test]
+fn counters_that_take_turns_to_have_no_value_end_nothing() {
+    let story = Story {
+        requests_ms: vec![780],
+        stop_ms: 2500,
+        troubles: vec![Trouble::Alternating { ms: 100 }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+}
+
+/// The name of the recording comes only after the limit for the counters is over.
+#[test]
+fn no_request_is_accepted_once_a_counter_is_overdue() {
+    let done = play(&Story {
+        requests_ms: vec![1000],
+        stop_ms: 1800,
+        pauses_us: vec![5000],
+        troubles: vec![Trouble::NoReports { ms: 300 }],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.summary.accepted(), 0, "{}", done.log());
+    assert_eq!(done.count("acknowledgement"), 0);
+}
+
+/// The camera process leaves out readings of the pulse counter as long as nobody reads them.
+#[test]
+fn a_recorder_that_was_stopped_for_longer_than_the_limit_goes_on() {
+    let story = Story {
+        requests_ms: vec![200, 1700],
+        stop_ms: 2500,
+        troubles: vec![Trouble::Away {
+            ms: 400,
+            until_ms: 1500,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 2);
+}
+
 /// The bench checks that nobody calls the session eligible before.
 #[test]
 fn a_session_waits_for_the_first_look_at_the_front_input() {

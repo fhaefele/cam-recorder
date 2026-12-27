@@ -1,6 +1,6 @@
 //! The transport counters of the board as events and faults.
 
-use std::mem;
+use std::{mem, time::Duration};
 
 use cam_recorder_camera_protocol::{CameraCounters, CounterReading, CounterReport};
 use cam_recorder_events::{
@@ -34,11 +34,20 @@ pub(crate) struct Counters {
     last: Option<Vec<TransportCounters>>,
     /// When it was made.
     reported: Option<HostNanos>,
-    /// For each camera, when each counter had its last value. Only those are in here whose rise
+    /// How long the camera process had been at work then.
+    reported_after: Duration,
+    /// For each camera, the last good reading of each counter. Only those are in here whose rise
     /// is a fault. One that never had a value cannot show a rise, so nobody waits for it.
-    read: Vec<[Option<HostNanos>; TransportCounter::ALL.len()]>,
+    read: Vec<[Option<GoodReading>; TransportCounter::ALL.len()]>,
     /// Whether the board has missed answers of the camera to triggers in this acquisition.
     misses_answers: Vec<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct GoodReading {
+    at: HostNanos,
+    /// How long the camera process had been at work when it came.
+    after: Duration,
 }
 
 /// What a report shows.
@@ -72,6 +81,7 @@ impl Counters {
             other_generator: other_generator.collect(),
             last: None,
             reported: None,
+            reported_after: Duration::ZERO,
             read: vec![[None; TransportCounter::ALL.len()]; cameras.ids.len()],
             misses_answers: vec![false; cameras.ids.len()],
         }
@@ -81,7 +91,13 @@ impl Counters {
         self.monitor.first_group_received();
     }
 
-    pub fn observe(&mut self, cameras: &Cameras, report: &CounterReport) -> CounterFindings {
+    /// `worked` is how long the camera process has been at work.
+    pub fn observe(
+        &mut self,
+        cameras: &Cameras,
+        report: &CounterReport,
+        worked: Duration,
+    ) -> CounterFindings {
         let mut faults = Vec::new();
         let mut without_answers = Vec::new();
         let mut last = Vec::new();
@@ -99,7 +115,7 @@ impl Counters {
             if let Some(fault) = found.fault {
                 let increases = fault.increases.iter();
                 let read = increases.filter_map(|rise| self.read[index][rise.counter as usize]);
-                let since = read.min().unwrap_or(HostNanos(0));
+                let since = read.map(|read| read.at).min().unwrap_or(HostNanos(0));
                 faults.push((self.to_event(&fault, cameras), since));
             }
             for counter in TransportCounter::ALL {
@@ -107,7 +123,10 @@ impl Counters {
                     && matches!(sample.get(counter), Reading::Value(_))
                     && (self.other_generator[index].is_none() || !watches_generator(counter));
                 if is_known {
-                    self.read[index][counter as usize] = Some(HostNanos(report.at.0));
+                    self.read[index][counter as usize] = Some(GoodReading {
+                        at: HostNanos(report.at.0),
+                        after: worked,
+                    });
                 }
             }
             let values = self.values(index, counters);
@@ -128,6 +147,7 @@ impl Counters {
             raw_diagnostics: cameras.by_id(raw),
         };
         self.reported = Some(HostNanos(report.at.0));
+        self.reported_after = worked;
         self.last = Some(last.into_iter().map(|(values, _)| values).collect());
         CounterFindings {
             event,
@@ -139,19 +159,31 @@ impl Counters {
     /// Every counter has shown what happened before this. It stays behind the last report if
     /// that had no value for a counter that had one before.
     pub fn counted_until(&self) -> Option<HostNanos> {
-        let read = self.read.iter().flatten().flatten().copied();
+        let read = self.read.iter().flatten().flatten().map(|read| read.at);
         read.chain(self.reported).min()
     }
 
     /// A counter that the last report had no value for, although there was one before.
     pub fn unread(&self, cameras: &Cameras) -> Option<String> {
+        self.find(cameras, |read| Some(read.at) < self.reported)
+    }
+
+    /// What was not read for too long. A counter counts by itself, so it makes no difference
+    /// whether others are read in the meantime.
+    pub fn overdue(&self, cameras: &Cameras, is: impl Fn(Duration) -> bool) -> Option<String> {
+        if is(self.reported_after) {
+            return Some("the counters of the board".into());
+        }
+        self.find(cameras, |read| is(read.after))
+    }
+
+    /// The first counter whose last good reading is like this.
+    fn find(&self, cameras: &Cameras, is: impl Fn(&GoodReading) -> bool) -> Option<String> {
         let mut read = self.read.iter().zip(&cameras.ids);
         read.find_map(|(read, id)| {
-            let is_old = |counter: &TransportCounter| {
-                let read = read[*counter as usize];
-                read.is_some() && read < self.reported
-            };
-            let counter = TransportCounter::ALL.into_iter().find(is_old)?;
+            let is_it =
+                |counter: &TransportCounter| read[*counter as usize].as_ref().is_some_and(&is);
+            let counter = TransportCounter::ALL.into_iter().find(is_it)?;
             Some(format!("{} of camera {id}", counter.name()))
         })
     }

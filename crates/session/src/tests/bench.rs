@@ -84,6 +84,8 @@ pub struct Story {
     /// How long the recorder does other things before it looks at the messages again.
     /// So long the session needs between the last message and its decisions.
     pub late_us: u64,
+    /// Messages come all the time, so that the session finds none left only so often.
+    pub busy_ms: u64,
     pub boundary_timeout_ms: u64,
     pub pauses_us: Vec<u64>,
     pub disk: Vec<DiskTurn>,
@@ -111,6 +113,7 @@ impl Default for Story {
             stop_ms: 1000,
             troubles: vec![],
             late_us: 0,
+            busy_ms: 0,
             boundary_timeout_ms: 1000,
             pauses_us: vec![700],
             disk: vec![DiskTurn::PROMPT],
@@ -178,6 +181,8 @@ pub struct Done {
     pub was_accused: bool,
     /// The camera process has ended by itself.
     pub has_died: bool,
+    /// The first pulse of the last start.
+    pub first_pulse: Option<u64>,
     /// The disk did what it still had to do only after the session was over.
     pub had_late_work: bool,
     _root: tempfile::TempDir,
@@ -213,6 +218,8 @@ struct Bench {
 }
 
 const START: u64 = 5_000_000 * MS;
+/// How long the session waits for a missing reading.
+pub const LIMIT_MS: u64 = 800;
 
 /// What was asked for, and what the cameras have reported.
 pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
@@ -263,7 +270,7 @@ pub fn play(story: &Story) -> Done {
         route,
         writer_threads: NonZeroUsize::MIN,
         limits: Limits {
-            counters: Duration::from_millis(800),
+            counters: Duration::from_millis(LIMIT_MS),
             ..Limits::default()
         },
     };
@@ -316,9 +323,11 @@ impl Bench {
         let mut log_fails = story.log_fails_ms.map(|ms| START + ms * MS);
         let mut accused = story.accused_ms.map(|ms| START + ms * MS);
         let mut pauses = story.pauses_us.iter().cycle();
+        let mut caught_up = 0;
         while !self.core.can_close_cameras() {
             assert!(self.now < START + 60_000 * MS, "the session does not end");
             self.now += pauses.next().unwrap() * 1000;
+            self.now = self.cameras.back(self.now).unwrap_or(self.now);
             self.cameras.advance(self.now);
             while let Some(event) = self.cameras.next(self.now) {
                 let is_group = matches!(event, cam_recorder_camera_supervisor::Event::Group(_));
@@ -334,7 +343,8 @@ impl Bench {
             if self.cameras.is_dead {
                 self.core
                     .camera_failed("synthetic end", HostNanos(self.now));
-            } else {
+            } else if self.now >= caught_up + story.busy_ms * MS {
+                caught_up = self.now;
                 self.now += story.late_us * 1000;
                 self.core.caught_up(HostNanos(self.now));
             }
@@ -402,6 +412,7 @@ impl Bench {
             report: RunReport::new(&directory),
             was_accused: self.was_accused,
             has_died: self.cameras.is_dead,
+            first_pulse: self.cameras.origin,
             usage: self.cameras.pool.usage(),
             had_late_work,
             _root: root,

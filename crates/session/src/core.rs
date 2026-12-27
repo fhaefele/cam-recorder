@@ -292,7 +292,6 @@ impl Core {
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
         self.decide_pending();
-        self.watch_readings();
         self.settle();
     }
 
