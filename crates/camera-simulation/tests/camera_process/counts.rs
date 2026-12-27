@@ -358,7 +358,7 @@ fn a_complete_capture_settles_also_if_the_counter_can_have_wrapped_during_the_st
     let mut fast = request(2);
     fast.hardware.frame_rate_hz = 100_000.0;
     let pool = recorder.default_capture(&fast);
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    take_seven(&mut recorder, &pool);
     std::thread::sleep(Duration::from_millis(400));
     let (_, end) = stop(&mut recorder, &pool);
     assert!(end.boundaries.settled(), "{end:?}");
