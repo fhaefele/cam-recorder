@@ -8,7 +8,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseReport};
-use cam_recorder_camera_supervisor::{CameraProcess, CleanUpEnd, End, Exit, LaunchId, Outputs};
+use cam_recorder_camera_supervisor::{
+    CameraProcess, CleanUpEnd, End, Exit, Failure, LaunchId, Outputs,
+};
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
     SessionLog,
@@ -44,6 +46,9 @@ pub trait EventSink {
     /// The delivered images of a validated group. At most one group may be borrowed.
     /// `finished` is when the camera process completed the copy, before delivery.
     fn offer(&mut self, _images: &ImageLease, _finished: MonotonicNanos) {}
+
+    /// Announce the end of capture before waiting for the camera process to exit.
+    fn retiring(&mut self, _disposition: Disposition) {}
 
     /// Update the display even in the absence of events. Its failure is only a warning.
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
@@ -256,6 +261,7 @@ impl<S: EventSink> Session<S> {
             let reason = format!("internal error: {}", message(&*panic));
             self.core.camera_failed(&reason, false, now());
         }
+        self.sink.retiring(self.core.disposition);
         let mut end = process.finish();
         if let Some(failure) = &end.failure
             && !self.core.camera_lost()
@@ -441,7 +447,9 @@ impl<S: EventSink> Session<S> {
         if end.outputs == Outputs::Untouched {
             state.acknowledgement = AcknowledgementOutput::Unknown;
         }
-        let problem = if attempt && (end.failure.is_some() || end.pool.is_some()) {
+        let problem = if matches!(end.failure, Some(Failure::WrongMessage(_))) {
+            Some("The camera process broke the protocol, so acquisition cannot restart")
+        } else if attempt && (end.failure.is_some() || end.pool.is_some()) {
             Some("Unexpected process failure or image pool during recovery open")
         } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")

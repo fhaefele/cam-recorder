@@ -117,7 +117,9 @@ impl Resources {
         let memory_bytes = Available::measure_memory(system);
         let mut budget = Budget::new(settings, buffer_counts);
         let preview_warning = match (&mut budget, &memory_bytes) {
-            (Ok(budget), Ok(bytes)) => budget.fit_preview(*bytes),
+            (Ok(budget), Ok(bytes)) => {
+                budget.fit_preview(*bytes, cam_recorder_preview::memory_headroom)
+            }
             _ => None,
         };
         Self {

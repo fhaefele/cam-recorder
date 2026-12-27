@@ -54,7 +54,10 @@ impl Space {
         }
         let access = check_output(directory).map_err(resources)?;
         let available = Available::measure(&ThisMachine, &access.probed).map_err(resources)?;
-        let preview_warning = budget.fit_preview(available.memory_bytes);
+        let preview_warning = budget.fit_preview(
+            available.memory_bytes,
+            cam_recorder_preview::memory_headroom,
+        );
         budget.require(&available, directory).map_err(resources)?;
         Ok(Self {
             budget,

@@ -982,6 +982,7 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
                     .contains("cleanup failed")
             );
             assert!(warnings.contains("cleanup failed"), "{warnings}");
+            assert!(warnings.contains("does not know whether"), "{warnings}");
         } else {
             assert_eq!(end["acknowledgement_output"], "low");
             assert_eq!(end["frame_triggers_stopped"], true);
