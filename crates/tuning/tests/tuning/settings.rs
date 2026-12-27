@@ -324,6 +324,20 @@ fn slow_down(trial: &mut Trial, name: CameraName, link_us: f64) {
 }
 
 #[test]
+fn every_exposure_that_is_too_long_has_a_shorter_one() {
+    // The period that follows from the reported rate can have another last digit.
+    for exposure_us in 3054..=3316 {
+        let values = changed(|values| {
+            values.frame_rate_hz = 300.0;
+            camera(values, Camera1).exposure_time_us = f64::from(exposure_us);
+        });
+        let conflict = rate_conflict(&values).unwrap();
+        let shorter = Suggestion::ShorterExposure(by_camera([(Camera1, 3053.5)]));
+        assert_eq!(conflict.suggestions[1..], [shorter], "{exposure_us} us");
+    }
+}
+
+#[test]
 fn a_connection_that_is_a_little_slower_than_the_exposure_is_the_reason() {
     let values = changed(|values| {
         values.frame_rate_hz = 300.0;
