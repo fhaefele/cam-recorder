@@ -10,9 +10,13 @@ publish.workspace = true
 
 [dependencies]
 cam-recorder-budget.workspace = true
+cam-recorder-camera-protocol.workspace = true
+cam-recorder-camera-supervisor.workspace = true
 cam-recorder-cli.workspace = true
 cam-recorder-config.workspace = true
 cam-recorder-events.workspace = true
+cam-recorder-images.workspace = true
+cam-recorder-install.workspace = true
 cam-recorder-model.workspace = true
 cam-recorder-output.workspace = true
 cam-recorder-requests.workspace = true
@@ -22,7 +26,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-cam-recorder-install.workspace = true
 libc.workspace = true
 tempfile.workspace = true
 

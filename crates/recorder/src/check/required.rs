@@ -4,10 +4,11 @@ use super::Comparison;
 use cam_recorder_config::Settings;
 
 /// Of the frame grabber.
-const BOARD: [&str; 2] = ["applet", "model"];
+const BOARD: [&str; 3] = ["applet", "model", "data_rate_hz"];
 
 /// Of a camera that was found.
-const CAMERA: [&str; 4] = [
+const CAMERA: [&str; 5] = [
+    "model",
     "board",
     "internal_generator",
     "allocated_buffer_count",
@@ -15,7 +16,7 @@ const CAMERA: [&str; 4] = [
 ];
 
 /// Of a camera whose capabilities are known.
-const CAPABILITIES: [&str; 15] = [
+const CAPABILITIES: [&str; 16] = [
     "pixel_format",
     "offset_x",
     "offset_y",
@@ -31,6 +32,7 @@ const CAPABILITIES: [&str; 15] = [
     "reverse_y",
     "roi_x_bounds",
     "roi_y_bounds",
+    "data_rate_hz",
 ];
 
 /// The names of all comparisons of a session with hardware that fits, see

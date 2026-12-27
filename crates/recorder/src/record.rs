@@ -196,7 +196,7 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DiscoveryError, HardwareFindings, Inventory};
+    use crate::{HardwareFindings, Inventory, Searched};
     use cam_recorder_events::Outcome;
     use std::{fs, sync::mpsc};
 
@@ -205,15 +205,11 @@ mod tests {
     struct Counted(usize);
 
     impl Cameras for Counted {
-        fn inventory(&mut self, _: &mut String) -> Result<Inventory, DiscoveryError> {
+        fn inventory(&mut self, _: &mut String) -> Searched<Inventory> {
             unreachable!()
         }
 
-        fn compare(
-            &mut self,
-            _: &LoadedSession,
-            _: &mut String,
-        ) -> Result<HardwareFindings, DiscoveryError> {
+        fn compare(&mut self, _: &LoadedSession, _: &mut String) -> Searched<HardwareFindings> {
             unreachable!()
         }
 

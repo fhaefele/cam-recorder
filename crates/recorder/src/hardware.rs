@@ -1,0 +1,180 @@
+//! The cameras that are connected to this computer.
+
+use crate::{
+    Cameras, Controls, DiscoveryError, FinishedSession, HardwareFindings, Inventory, RecordError,
+    Searched, check::compare,
+};
+use cam_recorder_camera_protocol as protocol;
+use cam_recorder_camera_supervisor::{CameraProgram, CleanUpEnd, Limits, Supervisor};
+use cam_recorder_config::LoadedSession;
+use cam_recorder_events::{RecordStatus, error_text};
+use cam_recorder_install::InstalledVersion;
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+/// The first board of the driver. A camera program refuses to choose between two.
+const BOARD: &str = "/dev/menable0";
+
+/// Names the camera program for a recorder that was not installed.
+const DEVELOPMENT_PROGRAM: &str = "CAM_RECORDER_CAMERA_PROGRAM";
+
+const UNKNOWN_OUTPUTS: &str = "nothing has checked the outputs of the frame grabber, so they may \
+                               still be on until a search succeeds";
+const UNSAFE_OUTPUTS: &str = "Switch off what they control, solve the problem and run `cam-recorder \
+                              list` until it no longer reports this";
+
+/// Cameras behind the camera program, which runs in processes of its own.
+#[derive(Debug, Default)]
+pub struct ConnectedCameras {
+    /// `None` is what belongs to this recorder.
+    chosen: Option<(CameraProgram, PathBuf)>,
+}
+
+impl ConnectedCameras {
+    /// Uses the camera program that was installed together with this recorder.
+    ///
+    /// A recorder that was not installed, such as one from `cargo build`, uses the one that
+    /// the variable `CAM_RECORDER_CAMERA_PROGRAM` names. An installed one ignores it.
+    pub fn of_this_recorder() -> Self {
+        Self::default()
+    }
+
+    /// For tests with another program and a file that stands for the board.
+    pub fn with(program: CameraProgram, board: PathBuf) -> Self {
+        Self {
+            chosen: Some((program, board)),
+        }
+    }
+
+    /// Opens the board for camera processes. The error is for the operator.
+    pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
+        let (program, board) = match &self.chosen {
+            Some(chosen) => chosen.clone(),
+            None => (own_program()?, BOARD.into()),
+        };
+        Supervisor::new(program, Path::new(&board), Limits::default())
+            .map_err(|error| error_text(&error))
+    }
+
+    fn search(&self, camera_output: &mut String) -> Searched<protocol::Inventory> {
+        let mut supervisor = match self.supervisor() {
+            Ok(supervisor) => supervisor,
+            Err(reason) => {
+                return Searched {
+                    found: Err(DiscoveryError::Failed(reason)),
+                    outputs: Some(UNKNOWN_OUTPUTS.into()),
+                };
+            }
+        };
+        let search = supervisor.discover();
+        camera_output.push_str(&search.output.text);
+        let outputs = match supervisor.settle() {
+            Some(end) => {
+                camera_output.push('\n');
+                camera_output.push_str(&end.output.text);
+                problem(end)
+            }
+            None => (!search.board_was_opened).then(|| UNKNOWN_OUTPUTS.into()),
+        };
+        Searched {
+            found: search
+                .found
+                .map_err(|error| DiscoveryError::Failed(error.to_string())),
+            outputs,
+        }
+    }
+}
+
+/// The camera program that belongs to this recorder.
+fn own_program() -> Result<CameraProgram, String> {
+    let installed = InstalledVersion::of_this_program().map_err(|error| error_text(&error))?;
+    let path = match installed {
+        Some(version) => match version.camera_program() {
+            Ok(Some((path, _))) => path,
+            Ok(None) => {
+                return Err(
+                    "this version was installed without the camera program. Run \
+                            `cam-recorder self update --cameras` to build it"
+                        .into(),
+                );
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{}. Run `cam-recorder self update --cameras` to build it again",
+                    error_text(&error)
+                ));
+            }
+        },
+        None => env::var_os(DEVELOPMENT_PROGRAM)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                format!(
+                    "this recorder was not installed, so it has no camera program. Install \
+                     cam-recorder with --cameras, or name a camera program for development with \
+                     {DEVELOPMENT_PROGRAM}"
+                )
+            })?,
+    };
+    Ok(CameraProgram {
+        path,
+        ..CameraProgram::default()
+    })
+}
+
+/// Which outputs a cleanup could not make safe.
+fn problem(end: &CleanUpEnd) -> Option<String> {
+    let problem = match &end.report {
+        Ok(report) => {
+            let outputs = [
+                (&report.triggers_stopped, "the Frame Trigger (Front GPO0)"),
+                (
+                    &report.acknowledgement_low,
+                    "the acknowledgement (Front GPO1)",
+                ),
+            ];
+            let problems = outputs.into_iter().filter_map(|(state, output)| {
+                let error = state.as_ref().err()?;
+                Some(format!("{output} may still be on: {error}"))
+            });
+            let problems: Vec<_> = problems.collect();
+            if problems.is_empty() {
+                return None;
+            }
+            problems.join("; ")
+        }
+        Err(reason) => format!("the outputs of the frame grabber may still be on: {reason}"),
+    };
+    Some(format!("{problem}. {UNSAFE_OUTPUTS}"))
+}
+
+impl Cameras for ConnectedCameras {
+    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory> {
+        let searched = self.search(camera_output);
+        for camera in searched.found.iter().flat_map(|found| &found.cameras) {
+            if let Err(error) = &camera.state {
+                camera_output.push_str(&format!("\n{}: {error}", camera.serial));
+            }
+        }
+        searched.map(Inventory::from)
+    }
+
+    fn compare(
+        &mut self,
+        session: &LoadedSession,
+        camera_output: &mut String,
+    ) -> Searched<HardwareFindings> {
+        self.search(camera_output)
+            .map(|found| compare(session.session.settings(), &found))
+    }
+
+    fn record(
+        &mut self,
+        _: LoadedSession,
+        _: Controls<'_>,
+        _: &mut RecordStatus,
+    ) -> Result<FinishedSession, RecordError> {
+        Err(DiscoveryError::Failed("this version cannot use cameras yet".into()).into())
+    }
+}

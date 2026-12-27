@@ -12,8 +12,14 @@ publish.workspace = true
 name = "cam-recorder-simulated"
 path = "src/main.rs"
 
+[[bin]]
+name = "cam-recorder-simulated-cameras"
+path = "src/bin/cam-recorder-simulated-cameras.rs"
+
 [dependencies]
 cam-recorder.workspace = true
+cam-recorder-camera-simulation.workspace = true
+cam-recorder-camera-supervisor.workspace = true
 cam-recorder-config.workspace = true
 cam-recorder-events.workspace = true
 cam-recorder-model.workspace = true
@@ -23,6 +29,7 @@ rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+cam-recorder-camera-protocol.workspace = true
 rustix = { workspace = true, features = ["pipe", "process", "pty", "termios"] }
 tempfile.workspace = true
 
