@@ -38,7 +38,7 @@ pub(super) fn release_failure(report: &ReleaseReport) -> Option<EventBody> {
 
 /// Keep the process's own evidence distinct from a later cleanup, which
 /// can establish safe outputs but cannot make the original close succeed.
-fn close_failure(report: &ReleaseReport) -> Option<EventBody> {
+pub(super) fn close_failure(report: &ReleaseReport) -> Option<EventBody> {
     if report.outputs_are_safe() {
         return release_failure(report);
     }
