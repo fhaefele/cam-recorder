@@ -319,8 +319,9 @@ impl<C: Cameras> Capture<C> {
                 is_complete: later.has_all && !later.is_uncertain,
             };
             // After a delivery fault an extra pulse can leave images queued
-            // with no reader to take them. Once two complete readings agree,
-            // more waiting cannot empty that queue. Return it as unsettled.
+            // with no reader to take them. Once a complete reading matches
+            // the previous counts, waiting cannot empty that queue. Return
+            // it as unsettled.
             let stable_after_exit = reader_ended
                 && boundaries.is_complete
                 && boundaries.earlier.as_ref() == Some(&boundaries.later)
@@ -459,8 +460,10 @@ impl<C: Cameras> Capture<C> {
         let last = LastCounts {
             boundaries: QuietBoundaries {
                 earlier: quiet.earlier,
-                // Once no image can come any more, that stays true.
-                is_none_on_its_way: quiet.is_none_on_its_way || later.is_none_on_its_way(stopped),
+                // Earlier proof can survive a possible counter wrap. With no
+                // final pulse reading, only elapsed time rules out a transfer.
+                is_none_on_its_way: later.is_none_on_its_way(stopped)
+                    || (quiet.is_none_on_its_way && later.reading.pulse_count.is_ok()),
                 later: later.reading,
                 is_complete: later.has_all && !later.is_uncertain,
             },
@@ -673,9 +676,11 @@ impl<C: Cameras> Context<C> {
             has_all,
         } = self.read_images(is_last, has_all);
         let pulse_count = self.cameras.pulse_count();
-        // Before the first pulse no image is expected.
         let pulses = self.pulses_until(&pulse_count);
-        let mut all_answered = !is_uncertain && !self.can_have_wrapped();
+        // No image is expected at the baseline. Once pulses have started,
+        // a missing reading cannot show that every pulse was answered.
+        let counted = self.count_before.get().is_none() || pulses.is_some();
+        let mut all_answered = counted && !is_uncertain && !self.can_have_wrapped();
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = taken[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
