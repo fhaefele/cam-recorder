@@ -4,6 +4,7 @@ mod lifetime;
 #[path = "live.rs"]
 mod live;
 mod recovery;
+mod tuning;
 
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
@@ -95,6 +96,10 @@ fn check_images(path: &str) {
 }
 
 fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) {
+    check_window_after(path, u64::from(previous_opens) << 24, cut);
+}
+
+fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) {
     let file = Recording::open(path.as_ref()).unwrap();
     assert_eq!(file.is_published(), cut.is_none());
     assert_eq!(file.contents().valid(), Some(cut.is_none()));
@@ -119,7 +124,7 @@ fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) {
             let frame = camera.frame_ids.as_ref().unwrap()[at as usize];
             let expected = *first.get_or_insert(frame) + at;
             assert_eq!(frame, expected);
-            let pulse = expected + (u64::from(previous_opens) << 24);
+            let pulse = expected + pulse_offset;
             let format = camera.pixel_format().unwrap();
             assert_eq!(data.len(), 80 * 60);
             for (i, &byte) in data.iter().enumerate() {
