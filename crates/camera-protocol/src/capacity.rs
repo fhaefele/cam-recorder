@@ -59,6 +59,8 @@ impl CameraLimits {
         if let Some(exposure_us) = self.longest_exposure_us(frame_rate_hz) {
             advice +=
                 &format!(", or an exposure of at most {exposure_us} us at {frame_rate_hz} Hz");
+        } else {
+            advice += ". A smaller readout region or a pixel format with fewer bits can allow more";
         }
         Err(TooMuchData(format!(
             "{camera} cannot deliver {frame_rate_hz} Hz: it reports at most {:.2} Hz with an \
@@ -347,6 +349,9 @@ mod tests {
         ] {
             let text = limits.check(Camera3, 210.0).unwrap_err().to_string();
             assert!(!text.contains("or an exposure"), "{text}");
+            let advice = " Hz. A smaller readout region or a pixel format with fewer bits can \
+                          allow more";
+            assert!(text.ends_with(advice), "{text}");
         }
         assert!(slow_link.check(Camera3, 199.5).is_err());
         slow_link.check(Camera3, 199.0).unwrap();
