@@ -3,7 +3,8 @@
 import {getFrame, getJson, release} from './api.js';
 import {Collection} from './collection.js';
 import {Playhead} from './playhead.js';
-import {Stage} from './stage.js';
+import {PlayerStage} from './stage.js';
+import {setUpView} from '/shared/view.js';
 
 const $ = id => document.getElementById(id);
 
@@ -14,8 +15,6 @@ const EXPLANATIONS = {
   recorded: 'Recorded positions relative to the trigger. Exposure alignment was not measured.',
 };
 const DIFFERENT_PULSES = ' The same position can show different pulses.';
-const LAYOUTS = {grid: false, large: true};
-const PANELS = {adjustments: $('adjust'), session: $('about')};
 
 /** What the viewer said about the open recording, or `null`. */
 let recording = null;
@@ -26,7 +25,7 @@ let reductions = [];
 /** Counts how often the same images had to look different. */
 let looks = 0;
 
-const stage = new Stage($('stage'), () => {
+const stage = new PlayerStage($('stage'), () => {
   if (stage.reductions().some((needed, camera) => needed < reductions[camera])) refresh();
 });
 const playhead = new Playhead({
@@ -244,52 +243,7 @@ addEventListener('keydown', event => {
 
 // ---- The view ----
 
-function remember(name, value) {
-  const url = new URL(location.href);
-  if (value) url.searchParams.set(name, value);
-  else url.searchParams.delete(name);
-  history.replaceState(history.state, '', url);
-}
-
-function setLayout(layout) {
-  stage.setLayout({isLarge: LAYOUTS[layout]});
-  for (const name of Object.keys(LAYOUTS)) $(name).ariaPressed = String(name === layout);
-  remember('layout', layout);
-}
-
-function setNative(isNative) {
-  stage.setLayout({isNative});
-  $('native').ariaPressed = String(isNative);
-  $('fit').ariaPressed = String(!isNative);
-}
-
-/** One panel at a time, or none. */
-function showPanel(shown) {
-  for (const [name, button] of Object.entries(PANELS)) {
-    if ($(name).contains(document.activeElement) && name !== shown) button.focus();
-    $(name).hidden = name !== shown;
-    button.ariaExpanded = String(name === shown);
-  }
-  remember('panel', shown);
-}
-
-for (const layout of Object.keys(LAYOUTS)) $(layout).addEventListener('click', () => setLayout(layout));
-$('fit').addEventListener('click', () => setNative(false));
-$('native').addEventListener('click', () => setNative(true));
-for (const [name, button] of Object.entries(PANELS)) {
-  button.addEventListener('click', () => showPanel($(name).hidden ? name : null));
-  $(name).querySelector('.close').addEventListener('click', () => showPanel(null));
-}
-$('theme').addEventListener('click', () => {
-  const page = document.documentElement;
-  const current = page.dataset.theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-  page.dataset.theme = current === 'dark' ? 'light' : 'dark';
-  try {
-    localStorage.setItem('cam-recorder-theme', page.dataset.theme);
-  } catch {
-    // Without storage the choice lasts until the page is closed.
-  }
-});
+const showPanel = setUpView(stage, {adjustments: $('adjust'), session: $('about')});
 setInterval(() => stage.showRates(playhead.rate, playhead.isPlaying), 200);
 
 // ---- Start ----
@@ -307,10 +261,6 @@ async function firstRecording() {
   return getJson('/api/recording');
 }
 
-const wish = new URL(location.href).searchParams;
-setLayout(wish.get('layout') in LAYOUTS ? wish.get('layout') : 'grid');
-setNative(false);
-showPanel(wish.get('panel') in PANELS ? wish.get('panel') : null);
 for (const control of document.querySelectorAll('.transport button, #timeline, #align')) control.disabled = true;
 say('Waiting for completed recordings');
 try {

@@ -1,5 +1,7 @@
 // Requests to the viewer.
 
+import {decode, unpack} from '/shared/packet.js';
+
 const LONGEST_WAIT_MS = 10_000;
 
 /** The answer as JSON. */
@@ -21,8 +23,7 @@ export async function getFrame(fields, signal) {
   const decoded = await Promise.allSettled(header.cameras.map(async ({state, image}) => {
     if (state !== 'image') return null;
     if (!parts[image]) throw Error('an image is missing in the answer');
-    // As they are in the file, without a colour profile.
-    return createImageBitmap(new Blob([parts[image]], {type: 'image/png'}), {colorSpaceConversion: 'none'});
+    return decode(parts[image]);
   }));
   const frame = {
     position: header.position,
@@ -40,19 +41,6 @@ export async function getFrame(fields, signal) {
 /** Gives back the memory of images that are drawn or not wanted any more. */
 export function release(frame) {
   for (const {bitmap} of frame.cameras) bitmap?.close();
-}
-
-/** Four bytes with the length of the header, the header, and the files. */
-function unpack(buffer) {
-  const start = 4 + new DataView(buffer).getUint32(0);
-  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, start - 4)));
-  let next = start;
-  const parts = header.parts.map(length => {
-    const part = new Uint8Array(buffer, next, length);
-    next += length;
-    return part;
-  });
-  return {header, parts};
 }
 
 /** Asks again for a while if the viewer is busy, for example with another tab. */
