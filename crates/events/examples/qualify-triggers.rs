@@ -261,10 +261,10 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
     };
     let mut log = LogReader::with_limits(input, limits);
     let mut pending = HashMap::<EventId, Pending>::new();
-    // A refusal can belong to an older revision. A recovery repeats startup
-    // within the same run and requires a fresh acknowledgement announcement.
+    // A refusal can belong to an older revision.
     let mut revisions = HashMap::<u64, Settings>::new();
     let mut start = None;
+    let mut acquisition_index = None;
     let mut acquisition = Acquisition::default();
     let mut last_commit = HostNanos(0);
     let mut last_event = HostNanos(0);
@@ -283,6 +283,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 &event.body,
                 EventBody::SessionStart(_)
                     | EventBody::RecoveryRestarting(_)
+                    | EventBody::TuningRestarting(_)
                     | EventBody::FrontGpioStartup(_)
                     | EventBody::Startup(_)
                     | EventBody::AcknowledgementStartup(_)
@@ -296,11 +297,15 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             }
             last_event = now;
         }
+        // Recovery and Lock both restart the cameras without changing the
+        // revision. LogReader checks the acquisition index on every line.
+        if acquisition_index != Some(event.acquisition_index) {
+            acquisition_index = Some(event.acquisition_index);
+            acquisition = Acquisition::default();
+        }
         let revision = event.configuration_revision;
         match event.body {
             EventBody::SessionStart(_) => start = Some(now),
-            // LogReader checks the acquisition number on each line.
-            EventBody::RecoveryRestarting(_) => acquisition = Acquisition::default(),
             EventBody::FrontGpioStartup(gpio) => {
                 if gpio.signal_mode != "single-ended"
                     || gpio.input_bias != "pull-up"
@@ -517,6 +522,10 @@ mod tests {
     const STORED: u64 = WRITE + 900_000_000;
 
     fn trial(source: &str, valid: bool) -> Recorder {
+        trial_after(source, valid, |_| {})
+    }
+
+    fn trial_after(source: &str, valid: bool, prepare: impl FnOnce(&mut Recorder)) -> Recorder {
         let (run, input) = match source {
             "keyboard" => (1, "Ctrl+R"),
             "front-gpi0" => (2, "rising-edge"),
@@ -524,6 +533,7 @@ mod tests {
         };
         let mut recorder = Recorder::of_run(run);
         recorder.open();
+        prepare(&mut recorder);
         let mut capturing = recorder.last("lifecycle");
         capturing["state"] = json!("capturing_post");
         capturing.as_object_mut().unwrap().remove("request_gate");
@@ -744,6 +754,46 @@ mod tests {
         fails(&session);
         session.events.remove(index);
         fails(&session);
+    }
+
+    #[test]
+    fn lock_requires_fresh_gpio_and_arming_on_the_same_revision() {
+        let mut session = trial_after("keyboard", true, |run| {
+            run.emit("tuning-unlocked", json!({"explicit_restarts": true}));
+            run.close(false);
+            run.events.last_mut().unwrap()["outstanding_segments"] = json!(0);
+            run.emit("tuning-restarting", json!({"next_acquisition_index": 2}));
+            run.acquisition = 2;
+            run.emit("front-gpio-startup", json!({}));
+            run.emit_startup();
+            run.emit("hardware-configuration", json!({}));
+            run.emit("acknowledgement-startup", json!({}));
+            run.emit("tuning-locked", run.history());
+            run.emit("lifecycle", json!({"state": "armed"}));
+        });
+        // Only the second acquisition arms at ARMED.
+        let lock = session.place("tuning-locked");
+        for (i, event) in session.events[..=lock].iter_mut().enumerate() {
+            event["monotonic_ns"] = json!((i + 1) * 10_000_000);
+        }
+        let accepted = session
+            .events
+            .iter()
+            .position(|event| event["decision"] == "accepted")
+            .unwrap();
+        session.events[accepted]["detected_ns"] = json!(ARMED);
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        session.events[accepted]["detected_ns"] = json!(ARMED - 1);
+        assert_eq!(
+            audit(session.log().as_bytes(), &mut Matrix::default()),
+            Err("accepted request detected before arming")
+        );
+        session.events[accepted]["detected_ns"] = json!(ARMED);
+        session.events.remove(session.place("front-gpio-startup"));
+        assert_eq!(
+            audit(session.log().as_bytes(), &mut Matrix::default()),
+            Err("startup without front GPIO readback")
+        );
     }
 
     #[test]
