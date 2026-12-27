@@ -329,3 +329,42 @@ fn lines_that_only_lost_settings_knew_are_named() {
     assert_eq!(fs::read_to_string(scene.path(".bashrc")).unwrap(), written);
     assert!(!scene.root().exists());
 }
+
+/// The lines name the directory, so they follow it.
+#[test]
+fn the_lines_follow_the_directory_for_the_commands() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let setup = ShellSetup {
+        shell: Shell::Bash,
+        completion: false,
+        search_path: true,
+    };
+    let options = Options {
+        commands: Some(scene.path("disk/own")),
+        shells: vec![setup],
+        ..Options::default()
+    };
+    let bashrc = scene.path(".bashrc");
+    fs::write(&bashrc, OWN).unwrap();
+    installation
+        .install(&release(&scene, OLD), &options)
+        .unwrap();
+    fs::rename(scene.path("disk"), scene.path("away")).unwrap();
+    let options = Options {
+        commands: Some(scene.path("bin")),
+        ..Options::default()
+    };
+    installation
+        .install(&release(&scene, NEW), &options)
+        .unwrap();
+    let text = fs::read_to_string(&bashrc).unwrap();
+    assert!(!text.contains("disk/own"), "{text}");
+    assert!(
+        text.contains(&*scene.path("bin").to_string_lossy()),
+        "{text}"
+    );
+    assert!(!text.contains("self completion"), "{text}");
+    installation.uninstall().unwrap();
+    assert_eq!(fs::read_to_string(&bashrc).unwrap(), OWN);
+}

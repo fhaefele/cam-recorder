@@ -13,7 +13,6 @@ use crate::{
     Error,
     disk::Disk,
     manifest::{CAMERA_PROGRAM, is_program},
-    ownership::exists,
 };
 
 /// Whom a command belongs to.
@@ -42,6 +41,9 @@ pub(crate) struct Commands<'a> {
     /// The link that always leads to the active version.
     pub current: PathBuf,
     pub disk: &'a Disk,
+    /// Whether the commands of this installation are there, so that no other
+    /// directory can be chosen.
+    pub is_used: bool,
 }
 
 impl Commands<'_> {
@@ -73,8 +75,13 @@ impl Commands<'_> {
             return Ok(if own.is_some() && root.canonicalize().ok() == own {
                 Owner::ThisInstallation
             } else {
+                let missing = if root.exists() {
+                    ""
+                } else {
+                    ", which is missing"
+                };
                 Owner::Other(format!(
-                    "another installation of cam-recorder in {}",
+                    "another installation of cam-recorder in {}{missing}",
                     root.display()
                 ))
             });
@@ -100,7 +107,7 @@ impl Commands<'_> {
             owner @ Owner::Other(_) => Err(Error::ForeignCommand {
                 path: self.path(name),
                 owner,
-                is_installed: exists(&self.current),
+                is_installed: self.is_used,
             }),
         }
     }
@@ -165,6 +172,25 @@ impl Commands<'_> {
         })
     }
 
+    /// The commands of this installation that exist.
+    pub fn own(&self) -> Result<Vec<PathBuf>, Error> {
+        let read = |source| Error::disk("read", &self.directory, source);
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(read(error)),
+        };
+        let mut own = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(read)?.path();
+            if self.is_link_of_this(&path) {
+                own.push(path);
+            }
+        }
+        own.sort();
+        Ok(own)
+    }
+
     /// Removes the commands of this installation except those in `kept`.
     pub fn remove_except(&self, kept: &BTreeSet<&str>) -> Result<(), Error> {
         for path in self.own()? {
@@ -177,25 +203,6 @@ impl Commands<'_> {
             self.disk.sync_directory(&self.directory)?;
         }
         Ok(())
-    }
-
-    /// The commands of this installation that exist.
-    pub fn own(&self) -> Result<Vec<PathBuf>, Error> {
-        let read = |source| Error::disk("read", &self.directory, source);
-        let entries = match fs::read_dir(&self.directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(read(error)),
-        };
-        let mut own = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(read)?;
-            if self.is_link_of_this(&entry.path()) {
-                own.push(entry.path());
-            }
-        }
-        own.sort();
-        Ok(own)
     }
 
     /// Says why the shell would not find a command of this installation.

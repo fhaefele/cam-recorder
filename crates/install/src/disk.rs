@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     Error,
+    manifest::{FileRecord, Measured},
     ownership::{INCOMPLETE, exists, is_empty_file, is_incomplete, read_text},
 };
 
@@ -21,6 +22,8 @@ pub(crate) enum Step {
     CreateFile,
     Write,
     SyncFile,
+    /// Gives a complete file its final permissions.
+    Complete,
     SyncDirectory,
     CreateLink,
     Rename,
@@ -34,6 +37,7 @@ impl fmt::Display for Step {
             Self::CreateFile => "create",
             Self::Write => "write",
             Self::SyncFile | Self::SyncDirectory => "sync",
+            Self::Complete => "set the permissions of",
             Self::CreateLink => "create the symbolic link",
             Self::Rename => "put in place",
             Self::Remove => "remove",
@@ -157,12 +161,13 @@ impl Disk {
         })
     }
 
-    /// Writes a new file and syncs it. Until it is complete, its permissions say
-    /// that it is not.
+    /// Writes a new file and syncs it. Until it is complete and has the content that
+    /// `record` describes, its permissions say that it is not.
     pub fn write_new(
         &self,
         path: &Path,
-        source: &mut impl Read,
+        source: impl Read,
+        record: &FileRecord,
         mode: u32,
     ) -> Result<(), CopyError> {
         let mut file = self.step(Step::CreateFile, path, || {
@@ -175,6 +180,8 @@ impl Disk {
             file.set_permissions(Permissions::from_mode(INCOMPLETE))?;
             Ok(file)
         })?;
+        // One byte more shows that the source is too long.
+        let mut source = Measured::new(source.take(record.size.saturating_add(1)));
         let mut buffer = vec![0; 1 << 20];
         loop {
             let count = match source.read(&mut buffer) {
@@ -185,14 +192,28 @@ impl Disk {
             };
             self.step(Step::Write, path, || file.write_all(&buffer[..count]))?;
         }
+        if source.finish() != *record {
+            return Err(CopyError::Changed);
+        }
         // First the content, because a power failure could keep the permissions
         // without it.
-        self.step(Step::SyncFile, path, || {
-            file.sync_all()?;
-            file.set_permissions(Permissions::from_mode(mode))?;
-            file.sync_all()
+        self.step(Step::SyncFile, path, || file.sync_all())?;
+        self.step(Step::Complete, path, || {
+            file.set_permissions(Permissions::from_mode(mode))
         })?;
+        self.step(Step::SyncFile, path, || file.sync_all())?;
         Ok(())
+    }
+
+    /// The same for a text that is known.
+    pub fn write_text(&self, path: &Path, text: &[u8], mode: u32) -> Result<(), Error> {
+        let record = FileRecord::of_bytes(text);
+        self.write_new(path, text, &record, mode)
+            .map_err(|error| match error {
+                CopyError::Disk(error) => error,
+                CopyError::Source(error) => Error::disk("write", path, error),
+                CopyError::Changed => unreachable!("the text is its own source"),
+            })
     }
 
     /// Writes a small file that is complete at every moment, whether it is new or
@@ -218,11 +239,7 @@ impl Disk {
         if !self.remove(&new, is_remnant)? {
             return Err(Error::Unexpected(new));
         }
-        self.write_new(&new, &mut &*content, mode)
-            .map_err(|error| match error {
-                CopyError::Disk(error) => error,
-                CopyError::Source(error) => Error::disk("write", &new, error),
-            })
+        self.write_text(&new, content, mode)
             .and_then(|()| self.replace(&new, path, is_own))
             .inspect_err(|_| {
                 let _ = self.remove(&new, is_remnant);
@@ -321,6 +338,8 @@ impl Disk {
 pub(crate) enum CopyError {
     Source(io::Error),
     Disk(Error),
+    /// It does not have the content that it should have.
+    Changed,
 }
 
 impl From<Error> for CopyError {

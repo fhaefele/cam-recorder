@@ -20,6 +20,7 @@ use crate::{
 mod cameras;
 mod changes;
 mod channels;
+mod facts;
 mod interruptions;
 mod owners;
 mod releases;

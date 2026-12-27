@@ -539,3 +539,38 @@ fn a_channel_helps_after_lost_settings() {
     assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
     assert!(names(&commands).is_empty());
 }
+
+/// Also if there is nothing newer, naming a directory creates the commands there.
+#[test]
+fn another_directory_for_the_newest_version() {
+    let online = Online::new();
+    let installation = online.installation();
+    online.publish_newest(OLD);
+    let scene = &online.scene;
+    let within = |directory: &str| Options {
+        commands: Some(scene.path(directory)),
+        ..from(Channel::Stable)
+    };
+    installation
+        .install_from_channel(None, &within("disk/own"))
+        .unwrap();
+    fs::rename(scene.path("disk"), scene.path("away")).unwrap();
+    assert_says(update(&online), "--command-directory");
+    // A name that is taken there leaves everything as it was.
+    let settings = scene.root().join("settings.json");
+    let before = fs::read(&settings).unwrap();
+    fs::create_dir(scene.path("bin")).unwrap();
+    fs::write(scene.path("bin/cam-recorder-viewer"), "mine").unwrap();
+    assert_says(
+        installation.install_from_channel(None, &within("bin")),
+        "belongs to another program",
+    );
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    assert_eq!(names(&scene.path("bin")), ["cam-recorder-viewer"]);
+    fs::remove_file(scene.path("bin/cam-recorder-viewer")).unwrap();
+
+    let change = installation.install_from_channel(None, &within("bin"));
+    let notes = change.unwrap().notes;
+    assert!(notes.iter().any(|note| note.contains("had no command")));
+    scene.assert_runs(OLD);
+}

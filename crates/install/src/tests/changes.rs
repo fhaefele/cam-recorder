@@ -266,44 +266,6 @@ fn a_directory_that_cannot_be_synced_is_no_obstacle_if_it_existed() {
 }
 
 #[test]
-fn damaged_settings_leave_a_way_out() {
-    let scene = Scene::new();
-    let installation = scene.installation();
-    let options = Options {
-        commands: Some(scene.path("own")),
-        ..Options::default()
-    };
-    let release = scene.release(OLD);
-    installation.install(&release, &options).unwrap();
-    let settings = scene.root().join("settings.json");
-    fs::write(&settings, "{").unwrap();
-    let status = installation.status().unwrap();
-    assert!(status.active.unwrap().manifest.is_ok());
-    let problem = status.problem.unwrap().to_string();
-    assert!(problem.contains("Move it away"), "{problem}");
-    let error = installation.uninstall().unwrap_err().to_string();
-    assert!(error.contains("--command-directory"), "{error}");
-
-    // As the message says.
-    fs::remove_file(&settings).unwrap();
-    let before = names(&scene.path("own"));
-    // Without the file, nobody knows this directory.
-    for result in [
-        installation.uninstall(),
-        installation.install(&scene.release(NEW), &default()),
-    ] {
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::UnknownCommandDirectory(_)));
-        assert!(error.to_string().contains("--command-directory"), "{error}");
-        assert_eq!(names(&scene.path("own")), before);
-        assert!(!scene.path("bin").exists());
-    }
-    installation.install(&release, &options).unwrap();
-    installation.uninstall().unwrap();
-    assert!(names(&scene.path("own")).is_empty());
-}
-
-#[test]
 fn the_commands_of_a_damaged_version_are_shown() {
     let scene = Scene::with_old();
     fs::remove_file(scene.active().join("cam-recorder-viewer")).unwrap();
@@ -403,25 +365,4 @@ fn a_link_in_the_place_of_a_version_is_not_used() {
         .unwrap();
     scene.assert_runs(OLD);
     assert_eq!(installation.status().unwrap().active.unwrap().name, real);
-}
-
-/// The versions still show that there must be commands somewhere.
-#[test]
-fn lost_settings_are_also_noticed_without_an_active_version() {
-    let scene = Scene::with_old();
-    fs::remove_file(scene.root().join("settings.json")).unwrap();
-    fs::remove_file(scene.root().join("current")).unwrap();
-    let installation = scene.installation();
-    let error = installation.uninstall().unwrap_err();
-    assert!(matches!(error, Error::UnknownCommandDirectory(_)));
-    assert_eq!(names(&scene.path("bin")).len(), 2);
-    // As the message says.
-    let options = Options {
-        commands: Some(scene.path("bin")),
-        ..Options::default()
-    };
-    installation.install(&scene.release(OLD), &options).unwrap();
-    assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
-    assert!(names(&scene.path("bin")).is_empty());
-    assert!(!scene.root().exists());
 }

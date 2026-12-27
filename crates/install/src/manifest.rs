@@ -95,6 +95,13 @@ impl FileRecord {
         Self::read(File::open(path)?)
     }
 
+    pub fn of_bytes(content: &[u8]) -> Self {
+        Self {
+            size: content.len() as u64,
+            sha256: sha256(content),
+        }
+    }
+
     pub fn read(source: impl Read) -> io::Result<Self> {
         let mut content = Measured::new(source);
         io::copy(&mut content, &mut io::sink())?;

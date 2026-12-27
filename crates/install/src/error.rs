@@ -49,8 +49,8 @@ pub enum Error {
     ForeignCommand {
         path: PathBuf,
         owner: Owner,
-        /// Whether an installation exists, whose directory for the commands
-        /// cannot be changed.
+        /// Whether the directory has commands of this installation, so that no other
+        /// one can be chosen.
         is_installed: bool,
     },
     /// Somebody else replaced commands that were created for a change, which
@@ -70,6 +70,8 @@ pub enum Error {
     NotInstalled(PathBuf),
     /// The commands were created in another directory than the one asked for.
     OtherCommandDirectory(PathBuf),
+    /// The directory with the commands is missing, although a version is active.
+    MissingCommandDirectory(PathBuf),
     /// The file with the settings is missing, although a version is installed.
     UnknownCommandDirectory(PathBuf),
     /// The file with the settings of the installation cannot be used.
@@ -205,6 +207,13 @@ impl fmt::Display for Error {
                 f,
                 "{} cannot be used: {problem}. Move it away, then {FIND_COMMANDS}",
                 path.display()
+            ),
+            Self::MissingCommandDirectory(directory) => write!(
+                f,
+                "the commands were created in {}, which is missing. If it is on a disk that is \
+                 not mounted, mount that. Otherwise install the release again and name a \
+                 directory for the commands with --command-directory",
+                directory.display()
             ),
             Self::UnknownCommandDirectory(path) => write!(
                 f,

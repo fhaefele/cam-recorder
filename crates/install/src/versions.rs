@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     Error,
-    disk::{CopyError, Disk, HeldLock, PLAIN},
+    disk::{Disk, HeldLock, PLAIN},
     manifest::{MANIFEST, Manifest, is_lower_hex, is_program, version_name},
     ownership::{
         exists, is_directory, is_file_with, is_incomplete, is_link_to, open_directory, read_text,
@@ -120,12 +120,7 @@ impl Versions<'_> {
         self.disk.create_directory(&path)?;
         // First, so that an interrupted installation can be told from files of
         // somebody else.
-        self.disk
-            .write_new(&path.join(MANIFEST), &mut bytes.as_slice(), PLAIN)
-            .map_err(|error| match error {
-                CopyError::Disk(error) => error,
-                CopyError::Source(error) => Error::disk("write", &path, error),
-            })?;
+        self.disk.write_text(&path.join(MANIFEST), &bytes, PLAIN)?;
         // Otherwise a power failure could leave programs without it.
         self.disk.sync_directory(&path)?;
         Ok(path)
@@ -308,11 +303,12 @@ impl Versions<'_> {
         read_manifest(&self.path(name)).is_ok() || self.is_remnant(name)
     }
 
-    /// Whether an installation came far enough to create commands.
-    pub fn has_complete(&self) -> Result<bool, Error> {
-        let mut names = self.names()?.into_iter();
-        Ok(names
-            .any(|name| !is_unfinished_version(&name) && read_manifest(&self.path(&name)).is_ok()))
+    /// The names of the versions that an installation completed.
+    pub fn complete(&self) -> Result<Vec<String>, Error> {
+        let mut names = self.names()?;
+        names
+            .retain(|name| !is_unfinished_version(name) && read_manifest(&self.path(name)).is_ok());
+        Ok(names)
     }
 
     /// Whether this can be what is left if an installer is killed while it writes

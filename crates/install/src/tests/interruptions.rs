@@ -135,7 +135,13 @@ fn check_and_repeat(scene: &Scene, change: &str, context: &str) {
 
 fn check_and_uninstall(scene: &Scene, change: &str, context: &str) {
     check(scene, change, context);
+    let had_none = printed(scene).iter().all(String::is_empty);
     match scene.installation().uninstall() {
+        // An interrupted attempt can have removed them, which nobody remembers.
+        Ok(change) if had_none => {
+            let is_expected = |note: &String| note.contains("had no command");
+            assert!(change.notes.iter().all(is_expected), "{context}");
+        }
         Ok(change) => assert_eq!(change.notes, [""; 0], "{context}"),
         Err(Error::NotInstalled(_)) => {}
         Err(error) => panic!("{context}: {error}"),
@@ -295,6 +301,13 @@ fn everything_is_synced_before_it_is_used() {
                         assert!(later[..next].contains(&sync), "{shown}");
                     }
                 }
+                // Otherwise a power failure could keep the permissions of a complete
+                // file, but not its content.
+                Step::Complete => {
+                    let before = steps[..at].iter().rfind(|(_, found)| found == path);
+                    assert_eq!(before.unwrap().0, Step::SyncFile, "{shown}");
+                    assert!(synced(Step::SyncFile, path), "{shown}");
+                }
                 // The link that the switch renames is synced with it.
                 Step::CreateLink if parent == scene.root() => {}
                 Step::CreateLink | Step::Rename | Step::CreateDirectory => {
@@ -344,6 +357,28 @@ fn a_version_is_deleted_after_the_links_to_it_are_gone_for_good() {
             .rposition(|(step, path)| *step == Step::Remove && path.ends_with("cam-recorder"));
         assert!(program < manifest, "{change}: the manifest comes last");
     }
+}
+
+/// Otherwise a power failure could leave a version whose commands nobody knows.
+#[test]
+fn the_settings_are_removed_after_the_versions_are_gone_for_good() {
+    let scene = scene_before("uninstall");
+    let steps = steps_of(&scene, "uninstall");
+    let versions = scene.root().join("versions");
+    let position = |wanted: &(Step, PathBuf)| steps.iter().position(|step| step == wanted);
+    let last = |wanted: &(Step, PathBuf)| steps.iter().rposition(|step| step == wanted);
+    let removed = steps
+        .iter()
+        .rposition(|(step, path)| *step == Step::Remove && path.starts_with(&versions));
+    let settings = position(&(Step::Remove, scene.root().join("settings.json"))).unwrap();
+    let is_between = |at: Option<usize>| at.is_some_and(|at| at < settings);
+    let version = steps
+        .iter()
+        .rposition(|(step, path)| *step == Step::Remove && path.parent() == Some(&versions));
+    let synced = last(&(Step::SyncDirectory, versions));
+    assert!(is_between(synced) && synced > version);
+    let between = &steps[removed.unwrap()..settings];
+    assert!(between.contains(&(Step::SyncDirectory, scene.root())));
 }
 
 /// The link is new, but a power failure may bring the old one back.
@@ -426,6 +461,25 @@ fn a_second_installation_at_the_same_time_is_refused() {
     scene.assert_runs(NEW);
 }
 
+/// What another installer is just writing looks like something of somebody else.
+#[test]
+fn nothing_is_judged_while_another_installer_works() {
+    let scene = Scene::with_old();
+    let lock = fs::File::open(scene.root().join("lock")).unwrap();
+    lock.lock().unwrap();
+    for name in ["settings.json.new", "current.new"] {
+        fs::write(scene.root().join(name), "{").unwrap();
+    }
+    for result in [
+        scene
+            .installation()
+            .install(&scene.release(NEW), &Options::default()),
+        scene.installation().uninstall(),
+    ] {
+        assert!(matches!(result, Err(Error::Busy(_))), "{result:?}");
+    }
+}
+
 /// Nobody but the settings knows where the commands of the first attempt are.
 #[test]
 fn a_failed_attempt_after_an_interrupted_one_leaves_no_commands() {
@@ -456,6 +510,9 @@ fn a_failed_attempt_after_an_interrupted_one_leaves_no_commands() {
     installation
         .install(&release, &Options::default())
         .unwrap_err();
+    // All of it is as before, so that the end of the installation finds it.
+    assert_eq!(names(&scene.path("own")).len(), 2);
+    assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
     assert_eq!(names(&scene.path("own")), [""; 0]);
     assert!(!scene.root().exists());
 }

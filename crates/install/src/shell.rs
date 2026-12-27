@@ -102,6 +102,15 @@ impl Block {
         Ok(block)
     }
 
+    /// What the lines are for.
+    pub fn setup(&self) -> ShellSetup {
+        ShellSetup {
+            shell: self.shell,
+            completion: self.text.contains(" self completion "),
+            search_path: self.text.contains("$PATH"),
+        }
+    }
+
     fn changed(&self) -> Error {
         Error::ShellFile {
             path: self.file.clone(),

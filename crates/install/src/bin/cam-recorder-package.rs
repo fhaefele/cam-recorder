@@ -16,7 +16,7 @@ use std::{
 };
 
 use cam_recorder_install::manifest::{
-    CAMERA_PROGRAM, FileRecord, LICENSES, MANIFEST, Manifest, is_program, sha256,
+    CAMERA_PROGRAM, FileRecord, LICENSES, MANIFEST, Manifest, is_program,
 };
 use clap::Parser;
 use flate2::{Compression, write::GzEncoder};
@@ -105,13 +105,9 @@ fn package(arguments: &Arguments) -> Result<PathBuf, Box<dyn Error>> {
     for (name, text) in LICENSES.into_iter().zip(LICENSE_TEXTS) {
         contents.insert(name.to_owned(), text.to_owned());
     }
-    let records = contents.iter().map(|(name, content)| {
-        let record = FileRecord {
-            size: content.len() as u64,
-            sha256: sha256(content),
-        };
-        (name.clone(), record)
-    });
+    let records = contents
+        .iter()
+        .map(|(name, content)| (name.clone(), FileRecord::of_bytes(content)));
     let version = version.ok_or("there is no program")?;
     let manifest = Manifest::new(&version, &arguments.commit, records.collect())?;
     let product = if contents.contains_key("cam-recorder") {
