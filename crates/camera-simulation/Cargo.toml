@@ -21,6 +21,7 @@ cam-recorder-budget.workspace = true
 cam-recorder-camera-supervisor.workspace = true
 cam-recorder-events.workspace = true
 proptest.workspace = true
+rustix = { workspace = true, features = ["net"] }
 tempfile.workspace = true
 
 [lints]

@@ -245,7 +245,8 @@ impl<D: CameraDriver> Session<D> {
                     self.shared.out.send(FromCameras::Stopped(end));
                     match (is_silent, &mut self.state) {
                         (Some(is_silent), State::Open(open)) => {
-                            FromCameras::LinkErrors(open.link_errors_since_start(is_silent))
+                            let errors = open.link_errors_since_start(&self.shared.out, is_silent);
+                            FromCameras::LinkErrors(errors)
                         }
                         _ => continue,
                     }
@@ -517,11 +518,16 @@ impl<C: Cameras> Open<C> {
     /// Reads nothing unless the connection `is_silent`.
     fn link_errors_since_start(
         &mut self,
+        out: &Outbox,
         is_silent: bool,
     ) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
         let names = self.link_errors.keys().copied().collect();
         let mut later = if is_silent {
-            let (counts, reading) = link_errors::read(&self.cameras, names, LINK_ERRORS_LIMIT);
+            let give_up = Instant::now() + LINK_ERRORS_LIMIT;
+            // A crash of the reading must not take the counts of the stop with it.
+            out.flush(Some(LINK_ERRORS_LIMIT));
+            let limit = give_up.saturating_duration_since(Instant::now());
+            let (counts, reading) = link_errors::read(&self.cameras, names, limit);
             self.reading_link_errors = reading;
             counts
         } else {

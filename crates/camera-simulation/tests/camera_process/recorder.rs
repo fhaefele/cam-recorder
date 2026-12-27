@@ -22,7 +22,10 @@ use cam_recorder_camera_protocol::{
 use cam_recorder_camera_simulation::Script;
 use cam_recorder_images::{ImageLease, ImagePool};
 
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    net::sockopt,
+    process::{Pid, Signal, kill_process},
+};
 
 use crate::support::{Bench, PATIENCE, PROGRAM, START, eventually, pool};
 
@@ -88,7 +91,15 @@ impl Recorder {
     }
 
     fn spawn(script: Script, request: &str, errors: Stdio) -> Self {
-        let (socket, theirs) = UnixStream::pair().unwrap();
+        Self::connected(script, request, errors, UnixStream::pair().unwrap())
+    }
+
+    fn connected(
+        script: Script,
+        request: &str,
+        errors: Stdio,
+        (socket, theirs): (UnixStream, UnixStream),
+    ) -> Self {
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         let process = Command::new(PROGRAM)
             .args([&script.into_argument(), request])
@@ -113,7 +124,18 @@ impl Recorder {
 
     /// Lets the process write its errors to `errors`.
     pub fn start_with_errors(script: Script, errors: Stdio) -> Self {
-        let mut recorder = Self::spawn(script, Role::Serve.argument(), errors);
+        Self::spawn(script, Role::Serve.argument(), errors).greeted()
+    }
+
+    /// Only a few messages that nobody has read leave the process.
+    pub fn start_with_little_room(script: Script) -> Self {
+        let pair = UnixStream::pair().unwrap();
+        sockopt::set_socket_send_buffer_size(&pair.1, 1).unwrap();
+        Self::connected(script, Role::Serve.argument(), Stdio::null(), pair).greeted()
+    }
+
+    fn greeted(mut self) -> Self {
+        let recorder = &mut self;
         recorder.write(&Hello::of_this_process().into_bytes());
         let mut hello = [0; Hello::BYTES];
         recorder.socket.read_exact(&mut hello).unwrap();
@@ -125,7 +147,7 @@ impl Recorder {
                 thread::sleep(ALIVE_INTERVAL);
             }
         });
-        recorder
+        self
     }
 
     /// From now on it does nothing by itself, like a program that was stopped.

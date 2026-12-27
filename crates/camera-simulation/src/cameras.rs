@@ -131,7 +131,7 @@ fn unknown(error: &CameraError) -> ReleaseReport {
 struct Hardware {
     script: Script,
     board: Connection,
-    /// How often each fault of the script has happened.
+    /// How many calls there were at the moment of each fault of the script.
     happened: Vec<AtomicU32>,
     /// Held for ever by a call that hangs with it.
     library: Mutex<()>,
@@ -191,11 +191,12 @@ impl Hardware {
     ) -> Result<(), CameraError> {
         let mut library = Some(library);
         for (planned, happened) in self.script.faults.iter().zip(&self.happened) {
-            if (planned.step, planned.moment) != (step, moment)
-                || planned
-                    .times
-                    .is_some_and(|times| happened.fetch_add(1, Relaxed) >= times)
-            {
+            if (planned.step, planned.moment) != (step, moment) {
+                continue;
+            }
+            let calls = happened.fetch_add(1, Relaxed);
+            let is_over = |times| calls - planned.after >= times;
+            if calls < planned.after || planned.times.is_some_and(is_over) {
                 continue;
             }
             if planned.fault != Fault::HangWithLock {

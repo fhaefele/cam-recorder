@@ -141,6 +141,8 @@ pub struct PlannedFault {
     pub step: Step,
     pub fault: Fault,
     pub moment: Moment,
+    /// How many such calls go well before the first one that does not.
+    pub after: u32,
     /// How many times it happens. `None` is always.
     pub times: Option<u32>,
 }
@@ -160,6 +162,7 @@ impl PlannedFault {
             step,
             fault,
             moment: Moment::BeforeEffect,
+            after: 0,
             times: None,
         }
     }
@@ -167,6 +170,13 @@ impl PlannedFault {
     pub fn after_effect(self) -> Self {
         Self {
             moment: Moment::AfterEffect,
+            ..self
+        }
+    }
+
+    pub fn after(self, calls: u32) -> Self {
+        Self {
+            after: calls,
             ..self
         }
     }
@@ -261,6 +271,7 @@ wire_struct!(PlannedFault {
     step,
     fault,
     moment,
+    after,
     times,
 });
 wire_enum!(Moment { 1 => BeforeEffect, 2 => AfterEffect });

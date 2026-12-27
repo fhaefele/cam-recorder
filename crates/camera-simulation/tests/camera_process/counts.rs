@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    os::unix::process::ExitStatusExt,
     time::{Duration, Instant},
 };
 
@@ -712,6 +713,34 @@ fn the_counts_of_a_stop_do_not_wait_for_the_errors_of_the_connections() {
     assert!(begin.elapsed() >= slow, "{:?}", begin.elapsed());
     stop(&mut recorder, &pool);
     close(recorder);
+}
+
+/// The recording is complete, and nobody else has its counts.
+#[test]
+fn a_crash_while_the_errors_of_the_connections_are_read_does_not_lose_the_counts_of_the_stop() {
+    let step = Step::ReadLinkErrors { camera: Camera1 };
+    // The first reading is before the pulses.
+    let crash = PlannedFault::new(step, Fault::Crash).after(1);
+    let mut recorder = Recorder::start_with_little_room(Script {
+        pace: Pace::RealTime,
+        faults: vec![crash],
+        ..Script::default()
+    });
+    let _pool = recorder.capture(&request(2), 200, START);
+    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    // Many groups wait in the process, and the counts come after them.
+    std::thread::sleep(Duration::from_millis(200));
+    recorder.send(ToCameras::Stop(STOP));
+    std::thread::sleep(Duration::from_millis(300));
+    let messages = recorder.until_end();
+    let ends = messages.into_iter().filter_map(|message| match message {
+        FromCameras::Stopped(end) => Some(end.unwrap()),
+        _ => None,
+    });
+    let ends: Vec<_> = ends.collect();
+    assert_eq!(ends.len(), 1);
+    assert!(ends[0].boundaries.settled());
+    assert_eq!(recorder.wait().signal(), Some(6));
 }
 
 #[test]
