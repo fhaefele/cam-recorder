@@ -814,7 +814,7 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let after = session.len() - 1;
     let both = [after - 1, after];
     let anywhere = [after - 2, after - 1, after];
-    let cases: [(&Vec<Event>, Value, &[usize]); 18] = [
+    let cases: [(&Vec<Event>, Value, &[usize]); 19] = [
         // Two requests for one file.
         (&session, about("request", "clip-000001"), &anywhere),
         (&session, about("integrity-fault", "clip-000003"), &anywhere),
@@ -836,6 +836,12 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
             &anywhere,
         ),
         (&session, counted(json!({})), &anywhere),
+        // The capture was already complete with 200 frames.
+        (
+            &session,
+            counted(json!({"SYN-LEFT": 199, "SYN-RIGHT": 199})),
+            &anywhere,
+        ),
         (&session, queued, &anywhere),
         (&session, other_start, &anywhere),
         (&session, other_acquisition, &both),

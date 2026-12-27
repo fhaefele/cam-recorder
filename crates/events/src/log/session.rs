@@ -4,7 +4,8 @@ use super::{
 };
 use crate::{
     AcknowledgementPhase, ConfigurationApplied, Decision, Event, EventBody, EventId, FrameLoss,
-    HostNanos, PreviewReady, RecordingSummary, SegmentRef, SessionStart, Startup, Validity,
+    HostNanos, PerCamera, PreviewReady, RecordingSummary, SegmentRef, SessionStart, Startup,
+    Validity,
 };
 use std::{
     collections::{HashMap, hash_map::Entry as Slot},
@@ -38,8 +39,8 @@ pub enum SessionEnd {
     ///   camera has no frames or another number of them than the others, if a
     ///   fault names it or if its acknowledgement failed.
     /// - A finished recording has the path that was reserved for it and is
-    ///   valid exactly if its capture was. No event changes that verdict, or
-    ///   the result of a recording that has a file.
+    ///   valid exactly if its capture was. No event changes that verdict, the
+    ///   frame counts, or the result of a recording that has a file.
     /// - The summary has the counts that follow from the events. An accepted
     ///   recording without a result counts as a publication failure.
     ///
@@ -124,6 +125,7 @@ pub enum Conflict {
     NeverAccepted,
     Acceptance,
     RecordingPath,
+    FrameCounts,
     Verdict,
     Result,
     /// The summary has another count than the events.
@@ -153,6 +155,7 @@ impl fmt::Display for Conflict {
                 "has another acquisition index or settings revision than the accepted request"
             }
             Self::RecordingPath => "has a path that does not fit the accepted request",
+            Self::FrameCounts => "has other frame counts than the capture that was complete before",
             Self::Verdict => "contradicts what is known about the validity of the recording",
             Self::Result => "changes the result of a recording that was already stored",
             Self::Count {
@@ -339,8 +342,8 @@ struct Recording {
     segment: SegmentRef,
     /// Some event spoke against it. Then it is never called valid.
     is_doubtful: bool,
-    /// The capture is complete, with whatever frames.
-    is_captured: bool,
+    /// Of the complete capture, whether they are right or not.
+    frame_counts: Option<PerCamera<u64>>,
     /// Whether the capture was valid, as soon as that was decided.
     capture_valid: Option<bool>,
     /// The recorder can try again after a failure, so the last one counts.
@@ -600,7 +603,7 @@ impl Recording {
             number,
             segment: segment.clone(),
             is_doubtful: false,
-            is_captured: false,
+            frame_counts: None,
             capture_valid: None,
             result: None,
         }
@@ -622,8 +625,11 @@ impl Recording {
             }
             EventBody::IntegrityFault(_) => self.refute_if(true)?,
             EventBody::CaptureComplete(capture) => {
-                self.is_captured = true;
                 let counts = &capture.frame_counts;
+                if self.frame_counts.get_or_insert_with(|| counts.clone()) != counts {
+                    self.doubt();
+                    return Err(Conflict::FrameCounts);
+                }
                 let first = counts.values().next().copied().unwrap_or(0);
                 let is_whole = first > 0
                     && counts.values().all(|&count| count == first)
@@ -658,7 +664,7 @@ impl Recording {
                     RecordingResult::Valid
                 });
                 agree(has_path, Conflict::RecordingPath)?;
-                let is_judged = self.is_captured && self.capture_valid == Some(valid);
+                let is_judged = self.frame_counts.is_some() && self.capture_valid == Some(valid);
                 agree(is_judged, Conflict::Verdict)?;
                 settled?;
             }

@@ -283,6 +283,36 @@ fn a_stored_recording_was_captured_and_judged() {
     }
 }
 
+/// Whichever of the two is right, the recording has only one number of frames.
+#[test]
+fn a_capture_cannot_be_complete_with_other_frame_counts() {
+    let captured = line_of("capture-complete/0");
+    let stored = line_of("writer-complete/0");
+    let judged = line_of("frame-loss/0");
+    assert!(captured < judged && judged < stored);
+    let whole = end_of_events(&example());
+    for place in [captured + 1, judged + 1, stored + 1] {
+        let with = |counts: Value| {
+            let mut events = example();
+            let mut second = events[captured].clone();
+            second["frame_counts"] = counts;
+            events.insert(place, second);
+            end_of_events(&events)
+        };
+        let expected = contradiction(place + 1, Conflict::FrameCounts);
+        for counts in [
+            json!({"SYN-LEFT": 199, "SYN-RIGHT": 199}),
+            json!({"SYN-LEFT": 200, "SYN-RIGHT": 199}),
+            json!({"SYN-LEFT": 200}),
+        ] {
+            assert_eq!(with(counts.clone()), expected, "{place} {counts}");
+        }
+        // The same event again says nothing new.
+        let same = with(json!({"SYN-RIGHT": 200, "SYN-LEFT": 200}));
+        assert_eq!(same, whole, "{place}");
+    }
+}
+
 #[test]
 fn two_recordings_cannot_have_the_same_file() {
     let run = "/data/record-20300102T030405.000006Z";
