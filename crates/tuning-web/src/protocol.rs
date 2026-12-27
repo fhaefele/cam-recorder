@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, marker::PhantomData};
 
 use cam_recorder_config::{TunedCamera, TunedValues};
 use cam_recorder_model::CameraName;
@@ -15,13 +15,38 @@ pub(crate) struct Order {
     pub command: Command,
 }
 
+// Derived structs also accept positional arrays. Settings need field names
+// because adjacent numbers such as gain and black level can both be valid.
+// Pass the map straight through so serde still sees duplicate fields.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: de::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("a JSON object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        input.deserialize_map(Fields(PhantomData))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
     client: String,
     id: String,
-    version: Counter,
-    lease: Option<Counter>,
+    version: Object<Counter>,
+    lease: Option<Object<Counter>>,
     request: Edit,
 }
 
@@ -56,7 +81,7 @@ enum Edit {
     TakeOver,
     Release,
     Unlock,
-    Stage(Draft),
+    Stage(Object<Draft>),
     Copy(String),
     Reset(String),
     Discard,
@@ -68,16 +93,13 @@ enum Edit {
 }
 
 pub(crate) fn parse(bytes: &[u8]) -> Option<Order> {
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return None;
-    }
-    let Body {
+    let Object(Body {
         client,
         id,
-        version,
+        version: Object(version),
         lease,
         request,
-    } = serde_json::from_slice(bytes).ok()?;
+    }) = serde_json::from_slice(bytes).ok()?;
     for name in [&client, &id] {
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
             return None;
@@ -88,7 +110,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Order> {
     let command = match (request, lease) {
         (Edit::Claim, None) => Command::Claim { version },
         (Edit::TakeOver, None) => Command::TakeOver { version },
-        (edit, Some(lease)) => {
+        (edit, Some(Object(lease))) => {
             let (run, number) = lease.parse()?;
             let lease = Lease { run, number };
             let request = controlled(edit)?;
@@ -112,7 +134,7 @@ fn controlled(edit: Edit) -> Option<Request> {
         Edit::Claim | Edit::TakeOver => return None,
         Edit::Release => Request::Release,
         Edit::Unlock => Request::Unlock,
-        Edit::Stage(draft) => Request::Stage(TunedValues {
+        Edit::Stage(Object(draft)) => Request::Stage(TunedValues {
             pixel_format: draft.pixel_format.parse().ok()?,
             frame_rate_hz: draft.frame_rate_hz,
             pre_trigger_frames: draft.pre_trigger_frames,
@@ -156,6 +178,7 @@ struct Draft {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(transparent)]
 struct Camera(#[serde(with = "Settings")] TunedCamera);
 
 #[derive(Serialize, Deserialize)]
@@ -182,7 +205,7 @@ fn cameras<'de, D: de::Deserializer<'de>>(input: D) -> Result<BTreeMap<String, C
         }
         fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut cameras = BTreeMap::new();
-            while let Some((name, camera)) = map.next_entry()? {
+            while let Some((name, Object(camera))) = map.next_entry()? {
                 if cameras.insert(name, camera).is_some() {
                     return Err(de::Error::custom("repeated camera"));
                 }
