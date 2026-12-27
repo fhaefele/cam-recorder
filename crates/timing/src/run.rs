@@ -270,20 +270,25 @@ impl RunEnd {
 ///   could give a wrong proof. Measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths
 ///   up to 150 ms.
 /// - The counter shows one pulse at most 10 us later after its start than another one. On the
-///   hardware all pulses but the first were within 3.1 us of an even grid. The first one was
-///   shown about 0.1 ms late, so the time at which it is shown is never used.
+///   hardware two pulses differed by about 5 us, and by less than 8 us including the
+///   uncertainty of the reading. The first one was shown about 0.1 ms late, so the time at which
+///   it is shown is never used.
 /// - Every reading that can be true is true. One that is too low, such as a repeated old
 ///   value, could give a wrong proof. One that is too high could do so only after the
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
 ///   be missing. A count that rose by more pulses than the rate allows since the reading before
 ///   cannot be true.
 /// - All cameras share one transfer clock. A timestamp is true, or it is missing or not later
-///   than the one before.
+///   than the one before. A wrong one that is later is not recognised. It could give a wrong
+///   proof if a camera has also skipped a pulse and the timestamps do not show that.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
 /// - No frame ends sooner after the counter shows its pulse than exposure plus readout less
 ///   0.2 ms, except for the first pulse. On the hardware no frame ended more than 0.1 ms
 ///   sooner.
+/// - Of these two limits only the sum decides: the difference between two pulses and the time by
+///   which a frame ends sooner must stay below 0.21 ms together. Measure both again for another
+///   applet or board.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
 ///   not before the program had the last frame of the group. An earlier `began` or a later
