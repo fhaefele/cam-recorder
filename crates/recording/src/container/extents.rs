@@ -2,7 +2,7 @@
 
 use super::{Result, Unreadable};
 use crate::file::PinnedFile;
-use std::{io, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, io, ops::Range, sync::Arc};
 
 /// A file up to the end that it declares. After an interrupted change, more can
 /// follow that is not part of it.
@@ -89,6 +89,26 @@ impl Extents {
             furthest = Some(next);
         }
         shared
+    }
+
+    /// The first thing that each dataset shares bytes with, by the address of the
+    /// dataset. Fails if two parts of the structure overlap.
+    pub(super) fn partners(&mut self) -> Result<BTreeMap<u64, Use>> {
+        let mut partners = BTreeMap::new();
+        for pair in self.shared() {
+            for (used, other) in [pair, (pair.1, pair.0)] {
+                match (used, other) {
+                    (Use::Structure, Use::Structure) => {
+                        return Err("two HDF5 objects share a part of the file".into());
+                    }
+                    (Use::Structure, Use::Values(_)) => {}
+                    (Use::Values(address), other) => {
+                        partners.entry(address).or_insert(other);
+                    }
+                }
+            }
+        }
+        Ok(partners)
     }
 }
 

@@ -31,6 +31,7 @@ pub fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
 }
 
 /// Where a chunk of the first camera is, which has one for every image.
+#[cfg(unix)]
 pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> {
     let entry = first_camera_entries(bytes)[image];
     let stored = u32::from_le_bytes(bytes[entry..][..4].try_into().unwrap()) as usize;

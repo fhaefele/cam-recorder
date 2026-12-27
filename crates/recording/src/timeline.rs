@@ -6,7 +6,7 @@ use crate::{
     evidence::{describe, is_frame_loss, reported_losses},
     json::Object,
 };
-use std::{collections::BTreeSet, ops::Bound};
+use std::collections::BTreeSet;
 
 /// Losses can stretch a recording over its window, but not without end.
 const MAX_POSITIONS: i128 = 4 << 20;
@@ -153,7 +153,21 @@ impl Timeline {
 /// reason. A valid recording has none, and in another one the evidence must have
 /// it for this camera. The Python recorder does not look for gaps in the numbers
 /// of pylon, so there they do not make its statement wrong.
-pub(crate) fn check_order(camera: &Camera, contents: &Contents) -> Result<()> {
+pub(crate) fn check_order(contents: &Contents) -> impl Iterator<Item = (&Camera, String)> {
+    let evidence = contents.evidence.as_deref().unwrap_or_default();
+    let is_valid = contents.valid() == Some(true);
+    // The recorder counts the frames at the end and looks for gaps then. With
+    // other losses, it is not certain that the evidence has all of them.
+    let has_all_losses = !is_valid && check_losses(contents, evidence).is_ok();
+    contents.cameras.iter().filter_map(move |camera| {
+        let evidence = has_all_losses.then_some(evidence);
+        let problem = check_camera_order(camera, is_valid, evidence).err()?;
+        Some((camera, problem))
+    })
+}
+
+/// `evidence` is there if it has all losses.
+fn check_camera_order(camera: &Camera, is_valid: bool, evidence: Option<&[Object]>) -> Result<()> {
     let Some(source) = camera.frame_id_source.as_deref() else {
         return Ok(());
     };
@@ -162,16 +176,14 @@ pub(crate) fn check_order(camera: &Camera, contents: &Contents) -> Result<()> {
         Some(ids) if source != PYLON_IMAGE_NUMBER => ids,
         _ => return Ok(()),
     };
-    if contents.valid() == Some(true) {
+    if is_valid {
         return counter.check_sequence(ids);
     }
-    let evidence = contents.evidence.as_deref().unwrap_or_default();
-    // The recorder counts the frames at the end and looks for gaps then. With
-    // other losses, it is not certain that the evidence has all of them.
-    let is_known = counter.evidence_source.is_some()
-        && camera.accounting.is_some()
-        && check_losses(contents, evidence).is_ok();
-    if is_known && !explains_jumps(evidence, camera, ids, &counter) {
+    let evidence = evidence.filter(|_| counter.evidence_source.is_some());
+    // Without its counters, the recorder did not look for gaps.
+    if let (Some(evidence), Some(_)) = (evidence, &camera.accounting)
+        && !explains_jumps(evidence, camera, ids, &counter)
+    {
         return Err("a jump in the frame numbers has no evidence of a loss".into());
     }
     Ok(())
@@ -184,18 +196,22 @@ fn explains_jumps(evidence: &[Object], camera: &Camera, ids: &[u64], counter: &C
         return true;
     }
     let losses = || of_camera().filter(|entry| entry["kind"].as_str().is_some_and(is_frame_loss));
-    let lost: BTreeSet<_> = losses().filter_map(lost_frame_id).collect();
+    let lost = losses().filter_map(lost_frame_id);
+    let lost: BTreeSet<_> = lost.filter(|&id| counter.has(id)).collect();
+    let lost: Vec<_> = lost.into_iter().collect();
+    // A counter can wrap at every image, so the losses are not walked for each.
+    let lost_before = |id: u64| lost.partition_point(|&lost| lost < id);
     let lost_without_id = losses().filter(|entry| lost_frame_id(entry).is_none());
     let mut lost_without_id = lost_without_id.count() as i128;
     ids.windows(2).all(|pair| {
         let Some(step) = counter.step(pair[0], pair[1]) else {
             return false;
         };
+        let after_first = lost.partition_point(|&lost| lost <= pair[0]);
         let between = if pair[0] < pair[1] {
-            lost.range(pair[0] + 1..pair[1]).count()
+            lost_before(pair[1]) - after_first
         } else {
-            let after = (Bound::Excluded(pair[0]), Bound::Unbounded);
-            lost.range(after).count() + lost.range(..pair[1]).count()
+            lost.len() - after_first + lost_before(pair[1])
         };
         lost_without_id -= (step - 1 - between as i128).max(0);
         lost_without_id >= 0
@@ -565,15 +581,20 @@ mod tests {
         }
     }
 
+    fn first_order(contents: &Contents) -> Result<()> {
+        let problem = check_order(contents).next();
+        problem.map_or(Ok(()), |(_, problem)| Err(problem))
+    }
+
     #[test]
     fn a_jump_needs_evidence_of_its_camera() {
         const JUMP: &str = "a jump in the frame numbers has no evidence of a loss";
         let check = |source: &str, ids: &[u64], evidence: serde_json::Value| {
             let mut contents = recording(source, false, &[ids], evidence);
-            let without_counters = check_order(&contents.cameras[0], &contents);
+            let without_counters = first_order(&contents);
             assert_eq!(without_counters, Ok(()), "it says nothing about gaps");
             contents.cameras[0].accounting = Some(Attributes::default());
-            check_order(&contents.cameras[0], &contents)
+            first_order(&contents)
         };
         let unnumbered = json!({"kind": "failed_buffer", "source": "framegrabber_sdk",
             "camera_id": "SYN-0"});
@@ -596,6 +617,8 @@ mod tests {
             (vec![501, 503], json!([elsewhere])),
             (vec![501, 503], json!([lost(1, 502)])),
             (vec![501, 504], json!([unnumbered])),
+            // This explains the first jump only.
+            (vec![501, 503, 506], json!([gap(0, 502, 501, 503)])),
             (vec![501, 503, 505], json!([unnumbered])),
             (vec![502, 501], json!([elsewhere])),
             (vec![501, 501], json!([elsewhere])),
@@ -609,18 +632,16 @@ mod tests {
         // These start again at 0.
         let around = [lost(0, 65535), lost(0, 0)];
         assert_eq!(check(CXP_SOURCE_TAG, &[65534, 1], json!(around)), Ok(()));
-        assert_eq!(
-            check(CXP_SOURCE_TAG, &[65534, 1], json!([around[0]])),
-            Err(JUMP.into())
-        );
-        assert_eq!(
-            check(
-                CXP_SOURCE_TAG,
-                &[65534, 1],
-                json!([lost(0, 65534), around[1]])
-            ),
-            Err(JUMP.into())
-        );
+        let [before, after] = around;
+        for evidence in [
+            json!([before]),
+            json!([lost(0, 65534), after]),
+            // No tag has this number.
+            json!([before, lost(0, 65536)]),
+        ] {
+            let result = check(CXP_SOURCE_TAG, &[65534, 1], evidence);
+            assert_eq!(result, Err(JUMP.into()));
+        }
     }
 
     /// The file says that it does not have all losses.
@@ -628,13 +649,13 @@ mod tests {
     fn a_jump_needs_no_evidence_if_there_are_other_losses() {
         let mut contents = recording(SDK_DMA_NUMBER, false, &[&[501, 503]], json!([lost(1, 502)]));
         contents.cameras[0].accounting = Some(Attributes::default());
-        assert!(check_order(&contents.cameras[0], &contents).is_err());
+        assert!(first_order(&contents).is_err());
         contents
             .losses
             .as_mut()
             .unwrap()
             .push("7 more losses".into());
-        assert_eq!(check_order(&contents.cameras[0], &contents), Ok(()));
+        assert_eq!(first_order(&contents), Ok(()));
     }
 
     #[test]
