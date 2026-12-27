@@ -266,7 +266,7 @@ impl Rig {
         self.camera_side
             .add_grant(self.pool.grant().unwrap())
             .unwrap();
-        let mut slot = self.camera_side.begin().unwrap();
+        let slot = self.camera_side.begin().unwrap();
         let mut delivered = Vec::new();
         for image in slot.images() {
             if let Delivered::Image | Delivered::Numbered(_) = deliver(image.camera()) {
