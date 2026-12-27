@@ -5,7 +5,7 @@ use crate::{container::Unreadable, loader::Loader};
 const NANOSECONDS_HZ: f64 = 1_000_000_000.0;
 
 /// A frame that the recorder waited for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ObservedFrame {
     /// Its place among the stored images, or `None` if it was lost.
     pub image: Option<u64>,

@@ -256,6 +256,32 @@ fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
 }
 
+/// The images of camera 2 belong to other pulses then, and nothing else shows it.
+#[cfg(unix)]
+#[test]
+fn a_recording_with_other_transfer_times_is_aligned_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    let mut recording = Recording::simple(0);
+    recording.write_with_log(&path);
+    let browser = Browser::of_files(&[&path]);
+    let old = browser.ids("a.h5").remove(0);
+    assert!(browser.frame(&old, 1, "timestamps").is_ok());
+
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    for frame in &mut recording.cameras[1].frames {
+        frame.pulse += 1;
+    }
+    recording.write(&path);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+    assert!(browser.frame(&old, 1, "timestamps").is_err());
+    let new = browser.ids("a.h5").remove(0);
+    let shown = browser.frame(&new, 1, "timestamps").unwrap();
+    let samples = shown.picture(1).unwrap().samples;
+    assert_eq!(samples, recording.cameras[1].samples(0, 0));
+}
+
 /// Another tab plays a file that nobody can open again.
 #[cfg(unix)]
 #[test]

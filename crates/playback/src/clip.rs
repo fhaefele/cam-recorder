@@ -4,7 +4,8 @@ use crate::{
     alignment::{Alignment, Cell, align},
     identity::ContentKey,
     render::{self, Size},
-    session_log, transfer_times,
+    session_log,
+    transfer_times::{self, Observed},
 };
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{Camera, Contents, FileState, Playback, Recording, Samples, Timeline};
@@ -115,6 +116,7 @@ pub struct Clip {
 /// An open recording that is known to have images to show.
 pub(crate) struct Checked {
     recording: Recording,
+    observed: Observed,
     pub(crate) content: ContentKey,
 }
 
@@ -131,8 +133,17 @@ impl Checked {
             Playback::Ready(_) | Playback::PositionsUnknown(_) => {
                 let cameras = cameras(recording.contents())?;
                 render::check_memory(&sizes(&recording, &cameras))?;
-                let content = ContentKey::of(recording.contents());
-                Ok(Self { recording, content })
+                let observed = transfer_times::observed(&recording);
+                // It would be a reason in place of the times.
+                if !recording.is_untouched() {
+                    return Err("the file changed while it was opened".into());
+                }
+                let content = ContentKey::of(recording.contents(), &observed);
+                Ok(Self {
+                    recording,
+                    observed,
+                    content,
+                })
             }
         }
     }
@@ -148,7 +159,11 @@ impl Clip {
     /// `path` is where the recording was found, because the log of its session
     /// lies beside it.
     pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
-        let Checked { recording, content } = checked;
+        let Checked {
+            recording,
+            observed,
+            content,
+        } = checked;
         let cameras = cameras(recording.contents())?;
         let sizes = sizes(&recording, &cameras);
         let recorded = match recording.playback() {
@@ -159,7 +174,7 @@ impl Clip {
             Playback::Unpublished(problem) => Err((*problem).into()),
         };
         let log = session_log::state(path);
-        let timestamps = align_cameras(&recording, path);
+        let timestamps = align_cameras(&recording, &observed, path);
         Ok(Self {
             recording: Arc::new(recording),
             content,
@@ -179,10 +194,11 @@ impl Clip {
 
     /// The same recording aligned with the log that is beside `path` now.
     pub(crate) fn with_new_log(&self, path: &Path) -> Self {
+        let observed = transfer_times::observed(&self.recording);
         Self {
             // From before it is read, so that a change during it is noticed.
             log: session_log::state(path),
-            timestamps: align_cameras(&self.recording, path),
+            timestamps: align_cameras(&self.recording, &observed, path),
             ..self.clone()
         }
     }
@@ -263,11 +279,15 @@ impl Clip {
     }
 }
 
-fn align_cameras(recording: &Recording, path: &Path) -> Result<Arc<Positions>, String> {
+fn align_cameras(
+    recording: &Recording,
+    observed: &Observed,
+    path: &Path,
+) -> Result<Arc<Positions>, String> {
     if recording.contents().cameras.len() < 2 {
         return Err("one camera needs no alignment".into());
     }
-    let cameras = transfer_times::comparable(recording, path)?;
+    let cameras = transfer_times::comparable(recording, observed, path)?;
     let rate = recording.contents().configuration.frame_rate();
     let rate = rate.ok_or("the frame rate is unknown")?;
     let alignment = align(rate, &cameras).map_err(|error| error.to_string())?;
