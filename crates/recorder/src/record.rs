@@ -1,5 +1,11 @@
 //! `record`: a recording session and its display.
 
+mod connected;
+mod log;
+mod startup;
+
+pub(crate) use connected::record as connected;
+
 use crate::{
     Cameras, Controls, FinishedSession, RecordError, RecordProblem,
     session::{broken_timing, invalid, load_session},

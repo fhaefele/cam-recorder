@@ -1,4 +1,6 @@
-//! `list` and `check` with the camera program of the recorder and simulated cameras.
+//! `list`, `check` and `record` with the camera program of the recorder and simulated cameras.
+
+mod recording;
 
 use super::*;
 use cam_recorder_camera_protocol::{
@@ -55,11 +57,15 @@ impl Rig {
 
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = command("", arguments);
+        self.configure(&mut command);
+        command
+    }
+
+    fn configure(&self, command: &mut Command) {
         command
             .env("CAMERA_PROGRAM", &self.program)
             .env("CAMERA_SCRIPT", self.script.clone().into_argument())
             .env("BOARD", &self.device);
-        command
     }
 
     fn run(&self, arguments: &[&str]) -> (i32, String, String) {
@@ -568,4 +574,60 @@ fn ctrl_c_waits_for_the_end_of_the_search() {
         assert!(text(&output.stderr).contains("interrupted"), "{output:?}");
         assert!(rig.board().is_safe());
     }
+}
+
+impl Rig {
+    fn record(&self) -> Command {
+        self.command(&["record", "--config", &self.session.config, "--json"])
+    }
+
+    fn refused(&self, code: i32, reason: &str) {
+        let output = self.record().output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let events = lines(&output.stdout);
+        let error = events.last().unwrap();
+        assert_eq!(error["event"], "error");
+        assert!(
+            error["message"].as_str().unwrap().contains(reason),
+            "{error}"
+        );
+        assert!(text(&output.stderr).contains(reason), "{output:?}");
+        assert!(!self.session.directory.path().join("recordings").exists());
+        assert!(!self.board().has_begun(Step::Open));
+    }
+}
+
+#[test]
+fn record_refuses_rate_exposure_and_format_before_creating_a_run() {
+    let rig = Rig::new();
+    rig.session.change(
+        "roi = [16, 32, 800, 600]",
+        "roi = [0, 0, 2448, 2048]\nexposure_time_us = 1000",
+    );
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 213");
+    rig.refused(3, "212.61 Hz");
+    let rig = Rig::new();
+    rig.session
+        .change("[camera]", "[camera]\nexposure_time_us = 900.5");
+    rig.refused(3, "increment");
+    let rig = Rig::with(changed_state(|state| {
+        state.pixel_formats = Ok(vec![cam_recorder_model::PixelFormat::Mono12])
+    }));
+    rig.refused(3, "Mono12");
+    let rig = Rig::new();
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 1250");
+    rig.refused(2, "exposure");
+}
+
+#[test]
+fn record_reports_a_busy_board_and_unsafe_outputs() {
+    let rig = Rig::new();
+    let other = File::open(&rig.device).unwrap();
+    other.try_lock().unwrap();
+    rig.refused(3, "in use by another recording");
+    let rig = Rig::failing(Step::MakeSafe, Fault::Fail("still high".into()));
+    rig.refused(3, "Front GPO1");
+    assert!(rig.board().has_begun(Step::CleanUp));
 }

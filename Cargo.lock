@@ -148,11 +148,13 @@ dependencies = [
  "cam-recorder-model",
  "cam-recorder-output",
  "cam-recorder-requests",
+ "cam-recorder-session",
  "clap",
  "libc",
  "num-bigint",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -466,6 +468,7 @@ dependencies = [
  "cam-recorder-events",
  "cam-recorder-model",
  "cam-recorder-output",
+ "cam-recorder-recording",
  "cam-recorder-requests",
  "rustix",
  "serde_json",

@@ -39,7 +39,7 @@ use crate::{
 ///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
 /// does.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StopSignals {
     pub(crate) shared: Arc<Handling>,
 }

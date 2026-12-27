@@ -1,0 +1,293 @@
+//! The command owns the board lock, terminal and log around a recording session.
+
+use super::{
+    log::Log,
+    startup::{self, Space},
+};
+use crate::{
+    ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
+    check::compare,
+    hardware::{UNKNOWN_OUTPUTS, problem},
+};
+use cam_recorder_camera_protocol::{OpenRequest, Opened};
+use cam_recorder_camera_supervisor::{CameraProcess, Event, Supervisor};
+use cam_recorder_config::LoadedSession;
+use cam_recorder_events::{
+    CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
+};
+use cam_recorder_images::PageResidence;
+use cam_recorder_output::RunDirectory;
+use cam_recorder_requests::{Input, Keyboard, Step};
+use cam_recorder_session::{Report, Session};
+use std::{
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    time::{Duration, Instant, SystemTime},
+};
+
+pub(super) type Result<T> = std::result::Result<T, RecordError>;
+
+pub(super) fn hardware(reason: impl ToString) -> RecordError {
+    RecordError::new(RecordProblem::Hardware, reason.to_string())
+}
+
+pub(super) fn resources(reason: impl ToString) -> RecordError {
+    RecordError::new(RecordProblem::Resources, reason.to_string())
+}
+
+impl Controls<'_> {
+    fn interrupted(&self) -> RecordError {
+        match self.inputs.try_recv() {
+            Ok(Input::Failed(error)) => RecordError::new(RecordProblem::Other, error_text(&error)),
+            _ => RecordError::new(RecordProblem::Interrupted, ""),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.signals.is_stopping() {
+            return Err(self.interrupted());
+        }
+        Ok(())
+    }
+
+    fn wait<T: Send + 'static>(&self, work: Step<Result<T>>) -> Result<T> {
+        let result = work
+            .unless_stopped(self.signals)
+            .map_err(|_| self.interrupted())?;
+        self.check()?;
+        result
+    }
+
+    fn step<T: Send + 'static>(
+        &self,
+        name: &str,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.check()?;
+        self.wait(Step::start(name, work).map_err(resources)?)
+    }
+}
+
+/// Keep the same board locked from discovery to the end of capture.
+fn search(
+    cameras: ConnectedCameras,
+    loaded: &LoadedSession,
+    controls: &Controls<'_>,
+    status: &mut RecordStatus,
+) -> Result<(Supervisor, Space)> {
+    let search = Step::start("camera-search", move || {
+        let mut supervisor = cameras.supervisor().map_err(|reason| {
+            RecordError::new(
+                RecordProblem::Discovery,
+                format!("{reason}; {UNKNOWN_OUTPUTS}"),
+            )
+        })?;
+        let mut output = String::new();
+        let searched = ConnectedCameras::discover(&mut supervisor, &mut output);
+        Ok((supervisor, searched, output))
+    })
+    .map_err(resources)?;
+    let result: Result<_> = match search.unless_stopped(controls.signals) {
+        Ok(result) => result,
+        // Give a search that has the board time to release it.
+        Err(search) => search
+            .within(Duration::from_secs(2))
+            .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, UNKNOWN_OUTPUTS))?,
+    };
+    let (supervisor, searched, output) = result?;
+    status.camera_output(&output);
+    let found = controls
+        .check()
+        .and_then(|()| searched.found.map_err(RecordError::from));
+    if let Some(reason) = searched.outputs {
+        let mut error = found.err().unwrap_or_else(|| hardware(""));
+        error.reason = [error.reason, reason]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(error);
+    }
+    let findings = compare(loaded.session.settings(), &found?);
+    let loaded = loaded.clone();
+    let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
+    Ok((supervisor, space))
+}
+
+pub(crate) fn record(
+    cameras: &ConnectedCameras,
+    loaded: LoadedSession,
+    controls: Controls<'_>,
+    status: &mut RecordStatus,
+) -> Result<FinishedSession> {
+    let (mut supervisor, space) = search(cameras.clone(), &loaded, &controls, status)?;
+    let directory = loaded.session.directory().to_owned();
+    let (run, file) = controls.step("new-run", move || {
+        let mut run = RunDirectory::create(&directory, SystemTime::now()).map_err(resources)?;
+        let file = run.create_log().map_err(resources)?;
+        Ok((run, file))
+    })?;
+    let directory = run.path().display().to_string();
+    let mut log = Log::start(file, status)?;
+    log.emit(EventBody::SessionStart(SessionStart {
+        configuration_path: loaded.path.display().to_string(),
+        run_directory: directory.clone(),
+    }));
+    log.emit(space.event());
+    let recovery = loaded.session.settings().recording.auto_recovery;
+    let capture = || capture(&mut supervisor, loaded, space, run, &controls, &mut log);
+    let result = catch_unwind(AssertUnwindSafe(capture)).unwrap_or_else(|panic| {
+        let failure = super::panicked(&*panic);
+        Err(RecordError::new(RecordProblem::Other, failure.to_string()))
+    });
+    let (run, mut finished) = match result {
+        Err(mut error) => {
+            if let Some(end) = supervisor.settle() {
+                log.status.camera_output(&end.output.text);
+                if let Some(reason) = problem(end) {
+                    error.reason = format!("{reason}. {}", error.reason);
+                }
+            }
+            log.failed(&error);
+            (None, Err(error))
+        }
+        Ok(report) => {
+            let outcome = report.outcome;
+            for notice in outcome.notices {
+                log.notice(notice);
+            }
+            let finished = match outcome.problem {
+                Some(problem) => {
+                    let kind = match problem.kind {
+                        ErrorType::Acquisition => RecordProblem::Acquisition,
+                        ErrorType::Publication => RecordProblem::Publication,
+                        ErrorType::Hardware => RecordProblem::Hardware,
+                        _ => RecordProblem::Other,
+                    };
+                    let mut reason = problem.message;
+                    if recovery && kind == RecordProblem::Acquisition {
+                        let notice =
+                            "Automatic recovery is not available. The session ended at the fault.";
+                        log.notice(notice);
+                        reason.push_str(&format!(" {notice}"));
+                    }
+                    Err(RecordError::new(kind, reason))
+                }
+                None if !log.armed && controls.signals.is_stopping() => Err(controls.interrupted()),
+                None => Ok(FinishedSession {
+                    run_directory: Some(directory),
+                    recordings: outcome.recordings,
+                }),
+            };
+            (report.run, finished)
+        }
+    };
+    match log.close(run) {
+        Ok(true) => {
+            if let Ok(session) = &mut finished {
+                session.run_directory = None;
+            }
+        }
+        Ok(false) => {}
+        Err(error) => match &mut finished {
+            Ok(_) => return Err(error),
+            Err(first) => first.reason.push_str(&format!("; {}", error.reason)),
+        },
+    }
+    finished
+}
+
+fn capture(
+    supervisor: &mut Supervisor,
+    loaded: LoadedSession,
+    space: Space,
+    run: RunDirectory,
+    controls: &Controls<'_>,
+    log: &mut Log<'_>,
+) -> Result<Report> {
+    controls.check()?;
+    let mut process = supervisor.start().map_err(hardware)?;
+    controls.check()?;
+    process
+        .open(OpenRequest::from(loaded.session.settings()))
+        .map_err(hardware)?;
+    let requested = loaded.clone();
+    let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
+    let opened = match wait_for_cameras(&mut process, controls) {
+        Ok(opened) => opened,
+        Err(error) => {
+            log.status.camera_output(&process.output().text);
+            return Err(error);
+        }
+    };
+    let pool = controls.wait(pool)?;
+    let applied = startup::read_back(&loaded, &opened, &pool)?;
+    let recording = &applied.settings().recording;
+    let binding = recording
+        .keyboard_enabled
+        .then(|| recording.keyboard_binding.clone());
+    if pool.page_residence() == PageResidence::Present {
+        log.notice("Image memory could not be locked. Check the locked memory limit (ulimit -l).");
+    }
+    for warning in &opened.warnings {
+        log.notice(warning);
+    }
+    process.hand_over(pool).map_err(hardware)?;
+    let (run, plan, events) = controls.step("save-settings", move || {
+        startup::save(run, loaded, opened, applied)
+    })?;
+    let keyboard =
+        if let Some(binding) = binding {
+            let signals = controls.signals.clone();
+            let step = Step::start("open-keyboard", move || {
+                Keyboard::open(io::stdin(), &binding, &signals)
+            })
+            .map_err(resources)?;
+            let keyboard = match step.unless_stopped(controls.signals) {
+                Ok(result) => result,
+                Err(step) => {
+                    drop(step.within(Duration::from_secs(1)));
+                    return Err(controls.interrupted());
+                }
+            };
+            Some(keyboard.map_err(|error| {
+                RecordError::new(RecordProblem::Configuration, error_text(&error))
+            })?)
+        } else {
+            None
+        };
+    let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
+    for event in events {
+        session.announce(event);
+    }
+    let ended = session.capture(process, &controls.inputs);
+    let cleanup = supervisor.settle();
+    if let Some(keyboard) = keyboard
+        && let Err(error) = keyboard.close()
+    {
+        session.announce(EventBody::CleanupFailure(CleanupFailure {
+            stage: CleanupStage::TerminalRestore,
+            error_type: ErrorType::Io,
+            message: error_text(&error),
+        }));
+    }
+    let report = session.finish(&ended, cleanup);
+    log.status.camera_output(&ended.process.output.text);
+    if let Some(end) = cleanup {
+        log.status.camera_output(&end.output.text);
+        if let Some(reason) = problem(end) {
+            log.notice(reason);
+        }
+    }
+    Ok(report)
+}
+
+fn wait_for_cameras(process: &mut CameraProcess<'_>, controls: &Controls<'_>) -> Result<Opened> {
+    loop {
+        controls.check()?;
+        let until = Instant::now() + Duration::from_millis(10);
+        if let Some(Event::Opened(opened)) = process.next(until).map_err(hardware)? {
+            return opened.map_err(hardware);
+        }
+    }
+}
