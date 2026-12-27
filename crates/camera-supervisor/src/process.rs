@@ -533,6 +533,15 @@ impl<'a> CameraProcess<'a> {
         self.end(true)
     }
 
+    /// Interrupt an unanswered open without waiting for its deadline. This ends
+    /// the process as dropping it would, preserving its last messages and the
+    /// identity that ties its shutdown to the cleanup.
+    ///
+    /// Call [`Supervisor::settle`] afterwards, even when stopping the recorder.
+    pub fn abort(mut self) -> End {
+        self.end(false)
+    }
+
     fn request(
         &mut self,
         operation: Operation,

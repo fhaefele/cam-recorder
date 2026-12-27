@@ -389,6 +389,32 @@ fn a_process_that_does_not_read_is_noticed_and_killed() {
 }
 
 #[test]
+fn aborting_an_unanswered_open_preserves_its_cleanup_evidence() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    let launch = process.launch().clone();
+    process.open(request(2)).unwrap();
+    bench.wait_for_board("the open", |board| board.has_begun(Step::Open));
+
+    let ended = process.abort();
+    assert_eq!(ended.launch, launch);
+    assert_eq!(ended.failure, None);
+    assert_eq!(
+        (ended.exit, ended.outputs),
+        (Exit::Signal(9), Outputs::Unknown)
+    );
+    let cleanup = supervisor.settle().unwrap();
+    assert_eq!(cleanup.launch.as_ref(), Some(&launch));
+    assert!(cleanup.is_complete(), "{cleanup:?}");
+    assert!(bench.board().is_safe());
+}
+
+#[test]
 fn a_process_that_opened_no_camera_needs_no_cleanup() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());

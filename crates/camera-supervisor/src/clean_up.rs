@@ -30,8 +30,8 @@ impl CleanUpEnd {
             .is_ok_and(ReleaseReport::outputs_are_safe)
     }
 
-    /// Whether nothing uses the board any more.
-    pub(crate) fn is_complete(&self) -> bool {
+    /// Whether the cleanup confirmed both safe outputs and release of the board.
+    pub fn is_complete(&self) -> bool {
         self.outputs_are_safe()
             && self
                 .report
