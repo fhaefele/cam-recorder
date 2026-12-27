@@ -1,7 +1,9 @@
 //! Reading arguments, and the answers to those that ask for help or are wrong.
 
 use crate::{console, shared::print};
-use cam_recorder_events::{ColorChoice, Failure, Outcome, Style, json_document, usage_error_event};
+use cam_recorder_events::{
+    ColorChoice, Failure, Outcome, Style, json_document, one_line, usage_error_event,
+};
 use clap::{
     Arg, ArgAction, Args, Command, CommandFactory, Parser, ValueEnum,
     builder::{
@@ -272,15 +274,20 @@ impl Wish {
         let document = match self.answer {
             Answer::Text => {
                 if let Some(usage) = usage {
-                    console::tell(&format!("Usage: {usage}\n"));
+                    let _ = console::tell(&format!("Usage: {usage}\n"));
                 }
                 return console::fail(&line, false, self.color);
             }
             Answer::ErrorsOnly => return console::fail(&line, false, self.color),
-            Answer::Document => json_document(&failure),
-            Answer::Event => usage_error_event(&failure),
+            Answer::Document | Answer::Event => {
+                let is_told = console::tell(&one_line(&line.to_string())).is_ok();
+                if self.answer == Answer::Event {
+                    usage_error_event(&failure, is_told)
+                } else {
+                    json_document(&failure)
+                }
+            }
         };
-        let _ = console::fail(&line, false, Color::Never);
         console::report(failure.outcome, &document)
     }
 }

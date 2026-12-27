@@ -166,6 +166,23 @@ fn programs_get_wrong_arguments_as_json_in_the_form_of_the_command() {
     }
 }
 
+/// Otherwise a client that shows only the event hides that a person was not told.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_usage_error_says_that_stderr_took_nothing() {
+    for (errors, is_incomplete) in [("/dev/full", true), ("/dev/null", false)] {
+        let errors = fs::OpenOptions::new().write(true).open(errors).unwrap();
+        let output = command(&["record", "--json"])
+            .stderr(errors)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let event = json_of(&output.stdout);
+        assert_eq!(event["code"], "usage_error");
+        assert_eq!(event["stderr_incomplete"] == true, is_incomplete, "{event}");
+    }
+}
+
 #[test]
 fn an_exposure_that_is_too_long_is_named_for_every_camera() {
     let directory = tempfile::tempdir().unwrap();

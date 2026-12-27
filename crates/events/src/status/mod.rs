@@ -110,14 +110,15 @@ struct Message {
 ///
 /// It has the message twice: where a reader of the stream looks for it, and
 /// where the other commands have it. Nothing is recorded yet, so it may wait
-/// for its reader and is not shortened.
-pub fn usage_error_event(failure: &Failure) -> String {
+/// for its reader and is not shortened. `is_told` says whether stderr took the
+/// message.
+pub fn usage_error_event(failure: &Failure, is_told: bool) -> String {
     let message = failure.to_string();
     let mut line = json::line(&FinalEvent {
         event: "error",
         event_version: Event::VERSION,
         outcome: failure.outcome,
-        stderr_incomplete: false,
+        stderr_incomplete: !is_told,
         details: FinalDetails::Error {
             message: message.clone(),
             diagnostic: failure.diagnostic.as_ref(),

@@ -1199,7 +1199,13 @@ fn wrong_arguments_of_a_recording_are_a_final_event() {
         reason: None,
         diagnostic: None,
     };
-    let line = usage_error_event(&failure);
+    let is_incomplete = |told| {
+        let line = usage_error_event(&failure, told);
+        json_lines(&line)[0]["stderr_incomplete"].clone()
+    };
+    assert_eq!(is_incomplete(false), true);
+    assert_eq!(is_incomplete(true), Value::Null);
+    let line = usage_error_event(&failure, true);
     assert!(line.ends_with("}\n") && line.lines().count() == 1);
     assert_eq!(
         serde_json::from_str::<Value>(&line).unwrap(),
