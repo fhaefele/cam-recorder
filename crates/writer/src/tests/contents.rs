@@ -8,7 +8,7 @@ use cam_recorder_events::{
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_output::SegmentReservation;
 use cam_recorder_recording::{Compression, Playback, Recording, Samples};
-use cam_recorder_segments::{DamageKind, Handoff, Route, TriggerRequest};
+use cam_recorder_segments::{Damage, DamageKind, Handoff, Route, TriggerRequest};
 
 use super::rig::{Delivered, Rig, Setup, damage, hardware_id, sample, session_record};
 use crate::{CapturedImage, Publication, probe::Production};
@@ -168,6 +168,33 @@ fn a_session_of_which_no_recording_can_be_stored_is_refused() {
     assert!(error.contains("an image of camera1 takes"), "{error}");
     let error = refused(&two, (24, 260), mono8, 9000.0);
     assert!(error.contains("exposure"), "{error}");
+}
+
+/// The reader has a limit for the memory that the list of the losses needs.
+#[test]
+fn many_long_error_texts_do_not_make_a_recording_unreadable() {
+    let mut setup = Setup::small();
+    setup.cameras = vec![(ONE, 16, 4), (THREE, 16, 4)];
+    setup.post = 3500;
+    setup.capacity = 1;
+    let mut rig = Rig::new(setup.clone());
+    rig.arm();
+    let reservation = rig.trigger();
+    for _ in 0..setup.post {
+        rig.group(|camera| match camera {
+            ONE => Delivered::Lost(Damage {
+                error_description: Some(",".repeat(600)),
+                ..damage(DamageKind::Corrupt)
+            }),
+            _ => Delivered::Image,
+        });
+    }
+    let (event, recording) = complete(rig.store_ended(reservation));
+    assert!(cause(&event).contains("kind=corrupt_frame;"));
+    assert_eq!(recording.findings().iter().next(), None);
+    let groups: Vec<_> = (0..u64::from(setup.pre + setup.post)).collect();
+    assert_images(&recording, THREE, &groups, setup.format);
+    assert_images(&recording, ONE, &[0, 1], setup.format);
 }
 
 #[test]
