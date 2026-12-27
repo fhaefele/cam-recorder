@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, iter,
-    num::{NonZeroU32, NonZeroU64},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::Arc,
@@ -175,6 +175,8 @@ pub struct Rig {
     pub clock: u64,
     /// Groups that arrive between a request and its commitment.
     pub queued: u32,
+    /// Of the writer.
+    pub threads: NonZeroUsize,
     /// The next group is received at the same time as the one before it.
     pub is_clock_stuck: bool,
     received: u64,
@@ -233,6 +235,7 @@ impl Rig {
             answered: vec![0; setup.cameras.len()],
             clock: HOST_START_NS,
             queued: 0,
+            threads: NonZeroUsize::new(8).unwrap(),
             is_clock_stuck: false,
             received: 0,
             setup,
@@ -473,7 +476,14 @@ impl Rig {
             provisional_outcome,
         } = handoff;
         let session = Arc::clone(&self.session);
-        let written = write_segment_with(reservation, segment, provisional_outcome, session, probe);
+        let written = write_segment_with(
+            reservation,
+            segment,
+            provisional_outcome,
+            session,
+            self.threads,
+            probe,
+        );
         self.publish(slot, written)
     }
 
@@ -485,7 +495,7 @@ impl Rig {
     ) -> (Slot, Written) {
         let session = Arc::clone(&self.session);
         let (segment, outcome) = (handoff.segment, handoff.provisional_outcome);
-        let written = crate::write_segment(reservation, segment, outcome, session);
+        let written = crate::write_segment(reservation, segment, outcome, session, self.threads);
         (handoff.slot, written.unwrap())
     }
 

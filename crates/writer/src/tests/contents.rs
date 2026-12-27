@@ -1,6 +1,6 @@
 //! What a stored recording says, read by the reader of recordings.
 
-use std::{path::Path, sync::Arc};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 use cam_recorder_events::{
     DeviceNanos, RequestSource, SegmentIncomplete, Validity, WriterComplete,
@@ -139,6 +139,14 @@ fn the_time_of_the_trigger_is_that_of_the_last_frame_before_it() {
     assert_eq!(stored, i128::from(*last.iter().max().unwrap()));
     let trigger = &contents.trigger.as_ref().unwrap().attributes;
     assert!(trigger.integer("request_detected_ns").unwrap() < stored);
+}
+
+#[test]
+fn a_single_thread_is_enough() {
+    let mut rig = Rig::new(Setup::small());
+    rig.threads = NonZeroUsize::MIN;
+    let (_, recording) = complete(rig.store_with(Arc::new(Production)));
+    assert_images(&recording, THREE, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
 }
 
 /// Nothing is lost yet when these are refused.

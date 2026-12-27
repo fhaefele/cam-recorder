@@ -66,11 +66,26 @@
 //! before anything else in the file is different, and without room for it the
 //! file stays as it is. Then only a few bytes are replaced and synced at once.
 //!
-//! # Memory
+//! # Threads and memory
 //!
-//! The length of a recording does not matter. Each of the 8 threads needs four
-//! chunks while it compresses, and about two images and a chunk while it
-//! verifies.
+//! Each of the `threads` of a segment needs four chunks while it compresses, and
+//! about two images and a chunk while it verifies. The length of a recording
+//! matters only for its images, which the segment holds until it is published,
+//! and for some numbers per frame.
+//!
+//! Two segments that are written at once need all of that twice, and their
+//! threads compete with those that receive images. So divide the threads among
+//! the writers, for example 8 for one or 4 for each of two. The HDF5 library works
+//! for one of them at a time, so a disk that hangs stops both.
+//!
+//! # Ending a session
+//!
+//! [`write_segment`] and [`Written::rewrite`] cannot be cancelled. After the end
+//! of the acquisition the selector knows every outcome, so wait for the writes in
+//! progress and let each go through the steps above. [`Published::finish`] belongs
+//! to that: until it returns, a power failure can take the final name away. If
+//! the process ends earlier, a file without a final name stays under its temporary
+//! one, and nothing else is lost.
 //!
 //! [`Selector`]: cam_recorder_segments::Selector
 

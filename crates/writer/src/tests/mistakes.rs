@@ -17,7 +17,6 @@ use crate::{
     content::Content,
     hdf5::{File, Value},
     probe::{Place, Probe, Production, Step},
-    store::THREADS,
     verify::verify,
     write::write,
 };
@@ -329,10 +328,10 @@ fn every_value_and_every_unknown_object_is_compared() {
     .unwrap();
     let original = rig.path("original");
     fs::write(&original, []).unwrap();
-    write(&original, &content, THREADS, &Production, &mut (0..0)).unwrap();
+    write(&original, &content, rig.threads, &Production, &mut (0..0)).unwrap();
     let changed = rig.path("changed");
     let restore = || fs::copy(&original, &changed).map(drop).unwrap();
-    let check = || verify(&changed, &content, CompletionState::Incomplete, THREADS);
+    let check = || verify(&changed, &content, CompletionState::Incomplete, rig.threads);
     restore();
     check().unwrap();
 

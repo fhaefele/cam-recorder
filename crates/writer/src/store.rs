@@ -23,10 +23,6 @@ use crate::{
     write,
 };
 
-/// Threads that compress and later verify the images of one segment. More of
-/// them take time away from the threads that receive images.
-pub(crate) const THREADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
-
 /// What became of a segment.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Publication {
@@ -64,6 +60,8 @@ impl From<Publication> for EventBody {
 ///
 /// `outcome` is the one that the segment was handed over with. This takes long
 /// and waits for the disk, so call it on a thread of its own. It does not panic.
+/// The images are compressed and compared by `threads` more threads, see the
+/// [documentation of the crate](crate#threads-and-memory).
 ///
 /// After a failure the file keeps its temporary name. It has what was written
 /// until then and says `verification_failed`. If there is no room for that, it
@@ -74,9 +72,10 @@ pub fn write_segment(
     segment: Segment<CapturedImage>,
     outcome: SegmentOutcome,
     session: Arc<SessionRecord>,
+    threads: NonZeroUsize,
 ) -> Result<Written, WriterFailure> {
     let probe = Arc::new(Production);
-    write_segment_with(reservation, segment, outcome, session, probe)
+    write_segment_with(reservation, segment, outcome, session, threads, probe)
 }
 
 pub(crate) fn write_segment_with(
@@ -84,6 +83,7 @@ pub(crate) fn write_segment_with(
     segment: Segment<CapturedImage>,
     outcome: SegmentOutcome,
     session: Arc<SessionRecord>,
+    threads: NonZeroUsize,
     probe: Arc<dyn Probe>,
 ) -> Result<Written, WriterFailure> {
     let started = Instant::now();
@@ -97,10 +97,10 @@ pub(crate) fn write_segment_with(
         let mut images = 0..0;
         let written = contained(|| {
             probe.reached(Step::Created)?;
-            write::write(file.library_path(), &content, THREADS, &*probe, &mut images)
+            write::write(file.library_path(), &content, threads, &*probe, &mut images)
         });
         let file = match written {
-            Ok(()) => check(file, &images, &content, &*probe)?,
+            Ok(()) => check(file, &images, &content, threads, &*probe)?,
             Err(error) => return Err(mark_failed(file, &images, &error)),
         };
         Ok(Written {
@@ -111,6 +111,7 @@ pub(crate) fn write_segment_with(
             segment,
             outcome,
             session,
+            threads,
             work: started.elapsed(),
             probe,
         })
@@ -131,6 +132,7 @@ pub struct Written {
     segment: Segment<CapturedImage>,
     outcome: SegmentOutcome,
     session: Arc<SessionRecord>,
+    threads: NonZeroUsize,
     /// Lacks the path and the duration.
     report: Publication,
     /// How long the recorder has worked on it.
@@ -161,8 +163,8 @@ impl Written {
             });
             let (report, file) = match replaced {
                 Ok((report, content)) => {
-                    let images = &self.images;
-                    let file = check(file, images, &content, &*self.probe)?;
+                    let (images, threads) = (&self.images, self.threads);
+                    let file = check(file, images, &content, threads, &*self.probe)?;
                     (report, file)
                 }
                 Err(error) => return Err(mark_failed(file, &self.images, &error)),
@@ -309,16 +311,17 @@ fn check(
     file: SegmentFile,
     images: &Range<u64>,
     content: &Content,
+    threads: NonZeroUsize,
     probe: &dyn Probe,
 ) -> Result<SyncedSegment, Failure> {
     let path = file.library_path();
     let checked = contained(|| {
-        verify(path, content, CompletionState::Incomplete, THREADS)?;
+        verify(path, content, CompletionState::Incomplete, threads)?;
         probe.reached(Step::Verified)?;
         if content.is_complete() {
             write::mark(path, images, write::CompletionState::Complete, probe)?;
             probe.reached(Step::MarkedComplete)?;
-            verify(path, content, CompletionState::Complete, THREADS)?;
+            verify(path, content, CompletionState::Complete, threads)?;
         }
         Ok(probe.reached(Step::ReadyToSync)?)
     });

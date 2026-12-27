@@ -129,6 +129,7 @@ fn a_recording_whose_outcome_cannot_be_replaced_is_not_published() {
             handoff.segment,
             handoff.provisional_outcome,
             Arc::clone(&rig.session),
+            rig.threads,
             Arc::new(SecondTime(step, AtomicU32::new(0))),
         );
         rig.fault("the board lost its clock", 0);

@@ -313,7 +313,7 @@ fn store_with_late_fault(
     let (reservation, handoff) = rig.record();
     let (segment, outcome) = (handoff.segment, handoff.provisional_outcome);
     let session = Arc::clone(&rig.session);
-    let written = write_segment_with(reservation, segment, outcome, session, probe);
+    let written = write_segment_with(reservation, segment, outcome, session, rig.threads, probe);
     rig.fault("the board lost its clock", 0);
     before_the_change();
     rig.publish(handoff.slot, written)
