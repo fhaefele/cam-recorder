@@ -22,6 +22,8 @@ pub struct Camera {
     pub bits: u8,
     pub orientation: u32,
     pub exposure_us: f64,
+    /// The setting beside the images, which can be damaged.
+    pub stored_exposure_us: Option<f64>,
     /// Only the log of the session has it.
     pub readout_us: f64,
     pub first_id: u64,
@@ -44,6 +46,8 @@ pub struct Frame {
     pub has_no_id: bool,
     /// Bits of the stored timestamp that are not those of the clock.
     pub flipped_bits: u64,
+    /// Added to its number wherever the file has it.
+    pub id_error: u64,
 }
 
 #[derive(Clone)]
@@ -68,6 +72,7 @@ impl Camera {
             is_lost: false,
             has_no_id: false,
             flipped_bits: 0,
+            id_error: 0,
         };
         Self {
             slot,
@@ -77,6 +82,7 @@ impl Camera {
             bits: 8,
             orientation: 0,
             exposure_us: 1000.0,
+            stored_exposure_us: None,
             readout_us: 2000.0,
             first_id: u64::from(slot) * 1000,
             is_noise: false,
@@ -262,6 +268,7 @@ impl Recording {
                 "hardware_id": camera.id,
                 "orientation_degrees": camera.orientation,
                 "roi": [0, 0, camera.width, camera.height],
+                "exposure_time_us": camera.exposure_us,
             });
             (format!("camera{}", camera.slot), settings)
         });
@@ -274,21 +281,29 @@ impl Recording {
         Value::Object(session).to_string()
     }
 
+    fn loss_source(&self) -> &'static str {
+        match self.clock {
+            "gentl-buffer-acquisition" => "cxp_framegrabber",
+            _ => "framegrabber_sdk",
+        }
+    }
+
     fn losses(&self) -> Vec<(String, Value)> {
         let mut losses = Vec::new();
+        let source = self.loss_source();
         for camera in &self.cameras {
             let frames = camera.frames.iter().enumerate();
             for (index, frame) in frames.filter(|(_, frame)| frame.is_lost) {
                 let id = &camera.id;
                 let frame_id = (!frame.has_no_id).then(|| camera.first_id + index as u64);
                 let entry = json!({
-                    "kind": "dropped_frame", "source": "framegrabber_sdk", "camera_id": id,
+                    "kind": "dropped_frame", "source": source, "camera_id": id,
                     "expected_position": index, "frame_id": frame_id,
                     "reported_by_transport": true,
                 });
                 let known = frame_id.map_or(String::new(), |id| format!("frame_id={id}; "));
                 let text = format!(
-                    "kind=dropped_frame; source=framegrabber_sdk; camera={id}; \
+                    "kind=dropped_frame; source={source}; camera={id}; \
                      expected_position={index}; {known}reported_by_transport=True"
                 );
                 losses.push((text, entry));
@@ -321,7 +336,8 @@ impl Recording {
             .unwrap();
         settings.text("pixel_format", &format!("Mono{}", camera.bits));
         settings.number("bit_depth", i64::from(camera.bits));
-        settings.number("exposure_time_us", camera.exposure_us);
+        let exposure_us = camera.stored_exposure_us.unwrap_or(camera.exposure_us);
+        settings.number("exposure_time_us", exposure_us);
         for name in ["gain_db", "black_level", "gamma"] {
             settings.number(name, 1.0_f64);
         }
@@ -347,7 +363,7 @@ impl Recording {
 
         let count = camera.frames.len();
         let accounting = group.create_group("accounting").unwrap();
-        accounting.text("source", "framegrabber_sdk");
+        accounting.text("source", self.loss_source());
         let lost = (count - stored.len()) as i64;
         for (name, value) in [
             ("accepted_frames", stored.len() as i64),
@@ -369,7 +385,10 @@ impl Recording {
             .map(|frame| camera.time_ns(frame))
             .collect();
         let received: Vec<_> = times.iter().map(|&time| time as i64).collect();
-        let ids: Vec<_> = (camera.first_id..).take(count).collect();
+        let ids: Vec<_> = (camera.first_id..)
+            .zip(&camera.frames)
+            .map(|(id, frame)| id + frame.id_error)
+            .collect();
         let id_source = match self.clock {
             "gentl-buffer-acquisition" => "gentl-delivery-counter",
             _ => "sdk-dma-number",
@@ -402,7 +421,7 @@ impl Recording {
         let status = |frame: &Frame| if frame.is_lost { "dropped" } else { "accepted" };
         seen.dictionary("status", camera.frames.iter().map(status));
         for (name, value) in [
-            ("source", "framegrabber_sdk"),
+            ("source", self.loss_source()),
             ("clock_source", "host-monotonic"),
             ("device_clock_source", self.clock),
             ("device_clock_reason", ""),

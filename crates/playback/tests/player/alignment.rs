@@ -294,3 +294,53 @@ fn a_moved_session_keeps_its_alignment() {
     let browser = Browser::of_files(&[Path::new(&new.join("clip.h5"))]);
     assert_eq!(browser.recording()["alignment"], "timestamps");
 }
+
+/// The last two images of camera 2 come late by a period, and the damaged number
+/// of the last one says that this is the next pulse.
+#[test]
+fn a_frame_number_without_a_reason_is_no_evidence() {
+    let mut late = Camera::new(2, 0..9);
+    late.frames[7].late_ns = 5_050_000;
+    late.frames[8].late_ns = 5_000_000;
+    late.frames[8].id_error = 1;
+    let mut recording = Recording::new(vec![Camera::new(1, 1..10), late]);
+    // A real loss of another camera explains nothing.
+    for (is_lost, reason) in [
+        (false, "frame identifier sequence"),
+        (true, "a jump in the frame numbers"),
+    ] {
+        recording.cameras[0].frames[4].is_lost = is_lost;
+        let (_directory, browser) = written(&recording);
+        let described = browser.recording();
+        assert_eq!(described["valid"], !is_lost);
+        let error = described["timestamps"]["error"].as_str().unwrap();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+/// One changed bit makes camera 2 seem almost a whole period late.
+#[test]
+fn an_exposure_time_that_something_else_contradicts_is_no_evidence() {
+    let mut recording = Recording::simple(0);
+    for camera in &mut recording.cameras {
+        camera.exposure_us = 4900.0;
+    }
+    recording.cameras[1].stored_exposure_us = Some(19.140625);
+    for (configured, reason) in [
+        (
+            true,
+            "exposure_time_us contradicts the applied configuration",
+        ),
+    ] {
+        recording.configured = configured;
+        let (_directory, browser) = written(&recording);
+        let described = browser.recording();
+        assert_eq!(described["alignment"], json!(null));
+        let error = described["timestamps"]["error"].as_str().unwrap();
+        assert!(error.contains(reason), "{error}");
+        let id = described["recording_id"].as_str().unwrap();
+        assert!(browser.frame(id, 1, "timestamps").is_err());
+        let both = "0 1 2 3 4 5 6 7 8 9";
+        assert_eq!(shown(&browser, &recording, "recorded"), [both, both]);
+    }
+}

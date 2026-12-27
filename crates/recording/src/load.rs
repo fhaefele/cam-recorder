@@ -182,7 +182,11 @@ impl Loader<'_> {
         let has_toml = self.container.contains(&toml);
         let session_file = has_toml.then(|| self.session_file(&toml, applied.object()));
         if let Some(Err(problem)) = &session_file {
-            self.findings.add(Impact::Evidence, &toml, problem.reason());
+            let impact = match problem {
+                session_file::Problem::Contradiction(_) => Impact::Frames,
+                _ => Impact::Evidence,
+            };
+            self.findings.add(impact, &toml, problem.reason());
         }
         if !has_toml && attributes.contains("configuration_sha256") {
             // The recorder writes both or none.
@@ -592,7 +596,7 @@ impl Loader<'_> {
         {
             let result = consistency::times(statuses, &times, of_images);
             let place = format!("{group}/timestamp_ns");
-            self.note(Impact::Evidence, &place, result.map_err(Unreadable::from));
+            self.note(Impact::Frames, &place, result.map_err(Unreadable::from));
         }
         let column = ("frame_id", Column::U64);
         if !has_shared_ids {
@@ -637,7 +641,7 @@ impl Loader<'_> {
             if contents.unreadable_evidence == 0 {
                 let evidence = contents.evidence.as_deref().unwrap_or_default();
                 let result = consistency::reported(rows, evidence, hardware_id);
-                self.note(Impact::Evidence, &group, result.map_err(Unreadable::from));
+                self.note(Impact::Frames, &group, result.map_err(Unreadable::from));
             }
             last_before_trigger = contents
                 .configuration
@@ -669,7 +673,7 @@ impl Loader<'_> {
             && *own != Value::Text(of_images.clone())
         {
             let problem = "source contradicts that of the images";
-            self.findings.add(Impact::Evidence, frame_ids, problem);
+            self.findings.add(Impact::Frames, frame_ids, problem);
         }
     }
 
@@ -680,7 +684,7 @@ impl Loader<'_> {
         if !times.windows(2).all(|pair| pair[0] < pair[1]) {
             let place = format!("{group}/timestamp_ns");
             let problem = "the times of the frames do not increase";
-            self.findings.add(Impact::Evidence, &place, problem);
+            self.findings.add(Impact::Frames, &place, problem);
         }
         Some(times)
     }
@@ -737,7 +741,7 @@ impl Loader<'_> {
             self.findings.add(Impact::Evidence, &camera.group, problem);
         }
         for problem in consistency::repeated(camera, &contents.configuration) {
-            self.findings.add(Impact::Evidence, &camera.group, problem);
+            self.findings.add(Impact::Frames, &camera.group, problem);
         }
         let Some(window) = contents.configuration.window() else {
             return;
@@ -760,7 +764,7 @@ impl Loader<'_> {
 
     fn check_order(&mut self, contents: &Contents) {
         for (camera, problem) in timeline::check_order(contents) {
-            self.findings.add(Impact::Evidence, &camera.group, problem);
+            self.findings.add(Impact::Frames, &camera.group, problem);
         }
     }
 
@@ -784,7 +788,7 @@ impl Loader<'_> {
             Err(_) if !valid && consistency::has_known_boundaries(contents) => return,
             Err(problem) => {
                 let place = "/Video/recording/recording_trigger";
-                self.findings.add(Impact::Evidence, place, problem);
+                self.findings.add(Impact::Frames, place, problem);
                 return;
             }
         };
@@ -803,7 +807,7 @@ impl Loader<'_> {
                 let source = camera.frame_id_source.as_deref();
                 let result = last.and_then(|last| consistency::boundary(boundary, last, source));
                 let result = result.map_err(Unreadable::from);
-                self.note(Impact::Evidence, &camera.group, result);
+                self.note(Impact::Frames, &camera.group, result);
             }
         }
     }

@@ -52,12 +52,16 @@ pub(crate) fn observed(recording: &Recording) -> Observed {
 /// A transfer ends when the sensor was exposed and read out. Cameras that
 /// received the same pulse therefore differ by the difference of these times.
 /// Without them the images could be paired one pulse off and look right, so they
-/// are never guessed.
+/// are never guessed. For the same reason, nothing is proven with a file that
+/// contradicts itself about its frames.
 pub(crate) fn comparable(
     recording: &Recording,
     observed: &Observed,
     path: &Path,
 ) -> Result<Vec<CameraFrames>, String> {
+    if let Some(finding) = recording.findings().against_frames() {
+        return Err(finding.to_string());
+    }
     let contents = recording.contents();
     let clock = common_clock(contents)?;
     let delays = delays_ns(contents, &session_log::readout_times_us(path, contents)?)?;
