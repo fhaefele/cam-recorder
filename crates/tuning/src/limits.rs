@@ -69,6 +69,7 @@ pub struct Limits {
     /// A frame period has to be longer by this share than the shortest one that a
     /// camera can follow, because a camera ignores a trigger that comes too early.
     pub rate_margin: f64,
+    /// The values for a camera that is missing here are only checked by reading them back.
     pub cameras: BTreeMap<CameraName, CameraRanges>,
 }
 

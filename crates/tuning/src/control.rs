@@ -891,7 +891,7 @@ impl Tuning {
         self.cameras = CameraState::Recovering;
     }
 
-    /// The cameras were opened again, or could not be.
+    /// The cameras were opened again with [`Self::current`], or the owner gave up trying.
     ///
     /// While the settings are unlocked, live images must run already. Otherwise the
     /// returned action starts images with a fresh history.
