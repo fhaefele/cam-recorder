@@ -1,7 +1,7 @@
 //! What the report shows of the things that went wrong.
 
 use crate::{
-    doubts::{SECOND_NS, correspondence, timing},
+    doubts::{SECOND_NS, correspondence, skipped, timing, transport},
     run::*,
 };
 use cam_recorder_run_report::{Incident, RunReport};
@@ -48,7 +48,7 @@ fn an_early_stall_does_not_hide_a_later_failure() {
     assert_eq!(stall.last_time.0 - stall.time.0, 99 * SECOND_NS);
     assert_eq!(stall.cameras, ["SYN-A"]);
     assert_eq!(of(&report, "cleanup-failure").len(), 1);
-    assert_eq!(report.incidents().omitted().total(), 0);
+    assert_eq!(report.incidents().omitted().count(), 0);
     let text = report.text();
     let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 4 to 103, acquisition 1): \
                     camera-timing: camera SYN-A has irregular frames: 1 stall\n";
@@ -183,11 +183,23 @@ fn no_kind_of_problem_displaces_another() {
     }
     assert_eq!(of(&report, "integrity-fault")[0].count, 40);
     let text = report.text();
-    let sentence = "Not shown: integrity-fault acquisition-error=8, \
-                    integrity-fault of an unknown kind=8, lifecycle=8\n";
-    assert!(text.contains(sentence), "{text}");
+    let rest = [
+        ("integrity-fault acquisition-error", 162, 1620),
+        ("integrity-fault of an unknown kind", 163, 1630),
+        ("lifecycle", 160, 1600),
+    ];
     let omitted = &document(&report)["runtime"]["failures_omitted"];
-    assert_eq!(omitted["lifecycle"], 8);
+    for (what, last_line, after_start) in rest {
+        let sentence =
+            format!("Not shown: 8 more {what}, the last at 0.000 s (line {last_line})\n");
+        assert!(text.contains(&sentence), "{text}");
+        let mut entries = omitted.as_array().unwrap().iter();
+        let entry = entries.find(|one| one["last_line"] == last_line).unwrap();
+        assert_eq!(entry["count"], 8);
+        assert_eq!(entry["camera_ids"], json!([]));
+        assert_eq!(entry["last_monotonic_ns"], 1000 + after_start);
+    }
+    assert_eq!(omitted.as_array().unwrap().len(), 3);
 }
 
 /// Everything that was left out is counted once, however often it is repeated.
@@ -199,6 +211,86 @@ fn a_repeated_problem_that_is_not_shown_counts_once() {
     }
     run.stop();
     let report = run.report();
-    let omitted = report.incidents().omitted();
-    assert_eq!((omitted.get("lifecycle"), omitted.total()), (1, 1));
+    let omitted: Vec<_> = report.incidents().omitted().collect();
+    assert_eq!(omitted.len(), 1);
+    // The reader of the report still learns how long it went on.
+    assert_eq!((omitted[0].count, omitted[0].last_line), (1, 38));
+}
+
+/// Two cameras can have the same trouble, one of them all the time.
+#[test]
+fn a_camera_does_not_displace_another_one() {
+    let mut run = Run::start();
+    let write = |run: &mut Run, camera: &str, stalls: u64| {
+        let cameras = json!({camera: timing(&json!({"stall_count": stalls}))["SYN-A"]});
+        run.event("camera-timing", json!({"cameras": cameras}));
+    };
+    for doublings in 0..40 {
+        write(&mut run, "SYN-A", 1 << doublings);
+    }
+    write(&mut run, "SYN-C", 1);
+    run.wait(3600 * SECOND_NS);
+    // It is no news, but it still happens.
+    write(&mut run, "SYN-A", 1 << 39);
+    for count in 0..40 {
+        skipped(&mut run, "SYN-A", 1 + count);
+    }
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    let report = run.report();
+    for event in ["camera-timing", "integrity-fault"] {
+        let entries = of(&report, event);
+        let by = |camera: &str| entries.iter().filter(|one| one.cameras == [camera]).count();
+        assert_eq!((by("SYN-A"), by("SYN-C")), (32, 1), "{event}");
+    }
+    let text = report.text();
+    let sentence = "Not shown: 8 more camera-timing of camera SYN-A, the last at 1 h 0 min 0.000 s (line 45)\n";
+    assert!(text.contains(sentence), "{text}");
+    let sentence = "Not shown: 8 more integrity-fault skipped-frame-triggers of camera SYN-A, ";
+    assert!(text.contains(sentence), "{text}");
+}
+
+#[test]
+fn the_list_stays_short_however_many_cameras_a_log_names() {
+    let mut run = Run::start();
+    for number in 0..3000 {
+        skipped(&mut run, &format!("SYN-{number}"), 1);
+    }
+    run.stop();
+    let report = run.report();
+    assert!(report.incidents().iter().count() < 200);
+    let omitted = report.incidents().omitted().map(|one| one.count);
+    let shown = report.incidents().iter().count() as u64;
+    assert_eq!(shown + omitted.sum::<u64>(), 3000);
+}
+
+/// The same words about another recording or camera are another problem.
+#[test]
+fn the_recording_and_the_camera_separate_problems() {
+    let mut run = Run::start();
+    let failure = json!({"error": "No space left on device"});
+    run.accept("one");
+    run.accept("two");
+    for name in ["one", "two", "one"] {
+        run.about(name, "writer-failure", failure.clone());
+    }
+    for camera in ["SYN-A", "SYN-C", "SYN-C"] {
+        let fault = run.event("integrity-fault", transport(2));
+        fault["camera_id"] = json!(camera);
+    }
+    let report = run.report();
+    let failures = of(&report, "writer-failure").into_iter();
+    let failures: Vec<_> = failures
+        .map(|one| (one.recording.clone().unwrap(), one.count))
+        .collect();
+    assert_eq!(failures, [(id("one"), 2), (id("two"), 1)]);
+    let faults = of(&report, "integrity-fault").into_iter();
+    let faults: Vec<_> = faults.map(|one| (&*one.cameras[0], one.count)).collect();
+    assert_eq!(faults, [("SYN-A", 1), ("SYN-C", 2)]);
+    // The count of a camera has every line.
+    let by_camera = report.incidents().by_camera();
+    let by_camera: Vec<_> = by_camera
+        .map(|(camera, kinds)| (camera, kinds.get("transport")))
+        .collect();
+    assert_eq!(by_camera, [("SYN-A", 1), ("SYN-C", 2)]);
 }

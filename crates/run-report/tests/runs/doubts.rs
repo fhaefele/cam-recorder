@@ -27,7 +27,7 @@ pub fn correspondence(group: u64) -> Value {
         "frame_timestamps_ns": {"SYN-A": 1, "SYN-C": 10_000_001}})
 }
 
-fn transport(overflows: u64) -> Value {
+pub fn transport(overflows: u64) -> Value {
     let counters = |overflows| {
         json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
             "overflow_count": overflows, "camera_frame_lost_count": 0,
@@ -629,9 +629,11 @@ fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
     // The files call themselves valid, so somebody has to look.
     assert!(report.has_errors());
     let text = report.text();
-    let sentence = "Outcome: doubtful - recordings that log and files call valid may hold images \
-                    of different Frame Triggers. Check the link of camera SYN-C\n";
-    assert!(text.contains(sentence), "{text}");
+    let sentences = "\n  Outcome: doubtful - a fault in the log can concern recordings that log and \
+        files call valid\n  Doubtful recordings: camera SYN-C skipped Frame Triggers, so images of \
+        different cameras with the same number may not be from the same moment\n  What to do: \
+        check the doubtful recordings before you use them, and the link of camera SYN-C\n";
+    assert!(text.contains(sentences), "{text}");
     assert!(text.contains("Faults of camera SYN-C: skipped-frame-triggers=1"));
     let runtime = &document(&report)["runtime"];
     assert_eq!(
@@ -654,6 +656,11 @@ fn a_located_skip_does_not_affect_the_recordings_before_it() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Valid), ("two", Invalid)]);
     assert_eq!(report.outcome(), Outcome::Explained);
+    // The next session would have the same trouble.
+    let text = report.text();
+    let sentence = "\n  What to do: check the link of camera SYN-C, which skipped Frame Triggers\n";
+    assert!(text.contains(sentence), "{text}");
+    assert!(!text.contains("oubtful recordings"), "{text}");
 }
 
 /// After a skip all groups are shifted until the cameras start again.
@@ -939,7 +946,7 @@ fn the_hint_to_the_camera_stays_next_to_a_contradiction() {
     skipped(&mut run, "SYN-C", 1);
     run.recover();
     run.record("two", End::Valid);
-    // Its only recording is marked as invalid, so its camera is not named.
+    // Its only recording is marked as invalid, but its link needs a look too.
     run.recover();
     run.record("three", End::Invalid);
     skipped(&mut run, "SYN-A", 1);
@@ -952,22 +959,40 @@ fn the_hint_to_the_camera_stays_next_to_a_contradiction() {
     );
     assert_eq!(report.outcome(), Outcome::Inconsistent);
     let text = report.text();
-    let sentence = "something is missing or damaged. Doubtful recordings may hold images of \
-                    different Frame Triggers. Check the link of camera SYN-C\n";
+    assert!(
+        text.contains("Doubtful recordings: camera SYN-C skipped"),
+        "{text}"
+    );
+    let sentence = "What to do: check the doubtful recordings before you use them, and the link \
+                    of cameras SYN-A, SYN-C\n";
     assert!(text.contains(sentence), "{text}");
 }
 
 #[test]
-fn a_doubt_without_a_skip_names_no_camera_to_check() {
+fn a_doubt_without_a_skip_tells_what_to_do_too() {
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.event("integrity-fault", transport(2));
+    run.recover();
+    // Its fault does not concern a recording.
+    run.event("integrity-fault", transport(3))["camera_id"] = json!("SYN-C");
     run.stop();
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Doubtful);
     let text = report.text();
-    let sentence = "Outcome: doubtful - log and files agree, but a fault can concern recordings \
-                    that they call valid\n";
+    let sentences = "Doubtful recordings: images may be missing or not belong together\n  \
+                     What to do: check the doubtful recordings before you use them, and the link \
+                     of camera SYN-A\n";
+    assert!(text.contains(sentences), "{text}");
+
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let facts =
+        json!({"kind": "acquisition-error", "error_type": "timeout", "reason": "synthetic"});
+    run.event("recovery-started", json!({"fault": facts}));
+    run.stop();
+    let text = run.report().text();
+    let sentence = "What to do: check the doubtful recordings before you use them\n";
     assert!(text.contains(sentence), "{text}");
 }
 

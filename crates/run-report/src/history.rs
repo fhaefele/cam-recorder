@@ -4,8 +4,9 @@ use crate::{
     Excerpt, Incidents, Tally,
     clock::{Position, SinceStart},
     counters::{self, Readings},
-    faults::{self, Doubt, Faults},
+    faults::{self, Doubt, Faults, Place},
     harmless::Meaning,
+    incidents::Described,
     problems::{Problems, shortened},
 };
 use cam_recorder_events::{
@@ -369,6 +370,10 @@ impl History {
 
     fn faults(&mut self, at: Position, record: &Record, body: &EventBody) {
         self.faults.lost_frame(at, record, body);
+        if let EventBody::FrameLoss(FrameLoss::Observed(loss)) = body {
+            let camera = std::slice::from_ref(&loss.camera_id);
+            self.faults.blame(record, Place::Here, camera);
+        }
         match body {
             EventBody::IntegrityCounters(reading) => {
                 self.readings.add(reading);
@@ -380,6 +385,8 @@ impl History {
                 let recording = body.segment().and_then(|it| self.by_id.get(&it.event_id));
                 let recording = recording.copied();
                 for change in counters::changes(event).into_iter().filter(has_risen) {
+                    self.faults
+                        .blame(record, Place::Here, &[change.camera.to_owned()]);
                     let counter = (change.camera, change.counter);
                     let faults = &mut self.faults;
                     let affected = faults.rose_during_handover(at, record, counter, recording);
@@ -390,8 +397,13 @@ impl History {
         }
         for (fault, place) in faults::in_event(body) {
             let (is_new, affected) = self.faults.observe(at, record, fault, place);
-            self.incidents
-                .fault(at.line, record, body, (fault, place, is_new));
+            let described = Described::of(&fault.evidence);
+            self.faults.blame(record, place, &described.cameras);
+            let is_repeated = !is_new && place != Place::Here;
+            if !is_repeated {
+                self.incidents
+                    .fault(at.line, record, body, fault, described);
+            }
             self.doubt(affected);
         }
     }

@@ -114,6 +114,27 @@ fn a_log_without_an_end_tells_what_can_still_be_on() {
     assert!(!text.contains("clean stop"), "{text}");
 }
 
+/// What can still be used is the first question after a crash.
+#[test]
+fn a_valid_recording_is_only_valid_up_to_the_end_of_a_cut_log() {
+    let sentence = "\n  Valid recordings: they have no known fault up to the end of the log. A \
+                    fault that was not logged any more would be missing here\n";
+    let mut run = Run::start();
+    run.record("two", End::Invalid);
+    let is_final = |report: &RunReport| document(report)["summary"]["request_states_final"].clone();
+    let report = run.report();
+    assert!(!report.text().contains("Valid recordings"));
+    assert_eq!(is_final(&report), json!(false));
+    run.record("one", End::Valid);
+    let report = run.report();
+    assert!(report.text().contains(sentence), "{}", report.text());
+    assert_eq!(is_final(&report), json!(false));
+    run.stop();
+    let report = run.report();
+    assert!(!report.text().contains("Valid recordings"));
+    assert_eq!(is_final(&report), json!(true));
+}
+
 /// The recorder has ended for certain here.
 #[test]
 fn a_damaged_line_does_not_mean_that_the_recorder_is_running() {

@@ -1,7 +1,7 @@
 //! What went wrong during a session, as far as its log tells.
 
 use crate::{
-    faults::{Place, late_cameras},
+    faults::late_cameras,
     harmless::Meaning,
     problems::{plural, shortened},
     tally::Tally,
@@ -14,11 +14,17 @@ use std::{
     num::NonZeroU64,
 };
 
-/// Each kind of event and of fault has its own limit, so that a long list of one
-/// kind cannot displace another one.
-const MAX_OF_KIND: usize = 32;
+/// Each kind of event and of fault has its own limit for each camera, so that a
+/// long list of one cannot displace another one.
+const MAX_OF_GROUP: usize = 32;
+/// Groups of their own for a camera. A damaged log can name ever more cameras,
+/// which then share the group without a camera.
+const MAX_CAMERA_GROUPS: usize = 64;
 /// Conditions that are remembered to recognise a repeated one.
 const MAX_KNOWN: usize = 4096;
+
+/// Kinds of faults that this version does not know, in [`Omitted::kind`].
+pub(crate) const UNKNOWN_KIND: &str = "unknown";
 
 /// A problem that one or more events tell of in the same way.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,14 +48,30 @@ pub struct Incident {
     pub description: String,
 }
 
+/// Problems of one kind that were left out of the list because it has enough of
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Omitted {
+    /// The name of the event.
+    pub event: &'static str,
+    /// The kind of an integrity fault. Kinds that this version does not know
+    /// are together under `unknown`.
+    pub kind: Option<String>,
+    pub cameras: Vec<String>,
+    pub count: u64,
+    /// The last line that tells of one of them.
+    pub last_line: u64,
+    pub last_time: HostNanos,
+}
+
 /// The problems of a session, and how many there were for each camera.
 #[derive(Clone, Debug, Default)]
 pub struct Incidents {
     kept: Vec<Incident>,
-    kept_of_kind: BTreeMap<String, usize>,
-    omitted: Tally,
-    /// Where a condition is in `kept`, by its hash. Nothing if it was left out.
-    known: HashMap<u64, Option<usize>>,
+    groups: Vec<Group>,
+    group_of: HashMap<Kind, usize>,
+    /// Where a condition is told, by its hash.
+    known: HashMap<u64, Place>,
     /// The same for the irregular frames of a camera.
     irregular: HashMap<(NonZeroU64, String), Irregular>,
     by_camera: BTreeMap<String, Tally>,
@@ -57,9 +79,29 @@ pub struct Incidents {
     serious: bool,
 }
 
+/// The event, the kind of a fault and the cameras.
+type Kind = (&'static str, Option<String>, Vec<String>);
+
+/// The problems with the same event, kind of fault and cameras.
+#[derive(Clone, Debug)]
+struct Group {
+    kept: usize,
+    /// With a count of zero as long as there is room.
+    omitted: Omitted,
+}
+
+/// Where a problem is told.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// Its index in the list.
+    Kept(usize),
+    /// The index of the group that counts it.
+    Omitted(usize),
+}
+
 #[derive(Clone, Debug)]
 struct Irregular {
-    index: Option<usize>,
+    place: Place,
     first: Irregularity,
     last: Irregularity,
 }
@@ -70,10 +112,10 @@ impl Incidents {
         self.kept.iter()
     }
 
-    /// How many are not in [`iter`](Self::iter), by the event and the kind of
-    /// fault.
-    pub fn omitted(&self) -> &Tally {
-        &self.omitted
+    /// What is not in [`iter`](Self::iter).
+    pub fn omitted(&self) -> impl Iterator<Item = &Omitted> {
+        let omitted = self.groups.iter().map(|group| &group.omitted);
+        omitted.filter(|omitted| omitted.count > 0)
     }
 
     /// The kinds of integrity faults and lost frames by serial number.
@@ -123,23 +165,20 @@ impl Incidents {
         self.add(incident);
     }
 
-    /// A fault that only repeats what an earlier line said is not shown again.
     pub(crate) fn fault(
         &mut self,
         line: u64,
         record: &Record,
         body: &EventBody,
-        (fault, place, is_new): (&Fault, Place, bool),
+        fault: &Fault,
+        described: Described,
     ) {
         self.serious = true;
-        if !is_new && place != Place::Here {
-            return;
-        }
         let Described {
             kind,
             cameras,
             facts,
-        } = describe(&fault.evidence);
+        } = described;
         for camera in &cameras {
             self.count(camera, &kind);
         }
@@ -167,21 +206,22 @@ impl Incidents {
             && !now.is_news_after(&known.first)
         {
             known.last = known.last.with(&now);
-            if let Some(index) = known.index {
-                self.kept[index].repeat(line, record.monotonic_ns);
-                let description = known.first.describe(&known.last, camera);
+            let place = known.place;
+            let description = known.first.describe(&known.last, camera);
+            self.repeat(place, line, record.monotonic_ns);
+            if let Place::Kept(index) = place {
                 self.kept[index].description = shortened(description);
             }
             return;
         }
-        let index = self.keep(Incident {
+        let place = self.keep(Incident {
             cameras: vec![camera.to_owned()],
             ..Incident::new(line, record, body, now.describe(&now, camera))
         });
         let has_room = self.irregular.len() < MAX_KNOWN && camera.len() <= 512;
         if has_room || self.irregular.contains_key(&key) {
             let entry = Irregular {
-                index,
+                place,
                 first: now,
                 last: now,
             };
@@ -200,33 +240,79 @@ impl Incidents {
 
     fn add(&mut self, incident: Incident) {
         let condition = incident.condition();
-        match self.known.get(&condition) {
-            Some(Some(index)) => self.kept[*index].repeat(incident.line, incident.time),
-            Some(None) => {}
-            None => {
-                let index = self.keep(incident);
-                if self.known.len() < MAX_KNOWN {
-                    self.known.insert(condition, index);
-                }
+        if let Some(&place) = self.known.get(&condition) {
+            return self.repeat(place, incident.line, incident.time);
+        }
+        let place = self.keep(incident);
+        if self.known.len() < MAX_KNOWN {
+            self.known.insert(condition, place);
+        }
+    }
+
+    fn repeat(&mut self, place: Place, line: u64, time: HostNanos) {
+        match place {
+            Place::Kept(index) => {
+                let incident = &mut self.kept[index];
+                incident.count += 1;
+                (incident.last_line, incident.last_time) = (line, time);
+            }
+            Place::Omitted(group) => {
+                let omitted = &mut self.groups[group].omitted;
+                (omitted.last_line, omitted.last_time) = (line, time);
             }
         }
     }
 
-    /// Returns where it is, or nothing if it was left out.
-    fn keep(&mut self, incident: Incident) -> Option<usize> {
-        let kind = match incident.kind.as_deref() {
-            None => incident.event.to_owned(),
-            Some(kind) if KINDS.contains(&kind) => format!("{} {kind}", incident.event),
-            Some(_) => format!("{} of an unknown kind", incident.event),
-        };
-        let kept = self.kept_of_kind.entry(kind.clone()).or_default();
-        if *kept == MAX_OF_KIND {
-            self.omitted.add(&kind);
-            return None;
+    fn keep(&mut self, incident: Incident) -> Place {
+        let incident = incident.shortened();
+        let index = self.group(&incident);
+        let group = &mut self.groups[index];
+        if group.kept < MAX_OF_GROUP {
+            group.kept += 1;
+            self.kept.push(incident);
+            return Place::Kept(self.kept.len() - 1);
         }
-        *kept += 1;
-        self.kept.push(incident.shortened());
-        Some(self.kept.len() - 1)
+        group.omitted.count += 1;
+        let place = Place::Omitted(index);
+        self.repeat(place, incident.line, incident.time);
+        place
+    }
+
+    /// The index of the group that an incident belongs to.
+    fn group(&mut self, incident: &Incident) -> usize {
+        let kind = incident.kind.as_deref();
+        let kind = kind.map(|kind| {
+            if KINDS.contains(&kind) {
+                kind
+            } else {
+                UNKNOWN_KIND
+            }
+        });
+        let mut key = (
+            incident.event,
+            kind.map(str::to_owned),
+            incident.cameras.clone(),
+        );
+        if !self.group_of.contains_key(&key) && self.group_of.len() >= MAX_CAMERA_GROUPS {
+            key.2.clear();
+        }
+        if let Some(&index) = self.group_of.get(&key) {
+            return index;
+        }
+        let (event, kind, cameras) = key.clone();
+        self.groups.push(Group {
+            kept: 0,
+            omitted: Omitted {
+                event,
+                kind,
+                cameras,
+                count: 0,
+                last_line: incident.line,
+                last_time: incident.time,
+            },
+        });
+        self.group_of.insert(key, self.groups.len() - 1);
+        self.groups.len() - 1
     }
 }
 
@@ -256,12 +342,6 @@ impl Incident {
         hasher.finish()
     }
 
-    fn repeat(&mut self, line: u64, time: HostNanos) {
-        self.count += 1;
-        self.last_line = line;
-        self.last_time = time;
-    }
-
     fn shortened(self) -> Self {
         Self {
             kind: self.kind.map(shortened),
@@ -273,7 +353,7 @@ impl Incident {
     }
 }
 
-/// The kinds of faults that [`describe`] knows.
+/// The kinds of faults that [`Described::of`] knows.
 const KINDS: [&str; 8] = [
     "transport",
     "failed-observation",
@@ -285,81 +365,86 @@ const KINDS: [&str; 8] = [
     "missing-group-member",
 ];
 
-struct Described {
+/// A fault in words.
+pub(crate) struct Described {
     kind: String,
-    cameras: Vec<String>,
+    /// The cameras that caused it, if it tells.
+    pub(crate) cameras: Vec<String>,
     facts: Option<String>,
 }
 
-fn describe(evidence: &FaultEvidence) -> Described {
-    let described = |kind: &str, cameras, facts: String| Described {
-        kind: kind.into(),
-        cameras,
-        facts: (!facts.is_empty()).then_some(facts),
-    };
-    match evidence {
-        FaultEvidence::Transport(fault) => {
-            let increments = fault.increments.iter();
-            let increments = increments.map(|(counter, more)| format!("{counter} +{more}"));
-            let facts = increments.collect::<Vec<_>>().join(", ");
-            described("transport", vec![fault.camera_id.clone()], facts)
-        }
-        FaultEvidence::FailedObservation(fault) | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
-            let kind = match evidence {
-                FaultEvidence::FailedObservation(_) => "failed-observation",
-                _ => "delivery-id-discontinuity",
-            };
-            let shown = |id: Option<u64>| id.map_or("unknown".into(), |id| id.to_string());
-            let facts = format!(
-                "frame {} after {}, {}",
-                shown(fault.frame_id),
-                shown(fault.previous_frame_id),
-                fault.status
-            );
-            described(kind, vec![fault.camera_id.clone()], facts)
-        }
-        FaultEvidence::FrameTriggerCorrespondence(fault) => {
-            let late = late_cameras(&fault.frame_intervals_ns, fault.frame_period_ns);
-            let facts = late.iter().map(|(camera, more)| {
-                format!(
-                    "{camera} came {} late",
-                    plural(*more, "Frame Trigger", "Frame Triggers")
-                )
-            });
-            let facts = facts.collect::<Vec<_>>().join(", ");
-            let cameras = late.into_iter().map(|(camera, _)| camera).collect();
-            described("frame-trigger-correspondence", cameras, facts)
-        }
-        FaultEvidence::SkippedFrameTriggers(counts) => {
-            let facts = format!(
-                "camera {} delivered {} for {}",
-                counts.camera_id,
-                plural(counts.delivered_frames, "frame", "frames"),
-                plural(
-                    counts.generated_frame_triggers,
-                    "Frame Trigger",
-                    "Frame Triggers"
-                )
-            );
-            let cameras = vec![counts.camera_id.clone()];
-            described("skipped-frame-triggers", cameras, facts)
-        }
-        FaultEvidence::AcquisitionError { error_type } => {
-            described("acquisition-error", Vec::new(), error_type.to_string())
-        }
-        FaultEvidence::InvalidObservation {} => {
-            described("invalid-observation", Vec::new(), String::new())
-        }
-        FaultEvidence::MissingGroupMember { expected, observed } => {
-            let missing = expected.iter().filter(|camera| !observed.contains(camera));
-            let missing: Vec<_> = missing.cloned().collect();
-            let facts = format!("no frame of {}", missing.join(", "));
-            described("missing-group-member", missing, facts)
-        }
-        FaultEvidence::Other { kind, facts } => {
-            let camera = facts.get("camera_id").and_then(|camera| camera.as_str());
-            let cameras = camera.map(str::to_owned).into_iter().collect();
-            described(kind, cameras, String::new())
+impl Described {
+    pub(crate) fn of(evidence: &FaultEvidence) -> Self {
+        let described = |kind: &str, cameras, facts: String| Described {
+            kind: kind.into(),
+            cameras,
+            facts: (!facts.is_empty()).then_some(facts),
+        };
+        match evidence {
+            FaultEvidence::Transport(fault) => {
+                let increments = fault.increments.iter();
+                let increments = increments.map(|(counter, more)| format!("{counter} +{more}"));
+                let facts = increments.collect::<Vec<_>>().join(", ");
+                described("transport", vec![fault.camera_id.clone()], facts)
+            }
+            FaultEvidence::FailedObservation(fault)
+            | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
+                let kind = match evidence {
+                    FaultEvidence::FailedObservation(_) => "failed-observation",
+                    _ => "delivery-id-discontinuity",
+                };
+                let shown = |id: Option<u64>| id.map_or("unknown".into(), |id| id.to_string());
+                let facts = format!(
+                    "frame {} after {}, {}",
+                    shown(fault.frame_id),
+                    shown(fault.previous_frame_id),
+                    fault.status
+                );
+                described(kind, vec![fault.camera_id.clone()], facts)
+            }
+            FaultEvidence::FrameTriggerCorrespondence(fault) => {
+                let late = late_cameras(&fault.frame_intervals_ns, fault.frame_period_ns);
+                let facts = late.iter().map(|(camera, more)| {
+                    format!(
+                        "{camera} came {} late",
+                        plural(*more, "Frame Trigger", "Frame Triggers")
+                    )
+                });
+                let facts = facts.collect::<Vec<_>>().join(", ");
+                let cameras = late.into_iter().map(|(camera, _)| camera).collect();
+                described("frame-trigger-correspondence", cameras, facts)
+            }
+            FaultEvidence::SkippedFrameTriggers(counts) => {
+                let facts = format!(
+                    "camera {} delivered {} for {}",
+                    counts.camera_id,
+                    plural(counts.delivered_frames, "frame", "frames"),
+                    plural(
+                        counts.generated_frame_triggers,
+                        "Frame Trigger",
+                        "Frame Triggers"
+                    )
+                );
+                let cameras = vec![counts.camera_id.clone()];
+                described("skipped-frame-triggers", cameras, facts)
+            }
+            FaultEvidence::AcquisitionError { error_type } => {
+                described("acquisition-error", Vec::new(), error_type.to_string())
+            }
+            FaultEvidence::InvalidObservation {} => {
+                described("invalid-observation", Vec::new(), String::new())
+            }
+            FaultEvidence::MissingGroupMember { expected, observed } => {
+                let missing = expected.iter().filter(|camera| !observed.contains(camera));
+                let missing: Vec<_> = missing.cloned().collect();
+                let facts = format!("no frame of {}", missing.join(", "));
+                described("missing-group-member", missing, facts)
+            }
+            FaultEvidence::Other { kind, facts } => {
+                let camera = facts.get("camera_id").and_then(|camera| camera.as_str());
+                let cameras = camera.map(str::to_owned).into_iter().collect();
+                described(kind, cameras, String::new())
+            }
         }
     }
 }

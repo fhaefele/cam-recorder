@@ -46,7 +46,7 @@ pub use accounting::{FileRole, RequestState};
 pub use clock::SinceStart;
 pub use excerpt::Excerpt;
 pub use facts::{Condition, Facts, StoredCamera};
-pub use incidents::{Incident, Incidents};
+pub use incidents::{Incident, Incidents, Omitted};
 pub use settings::SettingsState;
 pub use tally::Tally;
 
@@ -114,8 +114,8 @@ pub enum Outcome {
     /// missing or damaged.
     Inconsistent,
     /// Log and files agree, but a fault in the log can concern recordings that
-    /// both call valid. If a camera skipped a Frame Trigger, they can hold images
-    /// of different ones.
+    /// both call valid. Images can be missing in them, or images of different
+    /// cameras in one group were not taken at the same moment.
     Doubtful,
     /// Every request and every file is accounted for, but something went wrong:
     /// a recording is not valid, or the session had a fault.

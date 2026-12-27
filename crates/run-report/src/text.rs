@@ -1,8 +1,8 @@
 //! The report as text for people.
 
 use crate::{
-    Condition, FileRole, Incident, OtherRole, Outcome, RequestState, RunReport, SettingsState,
-    Tally, directory::LOG_NAME, history::History,
+    Condition, FileRole, Incident, Omitted, OtherRole, Outcome, RequestState, RunReport,
+    SettingsState, Tally, directory::LOG_NAME, history::History, incidents::UNKNOWN_KIND,
 };
 use cam_recorder_events::SessionEnd;
 use cam_recorder_recording::report::safe;
@@ -17,6 +17,9 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
         lines.push(format!("{}{}", "  ".repeat(indent), safe(&text)));
     };
     line(1, format!("Outcome: {}", explain(report)));
+    for sentence in advice(report) {
+        line(1, sentence);
+    }
     let history = &report.log.history;
     if let Some(last) = history.last_ns {
         let duration = shown(history.since_start(last));
@@ -153,9 +156,8 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
     for incident in history.incidents.iter() {
         line(2, happened(incident, history));
     }
-    let omitted = history.incidents.omitted();
-    if omitted.total() > 0 {
-        line(2, format!("Not shown: {}", counted(omitted)));
+    for omitted in history.incidents.omitted() {
+        line(2, left_out(omitted, history));
     }
 
     for (label, sentences) in [
@@ -227,12 +229,12 @@ fn captures(history: &History) -> Vec<String> {
     changes.collect()
 }
 
-fn explain(report: &RunReport) -> String {
+fn explain(report: &RunReport) -> &'static str {
     let history = &report.log.history;
     let is_open = report.log.absence.is_none()
         && history.other_version.is_none()
         && history.shutdown.is_none();
-    let sentence = match report.outcome() {
+    match report.outcome() {
         Outcome::Unknown if is_open => {
             "unknown - the recorder is still running or was ended without a clean stop"
         }
@@ -241,7 +243,7 @@ fn explain(report: &RunReport) -> String {
             "inconsistent - log and files contradict each other, or something is missing or damaged"
         }
         Outcome::Doubtful => {
-            "doubtful - log and files agree, but a fault can concern recordings that they call valid"
+            "doubtful - a fault in the log can concern recordings that log and files call valid"
         }
         Outcome::Explained => {
             "explained - every request and file is accounted for, but something went wrong"
@@ -250,39 +252,90 @@ fn explain(report: &RunReport) -> String {
             "complete - no request was accepted, and nothing went wrong"
         }
         Outcome::Complete => "complete - every accepted request has a valid recording",
-    };
-    let cameras = skipping_cameras(report);
-    if cameras.is_empty() {
-        return sentence.into();
     }
+}
+
+/// What the states of the recordings mean, and what to do.
+fn advice(report: &RunReport) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let history = &report.log.history;
+    if report.count(RequestState::Valid) > 0 && !history.is_whole() {
+        sentences.push(
+            "Valid recordings: they have no known fault up to the end of the log. A fault that \
+             was not logged any more would be missing here"
+                .into(),
+        );
+    }
+    let requests = report.requests.iter().zip(&history.requests);
+    let doubtful = requests.filter(|(request, _)| request.state == RequestState::Doubtful);
+    let segments = doubtful.map(|(_, logged)| logged.recording.segment());
+    let doubtful: BTreeSet<_> = segments
+        .map(|segment| segment.capture_acquisition_index)
+        .collect();
+    let mut suspects = history.faults.skipping_cameras(None);
+    if doubtful.is_empty() {
+        if !suspects.is_empty() {
+            let cameras = named(&suspects);
+            sentences.push(format!(
+                "What to do: check the link of {cameras}, which skipped Frame Triggers"
+            ));
+        }
+        return sentences;
+    }
+    let mut skipping = BTreeSet::new();
+    for acquisition in doubtful {
+        skipping.extend(history.faults.skipping_cameras(Some(acquisition)));
+        suspects.extend(history.faults.blamed_cameras(acquisition));
+    }
+    sentences.push(if skipping.is_empty() {
+        "Doubtful recordings: images may be missing or not belong together".into()
+    } else {
+        format!(
+            "Doubtful recordings: {} skipped Frame Triggers, so images of different cameras \
+             with the same number may not be from the same moment",
+            named(&skipping)
+        )
+    });
+    let link = if suspects.is_empty() {
+        String::new()
+    } else {
+        format!(", and the link of {}", named(&suspects))
+    };
+    sentences.push(format!(
+        "What to do: check the doubtful recordings before you use them{link}"
+    ));
+    sentences
+}
+
+fn named(cameras: &BTreeSet<&str>) -> String {
     let word = if cameras.len() == 1 {
         "camera"
     } else {
         "cameras"
     };
-    let hint = format!(
-        "may hold images of different Frame Triggers. Check the link of {word} {}",
-        cameras.join(", ")
-    );
-    if report.outcome() == Outcome::Doubtful {
-        format!("doubtful - recordings that log and files call valid {hint}")
-    } else {
-        format!("{sentence}. Doubtful recordings {hint}")
-    }
+    let cameras: Vec<_> = cameras.iter().copied().collect();
+    format!("{word} {}", cameras.join(", "))
 }
 
-/// The cameras that make recordings doubtful because they skipped a Frame
-/// Trigger.
-fn skipping_cameras(report: &RunReport) -> Vec<&str> {
-    let history = &report.log.history;
-    let requests = report.requests.iter().zip(&history.requests);
-    let doubtful = requests.filter(|(request, _)| request.state == RequestState::Doubtful);
-    let cameras = doubtful.flat_map(|(_, logged)| {
-        let acquisition = logged.recording.segment().capture_acquisition_index;
-        history.faults.skipping_cameras(acquisition)
-    });
-    let cameras: BTreeSet<_> = cameras.collect();
-    cameras.into_iter().collect()
+fn left_out(omitted: &Omitted, history: &History) -> String {
+    let kind = match omitted.kind.as_deref() {
+        None => String::new(),
+        Some(UNKNOWN_KIND) => " of an unknown kind".into(),
+        Some(kind) => format!(" {kind}"),
+    };
+    let cameras: BTreeSet<_> = omitted.cameras.iter().map(String::as_str).collect();
+    let cameras = if cameras.is_empty() {
+        String::new()
+    } else {
+        format!(" of {}", named(&cameras))
+    };
+    format!(
+        "Not shown: {} more {}{kind}{cameras}, the last at {} (line {})",
+        omitted.count,
+        omitted.event,
+        shown(history.since_start(omitted.last_time)),
+        omitted.last_line
+    )
 }
 
 fn yes(is: bool) -> &'static str {

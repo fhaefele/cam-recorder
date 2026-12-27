@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// Objects whose keys are words of the session.
-const WITH_FREE_KEYS: [&str; 8] = [
+const WITH_FREE_KEYS: [&str; 7] = [
     "summary.request_states",
     "summary.publication_counts",
     "runtime.event_counts",
@@ -17,7 +17,6 @@ const WITH_FREE_KEYS: [&str; 8] = [
     "runtime.request_decisions",
     "runtime.request_sources",
     "runtime.camera_faults",
-    "runtime.failures_omitted",
 ];
 
 /// Adds the keys of an object, and those of the objects in it, as one path each.
@@ -50,7 +49,8 @@ report: artifacts changed_during_inspection errors errors_omitted kind metadata_
     warnings_omitted
 summary: accepted_count aliases_count artifact_count artifact_list_complete
     capture_complete_count discovered_artifact_count hardware_ids inspection_error_count
-    invalid_count publication_counts rejected_count request_states stored_frame_count
+    invalid_count publication_counts rejected_count request_states request_states_final
+    stored_frame_count
     stored_frame_count_complete total_size_bytes uninspected_artifact_count valid_count
     validity_unavailable_count
 requests: accepted capture_acquisition_index configuration_revision configured_input
@@ -74,6 +74,7 @@ runtime.configuration_revisions: configuration_revision configuration_sha256 fps
     post_trigger_frames pre_trigger_frames requested_configuration_sha256
 runtime.failures: acquisition_index camera_ids count event event_id kind last_line
     last_monotonic_ns line message monotonic_ns
+runtime.failures_omitted: camera_ids count event kind last_line last_monotonic_ns
 ";
 
 /// Scripts depend on the keys. Who changes this list also has to change the
@@ -83,6 +84,9 @@ fn version_2_has_these_keys() {
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.event("integrity-fault", correspondence(41));
+    for number in 0..40 {
+        run.event("lifecycle", json!({"state": format!("unknown-{number}")}));
+    }
     run.write("broken.h5", b"synthetic");
     run.write("note.txt", b"synthetic");
     run.tune();

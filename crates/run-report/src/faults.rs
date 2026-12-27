@@ -79,6 +79,8 @@ pub(crate) struct Faults {
     known: HashSet<u64>,
     /// Why no recording of the session is beyond doubt.
     everywhere: Option<String>,
+    /// The cameras of faults that can be from any acquisition.
+    blamed: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +88,8 @@ struct Acquisition {
     /// Why no recording of the acquisition is beyond doubt.
     everywhere: Option<String>,
     first: Option<Position>,
+    /// The cameras that its faults name.
+    blamed: BTreeSet<String>,
     /// How many Frame Triggers each camera skipped in known groups of frames.
     located: BTreeMap<String, u64>,
     /// The cameras that a count named, whether or not the skips are located.
@@ -125,11 +129,38 @@ impl Faults {
         self.everywhere.as_deref().or_else(of_acquisition)
     }
 
-    /// The cameras that skipped Frame Triggers in an acquisition.
-    pub(crate) fn skipping_cameras(&self, acquisition: NonZeroU64) -> BTreeSet<&str> {
-        let acquisition = self.acquisitions.get(&acquisition).into_iter();
-        let cameras = acquisition.flat_map(|one| one.counted.iter().chain(one.located.keys()));
+    /// The cameras that skipped Frame Triggers, in one acquisition or in all.
+    pub(crate) fn skipping_cameras(&self, acquisition: Option<NonZeroU64>) -> BTreeSet<&str> {
+        let is_meant = |index: NonZeroU64| acquisition.is_none_or(|wanted| wanted == index);
+        let meant = self
+            .acquisitions
+            .iter()
+            .filter(|(index, _)| is_meant(**index));
+        let cameras = meant.flat_map(|(_, one)| one.counted.iter().chain(one.located.keys()));
         cameras.map(String::as_str).collect()
+    }
+
+    /// The cameras of the faults that can concern an acquisition.
+    pub(crate) fn blamed_cameras(&self, acquisition: NonZeroU64) -> BTreeSet<&str> {
+        let own = self.acquisitions.get(&acquisition).into_iter();
+        let cameras = own.flat_map(|one| &one.blamed).chain(&self.blamed);
+        cameras.map(String::as_str).collect()
+    }
+
+    /// Notes the cameras of a fault, so that somebody can look at them.
+    pub(crate) fn blame(&mut self, record: &Record, place: Place, cameras: &[String]) {
+        let blamed = if place == Place::Session {
+            &mut self.blamed
+        } else if let Some(acquisition) = self.acquisition(record.acquisition_index) {
+            &mut acquisition.blamed
+        } else {
+            return;
+        };
+        for camera in cameras {
+            if blamed.len() < MAX_CAMERAS && camera.len() <= MAX_ID_BYTES {
+                blamed.insert(camera.clone());
+            }
+        }
     }
 
     /// Notes a line that cannot be read. It can tell of any fault.

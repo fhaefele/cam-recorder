@@ -5,8 +5,9 @@
 //! recording that cannot be read lacks the keys for its content.
 
 use crate::{
-    Condition, Excerpt, Facts, Incident, OtherRole, Outcome, RecordingReport, RequestReport,
-    RequestState, RunReport, SettingsState, Tally, accounting::FileRole, history::LoggedSettings,
+    Condition, Excerpt, Facts, Incident, Omitted, OtherRole, Outcome, RecordingReport,
+    RequestReport, RequestState, RunReport, SettingsState, Tally, accounting::FileRole,
+    history::LoggedSettings,
 };
 use cam_recorder_events::{RecordingResult, SessionEnd, ShutdownComplete};
 use cam_recorder_recording::report;
@@ -90,6 +91,9 @@ struct Summary<'a> {
     rejected_count: u64,
     /// The accepted requests by their state. All states are there.
     request_states: BTreeMap<&'static str, u64>,
+    /// The log has the whole session. Otherwise a fault of a recording that is
+    /// called valid can be missing in it.
+    request_states_final: bool,
     discovered_artifact_count: u64,
     artifact_count: u64,
     aliases_count: u64,
@@ -143,6 +147,7 @@ impl<'a> Summary<'a> {
             request_states: RequestState::ALL
                 .map(|state| (state.as_str(), report.count(state)))
                 .into(),
+            request_states_final: report.log.history.is_whole(),
             discovered_artifact_count: report.recordings.len() as u64,
             artifact_count: files.len() as u64,
             aliases_count: (report.recordings.len() - files.len()) as u64,
@@ -410,8 +415,19 @@ struct Runtime<'a> {
     /// Kinds of faults and lost frames by the serial number of the camera.
     camera_faults: BTreeMap<&'a str, &'a Tally>,
     failures: Vec<Failure<'a>>,
-    /// How many are not in `failures`, by the event and the kind of fault.
-    failures_omitted: &'a Tally,
+    /// What is not in `failures`.
+    failures_omitted: Vec<OmittedFailures<'a>>,
+}
+
+/// Problems with the same event, kind and cameras.
+#[derive(Serialize)]
+struct OmittedFailures<'a> {
+    event: &'static str,
+    kind: Option<&'a str>,
+    camera_ids: &'a [String],
+    count: u64,
+    last_line: u64,
+    last_monotonic_ns: u64,
 }
 
 #[derive(Serialize)]
@@ -478,7 +494,24 @@ impl<'a> Runtime<'a> {
             configuration_revisions: revisions.collect(),
             camera_faults: history.incidents.by_camera().collect(),
             failures: history.incidents.iter().map(Failure::new).collect(),
-            failures_omitted: history.incidents.omitted(),
+            failures_omitted: history
+                .incidents
+                .omitted()
+                .map(OmittedFailures::new)
+                .collect(),
+        }
+    }
+}
+
+impl<'a> OmittedFailures<'a> {
+    fn new(omitted: &'a Omitted) -> Self {
+        Self {
+            event: omitted.event,
+            kind: omitted.kind.as_deref(),
+            camera_ids: &omitted.cameras,
+            count: omitted.count,
+            last_line: omitted.last_line,
+            last_monotonic_ns: omitted.last_time.0,
         }
     }
 }
