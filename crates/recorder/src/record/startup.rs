@@ -20,6 +20,7 @@ pub(super) struct Space {
     budget: Budget,
     available: Available,
     pub preview_warning: Option<String>,
+    pub player_warning: Option<String>,
 }
 
 impl Space {
@@ -54,13 +55,19 @@ impl Space {
         }
         let access = check_output(directory).map_err(resources)?;
         let available = Available::measure(&ThisMachine, &access.probed).map_err(resources)?;
-        let preview_warning = budget.fit_preview(available.memory_bytes);
+        let (preview_warning, player_warning) =
+            budget.fit_web(available.memory_bytes, &ThisMachine);
         budget.require(&available, directory).map_err(resources)?;
         Ok(Self {
             budget,
             available,
             preview_warning,
+            player_warning,
         })
+    }
+
+    pub fn player_enabled(&self) -> bool {
+        self.budget.player_bytes != 0
     }
 
     pub fn allocate(self, loaded: &LoadedSession) -> Result<ImagePool> {
@@ -80,6 +87,7 @@ impl Space {
             writer_overhead_bytes: budget.writer_overhead_bytes as u64,
             preview_worker_bytes: Some(budget.preview_worker_bytes as u64),
             preview_worker_cpu_percent: Some(budget.preview_worker_cpu_percent),
+            player_bytes: Some(budget.player_bytes as u64),
             safety_margin_bytes: budget.safety_margin_bytes as u64,
             peak_memory_bytes: budget.peak_memory_bytes as u64,
             disk_artifact_bytes: budget.disk_artifact_bytes as u64,

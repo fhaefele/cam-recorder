@@ -77,6 +77,56 @@ fn only_the_optional_worker_can_be_left_out() {
     assert_eq!(both, alone);
 }
 
+#[test]
+fn the_player_never_displaces_live_or_consumes_the_safety_margin() {
+    let system = Machine {
+        memory: Ok(u64::MAX),
+        disk: Ok(u64::MAX),
+    };
+    let mut settings = two_cameras(2048);
+    settings.recording.recording_capacity = 10_000;
+    let live = budget(&settings);
+    let total = live.peak_memory_bytes - live.safety_margin_bytes + (2048_u128 << 20);
+    let margin = total.div_ceil(20);
+    assert!(margin > live.safety_margin_bytes);
+    let needed = u64::try_from(total + margin).unwrap();
+    let mut both = live.clone();
+    assert_eq!(both.fit_web(needed, &system), (None, None));
+    assert_eq!(both.player_bytes, 2048 << 20);
+    assert_eq!(both.safety_margin_bytes, margin);
+    assert_eq!(both.peak_memory_bytes, u128::from(needed));
+    assert_eq!(both.pool_slots(), live.pool_slots());
+    assert_eq!(both.disk_total_bytes, live.disk_total_bytes);
+    assert_eq!(both.fit_web(needed, &system), (None, None));
+    assert_eq!(both.peak_memory_bytes, u128::from(needed));
+    for memory in [Ok(needed - 1), Err(io::ErrorKind::PermissionDenied)] {
+        let limited = Machine {
+            memory,
+            disk: Ok(u64::MAX),
+        };
+        let (preview, player) = both.fit_web(u64::MAX, &limited);
+        assert!(preview.is_none());
+        assert!(player.unwrap().contains("memory limits"));
+        assert_eq!(both, live);
+    }
+    let (preview, player) = both.fit_web(needed - 1, &system);
+    assert!(preview.is_none());
+    assert!(player.unwrap().contains("memory"));
+    assert_eq!(both, live);
+
+    settings.preview.enabled = false;
+    let mut alone = budget(&settings);
+    assert_eq!(alone.fit_web(u64::MAX, &system), (None, None));
+    assert_eq!(alone.player_bytes, 0);
+    let required = u64::try_from(alone.peak_memory_bytes).unwrap();
+    assert_eq!(both.fit_web(required - 1, &system), (None, None));
+    assert!(both.memory_shortage(required - 1).is_some());
+    let (preview, player) = both.fit_web(required, &system);
+    assert!(preview.unwrap().contains("memory"));
+    assert!(player.is_none());
+    assert_eq!(both, alone);
+}
+
 /// The numbers were calculated by the Python recorder for equal sessions. It has
 /// two working groups instead of four, because only one process handles images.
 #[test]
@@ -561,6 +611,10 @@ struct Machine {
 }
 
 impl System for Machine {
+    fn playback_headroom(&self) -> io::Result<u64> {
+        self.available_memory_bytes()
+    }
+
     fn available_memory_bytes(&self) -> io::Result<u64> {
         self.memory.map_err(io::Error::from)
     }

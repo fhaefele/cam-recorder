@@ -150,6 +150,9 @@ pub(crate) fn record(
         run_directory: run.path().display().to_string(),
     }));
     log.emit(space.event());
+    if let Some(warning) = &space.player_warning {
+        log.notice(warning);
+    }
     let recovery = loaded.session.settings().recording.auto_recovery;
     // Retain the last evidence across an unwind, even after capture and before
     // the session has produced its summary.
