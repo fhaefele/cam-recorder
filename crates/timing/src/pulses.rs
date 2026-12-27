@@ -278,10 +278,13 @@ impl AuditDecision {
             Self::Mismatch { pulses, cameras } => {
                 let counts: Vec<String> = cameras
                     .iter()
-                    .map(|c| format!("{} delivered {}", names[c.camera].as_ref(), c.received))
+                    .map(|c| {
+                        let name = names[c.camera].as_ref();
+                        format!("camera {name} delivered {} frames", c.received)
+                    })
                     .collect();
                 format!(
-                    "{pulses} Frame Triggers were generated, but {} frames",
+                    "{pulses} Frame Triggers were generated, but {}",
                     counts.join(" and ")
                 )
             }
@@ -766,7 +769,8 @@ mod tests {
         );
         assert_eq!(
             run(Ok(quiet(200, &[199, 201]))),
-            "200 Frame Triggers were generated, but left delivered 199 and right delivered 201 frames"
+            "200 Frame Triggers were generated, but camera left delivered 199 frames \
+             and camera right delivered 201 frames"
         );
         assert_eq!(
             run(unsettled(UnsettledReason::FramesQueued { camera: 1 })),

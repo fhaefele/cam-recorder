@@ -1076,8 +1076,10 @@ fn a_generator_faster_than_its_rate_is_reported_with_a_camera_and_a_group() {
     assert_eq!(
         audit,
         format!(
-            "imaWorx pulses and frames contradict each other: the frame of left in group {group} \
-             ended {early_us:.1} us before its Frame Trigger can have caused it"
+            "imaWorx pulses and frames contradict each other: the frame of camera left in \
+             group {group} ended {early_us:.1} us before its Frame Trigger can have caused it. \
+             Either the generator is faster than its setting, or a setting of the camera \
+             differs from the one read back, or the counter misses pulses"
         )
     );
 }
