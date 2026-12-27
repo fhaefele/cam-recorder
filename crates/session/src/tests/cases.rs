@@ -71,16 +71,20 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
 
     // The failed baseline and the stop arrive on the same turn. The camera
     // answer is processed first, but the stop must still prevent a second start.
-    let done = play_with_inputs(
-        &Story {
-            stop_ms: 12,
-            ..story(1)
-        },
-        true,
-    );
-    assert_eq!(done.outcome.problem, None);
-    assert!(done.outcome.notices.is_empty());
-    assert_eq!(done.outcome.summary.accepted(), 0);
+    for stop_ms in [1, 12] {
+        let done = play_with_inputs(
+            &Story {
+                stop_ms,
+                ..story(1)
+            },
+            true,
+        );
+        assert_eq!(done.starts, 1);
+        assert_eq!(done.outcome.problem, None);
+        assert!(done.outcome.notices.is_empty());
+        assert_eq!(done.outcome.summary.accepted(), 0);
+        assert_eq!(done.report.outcome(), RunOutcome::Explained);
+    }
 }
 
 #[test]

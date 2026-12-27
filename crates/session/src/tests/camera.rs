@@ -234,7 +234,7 @@ pub struct Cameras {
     group_limit: u64,
     reading_interval: u64,
     running: Option<Running>,
-    starts: u64,
+    pub starts: u64,
     /// The pulse of the first camera's image in each group that was sent, and when the last
     /// image of the group was received.
     pub groups: Vec<(u64, u64)>,

@@ -334,9 +334,16 @@ pub fn check(story: &Story, done: &Done) {
         assert_eq!(done.outcome.problem, None, "{}", show());
         // The report mentions values that are missing in between.
         let is_partial = |trouble: &Trouble| matches!(trouble, Trouble::Alternating { .. });
-        if !story.troubles.iter().any(is_partial) {
-            let expected = RunOutcome::Complete;
-            assert_eq!(done.report.outcome(), expected, "{}", show());
+        // An interrupted baseline never ran the generator. There is no final
+        // count for inspect to verify, even after a successful release.
+        let interrupted = story.troubles.iter().any(|trouble| {
+            matches!(trouble, Trouble::UnsettledStart { starts } if done.starts <= *starts)
+        });
+        if interrupted {
+            assert_eq!(summary.accepted(), 0, "{}", show());
+            assert_eq!(done.report.outcome(), RunOutcome::Explained, "{}", show());
+        } else if !story.troubles.iter().any(is_partial) {
+            assert_eq!(done.report.outcome(), RunOutcome::Complete, "{}", show());
         }
     } else if !done.was_accused {
         let outcome = done.report.outcome();
