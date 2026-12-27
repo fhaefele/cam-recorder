@@ -351,7 +351,7 @@ fn an_alignment_retry_shows_invalidation_even_when_the_publication_poll_stalls()
     browser.wait_for("document.querySelector('#status').textContent.includes('Paused')");
     browser.click("#about");
     browser
-        .wait_for("document.querySelector('#session-verdict').textContent.includes('no answer')");
+        .wait_for("document.querySelector('#session-verdict').textContent.includes('no answer before the time limit')");
     feed.observe(&invalidation(&request));
     browser.click("#align-again");
     browser.wait_for(

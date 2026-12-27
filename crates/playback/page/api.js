@@ -114,7 +114,7 @@ function whole(response, signal) {
 }
 
 function explained(error, signal) {
-  if (signal.reason?.name === 'TimeoutError') return Error('no answer within 10 seconds');
+  if (signal.reason?.name === 'TimeoutError') return Error('no answer before the time limit');
   if (signal.aborted) return signal.reason;
   if (error instanceof TypeError) return Error('the viewer does not answer, it may have been stopped');
   return error;
