@@ -69,6 +69,40 @@ fn all_gaps_have(part: &str) -> String {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn operator_status_stays_readable_beside_the_rate_clock_and_jpeg_indicator() {
+    let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut status = crate::recorder::status("writer_busy");
+    status.last_decline = Some("The previous recording is still being published".into());
+    recorder.reporter.report(status);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    browser.resize(810, 800);
+    browser.click("#low-bandwidth");
+    browser.wait_for("!document.querySelector('#bandwidth-status').hidden");
+    browser.wait_for(
+        "document.querySelector('#status').textContent.includes('still being published')",
+    );
+    let visible = "(() => {
+        const bar = document.querySelector('#status-bar');
+        const status = document.querySelector('#status');
+        return !document.querySelector('#adjustments').hidden
+          && bar.scrollWidth <= bar.clientWidth && bar.getBoundingClientRect().right <= innerWidth
+          && status.clientWidth >= 200 && status.scrollWidth <= status.clientWidth
+          && status.scrollHeight <= status.clientHeight
+          && document.querySelector('main').clientHeight >= 400;
+      })()";
+    assert_eq!(browser.run(visible), true);
+
+    browser.run(
+        "window.answer = () => new Response(JSON.stringify({
+            error: 'The recorder refused this connection. Close another live page and try again.'
+         }), {status: 503}); 0",
+    );
+    browser.wait_for("document.querySelector('#status').textContent.includes('try again.')");
+    assert_eq!(browser.run(visible), true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "?layout=large");
@@ -77,6 +111,7 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
         browser.run("window.answer = withHeader(header => header.cameras.shift()); 0");
         browser.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
         assert_eq!(browser.run(&format!("{GAPS}[1]")), "");
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         // The other camera keeps replacing its canvas during the gap.
         browser.run("window.other = document.querySelectorAll('.card canvas')[1]; 0");
         browser.wait_for("!window.other.isConnected");
@@ -87,6 +122,55 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
         browser.run("window.answer = null");
         wait_for_images(&mut browser);
     }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_viewing_rate_starts_over_after_a_stale_image() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    let automatic = "[...document.querySelectorAll('#auto-hdr, #auto-clahe')]";
+    browser.run(
+        "window.viewing = () => [...document.querySelectorAll('.card .rate')]
+           .map(rate => Number(rate.textContent.match(/Viewing ([0-9.]+) fps/)[1])); 0",
+    );
+    let live = "viewing().length === 2 && viewing().every(rate => rate > 0)";
+    browser.wait_for(live);
+    browser.wait_for(&format!("{automatic}.every(button => !button.disabled)"));
+
+    // Keep delivering distinct groups, but the first camera's image is already old.
+    browser.run("window.answer = withHeader(header => header.cameras[0].age_ms = 2000); 0");
+    browser.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
+    assert_eq!(
+        browser.run(&format!("{automatic}.every(button => button.disabled)")),
+        true
+    );
+    let rates = browser.run("viewing()");
+    assert_eq!(rates[0].as_f64(), Some(0.0));
+    assert!(rates[1].as_f64().unwrap() > 0.0);
+
+    // Read the first fresh image before more images can establish a new rate.
+    browser.run(
+        "new MutationObserver((changes, observer) => {
+           if (!document.querySelector('.card').hasAttribute('data-stale')) {
+             window.firstRate = viewing()[0];
+             observer.disconnect();
+           }
+         }).observe(document.querySelector('.card .view'), {childList: true});
+         window.answer = null",
+    );
+    browser.wait_for("window.firstRate !== undefined");
+    assert_eq!(browser.run("window.firstRate").as_f64(), Some(0.0));
+    browser.wait_for(live);
+    browser.wait_for(&format!("{automatic}.every(button => !button.disabled)"));
+
+    browser.run("window.answer = () => Promise.reject(TypeError('disconnected')); 0");
+    browser.wait_for(&link("lost"));
+    assert_eq!(browser.run("viewing()"), json!([0, 0]));
+    browser.run("window.answer = null");
+    browser.wait_for(&link("connected"));
+    browser.wait_for(live);
 }
 
 #[test]
@@ -111,6 +195,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
             "window.answer = withHeader(header => {{ {change}; }}); 0"
         ));
         browser.wait_for(&all_gaps_have(problem));
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         assert_eq!(browser.run(&link("connected")), true, "{change}");
         assert_eq!(browser.run(SHOWN), shown, "{change}");
         browser.run("window.answer = null");
@@ -122,6 +207,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
             "window.answer = withHeader(header => {{ {change}; }}); 0"
         ));
         browser.wait_for(&link("lost"));
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         browser.run("window.answer = null");
         wait_for_images(&mut browser);
     }
@@ -503,6 +589,10 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
     }
     assert_eq!(text(&mut browser, "#adjusted-camera"), "camera2");
     assert_eq!(
+        browser.run("document.querySelector('#auto-clahe').disabled"),
+        true
+    );
+    assert_eq!(
         browser.run("document.querySelector('#native').ariaPressed"),
         "true"
     );
@@ -554,4 +644,94 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
     assert_eq!(shown[0]["samples"][48], 101);
     assert_eq!(shown[1]["samples"][0], 131);
     assert_eq!(shown[2]["samples"][0], 100);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", |_, camera, x, _| {
+        if camera == CameraName::Camera2 {
+            1
+        } else if x % 16 < 8 {
+            64
+        } else {
+            192
+        }
+    });
+    let mut first = start(&recorder, "?panel=focus");
+    first.click("#focus-enabled");
+    let peak = "document.querySelector('#focus-ratio').textContent === '100.0%'";
+    let empty =
+        "[...document.querySelectorAll('#focus-values dd')].every(d => d.textContent === '—')";
+    first.wait_for(peak);
+    assert_eq!(text(&mut first, "#focus-quality"), "Reliable");
+    assert!(text(&mut first, "#focus-age").ends_with(" ms"));
+    for change in [
+        "header.cameras.shift()",
+        "delete header.cameras[0].focus",
+        "if (header.cameras[0].focus) header.cameras[0].focus.revision = '0'",
+    ] {
+        first.run(&format!(
+            "window.answer = withHeader(header => {{ {change}; }}); 0"
+        ));
+        first.wait_for(empty);
+        first.run("window.answer = null");
+        first.wait_for(peak);
+    }
+    recorder.stall(true);
+    first.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    assert_eq!(first.run(empty), true);
+    recorder.stall(false);
+    first.wait_for(peak);
+
+    // Keep the accepted reset reply in flight. A second viewer changes the camera.
+    let mut second = start(&recorder, "?panel=focus");
+    second.wait_for(peak);
+    second.run(
+        "window.answer = (url, next) => {
+           if (url.startsWith('/api/live')) {
+             window.seenVersion = Number(new URL(url, location.href).searchParams.get('version'));
+           }
+           return next();
+         }; 0",
+    );
+    first.run(
+        "window.answer = async (url, next) => {
+           if (url.startsWith('/api/live')) {
+             window.seenVersion = Number(new URL(url, location.href).searchParams.get('version'));
+           }
+           const response = await next();
+           if (url.startsWith('/api/focus?')) {
+             window.reset = new URL(url, location.href).searchParams.get('reset');
+             await new Promise(resolve => window.resume = resolve);
+           }
+           return response;
+         }; 0",
+    );
+    first.click("#focus-reset");
+    first.wait_for("window.reset === 'true'");
+    assert_eq!(first.run(empty), true);
+    // Queue a key against the old region. Once the second tab takes over
+    // it must not be sent with the other viewer's revision.
+    first.run(
+        "document.querySelector('.focus-box').dispatchEvent(
+           new KeyboardEvent('keydown', {key: 'ArrowRight'})); 0",
+    );
+    // The second page needs the new revision to make a valid edit.
+    second.wait_for(&format!(
+        "window.seenVersion >= {}",
+        recorder.state()["version"]
+    ));
+    second.click(".card:nth-child(2) .view");
+    second.wait_for("document.querySelector('#focus-quality').textContent === 'Too dark'");
+    assert_eq!(text(&mut second, "#focus-peak"), "—");
+    first.wait_for(&format!(
+        "window.seenVersion >= {}",
+        recorder.state()["version"]
+    ));
+    first.run("window.resume(); 0");
+    first.wait_for("document.querySelector('#focus-state').textContent === 'Measuring camera2'");
+    assert_eq!(text(&mut first, "#focus-problem"), "");
+    assert_eq!(first.run(empty), true);
+    assert_eq!(recorder.state()["focus"]["camera"], "camera2");
 }

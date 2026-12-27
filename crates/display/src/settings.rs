@@ -90,6 +90,11 @@ impl Settings {
         Err(InvalidSettings(problem.into()))
     }
 
+    /// Clipping and edges mark individual pixels in colour.
+    pub fn has_overlay(&self) -> bool {
+        self.clipping || self.edges
+    }
+
     pub(crate) fn changes_image(&self) -> bool {
         *self != Self::default()
     }

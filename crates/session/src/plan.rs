@@ -327,7 +327,25 @@ impl Cameras {
 
     pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
         let settings = revision.settings();
+        if let Some(extra) = opened
+            .cameras
+            .keys()
+            .find(|name| !settings.cameras.contains_key(name))
+        {
+            return Err(PlanError::OtherCameras(*extra));
+        }
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
+        // The link can renegotiate on every opening. As in the driver,
+        // allow for the generator rounding the requested rate either way.
+        let required = settings
+            .hardware
+            .frame_rate_hz
+            .max(revision.requested.settings().hardware.frame_rate_hz);
+        if let Some(limit) = opened.board_hz
+            && (!limit.is_finite() || limit < required)
+        {
+            return Err(PlanError::BoardRate { limit, required });
+        }
         let mut cameras = Self {
             names: Vec::new(),
             ids: Vec::new(),
@@ -351,6 +369,15 @@ impl Cameras {
                     opened: facts.serial.clone(),
                     planned: camera.hardware_id.clone(),
                 });
+            }
+            // Connector and DMA numbering are independent. Each must still
+            // identify exactly one camera in this opening.
+            if facts.connector == 0
+                || opened.cameras.range(..name).any(|(_, prior)| {
+                    prior.channel == facts.channel || prior.connector == facts.connector
+                })
+            {
+                return Err(PlanError::CameraRoute(name));
             }
             let exposure_us = camera.settings.exposure_time_us;
             let timing = CameraTiming::new(exposure_us, facts.sensor_readout_us)?;
@@ -388,9 +415,16 @@ pub enum PlanError {
     Timing(InvalidTiming),
     ChangedHardware,
     InvalidOpenReply,
+    /// The reported link cannot carry the requested and applied frame rates.
+    BoardRate {
+        limit: f64,
+        required: f64,
+    },
     NotRecovering,
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
+    /// A camera must have its own connector and DMA channel.
+    CameraRoute(CameraName),
     /// The images of this camera would be stored under the hardware ID of another one.
     OtherHardware {
         camera: CameraName,
@@ -406,6 +440,10 @@ pub enum PlanError {
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::BoardRate { limit, required } => write!(
+                f,
+                "the frame grabber reports a limit of {limit} Hz for a session requiring {required} Hz"
+            ),
             Self::ChangedHardware => {
                 f.write_str("the board, camera group or acknowledgement route changed")
             }
@@ -414,6 +452,10 @@ impl std::fmt::Display for PlanError {
             }
             Self::NotRecovering => f.write_str("the session cannot start another acquisition"),
             Self::Timing(error) => error.fmt(f),
+            Self::CameraRoute(camera) => write!(
+                f,
+                "{camera} does not have a distinct connector and DMA channel"
+            ),
             Self::OtherCameras(camera) => {
                 write!(f, "{camera} is not both in the settings and open")
             }

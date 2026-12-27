@@ -68,6 +68,7 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     tab.send("lock");
     let locked = tab.wait("lock", |s| s["phase"] == "Locked");
     assert_eq!(locked["revision"], 1);
+    assert_eq!(live::empty_player(tab.port), player);
     record_and_verify(&rig, &mut screen, recorder, &original);
 }
 

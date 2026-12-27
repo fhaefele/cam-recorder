@@ -9,6 +9,7 @@ pub(crate) fn answer(request: &Request, player: bool) -> Option<Response> {
         "/live/connection.js" => (SCRIPT, include_str!("../page/connection.js")),
         "/live/display.js" => (SCRIPT, include_str!("../page/display.js")),
         "/live/fields.js" => (SCRIPT, include_str!("../page/fields.js")),
+        "/live/focus.js" => (SCRIPT, include_str!("../page/focus.js")),
         "/live/icon.svg" => (SVG, include_str!("../page/icon.svg")),
         "/live/live.css" => (STYLE, include_str!("../page/live.css")),
         "/live/main.js" => (SCRIPT, include_str!("../page/main.js")),

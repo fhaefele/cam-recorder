@@ -35,6 +35,9 @@
   <button class="action" id="display" aria-label="Display adjustments" aria-controls="adjustments">
     <svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
     Display</button>
+  <button class="action" id="show-focus" aria-label="Focus assist" aria-controls="focus">
+    <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><circle cx="12" cy="12" r="4"/></svg>
+    Focus</button>
   <button class="action" id="show-settings" aria-label="Settings" aria-controls="settings" hidden>
     <svg viewBox="0 0 24 24"><path d="M4 5h4m4 0h8M4 12h10m4 0h2M4 19h2m4 0h10"/><circle cx="10" cy="5" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="19" r="2"/></svg>
     Settings</button>
@@ -51,6 +54,11 @@
 <aside id="adjustments" class="panel" aria-label="Display adjustments" hidden>
   <header><h2>Display</h2><button class="close" aria-label="Close sidebar panel">✕</button></header>
   <p class="note"><strong id="adjusted-camera"></strong> · Shared by all live viewers. Recordings are unchanged.</p>
+  <section>
+    <label><input id="low-bandwidth" type="checkbox" aria-describedby="bandwidth-help" disabled> Low bandwidth (JPEG)</label>
+    <small id="bandwidth-help">For all cameras and viewers. JPEG can hide fine detail in reduced images. Native 1:1, Clipping and Edges use PNG to preserve 8-bit display values. Recordings keep their original precision.</small>
+    <p id="bandwidth-problem" role="alert"></p>
+  </section>
   <form id="display-settings">
     <section>
       <h3>Histogram</h3>
@@ -61,13 +69,16 @@
       <label><input type="checkbox" name="hdrEnabled"> HDR</label>
       <label class="level">HDR level <input type="range" name="hdrLevel" min="1" max="6" step="1" data-switch="hdrEnabled">
         <output name="shownLevel"></output></label>
-      <button type="button" id="auto-hdr">Auto HDR</button>
+      <button type="button" id="auto-hdr" disabled>Auto HDR</button>
     </section>
     <section>
       <h3>CLAHE</h3>
       <label><input type="checkbox" name="claheEnabled"> CLAHE</label>
-      <label class="level">CLAHE clip <input type="range" name="clipLimit" min="1" max="64" step="1" data-switch="claheEnabled">
-        <output name="shownLimit"></output></label>
+      <div class="clip">
+        <label for="clip-limit">CLAHE clip</label>
+        <input type="range" id="clip-limit" name="clipLimit" min="1" max="64" step="1" data-switch="claheEnabled">
+        <input type="number" aria-label="CLAHE clip value" name="clipNumber" min="1" max="64" step="1" data-switch="claheEnabled">
+      </div>
       <label class="level">CLAHE grid
         <select name="tileGridSize" data-switch="claheEnabled">
           <option value="8">8 × 8</option>
@@ -77,6 +88,7 @@
           <option value="128">128 × 128</option>
           <option value="256">256 × 256</option>
         </select></label>
+      <button type="button" id="auto-clahe" disabled>Auto CLAHE</button>
     </section>
     <section>
       <h3>Overlays</h3>
@@ -87,6 +99,34 @@
   </form>
   <p id="display-progress" class="note"></p>
   <p id="display-problem" role="alert"></p>
+</aside>
+
+<aside id="focus" class="panel" aria-label="Focus assist" hidden>
+  <header><h2>Focus assist</h2><button class="close" aria-label="Close sidebar panel">✕</button></header>
+  <section>
+    <label><input id="focus-enabled" type="checkbox" disabled> Measure <strong id="focus-camera"></strong></label>
+    <p class="note">All viewers share one focus region. Recordings are unchanged.</p>
+    <p id="focus-state" role="status"></p>
+    <p id="focus-problem" role="alert"></p>
+  </section>
+  <section>
+    <h3>Sharpness</h3>
+    <dl id="focus-values">
+      <dt>Score</dt><dd id="focus-score">—</dd>
+      <dt>Peak</dt><dd id="focus-peak">—</dd>
+      <dt>Of peak</dt><dd id="focus-ratio">—</dd>
+      <dt>Sample age</dt><dd id="focus-age">—</dd>
+    </dl>
+    <p id="focus-quality"></p>
+    <button id="focus-reset" disabled>Reset peak</button>
+    <p class="note">Turn the lens to find the highest stable score. Reset after a change of scene or light.</p>
+  </section>
+  <section>
+    <h3>Region in stored pixels</h3>
+    <p id="focus-region"></p>
+    <p class="note">Drag the box to move it or a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
+    <p class="note">Only the central 512 × 512 pixels of a larger region contribute. Moving or resizing the box resets the peak.</p>
+  </section>
 </aside>
 
 <aside id="settings" class="panel" aria-label="Settings" hidden>
@@ -170,7 +210,10 @@
 
 <header id="status-bar">
   <i id="connection" data-state="connecting"></i>
+  <strong id="bandwidth-status" title="JPEG for reduced images without overlays" hidden>Low bandwidth (JPEG)</strong>
   <span id="status" role="status">Connecting…</span>
+  <span id="capture" title="Camera groups copied per second before preview sampling. Each group counts once across all cameras. Measured over 0.5 to 2.5 seconds using at least three groups.">Capture <span id="capture-rate">—</span> groups/s</span>
+  <span id="clock">Browser local <time id="local-time">—</time></span>
 </header>
 
 <main>

@@ -25,6 +25,7 @@
 
 mod board;
 mod configuration;
+pub mod focus;
 mod handover;
 mod image_thread;
 mod limits;
