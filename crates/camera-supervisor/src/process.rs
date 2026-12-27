@@ -237,6 +237,8 @@ pub struct CameraProcess<'a> {
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
     requested: Option<CaptureTimes>,
+    /// Whether the process has told of something that it did with the board.
+    has_used_board: bool,
     /// The last message, once it has arrived.
     closed: Option<Option<ReleaseReport>>,
     /// Whether the process has broken no rule. Otherwise nothing that it says about the
@@ -288,6 +290,7 @@ impl<'a> CameraProcess<'a> {
             open_requested: false,
             running: CaptureTimes::default(),
             requested: None,
+            has_used_board: false,
             closed: None,
             is_trusted: true,
         })
@@ -586,9 +589,13 @@ impl<'a> CameraProcess<'a> {
         at: MonotonicNanos,
         arrived: Instant,
     ) -> Result<Option<Event>, String> {
+        if self.closed.is_some() {
+            return Err("something followed the last message".to_owned());
+        }
         Ok(Some(match message {
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
+                self.has_used_board |= result.is_ok();
                 Event::Opened(result)
             }
             FromCameras::PoolTaken => {
@@ -600,6 +607,7 @@ impl<'a> CameraProcess<'a> {
                 let requested = self.requested.take().unwrap_or_default();
                 // An error can also mean that an earlier capture goes on.
                 if result.is_ok() {
+                    self.has_used_board = true;
                     self.running = requested;
                     let is_ending = [Operation::Stop, Operation::Close]
                         .iter()
@@ -637,6 +645,7 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::AcknowledgementRaised(result) => {
                 self.answered(Operation::RaiseAcknowledgement, arrived)?;
+                self.has_used_board |= result.is_ok();
                 if let Err(CameraError::NotPossibleNow(_)) = result {
                     self.expected.end(Operation::LowerAcknowledgement, arrived);
                 }
@@ -649,7 +658,11 @@ impl<'a> CameraProcess<'a> {
             FromCameras::Closed(report) => {
                 // It also comes without a request, if the process has to end.
                 self.expected.end(Operation::Close, arrived);
+                let denies_use = report.is_none() && self.has_used_board;
                 self.closed = Some(report);
+                if denies_use {
+                    return Err("it has not used the board that it had opened".to_owned());
+                }
                 return Ok(None);
             }
             FromCameras::Group(group) => {
@@ -741,13 +754,15 @@ impl<'a> CameraProcess<'a> {
             let _ = showing.join();
         }
 
-        let release = self.closed.take();
+        // Whoever contradicts itself or breaks the rules is not believed.
+        let is_trusted = self.is_trusted;
+        let release = self.closed.take().filter(|_| is_trusted);
         let outputs = match &release {
             // Counts more than a report, which can be from before a late call.
             _ if exit == Exit::Reason(ExitReason::OutputsUnknown) => Outputs::Unknown,
             Some(None) => Outputs::Untouched,
             Some(Some(report)) if report.outputs_are_safe() => Outputs::Safe,
-            None if !self.open_requested => Outputs::Untouched,
+            None if !self.open_requested && is_trusted => Outputs::Untouched,
             Some(Some(_)) | None => Outputs::Unknown,
         };
         let given_back = match &release {

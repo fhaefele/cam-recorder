@@ -1,6 +1,7 @@
 //! Camera processes that break the rules. This test program starts itself again for that.
 
 use std::{
+    collections::BTreeMap,
     env,
     io::{self, Read},
     os::{fd::AsFd, unix::net::UnixStream},
@@ -9,10 +10,10 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CompletedGroup, Frame, FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos,
-    OpenRequest, ToCameras, encode, send_all,
+    CameraError, CompletedGroup, Frame, FrameFacts, FromCameras, Hello, MessageReader,
+    MonotonicNanos, OpenRequest, Opened, ReleaseReport, ToCameras, encode, send_all,
 };
-use cam_recorder_camera_supervisor::{CameraProgram, Event, Failure, Limits};
+use cam_recorder_camera_supervisor::{CameraProgram, Event, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::CameraPool;
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
@@ -51,6 +52,29 @@ fn is_started_as_a_camera_process() {
             send(FromCameras::PoolReturned(Ok(())));
             send(FromCameras::PoolReturned(Ok(())));
         }
+        "denies the board" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            send(FromCameras::Closed(None));
+            return;
+        }
+        "closes twice" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            let error = CameraError::Failed("still high".to_owned());
+            send(FromCameras::Closed(Some(ReleaseReport {
+                acknowledgement_low: Err(error),
+                ..safe()
+            })));
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
+        "closes once" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
         frames => {
             assert_eq!(next(), ToCameras::TakePool);
             send_frames(&socket, next, frames);
@@ -58,6 +82,26 @@ fn is_started_as_a_camera_process() {
     }
     // Until the recorder closes the connection.
     while matches!(socket.read(&mut [0; 64]), Ok(1..)) {}
+}
+
+fn opened() -> Opened {
+    Opened {
+        applied: Readback {
+            frame_rate_hz: 200.0,
+            pulse_width_us: 20.0,
+            cameras: BTreeMap::new(),
+        },
+        cameras: BTreeMap::new(),
+        generator: Camera1,
+    }
+}
+
+fn safe() -> ReleaseReport {
+    ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    }
 }
 
 /// Copies an image of camera 1 only.
@@ -189,4 +233,25 @@ fn an_answer_from_before_a_request_returns_no_other_pool() {
     );
     // The process has ended, so nobody writes to it any more.
     assert_eq!(process.finish().pool.unwrap().usage().free, 3);
+}
+
+/// None of the reports counts then.
+#[test]
+fn contradictory_last_messages_leave_the_outputs_unknown() {
+    let bench = Bench::new();
+    for (case, outputs) in [
+        ("closes once", Outputs::Safe),
+        ("closes twice", Outputs::Unknown),
+        ("denies the board", Outputs::Unknown),
+    ] {
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        process.open(request(2)).unwrap();
+        let opened = next(&mut process).unwrap();
+        assert!(matches!(opened, Event::Opened(Ok(_))));
+        let end = process.finish();
+        assert_eq!(end.outputs, outputs, "{case}");
+        assert_eq!(end.release.is_some(), outputs == Outputs::Safe);
+        assert_eq!(supervisor.settle().is_some(), outputs == Outputs::Unknown);
+    }
 }

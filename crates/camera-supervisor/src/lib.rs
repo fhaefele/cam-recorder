@@ -43,6 +43,9 @@
 //! 3. Take back the slots that it had.
 //! 4. If the state of the outputs is unknown, start a cleanup process.
 //!
+//! A process that contradicts itself or breaks the rules is not believed. The outputs are
+//! unknown then, whatever it says about them.
+//!
 //! The next process starts only after the cleanup has ended. It gets a new pair of
 //! sockets, so it cannot read anything that was meant for the previous one.
 //!
