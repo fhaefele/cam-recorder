@@ -37,7 +37,7 @@ use std::{
 };
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
-pub(crate) use chunks::{Chunk, Index, Listed, MAX_CHUNKS};
+pub(crate) use chunks::{Chunk, Index, Listed};
 
 /// Members of all groups together. The recorder writes about 40 per camera.
 const MAX_MEMBERS: usize = 4096;
@@ -651,6 +651,7 @@ fn refuse<'a>(nodes: impl Iterator<Item = &'a mut Node>, problems: &BTreeMap<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::MAX_CHUNKS;
     use rust_hdf5::{
         FilterPipeline, H5Dataset, H5File,
         format::{LibverBound, checksum::checksum_metadata, messages::datatype::BitPad},
@@ -1033,6 +1034,13 @@ mod tests {
             assert_eq!(beside.0, "the index of the chunks is damaged");
         }
 
+        // The key after the last chunk says that the chunk is not there.
+        let behind = two_rows(|bytes| {
+            let second = node(bytes) + 24 + ENTRY_BYTES;
+            bytes.copy_within(second..second + 32, second + ENTRY_BYTES);
+        });
+        assert_eq!(behind.0, "the index of the chunks is damaged");
+
         // One row, but the second chunk stays and is also for the first row.
         let twice = two_rows(|bytes| {
             let shape = [2_u64, 3].map(u64::to_le_bytes).concat();
@@ -1056,6 +1064,27 @@ mod tests {
             bytes[child..][..8].copy_from_slice(&(node as u64).to_le_bytes());
         });
         assert_eq!(contains_itself.0, "an HDF5 index is damaged");
+    }
+
+    /// The HDF5 library would look for a chunk in the node beside its own.
+    #[test]
+    fn wrong_keys_above_the_chunks_are_refused() {
+        for change in [-1, 0, 1] {
+            let write = |file: &H5File| {
+                let dataset = checked_bytes(file, "values", [200, 3], [1, 3]);
+                dataset.write_raw(&[7; 600]).unwrap();
+            };
+            let damage = |bytes: &mut Vec<u8>| {
+                let row = position(bytes, b"TREE\x01\x01") + 24 + 40 + 8;
+                bytes[row] = bytes[row].strict_add_signed(change);
+            };
+            let container = container(LibverBound::Earliest, write, damage).unwrap();
+            let dataset = container.dataset("/values").unwrap();
+            let listed = container.chunks(dataset, &mut { MAX_CHUNKS });
+            let problem = listed.err().map(|problem| problem.0);
+            let expected = (change != 0).then_some("the index of the chunks is damaged");
+            assert_eq!(problem.as_deref(), expected, "{change}");
+        }
     }
 
     /// Contradictions that the checksums of the newer versions cover.

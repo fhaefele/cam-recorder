@@ -15,6 +15,8 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The licence of the HDF5 library is a BSD licence with other words.
+exceptions = [{ crate = "hdf5-metno-src", allow = ["HDF5"] }]
 unused-allowed-license = "allow"
 private = { ignore = false }
 

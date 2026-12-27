@@ -7,9 +7,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
-    LINK_ERRORS_LIMIT, LinkErrorRise, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture,
-    StopCapture, ToCameras,
+    CameraError, CaptureEnd, CaptureFault, CaptureStart, CounterReading, Frame, FromCameras,
+    ImageStatus, LINK_ERRORS_LIMIT, LinkErrorRise, MonotonicNanos, PulseReading, QuietBoundaries,
+    StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
@@ -213,13 +213,25 @@ fn stopped(recorder: &mut Recorder, pool: &ImagePool) -> CaptureEnd {
     }
 }
 
+/// The transfers from one camera take longer and longer, up to four periods, and then as long
+/// as before. For a while this looks as if it answered only some of the pulses.
+fn growing_delays() -> impl Iterator<Item = Incident> {
+    (1_u64..=16).map(|pulse| Incident::LateImage {
+        camera: Camera1,
+        pulse,
+        by: Duration::from_millis((5 * (pulse - 1)).min(20).min(2 * (16 - pulse))),
+    })
+}
+
 /// It would look as if it belonged to the next capture.
 #[test]
 fn a_slow_reading_of_the_pulses_holds_up_nothing_and_stays_in_its_capture() {
     let by = Duration::from_secs(3);
     let mut recorder = Recorder::start(Script {
         pace: Pace::RealTime,
-        incidents: vec![Incident::SlowPulseCount { by }],
+        incidents: growing_delays()
+            .chain([Incident::SlowPulseCount { by }])
+            .collect(),
         ..Script::default()
     });
     let pool = recorder.capture(&request(2), 128, START);
@@ -787,95 +799,87 @@ fn a_pulse_count_that_cannot_be_read_is_reported_with_its_reason() {
 
 /// Real cameras do this silently if they make more images than the link carries.
 #[test]
-fn cameras_that_answer_every_second_pulse_are_an_error_of_the_start() {
-    for pace in [Pace::WhenTaken, Pace::RealTime] {
-        let bench = Bench::new();
-        let mut recorder = Recorder::start(Script {
-            pace,
-            incidents: vec![Incident::HalfRate],
-            ..bench.script()
-        });
-        recorder.default_capture(&request(2));
-        let error = loop {
-            match recorder.next() {
-                FromCameras::Group(_) => {}
-                FromCameras::Started(Err(error)) => break error,
-                other => panic!("unexpected {other:?}"),
-            }
-        };
-        let text = error.to_string();
-        assert!(
-            text.starts_with("camera1 answers only every second pulse"),
-            "{text}"
-        );
-        assert!(!bench.board().pulses_running);
-    }
-}
-
-/// The first intervals are as long as those of a camera that answers only every second pulse.
-/// All images take a period to arrive, so the counter is ahead of them too.
-#[test]
-fn late_images_of_the_first_pulses_are_no_error_of_the_start() {
-    let late = (1..=200).map(|pulse| match pulse {
-        2 | 4 => (pulse, 5 + 3),
-        3 => (pulse, 5 + 6),
-        _ => (pulse, 5),
-    });
+fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
     let mut recorder = Recorder::start(Script {
-        pace: Pace::RealTime,
-        incidents: late
-            .map(|(pulse, ms)| Incident::LateImage {
-                camera: Camera1,
-                pulse,
-                by: Duration::from_millis(ms),
-            })
-            .collect(),
-        ..Script::default()
-    });
-    let pool = recorder.default_capture(&request(2));
-    let mut groups = 0;
-    let mut is_started = false;
-    while !is_started || groups < 5 {
-        match recorder.next() {
-            FromCameras::Group(group) => {
-                groups += 1;
-                drop(accept(&pool, group));
-                recorder.grant(&pool);
-            }
-            FromCameras::Started(Ok(_)) => is_started = true,
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
-}
-
-/// Not even a slow capture goes on with such cameras.
-#[test]
-fn cameras_that_answer_every_second_slow_pulse_are_a_fault() {
-    let mut recorder = Recorder::start(Script {
-        pace: Pace::RealTime,
         incidents: vec![Incident::HalfRate],
         ..Script::default()
     });
-    let mut request = request(2);
-    request.hardware.frame_rate_hz = 3.0;
-    let start = StartCapture {
-        // Longer than two periods, so nobody takes the pause for silence.
-        group_limit: Duration::from_secs(2),
-        quiet: Duration::from_millis(400),
-        ..START
-    };
-    let _pool = recorder.capture(&request, 6, start);
+    let pool = recorder.default_capture(&request(2));
+    for number in 1..=20 {
+        let (group, _) = recorder.group(&pool);
+        assert_eq!(numbers(&group.frames), [number; 2]);
+        for frame in group.frames.values() {
+            let facts = facts(frame);
+            assert_eq!((facts.missing_before, facts.lost), (0, 0));
+        }
+    }
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    assert!(end.lost.values().all(|lost| *lost == Ok(0)));
+    for camera in end.boundaries.later.cameras.values() {
+        assert_eq!(camera.received, pulses(&end).div_ceil(2));
+    }
+}
+
+/// The answer to the start.
+fn started(recorder: &mut Recorder, pool: &ImagePool) -> CaptureStart {
     loop {
         match recorder.next() {
-            FromCameras::Group(_) | FromCameras::Started(Ok(_)) => {}
-            FromCameras::Fault(fault) => {
-                let error = fault.error().to_string();
-                assert!(error.contains("every second pulse"), "{error}");
-                return;
+            FromCameras::Group(group) => {
+                drop(accept(pool, group));
+                recorder.grant(pool);
             }
+            FromCameras::Started(start) => return start.unwrap(),
             other => panic!("unexpected {other:?}"),
         }
+    }
+}
+
+#[test]
+fn a_start_waits_only_for_the_first_image_of_every_camera() {
+    let late_first = Incident::LateImage {
+        camera: Camera2,
+        pulse: 1,
+        by: Duration::from_millis(60),
+    };
+    for incidents in [growing_delays().collect(), vec![late_first]] {
+        let mut recorder = Recorder::start(Script {
+            pace: Pace::RealTime,
+            incidents,
+            ..Script::default()
+        });
+        let pool = recorder.default_capture(&request(2));
+        assert!(started(&mut recorder, &pool).has_first_images);
+        assert!(stop(&mut recorder, &pool).1.boundaries.settled());
+    }
+}
+
+#[test]
+fn a_start_tells_that_the_first_images_have_not_come_in_time() {
+    for (silent, text) in [
+        (vec![Camera1, Camera2], "no camera delivered an image"),
+        (vec![Camera2], "camera2 delivered no image"),
+    ] {
+        let silent = silent.into_iter().map(|camera| Incident::Silent {
+            camera,
+            from_pulse: 1,
+        });
+        let mut recorder = Recorder::start(Script {
+            pace: Pace::RealTime,
+            incidents: silent.collect(),
+            ..Script::default()
+        });
+        let pool = recorder.default_capture(&request(2));
+        assert!(!started(&mut recorder, &pool).has_first_images);
+        let error = loop {
+            match recorder.next() {
+                // It has the image of the other camera.
+                FromCameras::Group(_) => {}
+                FromCameras::Fault(fault) => break fault.error().to_string(),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert!(error.contains(text), "{error}");
     }
 }
 

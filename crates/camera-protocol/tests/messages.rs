@@ -4,10 +4,10 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
-    CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason,
-    FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample,
-    LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
-    PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
+    CaptureFault, CaptureStart, CompletedGroup, CounterReading, CounterReport, Deliveries,
+    ExitReason, FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input,
+    InputSample, LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest,
+    Opened, PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
     StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
@@ -162,7 +162,10 @@ fn from_cameras() -> Vec<FromCameras> {
             missing: vec!["left".to_owned(), "right".to_owned()],
         })),
         FromCameras::PoolTaken { handover: 32 },
-        FromCameras::Started(Ok(boundaries())),
+        FromCameras::Started(Ok(CaptureStart {
+            boundaries: boundaries(),
+            has_first_images: true,
+        })),
         FromCameras::Stopped(Ok(CaptureEnd {
             boundaries: boundaries(),
             triggers_stopped: Err(error()),
@@ -336,7 +339,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (10, 9_928_387_463_713_443_629, 13_481_712_327_161_884_137),
+        (10, 17_276_060_978_017_822_917, 11_067_652_017_617_890_689),
         "{structure}"
     );
 }

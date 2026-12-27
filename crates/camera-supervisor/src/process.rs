@@ -12,10 +12,10 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureFault, CompletedGroup, CounterReport, ExitReason, Frame,
-    FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
-    OpenRequest, Opened, PulseReading, QuietBoundaries, ReadError, ReleaseReport, StartCapture,
-    StopCapture, Switched, ToCameras, encode, send_all,
+    CameraError, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup, CounterReport, ExitReason,
+    Frame, FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
+    OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture,
+    Switched, ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -43,7 +43,7 @@ const LONGEST_WAIT: Duration = Duration::from_millis(100);
 pub enum Event {
     Opened(Result<Opened, CameraError>),
     /// The pulses run. Groups can arrive earlier.
-    Started(Result<QuietBoundaries, CameraError>),
+    Started(Result<CaptureStart, CameraError>),
     /// All groups of the capture have arrived.
     Stopped(Result<Box<CaptureEnd>, CameraError>),
     /// All slots without a lease are free. After an error the process keeps the

@@ -26,8 +26,9 @@ pub enum ToCameras {
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
-    /// Answered by [`FromCameras::Started`] when the pulses run and the cameras have
-    /// answered the first ones. The first groups can arrive before that.
+    /// Answered by [`FromCameras::Started`] when the pulses run and every camera has
+    /// delivered its first image, or some time for that has passed. The first groups can
+    /// arrive before that.
     Start(StartCapture),
     /// Stops the pulses, and later the acquisition. Answered by
     /// [`FromCameras::Stopped`], after all groups. The acknowledgement is not a part of
@@ -67,7 +68,7 @@ pub enum FromCameras {
     PoolTaken {
         handover: u64,
     },
-    Started(Result<QuietBoundaries, CameraError>),
+    Started(Result<CaptureStart, CameraError>),
     /// The error means that there was nothing to stop. Otherwise [`Self::LinkErrors`] follows.
     Stopped(Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more, unless this is an error.
@@ -273,6 +274,19 @@ pub struct StopCapture {
     /// is being taken. So the answer can take this limit, two quiet times and a second, and
     /// the time to switch the pulses off and to read the counts.
     pub limit: Duration,
+}
+
+/// The pulses run. This does not say that the cameras answer every one of them. A camera that
+/// is still busy with the image before ignores a pulse, and nothing reports that. It shows only
+/// if the [pulses](FromCameras::Pulses) are compared with the images over some time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureStart {
+    /// The counts from before the first pulse.
+    pub boundaries: QuietBoundaries,
+    /// Whether every camera has delivered its first image. If not, the time for that was over,
+    /// which is at most a second. The images can still come. If they do not, a
+    /// [`FromCameras::Fault`] follows.
+    pub has_first_images: bool,
 }
 
 /// Two readings with stopped pulses. If they are [settled](Self::settled), every
@@ -808,6 +822,10 @@ wire_struct!(StartCapture {
     watch_front_input,
 });
 wire_struct!(StopCapture { limit });
+wire_struct!(CaptureStart {
+    boundaries,
+    has_first_images,
+});
 wire_struct!(QuietBoundaries {
     earlier,
     later,

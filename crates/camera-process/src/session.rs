@@ -11,9 +11,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT, LinkErrorRise,
-    MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport,
-    StartCapture, StopCapture, ToCameras,
+    CameraError, CaptureEnd, CaptureStart, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
+    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError,
+    ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -510,8 +510,13 @@ impl<C: Cameras> Open<C> {
         }
         capture.expect_images(&boundaries);
         capture
-            .await_first_pulses()
-            .and_then(|()| capture.announce(boundaries))
+            .await_first_images()
+            .and_then(|has_first_images| {
+                capture.announce(CaptureStart {
+                    boundaries,
+                    has_first_images,
+                })
+            })
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))
     }
 
