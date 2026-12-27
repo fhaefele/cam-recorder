@@ -3,7 +3,7 @@ use std::{collections::VecDeque, time::Duration};
 use cam_recorder_events::HostNanos;
 
 use crate::{
-    CameraTiming, Contradiction, Delivery, FrameRate,
+    CameraTiming, Contradiction, Delivery, FrameRate, PulseCountError,
     pace::{AlreadyShown, compare_exactly},
     pairing::saturate,
     tolerances::{COUNTER_SPREAD_NS, at_least, signed_ns},
@@ -132,14 +132,17 @@ impl GroupTimes {
 struct EarlierReadings(VecDeque<(u64, HostNanos)>);
 
 impl EarlierReadings {
-    /// More only wait if the groups are far behind. Without the others a contradiction can be
-    /// missed, but none is made up.
-    fn add(&mut self, pulses: u64, began: HostNanos) {
+    /// Fails if there is no room. Without this reading a contradiction could be missed.
+    fn add(&mut self, pulses: u64, began: HostNanos) -> Result<(), PulseCountError> {
         // The later one of two with the same count says more.
         self.0.pop_back_if(|(before, _)| *before == pulses);
-        if self.0.len() < MOST_WAITING {
-            self.0.push_back((pulses, began));
+        if self.0.len() == MOST_WAITING {
+            return Err(PulseCountError::GroupsTooFarBehind {
+                readings: MOST_WAITING,
+            });
         }
+        self.0.push_back((pulses, began));
+        Ok(())
     }
 
     /// The last reading that did not count the pulse of this group. Those before it are not
@@ -251,6 +254,7 @@ impl RunningComparison {
         if self.is_over {
             return;
         }
+        let reading = self.readings.last_without(group);
         let cameras = self.cameras.iter_mut().zip(deliveries);
         let ended_ns: Vec<_> = cameras
             .map(|(camera, &delivery)| camera.end_ns(delivery))
@@ -277,15 +281,20 @@ impl RunningComparison {
         }
         // If a frame came too early, that says more than the count.
         self.compare(self.groups.len() - 1);
-        let reading = self.readings.last_without(group);
         let fewer = reading.and_then(|(pulses, began)| times.contradicts(pulses, began));
         self.contradict(fewer);
     }
 
     /// Adds a reading that took place between `began` and `ended` and found that many
-    /// `pulses`.
-    pub fn read(&mut self, pulses: u64, began: HostNanos, ended: HostNanos) {
-        self.readings.add(pulses, began);
+    /// `pulses`. Fails if it cannot be compared with the groups that are still missing. Then
+    /// the comparison has to [end](Self::end).
+    pub fn read(
+        &mut self,
+        pulses: u64,
+        began: HostNanos,
+        ended: HostNanos,
+    ) -> Result<(), PulseCountError> {
+        self.readings.add(pulses, began)?;
         let mut groups = self.groups.iter().rev();
         let fewer = groups.find_map(|group| group.times.contradicts(pulses, began));
         self.contradict(fewer);
@@ -294,7 +303,7 @@ impl RunningComparison {
             .is_some_and(|shown| shown.needs_more_than(pulses, self.rate, began));
         // After a stop anything can be read, so this does not confirm the reading before either.
         if self.has_ended {
-            return;
+            return Ok(());
         }
         let shown = AlreadyShown::new(pulses, ended);
         self.shown = match (self.shown, shown) {
@@ -302,7 +311,7 @@ impl RunningComparison {
             (before, shown) => before.or(shown),
         };
         let Some(latest) = self.groups.back().filter(|_| pulses > 0) else {
-            return;
+            return Ok(());
         };
         let next_pulse = NextPulse {
             number: pulses,
@@ -325,6 +334,7 @@ impl RunningComparison {
             }
             None => {}
         }
+        Ok(())
     }
 
     fn contradict(&mut self, found: Option<Contradiction>) {
@@ -403,7 +413,8 @@ mod tests {
             comparison.observe(group, &[Some(delivery)], host(ended_ns));
             let next_ns = pulse_ns(group + 1);
             for read_ns in [ended_ns + MS, next_ns - 1000] {
-                comparison.read(group + 1, host(read_ns), host(read_ns));
+                let read = comparison.read(group + 1, host(read_ns), host(read_ns));
+                assert_eq!(read, Ok(()));
             }
             shown.push(comparison.groups());
         }

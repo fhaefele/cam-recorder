@@ -1599,6 +1599,43 @@ fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
     }
 }
 
+/// The readings go on without the groups. The last one has no room any more, and it is the one
+/// that the last group would contradict.
+#[test]
+fn groups_that_are_too_far_behind_end_all_proofs() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(1100); 2]));
+    let groups = rig.groups();
+    let mut run = rig.begin();
+    let read = |run: &mut Run, pulse: i64| {
+        run.try_to_read(&Reading::at(pulse * 5 * MS - 1000), pulse as usize)
+    };
+    for (pulse, group) in (1..=30).zip(&groups) {
+        read(&mut run, pulse).unwrap();
+        run.observe(group).unwrap();
+    }
+    read(&mut run, 31).unwrap();
+    assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+    // The one with 29 pulses still waits, in case the next group needs a pulse that it missed.
+    let waiting = 32..29 + 1024;
+    for pulse in waiting.clone() {
+        read(&mut run, pulse).unwrap();
+    }
+    // The same count again needs no room.
+    read(&mut run, waiting.end - 1).unwrap();
+    assert!(!run.is_counter_lost());
+    let full = Err(PulseCountError::GroupsTooFarBehind { readings: 1024 });
+    assert_eq!(read(&mut run, waiting.end), full);
+    assert!(run.is_counter_lost());
+    for group in &groups[30..] {
+        run.observe(group).unwrap();
+    }
+    assert_eq!(read(&mut run, waiting.end + 1), full);
+    rig.stop(&mut run);
+    assert_eq!(run.contradiction(), None);
+    assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+    assert_eq!(judge(31..32, &run), SegmentProof::Open);
+}
+
 /// Group 30 comes too early, and nobody remembers it when the reading before it is confirmed.
 /// So that reading does not count, and the next two do again.
 #[test]
@@ -1630,6 +1667,21 @@ fn a_reading_with_too_many_groups_after_it_proves_nothing() {
             assert_eq!(run.compared_groups(), last as u64 + 1);
         }
     }
+}
+
+/// Groups without any time say nothing, but the readings before them are done.
+#[test]
+fn groups_without_timestamps_do_not_count_as_missing() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(1100); 2]));
+    let mut run = rig.begin();
+    for (pulse, mut group) in (1..).zip(rig.groups()) {
+        run.read(&Reading::at(pulse * 5 * MS - 1000), pulse as usize);
+        for frame in group.iter_mut().flatten() {
+            frame.timestamp_ns = None;
+        }
+        let _ = run.observe(&group);
+    }
+    assert!(!run.is_counter_lost());
 }
 
 /// The gap is too long whatever is read after it. Until then group 20 waits for the timestamps

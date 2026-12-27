@@ -26,6 +26,9 @@ pub enum PulseCountError {
     AmbiguousGap { elapsed: Duration },
     /// More pulses than the generator can produce in this time.
     TooManyPulses { pulses: u64, possible: u64 },
+    /// So many readings with different counts waited for groups that were not passed on, and
+    /// there was no room for another one.
+    GroupsTooFarBehind { readings: usize },
 }
 
 impl fmt::Display for PulseCountError {
@@ -42,6 +45,10 @@ impl fmt::Display for PulseCountError {
             Self::TooManyPulses { pulses, possible } => write!(
                 f,
                 "pulse count rose by {pulses}, at most {possible} pulses were possible"
+            ),
+            Self::GroupsTooFarBehind { readings } => write!(
+                f,
+                "the groups are more than {readings} readings behind the pulse count"
             ),
         }
     }
@@ -414,6 +421,11 @@ impl PulseAudit {
         ended: HostNanos,
     ) -> Result<u64, PulseCountError> {
         self.pulses.advance(pulse_count, began, ended)
+    }
+
+    /// Gives the counter up for a reason that is not in its values.
+    pub fn lose_counter(&mut self, reason: PulseCountError) {
+        self.pulses.lose(reason);
     }
 
     /// Whether no later value can tell how many pulses there were.
