@@ -61,7 +61,7 @@ impl ConnectedCameras {
         // Command searches PATH for a bare name. Resolve it in both
         // processes so the keeper verifies the image the recorder starts.
         if !program.path.as_os_str().as_encoded_bytes().contains(&b'/') {
-            use std::os::unix::fs::PermissionsExt;
+            use rustix::fs::{Access, AtFlags, CWD, accessat};
             let path = program
                 .environment
                 .iter()
@@ -73,9 +73,8 @@ impl ConnectedCameras {
             program.path = env::split_paths(&path)
                 .map(|directory| directory.join(&program.path))
                 .find(|candidate| {
-                    candidate
-                        .metadata()
-                        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+                    candidate.is_file()
+                        && accessat(CWD, candidate, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
                 })
                 .and_then(|candidate| std::path::absolute(candidate).ok())
                 .ok_or("cannot find an executable camera program on PATH")?;

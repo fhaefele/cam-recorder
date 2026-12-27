@@ -6,7 +6,7 @@ use rustix::{
     io::retry_on_intr,
     process::{PidfdFlags, pidfd_open, pidfd_send_signal},
 };
-use std::{fs::TryLockError, os::fd::OwnedFd};
+use std::{fs::TryLockError, os::fd::OwnedFd, path::Path};
 
 /// Reap our own recorder even when an assertion fails during capture.
 struct Recorder(Child);
@@ -254,11 +254,32 @@ fn resume_after_death(rig: &Rig, mut recorder: Recorder, paused_keeper: Option<R
 
 #[test]
 fn the_keeper_and_recorder_resolve_the_same_camera_program_on_path() {
+    record_with_path(None);
+}
+
+#[test]
+fn the_camera_program_search_skips_a_file_executable_only_by_other_users() {
+    // Root can execute a file with any execute bit set.
+    if !rustix::process::geteuid().is_root() {
+        let first = tempfile::tempdir().unwrap();
+        let name = Path::new(CAMERAS).file_name().unwrap();
+        let shadow = first.path().join(name);
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&shadow, b"").unwrap();
+        fs::set_permissions(shadow, fs::Permissions::from_mode(0o601)).unwrap();
+        record_with_path(Some(first.path()));
+    }
+}
+
+fn record_with_path(first: Option<&Path>) {
     let mut rig = Rig::recording();
     let executable = PathBuf::from(CAMERAS);
     rig.program = executable.file_name().unwrap().to_str().unwrap().to_owned();
     let paths = std::env::var_os("PATH").unwrap();
-    let search = std::iter::once(executable.parent().unwrap().to_path_buf())
+    let search = first
+        .into_iter()
+        .chain(executable.parent())
+        .map(Path::to_path_buf)
         .chain(std::env::split_paths(&paths));
     let mut command = start("", &rig.session);
     command.env("PATH", std::env::join_paths(search).unwrap());
