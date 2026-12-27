@@ -8,7 +8,7 @@ use std::{fs::Metadata, time::SystemTime};
 /// systems it stays the same if somebody overwrites a file in place with content
 /// of the same length and sets back its time of modification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileState {
+pub struct FileState {
     file: system::File,
     bytes: u64,
     modified: Option<SystemTime>,
@@ -25,13 +25,21 @@ pub(crate) enum Change {
 }
 
 impl FileState {
-    pub(crate) fn of(metadata: &Metadata) -> Self {
+    pub fn of(metadata: &Metadata) -> Self {
         Self {
             file: system::file(metadata),
             bytes: metadata.len(),
             modified: metadata.modified().ok(),
             changed: system::changed(metadata),
         }
+    }
+
+    /// Whether nothing else than the name or the permissions is different, as far
+    /// as the system tells. Somebody can hide a change of the content like that, so
+    /// only the content itself proves that it is the same.
+    pub fn seems_renamed_from(&self, before: &Self) -> bool {
+        let changed = before.changed;
+        *self != *before && Self { changed, ..*self } == *before
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -42,16 +50,14 @@ impl FileState {
     /// name, that was the last change, and nobody can open it any more.
     pub(crate) fn change(&self, metadata: &Metadata) -> Option<Change> {
         let now = Self::of(metadata);
-        let has_same_content = Self {
-            changed: self.changed,
-            ..now
-        } == *self;
-        if !has_same_content {
-            Some(Change::Content)
-        } else if now.changed != self.changed && !system::is_deleted(metadata) {
-            Some(Change::PerhapsOnlyName)
-        } else {
+        if now == *self {
             None
+        } else if !now.seems_renamed_from(self) {
+            Some(Change::Content)
+        } else if system::is_deleted(metadata) {
+            None
+        } else {
+            Some(Change::PerhapsOnlyName)
         }
     }
 }

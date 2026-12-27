@@ -2,6 +2,8 @@
 
 use cam_recorder_cli::{ColorArgument, console, path};
 use cam_recorder_events::{Failure, Outcome};
+use cam_recorder_playback::{self as playback, Collection, Directory, Player};
+use cam_recorder_web::{Response, Server};
 use clap::{ArgGroup, Args};
 use std::{convert::Infallible, path::PathBuf, process::ExitCode};
 
@@ -77,8 +79,52 @@ fn check(sources: &Sources) -> Result<(), Failure> {
 }
 
 /// Serves the recordings until the process is stopped from outside.
-fn serve(_: &Sources, _: &Access) -> Result<Infallible, Failure> {
-    let reason = "this version cannot play recordings yet";
-    let label = env!("CARGO_BIN_NAME");
-    Err(Failure::new(Outcome::PlaybackFailed, label, reason))
+fn serve(sources: &Sources, access: &Access) -> Result<Infallible, Failure> {
+    end_when_stopped().map_err(|error| failed(format!("cannot listen for signals: {error}")))?;
+    let directory = sources.directory.clone().map(|path| Directory {
+        path,
+        recursive: sources.recursive,
+    });
+    let collection = Collection::open(playback::Sources {
+        files: sources.files.clone(),
+        directory,
+        watch: sources.watch,
+    });
+    let player = Player::new(collection.map_err(failed)?);
+    let port = access.port;
+    let server = Server::bind(port)
+        .map_err(|error| failed(format!("cannot listen on port {port}: {error}")))?;
+    // Whoever started this may have closed the output, but can still use it.
+    let _ = console::report(Outcome::Ok, &format!("{}\n", server.url()));
+    server.serve(move |request| {
+        let answer = player.answer(request);
+        answer.unwrap_or_else(|| Response::error(404, "not found"))
+    })
+}
+
+fn failed(reason: String) -> Failure {
+    Failure::new(Outcome::PlaybackFailed, env!("CARGO_BIN_NAME"), reason)
+}
+
+/// Nothing has to be finished or saved, so the process can just end.
+fn end_when_stopped() -> Result<(), ctrlc::Error> {
+    #[cfg(unix)]
+    let outlives_terminal = ignores_hangup();
+    ctrlc::set_handler(|| std::process::exit(0))?;
+    #[cfg(unix)]
+    if outlives_terminal {
+        // SAFETY: no code of this process runs for an ignored signal.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
+    Ok(())
+}
+
+/// Whether the process was started with `nohup` or in a similar way.
+#[cfg(unix)]
+fn ignores_hangup() -> bool {
+    // SAFETY: all zeros is a valid value of this C structure.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: without a new action, the call only writes to `current`.
+    let failed = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) } != 0;
+    !failed && current.sa_sigaction == libc::SIG_IGN
 }
