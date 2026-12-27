@@ -50,6 +50,16 @@ impl Event {
         "configuration_revision",
     ];
 
+    /// The settings revision in the JSON object: that of the segment, if the
+    /// event is about one.
+    pub(crate) fn written_revision(&self) -> u64 {
+        self.body
+            .segment()
+            .map_or(self.configuration_revision, |segment| {
+                segment.configuration_revision
+            })
+    }
+
     /// The event as one line of ASCII JSON, without the line end.
     pub fn to_json(&self) -> String {
         json::line(&self.encoded())
@@ -73,10 +83,12 @@ impl Event {
             event_version: Self::VERSION,
             monotonic_ns: self.monotonic_ns,
             acquisition_index: self.acquisition_index,
-            configuration_revision: match self.body.segment() {
-                Some(_) => None,
-                None => Some(self.configuration_revision),
-            },
+            // The body of an event about a segment has it already.
+            configuration_revision: self
+                .body
+                .segment()
+                .is_none()
+                .then(|| self.written_revision()),
             body: &self.body,
         }
     }
