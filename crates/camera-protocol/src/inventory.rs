@@ -32,6 +32,12 @@ pub struct FoundCamera {
     pub connector: u8,
     /// The DMA channel, from 0. It does not depend on the connector.
     pub channel: u8,
+    /// Speed and number of the links in use, in the words of the camera, such as
+    /// `CXP12_X1`.
+    ///
+    /// The errors that a camera has counted on its link are not here. Their number alone
+    /// says nothing, see [`LinkErrorRise`](crate::LinkErrorRise).
+    pub link: Result<String, CameraError>,
     /// Another camera than the supported ones may lack some of it, which is no
     /// reason to hide it.
     pub state: Result<CameraState, CameraError>,
@@ -93,6 +99,7 @@ wire_struct!(FoundCamera {
     model,
     connector,
     channel,
+    link,
     state,
 });
 wire_struct!(CameraState {

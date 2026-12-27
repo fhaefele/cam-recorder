@@ -60,6 +60,7 @@ fn camera(connector: u8) -> FoundCamera {
         model: "simulated".to_owned(),
         connector,
         channel: connector - 1,
+        link: Ok("simulated".to_owned()),
         state: Ok(CameraState {
             settings,
             limits: CameraLimits {

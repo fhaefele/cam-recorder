@@ -24,13 +24,16 @@ pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection
 
 fn found(grabber: &impl FrameGrabber, camera: Camera) -> FoundCamera {
     let state = state(grabber, camera.dma);
+    let link = grabber.read(camera.dma, p::LINK_CONFIGURATION_STATUS);
+    // The camera has no name yet, and the reader sees which one it is.
+    let error = |error| Channels::default().error(error);
     FoundCamera {
         serial: camera.serial,
         model: camera.model,
         connector: driver::connector(camera.port),
         channel: camera.dma as u8,
-        // The camera has no name yet, and the reader sees which one it is.
-        state: state.map_err(|error| Channels::default().error(error)),
+        link: link.map_err(error),
+        state: state.map_err(error),
     }
 }
 

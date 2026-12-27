@@ -440,6 +440,7 @@ fn a_search_reads_all_cameras_and_changes_none() {
         .map(|camera| (camera.serial.as_str(), camera.connector, camera.channel))
         .collect();
     assert_eq!(places, [("32", 2, 2), ("31", 4, 0)]);
+    assert_eq!(inventory.cameras[0].link, Ok("CXP12_X3".to_owned()));
 
     let state = inventory.cameras[0].state.as_ref().unwrap();
     let settings = state.settings.as_ref().unwrap();

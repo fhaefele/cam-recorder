@@ -309,6 +309,7 @@ fn inventory() -> Inventory {
         model: "synthetic".to_owned(),
         connector,
         channel: 7 + connector,
+        link: Ok(format!("CXP6_X{connector}")),
         state,
     };
     let link = |lanes| PciLink {
@@ -405,7 +406,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (9, 489_379_470_950_420_548, 4_052_216_845_184_163_619),
+        (9, 10_670_433_933_210_818_293, 11_512_826_385_255_463_533),
         "{structure}"
     );
 }
