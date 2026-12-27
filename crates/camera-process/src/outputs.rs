@@ -35,9 +35,9 @@ pub enum Output {
 /// [`Switch`] decides what counts as evidence that an output is off. It never stays
 /// without once somebody wants it off: either that succeeds after some attempts and within
 /// [`SWITCH_OFF_LIMIT`], or the alarm is raised and the process ends. This goes for every
-/// caller, also if the call never returns, because the watch looks at the time. Its exit
-/// reason is then [`ExitReason::OutputsUnknown`], and
-/// the recorder starts a cleanup. An output is switched on only while it is known to
+/// caller, also if the call never returns, because the watch looks at the time. If an
+/// output may still be on at the end, the exit reason is [`ExitReason::OutputsUnknown`],
+/// and the recorder starts a cleanup. An output is switched on only while it is known to
 /// be off, and never after the alarm.
 ///
 /// No lock is held during a call into the vendor's library, so the state can be

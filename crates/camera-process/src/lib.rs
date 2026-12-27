@@ -25,9 +25,9 @@
 //!
 //! The process ends itself if the recorder ends, gives no sign of life or does not
 //! read for [`READING_LIMIT`], or sends something wrong, if a signal asks for it, if an
-//! output cannot be switched off within [`SWITCH_OFF_LIMIT`], or if a thread panics. The guards then stop the
-//! pulses and lower the acknowledgement at once, and the main thread gives the
-//! board back. After [`ENDING_LIMIT`] the process ends in any case, also if every
+//! output cannot be switched off within [`SWITCH_OFF_LIMIT`], or if a thread panics. The
+//! guards then stop the pulses and lower the acknowledgement at once, and the main thread
+//! gives the board back. After [`ENDING_LIMIT`] the process ends in any case, also if every
 //! call hangs. While the board is being opened this takes up to
 //! [`CameraDriver::LONGEST_OPENING`] longer. If an output may still be on, the exit
 //! reason says so.
