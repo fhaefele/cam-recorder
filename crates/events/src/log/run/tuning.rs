@@ -195,7 +195,9 @@ impl Tuning {
             Phase::Restarting(restart) => Some(restart),
             Phase::Failed => return false,
             Phase::Refused(_) if cameras == Cameras::Opening => return false,
-            Phase::Applied | Phase::Refused(_) => Some(Restart::StayUnlocked),
+            // After a recovery marker, the new startup also needs hardware
+            // and route confirmation before it can have a usable history.
+            Phase::Applied | Phase::Refused(_) | Phase::Drained => Some(Restart::StayUnlocked),
             _ => None,
         };
         if let Some(restart) = restart {
@@ -277,12 +279,11 @@ impl Tuning {
     }
 
     pub fn stop(&mut self, cameras: Cameras, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
-        let drained = !stopped.trigger_eligible
-            && stopped.outstanding_segments == 0
-            && cameras != Cameras::Stopped;
-        self.clean_stop = drained && stopped.frame_triggers_stopped == Some(true);
+        let drained = !stopped.trigger_eligible && stopped.outstanding_segments == 0;
+        self.clean_stop =
+            stopped.frame_triggers_stopped == Some(true) && drained && cameras != Cameras::Stopped;
         if self.unlocked() {
-            fits(drained && self.phase != Phase::Applied)?;
+            fits(drained && cameras != Cameras::Stopped && self.phase != Phase::Applied)?;
         }
         Ok(())
     }
@@ -291,17 +292,18 @@ impl Tuning {
         // Fresh hardware facts during recovery belong to the unchanged revision.
         // On return a Lock still needs a clean restart and fresh history.
         if self.unlocked() {
-            // The replacement acquisition cannot supply missing evidence
-            // for a preview that was already announced.
+            // A second fault cannot erase missing startup evidence.
             fits(!matches!(
                 self.phase,
-                Phase::Applied
-                    | Phase::Started(Restart::RoiContext)
-                    | Phase::Hardware(Restart::RoiContext)
+                Phase::Applied | Phase::Started(_) | Phase::Hardware(_)
             ))?;
             self.phase = Phase::Drained;
         }
         Ok(())
+    }
+
+    pub fn recovery_ready(&self) -> bool {
+        !self.unlocked() || self.phase == Phase::Drained
     }
 
     pub fn can_end(&self) -> bool {

@@ -330,7 +330,17 @@ impl Run {
     /// The cameras are started again after the first fault since the last start.
     /// Without one, they had a fault that concerns no image.
     pub fn recover(&mut self) {
-        let is_open = |event: &&Value| event["event"] != "startup";
+        self.recover_with_gate(true);
+    }
+
+    pub fn recover_unlocked(&mut self) {
+        self.recover_with_gate(false);
+    }
+
+    fn recover_with_gate(&mut self, rearm: bool) {
+        let is_open = |event: &&Value| {
+            event["event"] != "startup" && (rearm || event["event"] != "tuning-roi-context")
+        };
         let since = self.events.iter().rev().take_while(is_open);
         let fault = since
             .filter(|event| event["event"] == "integrity-fault")
@@ -352,16 +362,24 @@ impl Run {
             json!({"next_acquisition_index": next}),
         );
         self.acquisition = next;
-        self.startup();
+        if rearm {
+            self.startup();
+        } else {
+            self.event("front-gpio-startup", route(true, true)["details"].clone());
+            self.announce_startup();
+            self.tuning_hardware();
+        }
         let mut ready = json!({"pre_trigger_frames": 2, "outstanding_segments": 0});
         self.event("recovery-history-ready", ready.clone());
         change(
             &mut ready,
-            &json!({"trigger_gate_open": true, "trigger_eligible": true, "fault": fault,
+            &json!({"trigger_gate_open": rearm, "trigger_eligible": rearm, "fault": fault,
                 "episode_attempts": 1, "elapsed_ns": 9}),
         );
         self.event("recovery-complete", ready);
-        self.arm();
+        if rearm {
+            self.arm();
+        }
     }
 
     pub fn reject(&mut self, reason: &str) {

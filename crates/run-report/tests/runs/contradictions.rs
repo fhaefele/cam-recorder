@@ -1079,12 +1079,7 @@ fn roi_context_has_its_own_timing_but_no_recording_revision() {
 #[test]
 fn recovery_after_roi_context_uses_the_committed_rate_again() {
     let mut run = roi_context();
-    run.recover();
-    // Recovery during editing restores the cameras and leaves the gate shut.
-    assert_eq!(run.events.pop().unwrap()["state"], "armed");
-    let complete = event(&mut run, "recovery-complete");
-    complete["trigger_gate_open"] = json!(false);
-    complete["trigger_eligible"] = json!(false);
+    run.recover_unlocked();
     run.event("camera-timing", json!({"cameras": timing(&json!({}))}));
     run.stop();
     let report = run.report();

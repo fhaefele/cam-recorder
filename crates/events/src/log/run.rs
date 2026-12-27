@@ -324,7 +324,8 @@ impl Run {
                 fits(self.is_recovering)
             }
             EventBody::RecoveryHistoryReady(ready) => {
-                let has_history = self.has_history(ready.pre_trigger_frames);
+                let has_history =
+                    self.has_history(ready.pre_trigger_frames) && self.tuning.recovery_ready();
                 // Another thread can report the next fault before it.
                 if self.recovery == Recovery::Fault {
                     return fits(has_history);

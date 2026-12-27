@@ -285,12 +285,13 @@ impl Recorder {
         self.emit("shutdown-requested", reason);
         self.emit("frame-loss", json!({"phase": "observed"}));
         self.emit("recovery-started", json!({}));
-        if let Some(recording) = self.captured.clone() {
+        let interrupted = self.captured.take();
+        if let Some(recording) = &interrupted {
             let completed = json!({"phase": "completed"});
-            self.emit_for(&recording, "acknowledgement", completed);
+            self.emit_for(recording, "acknowledgement", completed);
         }
         self.close(true);
-        if let Some(recording) = self.captured.take() {
+        if let Some(recording) = interrupted {
             let unfinished = recording.path.replace(".h5", ".incomplete.h5");
             self.start_writing(recording.clone(), "incomplete");
             let queued = json!({"path": unfinished});
@@ -306,10 +307,14 @@ impl Recorder {
         fault.remove("capture_acquisition_index");
     }
 
+    fn outstanding(&self) -> u64 {
+        self.accepted.saturating_sub(self.summary.accepted())
+    }
+
     pub fn restart(&mut self) {
         self.emit(
             "recovery-acquisition-stopped",
-            json!({"outstanding_segments": self.written.len()}),
+            json!({"outstanding_segments": self.outstanding()}),
         );
         let next = json!({"next_acquisition_index": self.acquisition + 1});
         self.emit("recovery-restarting", next);
@@ -348,12 +353,11 @@ impl Recorder {
     /// The cameras stop.
     pub fn close(&mut self, has_failed: bool) {
         self.emit("lifecycle", json!({"state": "frame-triggers-stopped"}));
-        let outstanding = self.written.len() + usize::from(self.captured.is_some());
-        let mut stopped = json!({"outstanding_segments": outstanding});
+        let mut stopped = json!({});
         if !has_failed {
-            stopped["integrity_faults"] = json!([]);
-            stopped["observation_losses"] = json!(0);
+            stopped = json!({"integrity_faults": [], "observation_losses": 0});
         }
+        stopped["outstanding_segments"] = self.outstanding().into();
         self.emit("acquisition-stopped", stopped);
     }
 
