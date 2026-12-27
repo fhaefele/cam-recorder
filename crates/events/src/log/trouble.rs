@@ -25,17 +25,19 @@ impl Trouble {
 pub(super) struct Troubles {
     /// The first error with which the session says it ended.
     error: Option<Trouble>,
-    /// The first of all other troubles that stay.
-    lasting: Option<Trouble>,
+    /// Why the session stopped, if something could not be written.
+    stop: Option<Trouble>,
     /// A fault from which the session has not recovered yet.
     fault: Option<Trouble>,
+    /// The first trouble while the session was shut down.
+    shutdown: Option<Trouble>,
     /// The operator did not wait for a recovery.
     recovery_cancelled: bool,
 }
 
 impl Troubles {
     pub fn observe(&mut self, body: &EventBody) {
-        let lasting = match body {
+        let shutdown = match body {
             EventBody::Failure(failure) => {
                 return self.end_with(outcome_of(&failure.error_type), &failure.message);
             }
@@ -75,22 +77,26 @@ impl Troubles {
                     self.fault = None;
                     self.recovery_cancelled = true;
                 }
-                stopped_by(&cancelled.reason)
+                return self.stop_with(&cancelled.reason);
             }
             EventBody::ShutdownRequested(stop) if stop.reason == StopReason::IntegrityFault => {
                 return self.fail_with("the reason to stop was a fault");
             }
-            EventBody::ShutdownRequested(stop) => stopped_by(&stop.reason),
+            EventBody::ShutdownRequested(stop) => return self.stop_with(&stop.reason),
             EventBody::PublicationDrained(drained)
                 if drained.reason == DrainReason::WriterFailure =>
             {
-                stopped_by(&StopReason::WriterFailure)
+                return self.stop_with(&StopReason::WriterFailure);
             }
             EventBody::CleanupFailure(failure) => not_cleaned_up(failure),
             EventBody::ShutdownComplete(shutdown) => not_shut_down(shutdown).map(Trouble::failed),
             _ => None,
         };
-        self.lasting = self.lasting.take().or(lasting);
+        self.shutdown = self.shutdown.take().or(shutdown);
+    }
+
+    fn stop_with(&mut self, reason: &StopReason) {
+        self.stop = self.stop.take().or_else(|| stopped_by(reason));
     }
 
     fn end_with(&mut self, outcome: Outcome, message: &str) {
@@ -113,9 +119,10 @@ impl Troubles {
         }
     }
 
-    /// What explains the most.
+    /// What explains the most. A session that stopped because of a disk had no
+    /// time to recover its cameras.
     pub fn first(&self) -> Option<&Trouble> {
-        let all = [&self.error, &self.fault, &self.lasting];
+        let all = [&self.error, &self.stop, &self.fault, &self.shutdown];
         all.into_iter().find_map(Option::as_ref)
     }
 }
