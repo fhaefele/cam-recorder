@@ -21,20 +21,20 @@ pub trait System {
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64>;
 }
 
-/// Asks the Linux system this program runs on.
-///
-/// It does not know about memory limits of a container or service.
+/// Asks Linux for memory available to this process within visible service
+/// and address space limits.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ThisMachine;
 
 impl System for ThisMachine {
     fn available_memory_bytes(&self) -> io::Result<u64> {
-        available_memory(&fs::read_to_string("/proc/meminfo")?).ok_or_else(|| {
+        let host = available_memory(&fs::read_to_string("/proc/meminfo")?).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "/proc/meminfo has no usable MemAvailable entry",
             )
-        })
+        })?;
+        crate::limits::recording_memory(host)
     }
 
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64> {
@@ -287,7 +287,8 @@ mod tests {
 
     #[test]
     fn this_machine_answers() {
-        assert!(ThisMachine.available_memory_bytes().unwrap() > 0);
+        // A service at its limit can legitimately report zero.
+        ThisMachine.available_memory_bytes().unwrap();
         // The root file system may be read-only.
         if let Err(error) = ThisMachine.free_disk_bytes(Path::new("/")) {
             assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
