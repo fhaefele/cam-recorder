@@ -15,13 +15,14 @@ use cam_recorder_model::CameraName::{self, Camera1, Camera2, Camera3};
 use proptest::prelude::*;
 
 use crate::{
+    counts::take_seven,
     recorder::{Recorder, accept},
     support::{START, request},
 };
 
 fn incident() -> impl Strategy<Value = Incident> {
     let camera = prop::sample::select(vec![Camera1, Camera2, Camera3]);
-    (camera, 1..8_u64, 0..7).prop_map(|(camera, pulse, kind)| match kind {
+    (camera, 8..15_u64, 0..7).prop_map(|(camera, pulse, kind)| match kind {
         0 => Incident::SkippedPulse { camera, pulse },
         1 => Incident::LostImage { camera, pulse },
         2 => Incident::LateImage {
@@ -69,7 +70,6 @@ struct Seen {
     fault: Option<CaptureFault>,
     /// Slots that the recorder does not give back.
     held: Vec<ImageLease>,
-    has_started: bool,
     end: Option<CaptureEnd>,
 }
 
@@ -100,8 +100,7 @@ impl Seen {
             }
             FromCameras::Fault(fault) => assert!(self.fault.replace(fault).is_none()),
             FromCameras::Stopped(end) => self.end = Some(end.unwrap()),
-            FromCameras::Started(Ok(_)) => self.has_started = true,
-            FromCameras::Counters(_) => {}
+            FromCameras::Counters(_) | FromCameras::Pulses(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -117,8 +116,7 @@ proptest! {
     #[test]
     fn every_image_is_in_a_group_or_a_fault_or_a_count(
         cameras in 2..=3_usize,
-        slots in 1..=4_u32,
-        hold in 0..=4_usize,
+        hold in 0..=7_usize,
         incidents in prop::collection::vec(incident(), 0..5),
         running_ms in 0..120_u64,
         limit_ms in prop::sample::select(vec![10, 500_u64]),
@@ -129,13 +127,13 @@ proptest! {
         });
         let request = request(cameras);
         let start = StartCapture { group_limit: Duration::from_millis(40), ..START };
-        let pool = recorder.capture(&request, slots, start);
+        let pool = recorder.capture(&request, 7, start);
+        // An incident before this can be an error of the start.
+        take_seven(&mut recorder, &pool);
+        recorder.grant(&pool);
         let mut seen = Seen::default();
+        seen.delivered.extend(request.cameras.keys().map(|&camera| (camera, 7)));
         // The end is random as well, in the middle of whatever the capture does.
-        while !seen.has_started {
-            let message = recorder.next();
-            seen.add(&mut recorder, &pool, hold, message);
-        }
         let running = Instant::now();
         while running.elapsed() < Duration::from_millis(running_ms) {
             for message in recorder.until_now() {
