@@ -545,9 +545,9 @@ fn an_accepted_request_ends_the_tuning_too() {
         run.tune();
         let locked = line_of(&run, "tuning-locked");
         run.events.remove(locked);
-        for (name, count) in [("one", 0), ("two", last)] {
+        for name in ["one", "two"] {
             run.record(name, End::Valid);
-            handed_over(&mut run, name, &json!(count), &json!(count));
+            handed_over(&mut run, name, &json!(0), &json!(0));
         }
         let stopped = run.stop_acquisition();
         stopped["transport_counters"]["SYN-C"]["overflow_count"] = json!(last);
@@ -607,8 +607,6 @@ fn only_its_own_increment_explains_a_rise() {
         assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
         let sentence = format!("the value 5 for camera_frame_lost_count of camera {camera}");
         assert!(report.warnings().iter().any(|one| one.contains(&sentence)));
-        let advice = format!("and the link of camera {camera}");
-        assert!(report.text().contains(&advice), "{}", report.text());
     }
 }
 
@@ -835,7 +833,12 @@ fn counters_can_begin_again_from_the_start_of_the_tuning() {
         run.record("one", End::Valid);
         handed_over(&mut run, "one", &json!(5), &json!(5));
         if is_tuning {
+            run.wait(10);
+            run.read_counters();
             run.event("tuning-unlocked", json!({}));
+            let mut fault = doubts::transport(1);
+            fault["camera_id"] = json!("SYN-C");
+            run.event("integrity-fault", fault);
         }
         run.reject("rejected-not-armed");
         let stopped = run.stop_acquisition();
@@ -886,8 +889,13 @@ fn a_rise_until_a_late_hand_over_is_noticed() {
             }
             run.about(name, "publication-continuity", facts);
         }
-        run.stop();
-        assert_eq!(states(&run.report())[1], ("two", state));
+        let stopped = run.stop_acquisition();
+        stopped["transport_counters"]["SYN-C"]["period_limit_violations"] = json!(1);
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report)[1], ("two", state));
+        let is_named = report.text().contains(", and the link of camera SYN-C\n");
+        assert_eq!(is_named, state == Doubtful, "{}", report.text());
     }
 }
 
@@ -903,4 +911,24 @@ fn a_rise_of_an_unknown_counter_concerns_every_recording_before_it() {
     run.event("integrity-fault", fault);
     run.stop();
     assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
+/// The lines of an earlier acquisition can have later times.
+#[test]
+fn a_fault_counts_for_the_recordings_of_every_acquisition() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let end = run.events[line_of(&run, "capture-complete")]["monotonic_ns"].clone();
+    let end = end.as_u64().unwrap();
+    run.recover();
+    run.record("two", End::Valid);
+    let last = line_of(&run, "capture-complete");
+    run.events[last]["monotonic_ns"] = json!(end - 2);
+    let mut fault = acquisition_error();
+    fault["reason"] = json!("another one");
+    run.event("integrity-fault", fault)["monotonic_ns"] = json!(end - 1);
+    run.stop();
+    let report = run.report();
+    let expected = [("one", Doubtful), ("two", Valid)];
+    assert_eq!(states(&report), expected, "{}", report.text());
 }
