@@ -1,10 +1,9 @@
 //! What a recording says against itself.
 
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
+use cam_recorder_recording::stored_text::{storable, storable_cause};
 use cam_recorder_segments::{DamageKind, Loss};
 use serde_json::{Value, json};
-
-use crate::text::{storable, storable_cause};
 
 /// The most bytes of a list of texts that readers accept. All entries take as
 /// many bytes as the longest.

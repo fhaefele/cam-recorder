@@ -44,7 +44,8 @@ Examples:
   cam-recorder list
   cam-recorder check --config session.toml
   cam-recorder record --config session.toml
-  cam-recorder inspect recording.h5 --json";
+  cam-recorder inspect recording.h5 --json
+  cam-recorder inspect session-directory/";
 
 #[derive(Subcommand)]
 enum Command {
