@@ -115,6 +115,17 @@ pub fn capture_into(process: &mut CameraProcess<'_>, pool: ImagePool, start: Sta
     process.start_capture(start).unwrap();
 }
 
+/// Waits for the answer to the start. After a refusal nothing would come that a test waits for.
+pub fn started(process: &mut CameraProcess<'_>) -> Result<(), Failure> {
+    loop {
+        match next(process)? {
+            Event::Started(Ok(_)) => return Ok(()),
+            Event::Group(_) | Event::Input(_) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
 /// The next group. Skips the answer to the start.
 pub fn group(process: &mut CameraProcess<'_>) -> Result<Group, Failure> {
     loop {

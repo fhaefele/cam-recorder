@@ -254,7 +254,7 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
     assert!(!board.pulses_running);
     // Everything is known again, so the session goes on.
     recorder.send(ToCameras::Start(START));
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     close(recorder);
 }
 
@@ -310,7 +310,7 @@ fn pulses_that_cannot_be_stopped_end_the_process_with_that_reason() {
     let bench = Bench::new();
     let mut recorder = with_faults(&bench, [stuck]);
     let _pool = recorder.default_capture(&request(2));
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     recorder.send(ToCameras::Stop(STOP));
     let messages = recorder.until_end();
     let end = messages.into_iter().find_map(|message| match message {
@@ -552,7 +552,7 @@ fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
         let bench = Bench::new();
         let mut recorder = with_faults(&bench, hang());
         let _pool = recorder.default_capture(&request(2));
-        while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+        recorder.wait_until_started();
         recorder.raise_acknowledgement(FOREVER);
         bench.wait_for_board("a high output", |board| board.acknowledgement_high);
         if stop_first {
