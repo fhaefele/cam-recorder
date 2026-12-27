@@ -125,7 +125,8 @@ class LiveCard extends Card {
 
   /** Source measurements are usable only for a currently live image. */
   get isFresh() {
-    return this.taken !== null && !this.isMissing && !this.element.hasAttribute('data-stale');
+    return this.taken !== null && performance.now() - this.taken <= STALE_MS
+      && !this.isMissing && !this.element.hasAttribute('data-stale');
   }
 
   /** Returns whether the image counts towards the live viewing rate. */
