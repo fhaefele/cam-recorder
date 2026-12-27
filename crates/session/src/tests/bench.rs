@@ -168,6 +168,7 @@ enum DiskAnswer {
 /// An accepted recording as the bench saw it.
 #[derive(Clone, Debug)]
 pub struct Accepted {
+    pub acquisition: u64,
     pub path: String,
     /// The pulse of the newest image that the session had when it accepted this.
     pub boundary: u64,
@@ -289,6 +290,7 @@ pub fn play(story: &Story) -> Done {
         )
         .unwrap(),
         cameras: Cameras::new(
+            1,
             names,
             pool,
             story.troubles.clone(),
@@ -426,8 +428,13 @@ impl Bench {
                 let names = plan.opened.cameras.keys().copied().collect();
                 let pool = self.cameras.pool;
                 pool.reclaim_granted();
-                self.cameras =
-                    Cameras::new(names, pool, troubles.clone(), story.report_every_us * 1000);
+                self.cameras = Cameras::new(
+                    self.cameras.acquisition + 1,
+                    names,
+                    pool,
+                    troubles.clone(),
+                    story.report_every_us * 1000,
+                );
                 self.last_boundary = None;
                 self.groups_taken = 0;
                 self.watches_inputs = !story.front;
@@ -547,7 +554,7 @@ impl Bench {
             );
             // The history begins again after each window, and has to be complete before the
             // request begins.
-            let first = match self.last_boundary {
+            let first = match self.last_boundary.filter(|_| self.window.pre > 0) {
                 Some(boundary) => boundary + 1 + self.window.post as usize,
                 None => {
                     let rate = cam_recorder_timing::FrameRate::from_hz(200.0).unwrap();
@@ -561,9 +568,15 @@ impl Bench {
                 "the request began while the history was collected"
             );
             self.last_boundary = Some(self.groups_taken - 1);
+            assert_eq!(
+                segment.capture_acquisition_index.get(),
+                self.cameras.acquisition
+            );
             self.accepted.push(Accepted {
+                acquisition: self.cameras.acquisition,
                 path: segment.event_id.as_str().to_owned(),
-                boundary: self.cameras.groups[self.groups_taken - 1].0,
+                // Camera zero may already have skipped a pulse without detection.
+                boundary: (self.groups_taken - self.cameras.first_group) as u64,
             });
         }
         let _ = self.log.append(&event);
@@ -666,7 +679,7 @@ impl Bench {
 }
 
 /// The pulses of the images of each camera. Every image has to be exactly what its camera made.
-pub fn pulses(path: &Path) -> (Option<bool>, Vec<Vec<u64>>) {
+pub fn pulses(path: &Path, acquisition: u64) -> (Option<bool>, Vec<Vec<u64>>) {
     let recording = Recording::open(path).unwrap();
     let cameras = recording.contents().cameras.iter().enumerate();
     let pulses = cameras.map(|(index, camera)| {
@@ -679,7 +692,7 @@ pub fn pulses(path: &Path) -> (Option<bool>, Vec<Vec<u64>>) {
             let pulse = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
             assert_eq!(
                 bytes,
-                picture(name, pulse, bytes.len()),
+                picture(acquisition, name, pulse, bytes.len()),
                 "{}",
                 path.display()
             );

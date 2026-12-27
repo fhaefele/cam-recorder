@@ -208,7 +208,7 @@ pub fn check(story: &Story, done: &Done) {
         if !path.exists() {
             continue;
         }
-        let (is_valid, pulses) = pulses(path);
+        let (is_valid, pulses) = pulses(path, accepted.acquisition);
         if is_valid != Some(true) {
             continue;
         }
@@ -350,5 +350,86 @@ proptest! {
     #[test]
     fn no_session_publishes_a_wrong_recording_as_a_valid_one(story in story()) {
         check(&story, &play(&story));
+    }
+}
+
+fn replacements() -> impl Strategy<Value = Story> {
+    let fault = (0..5usize, 0..2usize, 60..145u64).prop_map(|(kind, camera, pulse)| match kind {
+        0 => Trouble::Skip { camera, pulse },
+        1 => Trouble::Lose { camera, pulse },
+        2 => Trouble::HalfRate { camera, pulse },
+        3 => Trouble::Corrupt { camera, pulse },
+        _ => Trouble::Silent { camera, pulse },
+    });
+    (story(), vec(fault, 1..=4), any::<bool>(), any::<bool>()).prop_map(
+        |(base, faults, four, zero)| {
+            let slow = faults
+                .iter()
+                .filter(|fault| {
+                    matches!(
+                        fault,
+                        Trouble::Silent { .. } | Trouble::Skip { .. } | Trouble::HalfRate { .. }
+                    )
+                })
+                .count();
+            let stop_ms = faults.len() as u64 * 850 + slow as u64 * 650 + 900;
+            let mut replacements: Vec<_> = faults[1..].iter().map(|one| vec![*one]).collect();
+            replacements.push(vec![]);
+            Story {
+                cameras: if four { 4 } else { 2 },
+                pre: if zero { 0 } else { base.pre },
+                auto_recovery: true,
+                troubles: vec![faults[0]],
+                replacements,
+                report_every_us: base.report_every_us / 3,
+                requests_ms: (160..stop_ms).step_by(115).collect(),
+                stop_ms,
+                busy_ms: base.busy_ms % 50,
+                disk: base
+                    .disk
+                    .into_iter()
+                    .map(|turn| DiskTurn {
+                        fate: Fate::Written,
+                        before_ms: turn.before_ms % 350,
+                        ..turn
+                    })
+                    .collect(),
+                disk_hangs_ms: None,
+                log_fails_ms: None,
+                accused_ms: None,
+                ..base
+            }
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn every_image_belongs_to_its_acquisition_camera_and_pulse(story in replacements()) {
+        let done = play(&story);
+        assert_eq!(done.outcome.problem, None, "{story:?}");
+        assert_eq!(done.usage.retained, 0);
+        assert_eq!(done.count("startup"), story.replacements.len() + 1, "{}", done.report.text());
+        assert_eq!(done.report.outcome(), RunOutcome::Explained, "{}", done.report.text());
+        for accepted in &done.accepted {
+            let mut path = Path::new(&accepted.path).to_owned();
+            let complete = path.exists();
+            if !complete {
+                path.set_extension("incomplete.h5");
+            }
+            let (_, images) = pulses(&path, accepted.acquisition);
+            assert_eq!(images.len(), story.cameras);
+            let first = accepted.boundary + 1 - story.pre;
+            for camera in images {
+                let length = camera.len() as u64;
+                assert!(length <= story.pre + story.post);
+                if complete {
+                    assert_eq!(length, story.pre + story.post);
+                }
+                assert_eq!(camera, (first..first + length).collect::<Vec<_>>(), "{accepted:?}");
+            }
+        }
     }
 }

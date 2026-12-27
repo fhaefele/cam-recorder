@@ -165,9 +165,12 @@ impl Trouble {
 }
 
 /// The bytes of an image. It begins with its camera and pulse.
-pub fn picture(camera: CameraName, pulse: u64, bytes: usize) -> Vec<u8> {
-    let head = [camera as u8].into_iter().chain(pulse.to_le_bytes());
-    let rest = (9..bytes as u64).map(|at| (pulse * 31 + at * 7 + camera as u64 * 101) as u8);
+pub fn picture(acquisition: u64, camera: CameraName, pulse: u64, bytes: usize) -> Vec<u8> {
+    let head = [camera as u8]
+        .into_iter()
+        .chain(pulse.to_le_bytes())
+        .chain(acquisition.to_le_bytes());
+    let rest = (17..bytes as u64).map(|at| (pulse * 31 + at * 7 + camera as u64 * 101) as u8);
     head.chain(rest).collect()
 }
 
@@ -224,6 +227,7 @@ impl Running {
 }
 
 pub struct Cameras {
+    pub acquisition: u64,
     names: Vec<CameraName>,
     pub pool: ImagePool,
     side: CameraPool,
@@ -249,6 +253,7 @@ pub struct Cameras {
 
 impl Cameras {
     pub fn new(
+        acquisition: u64,
         names: Vec<CameraName>,
         pool: ImagePool,
         troubles: Vec<Trouble>,
@@ -257,6 +262,7 @@ impl Cameras {
         let (recorder, camera) = UnixStream::pair().unwrap();
         pool.send_to(&recorder).unwrap();
         Self {
+            acquisition,
             side: CameraPool::receive_from(&camera).unwrap(),
             names,
             pool,
@@ -596,7 +602,7 @@ impl Cameras {
                     Frame::Failed(failed)
                 } else {
                     let place = slot.images().find(|place| place.camera() == name).unwrap();
-                    let bytes = picture(name, image.pulse, place.shape().bytes());
+                    let bytes = picture(self.acquisition, name, image.pulse, place.shape().bytes());
                     place.fill(&bytes).unwrap();
                     Frame::Delivered(FrameFacts {
                         number: image.number,

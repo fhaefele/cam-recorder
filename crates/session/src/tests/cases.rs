@@ -1012,7 +1012,7 @@ fn no_replacement_image_completes_an_interrupted_recording() {
         assert_eq!(done.outcome.summary.saved_valid, u64::from(auto_recovery));
         assert_eq!(done.outcome.problem.is_none(), auto_recovery);
         let path = done.accepted[0].path.replace(".h5", ".incomplete.h5");
-        let (_, images) = super::bench::pulses(Path::new(&path));
+        let (_, images) = super::bench::pulses(Path::new(&path), 1);
         for camera in images {
             assert_eq!(camera.last(), Some(&94));
         }
