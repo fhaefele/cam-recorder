@@ -194,6 +194,7 @@ pub struct Done {
     pub has_died: bool,
     /// The first pulse of the last start.
     pub first_pulse: Option<u64>,
+    pub starts: u64,
     /// The disk did what it still had to do only after the session was over.
     pub had_late_work: bool,
     _root: tempfile::TempDir,
@@ -522,6 +523,7 @@ impl Bench {
             was_accused: self.was_accused,
             has_died: self.cameras.is_dead,
             first_pulse: self.cameras.origin,
+            starts: self.cameras.starts,
             usage: self.cameras.pool.usage(),
             had_late_work,
             _root: root,

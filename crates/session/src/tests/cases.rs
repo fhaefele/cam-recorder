@@ -71,7 +71,7 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
 
     // A stop can cancel startup before the generator runs, or arrive on the
     // same turn as a failed baseline and prevent the retry.
-    for (starts, stop_ms) in [(0, 5), (1, 5), (1, 12)] {
+    for (starts, stop_ms) in [(0, 5), (1, 1), (1, 5), (1, 12)] {
         for replacements in [vec![], vec![vec![]]] {
             let done = play_with_inputs(
                 &Story {
@@ -81,6 +81,8 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
                 },
                 true,
             );
+            assert_eq!(done.starts, 1);
+            assert_eq!(done.report.outcome(), RunOutcome::Explained);
             assert_eq!(done.outcome.problem, None);
             assert!(done.outcome.notices.is_empty());
             assert_eq!(done.count("notice"), 0);
