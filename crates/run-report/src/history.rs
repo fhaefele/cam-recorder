@@ -342,16 +342,21 @@ impl History {
             }
             _ => {}
         }
-        for (acquisition, cameras) in counters::readings(record, body) {
-            for (camera, values) in cameras {
-                self.compare(at, record, (acquisition, camera, values), body, problems);
+        for values in counters::values(record, body) {
+            for (camera, counters) in values.cameras {
+                if values.are_compared {
+                    self.faults.explain(values.acquisition, camera, counters);
+                } else {
+                    let values = (values.acquisition, &**camera, counters);
+                    self.compare(at, record, values, problems);
+                }
             }
         }
         for (fault, place) in faults::in_event(body) {
             if let FaultEvidence::Transport(fault) = &fault.evidence {
                 if place == Place::Here {
                     let values = (record.acquisition_index, &*fault.camera_id, &fault.before);
-                    self.compare(at, record, values, body, problems);
+                    self.compare(at, record, values, problems);
                 }
                 if let Some(counter) = counters::wrong_increment(fault) {
                     let what = format!("gives another increment of {counter} than its values show");
@@ -380,10 +385,8 @@ impl History {
         at: Position,
         record: &Record,
         (acquisition, camera, values): (NonZeroU64, &str, &TransportCounters),
-        body: &EventBody,
         problems: &mut Problems,
     ) {
-        let recording = self.recording_of(body);
         for found in self.faults.compare(acquisition, camera, values) {
             let counter = found.counter.name();
             problems.warning(format!(
@@ -392,10 +395,7 @@ impl History {
                 at.line, found.found, found.known
             ));
             self.faults.blame(record, Place::Here, &[camera.to_owned()]);
-            let counter = (camera, counter);
-            let affected = self
-                .faults
-                .rose_during_handover(at, record, counter, recording);
+            let affected = self.faults.rose_untold(at, acquisition);
             self.doubt(affected);
         }
     }

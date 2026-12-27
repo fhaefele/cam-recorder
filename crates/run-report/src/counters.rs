@@ -183,36 +183,47 @@ pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
     Counter::all().find(is_wrong).map(Counter::name)
 }
 
-/// The readings of the counters that an event about something else has, with the
-/// acquisition that they are from.
-pub(crate) fn readings<'a>(
-    record: &Record,
-    body: &'a EventBody,
-) -> Vec<(NonZeroU64, &'a PerCamera<TransportCounters>)> {
+/// Values of the counters in an event about something else.
+pub(crate) struct Values<'a> {
+    pub(crate) acquisition: NonZeroU64,
+    pub(crate) cameras: &'a PerCamera<TransportCounters>,
+    /// [`changes`] already compares them with others in the same event.
+    pub(crate) are_compared: bool,
+}
+
+pub(crate) fn values<'a>(record: &Record, body: &'a EventBody) -> Vec<Values<'a>> {
     let now = record.acquisition_index;
-    let (before, after) = match body {
+    let values = |acquisition, cameras: &'a Option<_>, are_compared| {
+        let cameras = cameras.as_ref()?;
+        Some(Values {
+            acquisition,
+            cameras,
+            are_compared,
+        })
+    };
+    let (first, second) = match body {
         EventBody::PublicationContinuity(event) => {
             let captured_in = event.segment.capture_acquisition_index;
-            let after = event.transport_counters_after.as_ref();
+            let before = &event.handoff.transport_counters_before;
+            let after = values(now, &event.transport_counters_after, before.is_some());
             (
-                Some((captured_in, &event.handoff)),
+                values(captured_in, before, false),
+                // Otherwise they can still be from before the cameras were
+                // started again.
                 after.filter(|_| captured_in == now),
             )
         }
         EventBody::PublicationDrained(event) => {
             let captured_in = event.segment.capture_acquisition_index;
-            (Some((captured_in, &event.handoff)), None)
+            let before = &event.handoff.transport_counters_before;
+            (values(captured_in, before, false), None)
         }
-        EventBody::AcquisitionStopped(event) => (None, event.transport_counters.as_ref()),
+        EventBody::AcquisitionStopped(event) => {
+            (values(now, &event.transport_counters, false), None)
+        }
         _ => (None, None),
     };
-    let before = before.and_then(|(captured_in, handoff)| {
-        Some((captured_in, handoff.transport_counters_before.as_ref()?))
-    });
-    before
-        .into_iter()
-        .chain(after.map(|all| (now, all)))
-        .collect()
+    first.into_iter().chain(second).collect()
 }
 
 /// The counters of each camera that a reading has a value for.

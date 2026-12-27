@@ -52,6 +52,8 @@ pub(crate) enum Doubt {
     /// A transport counter rose while a recording was handed over that was judged
     /// before this one, or while this one was.
     HandedOver(Position),
+    /// No line tells when a counter rose.
+    Untold(Position),
 }
 
 impl fmt::Display for Doubt {
@@ -71,6 +73,10 @@ impl fmt::Display for Doubt {
                 f,
                 "{at} tells that a transport counter rose around the end of this recording or of \
                  an earlier one"
+            ),
+            Self::Untold(at) => write!(
+                f,
+                "{at} has a value of a transport counter that no line before it explains"
             ),
         }
     }
@@ -120,8 +126,7 @@ struct Acquisition {
 #[derive(Clone, Copy, Debug, Default)]
 struct Located {
     skipped: u64,
-    /// The number and the time of the last such frame, unless the cameras were
-    /// started again.
+    /// The number and the time of the last such frame.
     last: Option<(Option<u64>, Option<DeviceNanos>)>,
 }
 
@@ -229,13 +234,12 @@ impl Faults {
         }
     }
 
-    /// Notes that the counters and the frame numbers can begin again.
+    /// Notes that the counters can begin again. The frame numbers of a fault need
+    /// no such note, because the recorder does not start the cameras again after
+    /// a fault without a new acquisition.
     pub(crate) fn restarted(&mut self, acquisition: NonZeroU64) {
         if let Some(acquisition) = self.acquisitions.get_mut(&acquisition) {
             acquisition.levels = Levels::default();
-            for located in acquisition.located.values_mut() {
-                located.last = None;
-            }
         }
     }
 
@@ -332,6 +336,24 @@ impl Faults {
             .collect()
     }
 
+    /// Notes that a counter has another value than the lines before it explain. The
+    /// line about its fault is missing and can have been before any reading, so
+    /// no reading spares a recording.
+    pub(crate) fn rose_untold(
+        &mut self,
+        at: Position,
+        acquisition: NonZeroU64,
+    ) -> Vec<(usize, Doubt)> {
+        let Some(acquisition) = self.acquisition(acquisition) else {
+            return Vec::new();
+        };
+        acquisition.first.get_or_insert(at);
+        let affected = acquisition.judged.drain(..);
+        affected
+            .map(|recording| (recording, Doubt::Untold(at)))
+            .collect()
+    }
+
     /// Notes a frame that did not arrive intact.
     pub(crate) fn lost_frame(&mut self, at: Position, record: &Record, body: &EventBody) {
         if matches!(body, EventBody::FrameLoss(FrameLoss::Observed(_)))
@@ -394,8 +416,13 @@ impl Faults {
         (true, Vec::new())
     }
 
-    /// Takes the values that a fault told.
-    fn explain(&mut self, acquisition: NonZeroU64, camera: &str, values: &TransportCounters) {
+    /// Takes the values of a line that also tells of their change.
+    pub(crate) fn explain(
+        &mut self,
+        acquisition: NonZeroU64,
+        camera: &str,
+        values: &TransportCounters,
+    ) {
         if let Some(camera) = self.camera(camera)
             && let Some(acquisition) = self.acquisition(acquisition)
         {

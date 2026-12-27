@@ -112,6 +112,18 @@ fn other_events_have_the_settings_of_their_revision() {
     }
 }
 
+#[test]
+fn a_revision_without_settings_is_a_contradiction() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.tune();
+    run.stop();
+    assert_eq!(run.report().outcome(), Outcome::Complete);
+    run.events
+        .retain(|event| event["event"] != "configuration-applied");
+    assert_contradicts(&run.report(), Doubtful, &"revision");
+}
+
 /// The recorder starts the cameras again then, also with settings that it does
 /// not keep.
 #[test]
@@ -154,7 +166,7 @@ fn tuning_can_change_what_no_line_tells() {
     run.events.retain(|event| !is_tuning(event));
     run.events
         .retain(|event| event["event"] != "configuration-applied");
-    assert_ne!(run.report().outcome(), Outcome::Complete);
+    assert_ne!(states(&run.report()), [("one", Valid), ("two", Valid)]);
 }
 
 /// Every line is about the cameras and the settings of the session.
@@ -215,12 +227,40 @@ fn a_second_capture_cannot_replace_the_frame_counts() {
         run.stop();
         assert_contradicts(&run.report(), Contradictory, &is_first);
     }
+    // The other recordings are not concerned.
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.about("one", "capture-complete", other);
+    run.record("two", End::Valid);
+    run.stop();
+    assert_eq!(
+        states(&run.report()),
+        [("one", Contradictory), ("two", Valid)]
+    );
+
     let mut run = Run::start();
     run.accept("one");
     run.about("one", "capture-complete", same);
     run.finish("one", End::Valid);
     run.stop();
     assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+#[test]
+fn an_interrupted_capture_has_the_frame_counts_of_its_other_lines() {
+    let mut run = Run::start();
+    run.record("one", End::Incomplete);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Incomplete)]);
+    let place = |name: &str| {
+        let mut events = run.events.iter();
+        events.position(|event| event["event"] == name).unwrap()
+    };
+    let interrupted = place("segment-incomplete");
+    let mut again = run.events[interrupted].clone();
+    again["frame_counts"] = json!({"SYN-A": 1, "SYN-C": 1});
+    run.events.insert(interrupted + 1, again);
+    assert_contradicts(&run.report(), Contradictory, &"frame_counts");
 }
 
 /// Each line looks sound on its own.
@@ -262,6 +302,72 @@ fn a_counter_that_rises_between_two_lines_raises_doubt() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
     assert_eq!(report.outcome(), Outcome::Doubtful);
+}
+
+/// The rise before the fault can be older than the successful reading.
+#[test]
+fn a_fault_begins_with_the_values_that_were_known() {
+    for (before, state) in [(0, Valid), (2, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let none = json!(0);
+        run.about("one", "publication-continuity", handed_over(&none, &none));
+        read_counters(&mut run, Value::Null, &[]);
+        let mut fault = transport(1);
+        fault["camera_id"] = json!("SYN-C");
+        fault["before"]["overflow_count"] = json!(before);
+        fault["after"]["overflow_count"] = json!(before + 1);
+        run.event("integrity-fault", fault);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{before}");
+    }
+}
+
+/// Such a reading does not prove that the counter was still the same.
+#[test]
+fn a_reading_without_the_counter_ends_no_doubt() {
+    type Change = fn(&mut Value);
+    let cases: [(Change, _); 3] = [
+        (|_| {}, Valid),
+        (
+            |reading| reading["unavailable"]["SYN-C"] = json!(["new_count"]),
+            Doubtful,
+        ),
+        (
+            |reading| {
+                reading["unavailable_reasons"] = json!({"SYN-C": {"overflow_count": "no answer"}});
+            },
+            Doubtful,
+        ),
+    ];
+    for (index, (change, state)) in cases.into_iter().enumerate() {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.wait(1_000_000_000);
+        change(run.read_counters());
+        let mut fault = transport(1);
+        fault["camera_id"] = json!("SYN-C");
+        run.event("integrity-fault", fault);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{index}");
+    }
+}
+
+/// The counters after it can still be those of the cameras before the start.
+#[test]
+fn a_recording_can_be_handed_over_in_the_next_acquisition() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.recover();
+    let late = handed_over(&json!(3), &json!(3));
+    run.about("one", "publication-continuity", late)["capture_acquisition_index"] = json!(1);
+    run.record("two", End::Valid);
+    let none = json!(0);
+    run.about("two", "publication-continuity", handed_over(&none, &none));
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid), ("two", Valid)]);
+    assert!(!report.warnings().iter().any(|one| one.contains("overflow")));
 }
 
 /// The counters can be other ones after the cameras were started again, and an
@@ -342,6 +448,20 @@ fn a_fault_in_other_words_is_the_same_fault() {
         let state = with(&|again| again[key]["SYN-C"] = value.clone());
         assert_eq!(state, Doubtful, "{key}");
     }
+}
+
+/// The end of the acquisition repeats its faults.
+#[test]
+fn a_repeated_fault_can_have_other_words() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", correspondence(41));
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+    let stopped = event(&mut run, "acquisition-stopped");
+    stopped["integrity_faults"][0]["reason"] = json!("SYN-C was late");
+    assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
 /// The place of a line tells which recordings a fault concerns.
