@@ -1,8 +1,8 @@
 //! `list`: the connected hardware.
 
-use crate::{Cameras, Inventory, Searched, session::Message};
+use crate::{Cameras, Inventory, Searched, cameras::unsafe_outputs, session::Message};
 use cam_recorder_cli::{ColorArgument, console};
-use cam_recorder_events::{Failure, Outcome, json_document};
+use cam_recorder_events::{Outcome, json_document};
 use clap::Args;
 use serde::Serialize;
 use std::process::ExitCode;
@@ -55,13 +55,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         Ok(found) => found,
         Err(failure) => return console::fail(&failure, arguments.json, color),
     };
-    let problem = outputs.map(|outputs| {
-        Failure::new(
-            Outcome::HardwareUnavailable,
-            "Outputs of the frame grabber",
-            outputs,
-        )
-    });
+    let problem = outputs.map(unsafe_outputs);
     let outcome = problem.as_ref().map_or(Outcome::Ok, |it| it.outcome);
     inventory.sort();
     let text = if arguments.json {

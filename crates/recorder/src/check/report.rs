@@ -1,7 +1,7 @@
 //! What `check` prints.
 
 use super::{Comparison, Output, required::not_compared};
-use crate::session::Message;
+use crate::{cameras::unsafe_outputs, session::Message};
 use cam_recorder_budget::{
     Available, Budget, EstimateTooLarge, MeasureError, Shortage, System, unknown_buffer_counts,
 };
@@ -239,6 +239,20 @@ impl Report<'_> {
     /// What every other command would report instead of its work.
     pub fn failure(&self) -> Option<&Failure> {
         self.broken_timing.as_ref().or(self.not_found.as_ref())
+    }
+
+    /// What has to be said beside the report, which can go to a file that nobody reads.
+    pub fn problem(&self) -> Option<Failure> {
+        let failure = self.failure().cloned();
+        let Some(outputs) = &self.outputs else {
+            return failure;
+        };
+        let Some(mut failure) = failure else {
+            return Some(unsafe_outputs(outputs.clone()));
+        };
+        let reasons = failure.reason.iter().chain([outputs]);
+        failure.reason = Some(reasons.cloned().collect::<Vec<_>>().join("; "));
+        Some(failure)
     }
 
     fn hardware_fits(&self) -> bool {

@@ -435,6 +435,19 @@ fn outputs_that_are_not_safe_are_a_problem_of_every_result() {
     let (code, reasons, failed) = rig.check();
     assert_eq!((code, failed.len()), (3, 0));
     assert!(reasons.contains(problem), "{reasons}");
+    // The report can go to a file that nobody reads.
+    let (code, _, errors) = rig.check_text();
+    assert!(code == 3 && errors.contains(problem), "{errors}");
+    // It also comes with a failure of the session file.
+    let rate = "frame_rate_hz = 125";
+    rig.session.change(rate, "frame_rate_hz = 1250");
+    let (code, _, errors) = rig.check_text();
+    assert_eq!(code, 2, "the exposure takes longer than the period");
+    assert!(
+        errors.contains("exposure") && errors.contains(problem),
+        "{errors}"
+    );
+    rig.session.change("frame_rate_hz = 1250", rate);
 
     // Also if nothing was found.
     let fault = PlannedFault::new(Step::Discover, Fault::Crash);

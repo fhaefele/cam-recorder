@@ -133,7 +133,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         } else {
             report.text(arguments.verbose, console::style(color))
         };
-        Ok((report.outcome(), text, report.failure().cloned()))
+        Ok((report.outcome(), text, report.problem()))
     });
     if arguments.verbose || !matches!(checked, Ok((Outcome::Ok, ..))) {
         console::show_camera_output(&camera_output);

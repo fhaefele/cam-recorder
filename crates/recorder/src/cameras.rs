@@ -143,6 +143,12 @@ impl<T> Searched<T> {
     }
 }
 
+/// The problem if the hardware was found, but its outputs may still be on.
+pub(crate) fn unsafe_outputs(outputs: String) -> Failure {
+    let label = "Outputs of the frame grabber";
+    Failure::new(Outcome::HardwareUnavailable, label, outputs)
+}
+
 fn no_signals(error: &io::Error) -> Failure {
     let reason = format!(
         "could not receive signals: {}; {UNKNOWN_OUTPUTS}",
