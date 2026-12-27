@@ -153,13 +153,12 @@ impl Recorder {
         })
     }
 
-    /// The next message that is not a report of the counters, which come at any
-    /// time.
+    /// The next message that is not a reading of counters, which come at any time.
     pub fn next(&mut self) -> FromCameras {
         let give_up = Instant::now() + PATIENCE;
         loop {
             match self.receive() {
-                Some(FromCameras::Counters(_)) => {
+                Some(FromCameras::Counters(_) | FromCameras::Pulses(_)) => {
                     assert!(Instant::now() < give_up, "nothing but counters arrives");
                 }
                 Some(message) => return message,
@@ -290,21 +289,12 @@ pub struct CompletedGroupFacts {
         cam_recorder_model::CameraName,
         cam_recorder_camera_protocol::Frame,
     >,
-    pub pulse_count: Option<u64>,
 }
 
 pub fn accept(pool: &ImagePool, group: CompletedGroup) -> (CompletedGroupFacts, ImageLease) {
-    let CompletedGroup {
-        slot,
-        frames,
-        pulse_count,
-        ..
-    } = group;
+    let CompletedGroup { slot, frames, .. } = group;
     let images = pool.accept(slot).unwrap();
-    let facts = CompletedGroupFacts {
-        frames,
-        pulse_count,
-    };
+    let facts = CompletedGroupFacts { frames };
     (facts, images)
 }
 

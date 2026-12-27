@@ -22,6 +22,7 @@ pub const QUIET: Duration = Duration::from_millis(10);
 pub const START: StartCapture = StartCapture {
     group_limit: Duration::from_millis(500),
     quiet: QUIET,
+    pulse_reading_interval: Duration::from_millis(20),
     watch_front_input: false,
 };
 pub const STOP: StopCapture = StopCapture {

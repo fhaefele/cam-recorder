@@ -11,7 +11,8 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, MOST_IMAGE_BYTES, MessageReader,
-    OpenRequest, Opened, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture,
+    ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 
@@ -280,6 +281,16 @@ impl<D: CameraDriver> Session<D> {
                      {shortest:?}"
                 )));
             }
+        }
+        let (interval, shortest) = (
+            request.pulse_reading_interval,
+            PulseReading::SHORTEST_INTERVAL,
+        );
+        if interval < shortest {
+            return Err(CameraError::failed(format_args!(
+                "a time of {interval:?} between two readings of the pulses is too short, \
+                 {shortest:?} is the shortest"
+            )));
         }
         let started = open.start_capture(&shared, pool, request);
         started.map_err(|error| match open.end_capture() {
