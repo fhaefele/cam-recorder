@@ -42,6 +42,7 @@ impl Core {
                     self.notices.push(notice);
                 }
                 self.show_stop(&end.triggers_stopped);
+                self.wait_for_links();
             }
             // There was nothing to stop, because the start had failed.
             Err(error) => {
@@ -255,7 +256,10 @@ impl Core {
                 format!("The cameras could not be closed as usual: {reason}"),
             );
         }
-        if self.disposition != Disposition::Recovering {
+        if !matches!(
+            self.disposition,
+            Disposition::Recovering | Disposition::Replacing(_)
+        ) {
             self.close_gate();
         }
         self.refuse_pending();
@@ -287,7 +291,7 @@ impl Core {
         self.fault_needs_advice = false;
     }
 
-    fn log_acquisition_stopped(&mut self, closed: &Closed) {
+    pub(in crate::core) fn log_acquisition_stopped(&mut self, closed: &Closed) {
         let capture = &mut self.capture;
         let mut transport_counters = capture.counters.last(&self.cameras);
         // Link diagnostics alone cannot stand in for a missing board report.

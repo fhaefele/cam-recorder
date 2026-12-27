@@ -21,7 +21,8 @@ use cam_recorder_requests::{Input, StopSignals};
 
 use crate::{
     core::{
-        CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem, faults::lost_delivery,
+        Admission, CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem,
+        RestartPurpose, faults::lost_delivery,
     },
     files::{Files, FilesAnswer, FilesOrder},
     plan::{Plan, PlanError},
@@ -168,6 +169,28 @@ impl<S: EventSink> Session<S> {
     /// even when the settings forbid another start.
     pub fn enable_recovery(&mut self) {
         self.core.managed = true;
+    }
+
+    /// Attach the optional tuning controller before announcing startup.
+    pub fn set_admission(&mut self, admission: impl Admission + 'static) -> Result<(), PlanError> {
+        self.core.set_admission(admission)
+    }
+
+    /// Synchronously close admission for an accepted Unlock. Keep capturing
+    /// until any accepted post windows and their publications finish.
+    pub fn begin_tuning(&mut self) {
+        self.core.begin_tuning(now());
+    }
+
+    /// Whether a pending Drain may complete.
+    pub fn tuning_drained(&self) -> bool {
+        self.core.tuning_drained()
+    }
+
+    /// Queue Stop in the active capture loop. Lock restarts the same process,
+    /// while hardware changes return it to the caller for retirement.
+    pub fn retire_for_tuning(&mut self, purpose: RestartPurpose) -> bool {
+        self.core.retire_for_tuning(purpose, now())
     }
 
     pub fn disposition(&self) -> Disposition {
@@ -441,6 +464,7 @@ impl<S: EventSink> Session<S> {
             .as_ref()
             .is_some_and(|pool| Some(pool.id()) == self.pool && pool.usage().granted == 0);
         let attempt = self.core.opening;
+        let replacing = matches!(self.disposition(), Disposition::Replacing(_));
         if !attempt && self.core.closed.is_some() {
             return Err(self.reject_process("No camera process is awaiting retirement"));
         }
@@ -468,7 +492,14 @@ impl<S: EventSink> Session<S> {
             Some("Unexpected process failure or image pool during recovery open")
         } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")
-        } else if !attempt && self.disposition() == Disposition::Recovering && !reusable {
+        } else if replacing
+            && (end.failure.is_some() || end.exit != Exit::Reason(ExitReason::Finished))
+        {
+            Some("The camera process failed during a planned restart")
+        } else if !attempt
+            && (self.disposition() == Disposition::Recovering || replacing)
+            && !reusable
+        {
             Some("The original image pool was not returned with all grants reclaimed")
         } else {
             None
@@ -504,11 +535,16 @@ impl<S: EventSink> Session<S> {
         if let Some(problem) = problem {
             return Err(problem);
         }
-        Ok(if self.disposition() == Disposition::Recovering {
-            ended.process.pool.take()
-        } else {
-            None
-        })
+        Ok(
+            if matches!(
+                self.disposition(),
+                Disposition::Recovering | Disposition::Replacing(_)
+            ) {
+                ended.process.pool.take()
+            } else {
+                None
+            },
+        )
     }
 
     /// Check the newly opened group against the original before handing over the
@@ -589,6 +625,12 @@ impl<S: EventSink> Session<S> {
         } else if self.core.closed.is_none() {
             self.core.cameras_closed(Closed::unknown(), now());
             self.perform(None);
+        }
+        if matches!(self.disposition(), Disposition::Replacing(_)) {
+            self.fail(Problem {
+                kind: ErrorType::Acquisition,
+                message: "Camera tuning ended before replacement".into(),
+            });
         }
         if self.disposition() == Disposition::Recovering {
             self.fail(Problem {

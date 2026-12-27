@@ -448,6 +448,8 @@ impl Core {
                 || self.disposition == Disposition::Recovering
             {
                 DrainReason::Recovery
+            } else if self.disposition == Disposition::Recording {
+                DrainReason::Tuning
             } else if self.writer_failed {
                 DrainReason::WriterFailure
             } else {
