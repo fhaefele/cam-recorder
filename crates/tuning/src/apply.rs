@@ -16,6 +16,7 @@ use crate::{
 
 /// How far the board may be from a requested rate or pulse width, as a share of it.
 const BOARD_SHARE: f64 = 0.001;
+const PULSE_WIDTH: &str = "hardware.pulse_width_us";
 /// The board counts pulse widths in steps of 0.0032 us.
 const PULSE_WIDTH_STEP_US: f64 = 0.0032;
 
@@ -161,7 +162,7 @@ pub fn judge(
             0.0,
         ),
         (
-            "hardware.pulse_width_us",
+            PULSE_WIDTH,
             wanted.pulse_width_us,
             trigger.pulse_width_us,
             PULSE_WIDTH_STEP_US,
@@ -311,15 +312,23 @@ fn differs(
 }
 
 /// The settings that the hardware rounded, with what was requested and what it has.
-pub(crate) fn rounded(requested: &RequestedSession, applied: &AppliedSession) -> Vec<FieldError> {
+///
+/// The width of the trigger pulse cannot be tuned, so a later revision requests the one
+/// that was read back. `pulse_width_us` is what the session was started with.
+pub(crate) fn rounded(
+    requested: &RequestedSession,
+    applied: &AppliedSession,
+    pulse_width_us: f64,
+) -> Vec<FieldError> {
     let (before, after) = (requested.tables(), applied.tables());
-    changes(requested, applied)
-        .into_iter()
-        .map(|field| {
-            let (table, key) = field.table_and_key();
-            differs(field, &before[table][key], &after[table][key])
-        })
-        .collect()
+    let tuned = changes(requested, applied).into_iter().map(|field| {
+        let (table, key) = field.table_and_key();
+        differs(field, &before[table][key], &after[table][key])
+    });
+    let reported = applied.settings().hardware.pulse_width_us;
+    let pulse =
+        (reported != pulse_width_us).then(|| differs(PULSE_WIDTH, pulse_width_us, reported));
+    tuned.chain(pulse).collect()
 }
 
 /// The last Apply, for the operator.
@@ -335,12 +344,7 @@ pub enum ApplyResult {
     /// The cameras are still being changed.
     Running,
     /// The settings are in effect as this revision.
-    Applied {
-        revision: u32,
-        /// Every setting that the cameras or the board rounded. If the value is the one
-        /// from before, the operator sees here that the change had no effect.
-        rounded: Vec<FieldError>,
-    },
+    Applied { revision: u32 },
     /// Nothing was changed, because of this problem.
     NotStarted(String),
     /// The cameras did not take the settings or cannot deliver them.
@@ -376,7 +380,7 @@ impl fmt::Display for ApplyResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Running => f.write_str("the settings are being applied"),
-            Self::Applied { revision, .. } => write!(f, "applied as revision {revision}"),
+            Self::Applied { revision } => write!(f, "applied as revision {revision}"),
             Self::NotStarted(reason) => write!(f, "nothing was changed: {reason}"),
             Self::Rejected(rejected) => rejected.fmt(f),
             Self::NotCommitted(reason) => {

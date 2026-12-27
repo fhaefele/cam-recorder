@@ -83,6 +83,8 @@ pub struct Tuning {
     current: Revision,
     draft: RequestedSession,
     saved: RequestedSession,
+    /// What the session was started with. No revision changes it.
+    pulse_width_us: f64,
     limits: Limits,
     /// The settings that were tried in vain and why they cannot work.
     tried: Option<(RequestedSession, Conflict)>,
@@ -115,6 +117,7 @@ impl Tuning {
             cameras: CameraState::Verified,
             draft: draft_of(&applied, &requested),
             saved: requested.clone(),
+            pulse_width_us: requested.settings().hardware.pulse_width_us,
             current: Revision {
                 number: 0,
                 requested,
@@ -176,6 +179,11 @@ impl Tuning {
             controller: self.controller.as_ref().map(|tab| tab.client.clone()),
             revision: self.current.number,
             applied: self.current.applied.tuned_values(),
+            rounded: rounded(
+                &self.current.requested,
+                &self.current.applied,
+                self.pulse_width_us,
+            ),
             draft: self.draft.tuned_values(),
             saved: self.saved.tuned_values(),
             has_unapplied_changes: self.has_unapplied_changes(),
@@ -534,10 +542,7 @@ impl Tuning {
                 self.draft = self.unchanged_draft();
                 self.tried = None;
                 self.state = State::Unlocked;
-                self.end_apply(ApplyResult::Applied {
-                    revision: number,
-                    rounded: rounded(&self.current.requested, &self.current.applied),
-                });
+                self.end_apply(ApplyResult::Applied { revision: number });
                 self.finish_operation(OperationState::Complete);
                 Committed::InEffect
             }

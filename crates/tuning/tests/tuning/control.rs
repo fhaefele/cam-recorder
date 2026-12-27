@@ -1,5 +1,6 @@
 //! Who may do what in which phase, and every way out of a phase.
 
+use cam_recorder_config::RequestedSession;
 use cam_recorder_events::{HostNanos, RejectionReason};
 use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
@@ -721,10 +722,9 @@ fn a_change_that_a_camera_ignored_is_shown() {
     let commit = commit.unwrap();
     assert_eq!(rig.tuning.committed(commit.id, Ok(1)), Committed::InEffect);
     let status = rig.tuning.status();
-    let ApplyResult::Applied { rounded, .. } = status.last_apply.unwrap().result else {
-        panic!("not applied");
-    };
-    let rounded: Vec<String> = rounded.iter().map(ToString::to_string).collect();
+    let result = status.last_apply.unwrap().result;
+    assert_eq!(result, ApplyResult::Applied { revision: 1 });
+    let rounded: Vec<String> = status.rounded.iter().map(ToString::to_string).collect();
     assert_eq!(rounded.len(), 2);
     assert!(rounded[0].contains("camera1.black_level") && rounded[0].contains("0.03"));
     assert!(rounded[1].contains("camera2.black_level") && rounded[1].contains("0.125"));
@@ -735,15 +735,42 @@ fn a_change_that_a_camera_ignored_is_shown() {
     rig.stage(|values| values.frame_rate_hz = 80.0);
     rig.stage(|values| camera(values, Camera1).black_level = 1.0);
     rig.apply();
-    let result = rig.tuning.status().last_apply.unwrap().result;
-    let rounded = Vec::new();
-    assert_eq!(
-        result,
-        ApplyResult::Applied {
-            revision: 2,
-            rounded
-        }
-    );
+    assert_eq!(rig.tuning.status().rounded, []);
+}
+
+#[test]
+fn a_rounded_pulse_width_is_named_from_the_start() {
+    let requested = session_with_pulse(5.0);
+    let on_the_board = |requested: &RequestedSession| {
+        let mut trial = trial(requested);
+        trial.trigger.as_mut().unwrap().pulse_width_us = 5.0016;
+        trial
+    };
+    let mut rig = Rig::armed();
+    let (tuning, restart) =
+        Tuning::new(requested.clone(), &on_the_board(&requested), limits()).unwrap();
+    rig.tuning = tuning;
+    let rounded = |rig: &Rig| -> Vec<String> {
+        let errors = rig.tuning.status().rounded;
+        errors.iter().map(ToString::to_string).collect()
+    };
+    let expected = ["hardware.pulse_width_us was set to 5, but reads back as 5.0016"];
+    // It is the only reason why the session file is not up to date.
+    assert!(rig.tuning.status().has_unsaved_changes);
+    assert_eq!(rounded(&rig), expected);
+
+    // A new revision has the same pulse, together with values that a camera rounded.
+    assert!(rig.tuning.ready(restart.id, HostNanos(1000)));
+    rig.take_over(TAB);
+    let drain = rig.begin_lasting(Request::Unlock);
+    assert!(rig.tuning.drained(drain.id));
+    rig.stage(|values| camera(values, Camera4).exposure_time_us = 2000.25);
+    let configure = rig.begin(Request::Apply);
+    let trial = on_the_board(&settings_to_write(&configure));
+    let commit = rig.tuning.configured(configure.id, Ok(trial)).unwrap();
+    assert_eq!(rig.tuning.committed(commit.id, Ok(1)), Committed::InEffect);
+    let exposure = "camera4.exposure_time_us was set to 2000.25, but reads back as 2000.0";
+    assert_eq!(rounded(&rig), [exposure, expected[0]]);
 }
 
 #[test]

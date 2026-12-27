@@ -63,6 +63,10 @@ pub struct Status {
     pub revision: u32,
     /// The settings of the revision, whatever the cameras have at the moment.
     pub applied: TunedValues,
+    /// Every setting of the revision that the cameras or the board rounded. If the value
+    /// is the one from before an Apply, the operator sees here that the change had no
+    /// effect.
+    pub rounded: Vec<FieldError>,
     pub draft: TunedValues,
     /// What the session file says.
     pub saved: TunedValues,
