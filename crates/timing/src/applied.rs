@@ -87,6 +87,35 @@ impl FrameRate {
         nearest(ns - tolerance)..=nearest(ns + tolerance)
     }
 
+    /// The least time that this many periods take, rounded down.
+    pub(crate) fn least_ns(self, periods: u64) -> i128 {
+        let (numerator, denominator) = self.shortest_period_ns();
+        i128::from(periods) * numerator / denominator
+    }
+
+    /// The most time that this many periods take, rounded up.
+    pub(crate) fn most_ns(self, periods: u64) -> i128 {
+        let (numerator, denominator) = self.exact_period_ns();
+        let tolerance = i128::from(RATE_TOLERANCE);
+        let time = i128::from(periods) * numerator * tolerance;
+        time / (denominator * (tolerance - 1)) + 1
+    }
+
+    /// The most whole periods that fit into this time.
+    pub(crate) fn most_periods(self, ns: i128) -> u64 {
+        let (numerator, denominator) = self.shortest_period_ns();
+        // Only years are too long for this product, and nothing takes so many periods.
+        let periods = ns.max(0).saturating_mul(denominator) / numerator;
+        u64::try_from(periods).unwrap_or(u64::MAX)
+    }
+
+    /// The period at the highest rate that the generator may really have.
+    fn shortest_period_ns(self) -> (i128, i128) {
+        let (numerator, denominator) = self.exact_period_ns();
+        let tolerance = i128::from(RATE_TOLERANCE);
+        (numerator * tolerance, denominator * (tolerance + 1))
+    }
+
     /// The period without any rounding, as numerator and denominator.
     ///
     /// The rate is a number of 53 bits, divided by a power of two between 2^33 and 2^64

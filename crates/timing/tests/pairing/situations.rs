@@ -1472,6 +1472,77 @@ fn a_count_that_rose_too_fast_confirms_no_reading_before_it() {
     assert_eq!(judge(confirmed(&run), &run), SegmentProof::Open);
 }
 
+/// The same after so many pulses that a rounded period would allow one too many.
+#[test]
+fn a_long_rise_is_limited_by_the_exact_rate() {
+    let all = START + 20;
+    let mut camera = Camera::steady(all);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let late = camera.clone().delayed(0, vec![5 * MS; all]);
+    let rig = without_readings(Rig::at(200.0, vec![late, camera.skipping(&[0])]));
+    let (mut run, _, _) = play(&rig);
+    let first = all as i64 * 5 * MS + 2 * MS;
+    run.read(&Reading::at(first), all);
+    assert_eq!(
+        run.try_to_read(&Reading::at(first + 44_435_542_000), all + 10_001),
+        Err(PulseCountError::TooManyPulses {
+            pulses: 10_001,
+            possible: 10_000,
+        })
+    );
+    assert_eq!(judge(confirmed(&run), &run), SegmentProof::Open);
+}
+
+/// The generator has stopped by itself after 37 pulses. The count rises once more, but so late
+/// that the pulse after that one must have come too.
+#[test]
+fn a_slow_rise_can_already_establish_a_stop() {
+    let mut camera = Camera::steady(37);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let late = camera.clone().delayed(0, vec![5 * MS; 37]);
+    let mut rig = Rig::at(200.0, vec![late, camera.skipping(&[0])]);
+    rig.host.readings = Some(vec![Reading::at(175_100_000)]);
+    let (mut run, _, _) = play(&rig);
+    run.read(&Reading::at(187 * MS), 37);
+    run.read(&Reading::at(188 * MS), 38);
+    assert!(rig.is_torn(35));
+    assert_eq!(judge(35..36, &run), SegmentProof::Open);
+}
+
+/// One pulse in 11 ms is possible at 200 Hz, because two can be just outside of the readings.
+/// Two pulses in 22 ms are not.
+#[test]
+fn slow_rises_add_up_to_a_stop() {
+    let mut camera = Camera::steady(37);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let late = camera.clone().delayed(0, vec![5 * MS; 37]);
+    let mut rig = Rig::at(200.0, vec![late, camera.skipping(&[0])]);
+    rig.host.readings = Some(Vec::new());
+    let (mut run, _, _) = play(&rig);
+    for (ms, pulses) in [(181, 37), (192, 38), (203, 39)] {
+        run.read(&Reading::at(ms * MS), pulses);
+    }
+    assert!(rig.is_torn(35));
+    assert_eq!(judge(35..36, &run), SegmentProof::Open);
+}
+
+/// One pulse in 3 ms is possible at 200 Hz, because it can come just after a reading. Four
+/// pulses in 12 ms are not.
+#[test]
+fn fast_rises_add_up_to_an_error() {
+    let mut run = without_readings(Rig::at(200.0, vec![Camera::steady(30)])).begin();
+    for (ms, pulses) in [(20, 5), (23, 6), (26, 7), (29, 8)] {
+        run.read(&Reading::at(ms * MS), pulses);
+    }
+    assert_eq!(
+        run.try_to_read(&Reading::at(32 * MS), 9),
+        Err(PulseCountError::TooManyPulses {
+            pulses: 1,
+            possible: 0,
+        })
+    );
+}
+
 #[test]
 fn a_reading_after_the_last_pulse_refutes_no_right_group() {
     for stops_first in [false, true] {

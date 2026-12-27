@@ -3,9 +3,8 @@ use std::{fmt, time::Duration};
 use cam_recorder_events::HostNanos;
 
 use crate::{
-    CaptureId, Contradiction, FrameRate, OtherCapture,
-    contradiction::camera_name,
-    tolerances::{COUNTER_SPREAD_NS, at_most, signed_ns},
+    CaptureId, Contradiction, FrameRate, OtherCapture, contradiction::camera_name,
+    pace::NotYetShown,
 };
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
@@ -50,6 +49,8 @@ struct PulseCounter {
     rate: FrameRate,
     /// The last value that can be true, and a time before it was read.
     last: Option<(u64, HostNanos)>,
+    /// What limits all later values.
+    limit: Option<NotYetShown>,
     /// Pulses since the baseline, at least.
     pulses: u64,
     /// Why there may have been more pulses, which no later value can tell.
@@ -67,6 +68,7 @@ impl PulseCounter {
         Self {
             rate,
             last: baseline.ok().map(|value| (value, began)),
+            limit: None,
             pulses: 0,
             uncertain: baseline.err(),
             refused: None,
@@ -105,13 +107,18 @@ impl PulseCounter {
     ) -> Result<(), PulseCountError> {
         let value = in_range(value)?;
         let (last, last_began) = *self.last.get_or_insert((value, began));
+        let limit = self.limit.unwrap_or(NotYetShown::new(0, last_began));
         let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
-        let possible = self.possible(signed_ns(ended, last_began));
+        // Every rise confirms the reading before it, so more must not be accepted than the rate
+        // allows.
+        let possible = limit.most_pulses(self.rate, ended);
+        let possible = possible.saturating_sub(self.pulses);
         if pulses > possible {
             return Err(PulseCountError::TooManyPulses { pulses, possible });
         }
         self.pulses += pulses;
+        self.limit = Some(limit.stricter(self.rate, NotYetShown::new(self.pulses, began)));
         self.last = Some((value, began));
         // A wrap must not go unnoticed even if the generator runs at twice its rate.
         let most = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
@@ -120,17 +127,6 @@ impl PulseCounter {
             self.uncertain.get_or_insert(ambiguous);
         }
         Ok(())
-    }
-
-    /// The most pulses that the counter can show in a time that the host measured. Every rise
-    /// confirms the reading before it, so more must not be accepted than the rate allows.
-    fn possible(&self, elapsed_ns: i128) -> u64 {
-        let shortest_ns = self.rate.period_ns() - self.rate.drift_ns();
-        let longest_ns = at_most(elapsed_ns.max(0)) + COUNTER_SPREAD_NS;
-        let periods = longest_ns / i128::from(shortest_ns.max(1));
-        // One pulse needs no time, and the first one can be shown right before the second.
-        let more = if self.pulses == 0 { 2 } else { 1 };
-        u64::try_from(periods).map_or(u64::MAX, |periods| periods.saturating_add(more))
     }
 }
 

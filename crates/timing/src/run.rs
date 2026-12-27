@@ -276,8 +276,10 @@ impl RunEnd {
 /// - Every reading that can be true is true. One that is too low, such as a repeated old
 ///   value, could give a wrong proof. One that is too high could do so only after the
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
-///   be missing. A count that rose by more pulses than the rate allows since the reading before
-///   cannot be true.
+///   be missing. Readings cannot all be true if the count rises by more or by fewer pulses
+///   than the rate allows between any two of them. The limits are exact, with one pulse of
+///   room because nobody knows how close to a pulse a reading was. One that finds too many is
+///   an error. One that finds too few shows that the generator has stopped.
 /// - All cameras share one transfer clock. A timestamp is true, or it is missing or not later
 ///   than the one before. A wrong one that is later is not recognised. It could give a wrong
 ///   proof if a camera has also skipped a pulse and the timestamps do not show that.
@@ -341,9 +343,10 @@ impl RunEnd {
 /// used, because no later reading finds another pulse, whether the program has stopped
 /// the generator or it has stopped by itself. The program tells its own stop with
 /// [`stop_generator`](Self::stop_generator), and only the [`StoppedRun`] that this
-/// returns can compare the whole run. Two readings that find the same count more than a
-/// period apart end the comparison while pulses run, even if pulses come again. The groups
-/// it has already shown stay proven.
+/// returns can compare the whole run. If the count rises by fewer pulses than the lowest
+/// rate gives, or not at all for more than a period, the generator has stopped or paused. Then
+/// no later reading proves anything, even if pulses come again. What was read before still
+/// holds, and the groups it has shown stay proven.
 ///
 /// ```compile_fail,E0382
 /// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary, StoppedRun};
