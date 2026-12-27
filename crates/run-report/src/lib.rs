@@ -613,6 +613,35 @@ mod tests {
         )
     }
 
+    const STARTUP: &str = concat!(
+        r#"{"event":"startup","event_version":2,"monotonic_ns":6,"#,
+        r#""acquisition_index":1,"configuration_revision":0,"#,
+        r#""configuration_path":"/etc/syn.toml","run_directory":"/data/syn","run_id":"0a","#,
+        r#""filename_template":"clip","configuration_sha256":"1","#,
+        r#""effective_configuration_path":"/data/syn/effective-session.toml","#,
+        r#""camera_count":1,"recording_capacity":2,"outstanding_segments":0,"#,
+        r#""frame_rate_hz":100.0,"pre_trigger_frames":2,"post_trigger_frames":3,"#,
+        r#""keyboard_binding":"Ctrl+R","front_gpio_enabled":false,"#,
+        r#""resolved_configuration":{},"requested_configuration":{},"#,
+        r#""requested_configuration_sha256":"2","#,
+        r#""machine":{"node":"syn-host","platform":"syn","cpu_count":8}}"#
+    );
+
+    const FAILED: &str = concat!(
+        r#"{"event":"writer-failure","event_version":2,"monotonic_ns":8,"#,
+        r#""acquisition_index":1,"configuration_revision":0,"#,
+        r#""event_id":"/data/syn/1.h5","capture_acquisition_index":1,"error":"disk full"}"#
+    );
+
+    /// A whole session with a recording that could not be written.
+    fn failed_session() -> String {
+        let (start, end) = SESSION.trim_end().split_once('\n').unwrap();
+        let end = end
+            .replace(r#""accepted":0"#, r#""accepted":1"#)
+            .replace(r#""publication_failures":0"#, r#""publication_failures":1"#);
+        [start, STARTUP, &accepted(1), FAILED, &end].join("\n") + "\n"
+    }
+
     fn run() -> tempfile::TempDir {
         let run = tempfile::tempdir().unwrap();
         fs::write(run.path().join(LOG_NAME), SESSION).unwrap();
@@ -807,18 +836,41 @@ mod tests {
         assert_eq!(kept + left_out, all.0);
     }
 
+    fn are_states_final(report: &RunReport) -> bool {
+        let json: serde_json::Value = serde_json::from_str(&report.json(&())).unwrap();
+        json["summary"]["request_states_final"].as_bool().unwrap()
+    }
+
+    /// The log is whole, but the file of the failed recording is not known.
+    #[test]
+    fn the_states_are_only_final_if_the_outcome_is_known() {
+        let run = run();
+        fs::write(run.path().join(LOG_NAME), failed_session()).unwrap();
+        fs::write(run.path().join("1.incomplete.h5"), "no recording").unwrap();
+        let report = RunReport::new(run.path());
+        assert_ne!(report.outcome(), Outcome::Unknown, "{}", report.text());
+        assert!(are_states_final(&report));
+
+        let limits = Limits {
+            entries: 1,
+            ..LIMITS
+        };
+        let report = RunReport::with(run.path(), limits, |_| ());
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert!(!are_states_final(&report));
+
+        let report = changed_at(Moment::Listed, run.path(), |run| {
+            fs::rename(run.join("1.incomplete.h5"), run.join("saved.h5")).unwrap();
+        });
+        assert_eq!(report.outcome(), Outcome::Unknown);
+        assert!(!are_states_final(&report));
+    }
+
     /// Its file can be among those that were not listed.
     #[test]
     fn a_failed_recording_is_only_an_error_if_all_files_are_known() {
-        let failed = concat!(
-            r#"{"event":"writer-failure","event_version":2,"monotonic_ns":8,"#,
-            r#""acquisition_index":1,"configuration_revision":0,"#,
-            r#""event_id":"/data/syn/1.h5","capture_acquisition_index":1,"error":"disk full"}"#
-        );
-        let start = SESSION.lines().next().unwrap().to_owned();
-        let log = [start, accepted(1), failed.into()].join("\n") + "\n";
         let run = run();
-        fs::write(run.path().join(LOG_NAME), log).unwrap();
+        fs::write(run.path().join(LOG_NAME), failed_session()).unwrap();
         for (entries, sentence, is_error) in [
             (2, "1.h5: failed - disk full; nothing of it is left", true),
             (

@@ -147,7 +147,7 @@ impl<'a> Summary<'a> {
             request_states: RequestState::ALL
                 .map(|state| (state.as_str(), report.count(state)))
                 .into(),
-            request_states_final: report.log.history.is_whole(),
+            request_states_final: report.outcome() != Outcome::Unknown,
             discovered_artifact_count: report.recordings.len() as u64,
             artifact_count: files.len() as u64,
             aliases_count: (report.recordings.len() - files.len()) as u64,
