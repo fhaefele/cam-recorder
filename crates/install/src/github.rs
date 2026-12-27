@@ -132,7 +132,8 @@ struct RunOfFile {
 pub(crate) enum Order {
     Newer,
     Older,
-    Unrelated,
+    Diverged,
+    Unknown,
 }
 
 pub(crate) struct GitHub<'a> {
@@ -294,7 +295,8 @@ impl GitHub<'_> {
         Ok(match found.as_ref().map(|found| found.status.as_str()) {
             Some("ahead") => Order::Newer,
             Some("behind") => Order::Older,
-            _ => Order::Unrelated,
+            Some("diverged") => Order::Diverged,
+            _ => Order::Unknown,
         })
     }
 

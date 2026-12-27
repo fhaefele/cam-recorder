@@ -313,10 +313,10 @@ fn the_main_branch_is_followed_only_forwards() {
     assert!(change.notes[0].contains("older than the installed"));
 
     online.build(&["2.0.0"]);
-    for status in ["diverged", "unknown"] {
-        online.set_order("1.2.0", "2.0.0", status);
-        assert_says(update(&online), "cannot compare");
-    }
+    online.set_order("1.2.0", "2.0.0", "diverged");
+    assert_says(update(&online), "Uninstall first");
+    online.set_order("1.2.0", "2.0.0", "unknown");
+    assert_says(update(&online), "cannot compare");
     online.scene.assert_runs("1.2.0");
 }
 
@@ -705,6 +705,54 @@ fn other_commit(scene: &Scene) -> PathBuf {
     }
     fs::write(path.join(MANIFEST), manifest.to_bytes()).unwrap();
     path
+}
+
+#[test]
+fn a_diverged_commit_cannot_be_followed_to_main_by_retrying() {
+    let scene = Scene::with_old();
+    scene.tool(
+        "curl",
+        r#"#!/bin/sh
+echo '{"status":"diverged"}'
+printf 200
+"#,
+    );
+    let error = scene
+        .installation()
+        .install_loaded(&scene.release(NEW), &from(Channel::Main))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Uninstall first"), "{error}");
+    assert!(!error.contains("Try again"), "{error}");
+    scene.assert_runs(OLD);
+}
+
+#[test]
+fn several_versions_without_current_need_a_choice_that_works_offline() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let keep = crate::running::lock_version(&scene.active()).unwrap();
+    let release = scene.release(NEW);
+    installation
+        .install(&release, &from(Channel::Main))
+        .unwrap();
+    drop(keep);
+    assert_eq!(scene.versions().len(), 2);
+    fs::remove_file(scene.root().join("current")).unwrap();
+    for result in [
+        installation.repair().map(drop),
+        installation.plan_repair().map(drop),
+        installation.update(None, &Options::default()).map(drop),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("file") && error.contains("uninstall"),
+            "{error}"
+        );
+        assert!(!error.contains("--version"), "{error}");
+    }
+    installation.install(&release, &Options::default()).unwrap();
+    scene.assert_runs(NEW);
 }
 
 #[test]

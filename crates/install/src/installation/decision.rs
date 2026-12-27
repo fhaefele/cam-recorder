@@ -97,16 +97,12 @@ impl Installation {
     ) -> Result<Decision, Error> {
         let settings = self.chosen_settings(options)?;
         let installed = self.installed(before)?;
-        let before =
-            match installed.as_slice() {
-                [] => None,
-                [only] => Some(only.as_str()),
-                _ if matches!(wanted, Wanted::Version(_)) => None,
-                _ => return Err(Error::Choice(
-                    "current is missing and several versions remain. Name a release with --version"
-                        .to_owned(),
-                )),
-            };
+        let before = match installed.as_slice() {
+            [] => None,
+            [only] => Some(only.as_str()),
+            _ if matches!(wanted, Wanted::Version(_)) => None,
+            _ => return Err(super::ambiguous_version()),
+        };
         let (build, reason) = match self.find(github, wanted, &settings, before)? {
             Found::Other { build, note } => {
                 build.check_available(&self.computer)?;
@@ -184,7 +180,19 @@ impl Installation {
                 Ok(Order::Older) => true,
                 // Whoever names a release gets it even if GitHub cannot compare it.
                 _ if matches!(wanted, Wanted::Version(_)) => false,
-                Ok(Order::Unrelated) => {
+                Ok(Order::Diverged) => {
+                    let advice = match channel {
+                        Channel::Main => {
+                            "Uninstall first to change to the main branch, or install from a file"
+                        }
+                        Channel::Stable => "Name a release with --version or install from a file",
+                    };
+                    return Err(Error::Choice(format!(
+                        "the history of {} has diverged from {old_commit}. {advice}",
+                        build.name()
+                    )));
+                }
+                Ok(Order::Unknown) => {
                     return Err(Error::Choice(format!(
                         "GitHub cannot compare {} with {old_commit}. Try again or name a release with --version",
                         build.name()

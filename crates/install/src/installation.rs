@@ -312,10 +312,7 @@ impl Installation {
         match (installed.pop(), installed.is_empty()) {
             (Some(name), true) => Ok(name),
             (None, _) => Err(self.not_installed()),
-            (Some(_), false) => Err(Error::Choice(
-                "it is not known which version was active. Name a release with --version"
-                    .to_owned(),
-            )),
+            (Some(_), false) => Err(ambiguous_version()),
         }
     }
 
@@ -1321,6 +1318,13 @@ const NOT_ASKED: &str = "the files are intact, but whether the programs work was
 /// The version that a person means, who can also give the name of its tag.
 fn number(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
+}
+
+fn ambiguous_version() -> Error {
+    Error::Choice(
+        "current is missing and several versions remain. Install from a file, name a release or uninstall first"
+            .to_owned(),
+    )
 }
 
 fn previous_commands(settings: &Settings) -> Option<String> {
