@@ -71,10 +71,39 @@ fn memory_for_recording_alone_is_enough() {
     .unwrap();
     let child = rig.with_stall(start("", &rig.session), "small memory");
     warning(&rig, child, "memory");
-    assert_eq!(
-        one(&rig.log(), "resource-preflight")["preview_worker_bytes"],
-        0
-    );
+    let log = rig.log();
+    let preflight = one(&log, "resource-preflight");
+    assert_eq!(preflight["preview_worker_bytes"], 0);
+    assert_eq!(preflight["player_bytes"], 0);
+}
+
+#[test]
+fn a_player_shortage_still_allows_live_and_recording() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "MemAvailable: 2097152 kB\n",
+    )
+    .unwrap();
+    let child = rig.with_stall(start("", &rig.session), "small memory");
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    verified(&rig, child);
+    let log = rig.log();
+    let preflight = one(&log, "resource-preflight");
+    assert_eq!(preflight["preview_worker_bytes"], 512 << 20);
+    assert_eq!(preflight["player_bytes"], 0);
+    assert!(log.iter().any(|e| {
+        e["event"] == "notice"
+            && e["message"]
+                .as_str()
+                .unwrap()
+                .contains("Player unavailable")
+    }));
+    ordered(&log, "preview-ready");
+    assert!(!log.iter().any(|e| e["event"] == "preview-failure"));
 }
 
 #[test]

@@ -69,6 +69,8 @@ pub struct ResourcePreflight {
     pub preview_worker_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_worker_cpu_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_bytes: Option<u64>,
     pub safety_margin_bytes: u64,
     pub peak_memory_bytes: u64,
     pub disk_artifact_bytes: u64,

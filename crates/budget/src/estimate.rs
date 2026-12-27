@@ -22,6 +22,9 @@ const CHUNK_ROWS: u128 = 256;
 /// after the first.
 const PROCESS_OVERHEAD: u128 = 512 * MIB;
 const LEAST_WRITER_OVERHEAD: u128 = 64 * MIB;
+/// Rendering is limited to 900 MB of answers. Allow also for allocator
+/// retention, open recordings, alignment and the publication list.
+const PLAYER: u128 = 2048 * MIB;
 const LEAST_MARGIN: u128 = 512 * MIB;
 const FILE_OVERHEAD: u128 = MIB;
 const FRAME_METADATA: u128 = 128;
@@ -43,6 +46,8 @@ pub struct Budget {
     pub writer_overhead_bytes: u128,
     pub process_overhead_bytes: u128,
     pub preview_worker_bytes: u128,
+    /// Reserved only when the embedded Player fits alongside Live.
+    pub player_bytes: u128,
     /// The image worker has one thread. HTTP requests run separately.
     pub preview_worker_cpu_percent: u8,
     pub safety_margin_bytes: u128,
@@ -165,6 +170,7 @@ impl Budget {
             writer_overhead_bytes: writers,
             process_overhead_bytes: PROCESS_OVERHEAD,
             preview_worker_bytes,
+            player_bytes: 0,
             preview_worker_cpu_percent,
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
@@ -180,6 +186,9 @@ impl Budget {
     /// If only the preview would put the session over the memory limit,
     /// budget for recording alone and say why.
     pub fn fit_preview(&mut self, available: u64) -> Option<String> {
+        if self.player_bytes != 0 {
+            self.set_player(0);
+        }
         let shortage = self.memory_shortage(available)?;
         let subtotal =
             self.peak_memory_bytes - self.safety_margin_bytes - self.preview_worker_bytes;
@@ -192,6 +201,32 @@ impl Budget {
         self.safety_margin_bytes = margin;
         self.peak_memory_bytes = subtotal + margin;
         Some(format!("preview unavailable: {shortage} with the preview"))
+    }
+
+    /// Keep recording first, then Live. Return their preview warning and
+    /// any separate Player warning. Neither warning refuses recording.
+    pub fn fit_web(&mut self, available: u64) -> (Option<String>, Option<String>) {
+        let preview = self.fit_preview(available);
+        if self.preview_worker_bytes == 0 || self.memory_shortage(available).is_some() {
+            return (preview, None);
+        }
+
+        // The current peak fits in u64, so the extra allowance and its
+        // share of the margin fit in the u128 estimate.
+        self.set_player(PLAYER);
+        let warning = self.memory_shortage(available).map(|shortage| {
+            self.set_player(0);
+            format!("Player unavailable: {shortage} with playback")
+        });
+        (None, warning)
+    }
+
+    fn set_player(&mut self, bytes: u128) {
+        let subtotal =
+            self.peak_memory_bytes - self.safety_margin_bytes - self.player_bytes + bytes;
+        self.player_bytes = bytes;
+        self.safety_margin_bytes = LEAST_MARGIN.max(five_percent(subtotal));
+        self.peak_memory_bytes = subtotal + self.safety_margin_bytes;
     }
 
     /// The number of image slots to allocate.
