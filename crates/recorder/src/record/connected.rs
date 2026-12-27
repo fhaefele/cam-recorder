@@ -201,6 +201,8 @@ pub(crate) fn record(
         }
     };
     // Keep serving Live until the disk has confirmed the session files.
+    log.live
+        .retiring(cam_recorder_session::Disposition::Stopping);
     let live = std::mem::replace(&mut log.live, super::live::Live::new());
     match log.close(run, outputs) {
         Ok(true) => {

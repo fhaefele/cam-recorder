@@ -114,11 +114,12 @@ impl Resources {
         system: &impl System,
         directory: Result<PathBuf, MeasureError>,
         file_size_limit: Option<u64>,
+        headroom: impl Fn() -> std::io::Result<u64>,
     ) -> Self {
         let memory_bytes = Available::measure_memory(system);
         let mut budget = Budget::new(settings, buffer_counts);
         let (preview_warning, player_warning) = match (&mut budget, &memory_bytes) {
-            (Ok(budget), Ok(bytes)) => budget.fit_web(*bytes, system),
+            (Ok(budget), Ok(bytes)) => budget.fit_web(*bytes, headroom),
             _ => (None, None),
         };
         Self {
@@ -689,7 +690,14 @@ mod tests {
                 problem: Some("Cannot prepare /syn/recordings".into()),
                 retained: None,
             },
-            resources: Resources::new(settings, &counts.into(), machine, Ok("/syn".into()), None),
+            resources: Resources::new(
+                settings,
+                &counts.into(),
+                machine,
+                Ok("/syn".into()),
+                None,
+                || Ok(u64::MAX),
+            ),
         }
     }
 
@@ -834,7 +842,9 @@ mod tests {
         let mut report = report(&session, &machine, false);
         let settings = session.session.settings();
         let disk = Ok("/syn".into());
-        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk, None);
+        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk, None, || {
+            Ok(u64::MAX)
+        });
         let reasons = report.reasons();
         for (reason, part) in reasons.iter().zip([
             "Cannot measure free disk space at /syn",
@@ -862,7 +872,10 @@ mod tests {
         // It does not hide what else is unknown.
         let counts = BTreeMap::from([("cam-left".into(), 0), ("cam-right".into(), 4)]);
         let settings = session.session.settings();
-        report.resources = Resources::new(settings, &counts, &machine, Ok("/syn".into()), None);
+        report.resources =
+            Resources::new(settings, &counts, &machine, Ok("/syn".into()), None, || {
+                Ok(u64::MAX)
+            });
         let reasons = report.reasons();
         let unknown = reasons
             .iter()

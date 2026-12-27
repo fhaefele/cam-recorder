@@ -9,7 +9,7 @@ use std::{
 use cam_recorder_config::Settings;
 use cam_recorder_images::{ImageShape, SlotLayout, TooLarge};
 
-use crate::available::{Available, System};
+use crate::available::Available;
 
 const MIB: u128 = 1024 * 1024;
 /// Groups besides those that history and segments keep: one that is being
@@ -183,24 +183,41 @@ impl Budget {
         })
     }
 
-    /// If only the preview would put the session over the memory limit,
-    /// budget for recording alone and say why.
-    pub fn fit_preview(&mut self, available: u64) -> Option<String> {
+    /// Budget for recording alone when preview would exceed host memory
+    /// or the remaining room under process and service limits.
+    pub fn fit_preview(
+        &mut self,
+        available: u64,
+        headroom: impl FnOnce() -> std::io::Result<u64>,
+    ) -> Option<String> {
         if self.player_bytes != 0 {
             self.set_player(0);
         }
-        let shortage = self.memory_shortage(available)?;
+        if self.preview_worker_bytes == 0 {
+            return None;
+        }
         let subtotal =
             self.peak_memory_bytes - self.safety_margin_bytes - self.preview_worker_bytes;
         let margin = LEAST_MARGIN.max(five_percent(subtotal));
         if subtotal + margin > u128::from(available) {
             return None;
         }
+        let reason = match self.memory_shortage(available) {
+            Some(shortage) => format!("{shortage} with the preview"),
+            None => match headroom() {
+                Ok(bytes) if u128::from(bytes) >= self.peak_memory_bytes => return None,
+                Ok(bytes) => format!(
+                    "memory limits leave {bytes} B for recording and preview, {} B required",
+                    self.peak_memory_bytes
+                ),
+                Err(error) => format!("cannot check memory limits ({error})"),
+            },
+        };
         self.preview_worker_bytes = 0;
         self.preview_worker_cpu_percent = 0;
         self.safety_margin_bytes = margin;
         self.peak_memory_bytes = subtotal + margin;
-        Some(format!("preview unavailable: {shortage} with the preview"))
+        Some(format!("preview unavailable: {reason}"))
     }
 
     /// Keep recording first, then Live. Return their preview warning and
@@ -208,9 +225,9 @@ impl Budget {
     pub fn fit_web(
         &mut self,
         available: u64,
-        system: &impl System,
+        headroom: impl Fn() -> std::io::Result<u64>,
     ) -> (Option<String>, Option<String>) {
-        let preview = self.fit_preview(available);
+        let preview = self.fit_preview(available, &headroom);
         if self.preview_worker_bytes == 0 || self.memory_shortage(available).is_some() {
             return (preview, None);
         }
@@ -220,7 +237,7 @@ impl Budget {
         self.set_player(PLAYER);
         let warning = match self.memory_shortage(available) {
             Some(shortage) => Some(format!("Player unavailable: {shortage} with playback")),
-            None => match system.playback_headroom() {
+            None => match headroom() {
                 Ok(bytes) if u128::from(bytes) >= self.peak_memory_bytes => None,
                 Ok(bytes) => Some(format!(
                     "Player unavailable: memory limits leave {bytes} B, playback and recording need {} B",

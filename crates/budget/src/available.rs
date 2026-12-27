@@ -16,12 +16,6 @@ pub trait System {
     /// Memory that programs can get without swapping.
     fn available_memory_bytes(&self) -> io::Result<u64>;
 
-    /// Additional headroom for optional playback under process and service
-    /// limits. A machine without such limits need only report free memory.
-    fn playback_headroom(&self) -> io::Result<u64> {
-        Ok(u64::MAX)
-    }
-
     /// Space for this user on the file system of an existing directory. It is an
     /// error if nothing can be written there.
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64>;
@@ -29,8 +23,7 @@ pub trait System {
 
 /// Asks the Linux system this program runs on.
 ///
-/// Recording uses the host's available memory. Optional playback also
-/// checks the visible limits of this process and its control groups.
+/// It does not know about memory limits of a container or service.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ThisMachine;
 
@@ -42,29 +35,6 @@ impl System for ThisMachine {
                 "/proc/meminfo has no usable MemAvailable entry",
             )
         })
-    }
-
-    fn playback_headroom(&self) -> io::Result<u64> {
-        let address_space = match getrlimit(Resource::As).current {
-            Some(limit) => {
-                let status = fs::read_to_string("/proc/self/status")?;
-                let used = kib_bytes(&status, "VmSize:").ok_or(io::ErrorKind::InvalidData)?;
-                limit.saturating_sub(used)
-            }
-            None => u64::MAX,
-        };
-        let groups = fs::read_to_string("/proc/thread-self/cgroup")?;
-        let memory = group_headroom(&groups, |file| match fs::read_to_string(file) {
-            // The memory controller may be disabled in part of the hierarchy.
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && file.parent().is_some_and(Path::is_dir) =>
-            {
-                Ok(None)
-            }
-            result => result.map(Some),
-        })?;
-        Ok(memory.min(address_space))
     }
 
     fn free_disk_bytes(&self, directory: &Path) -> io::Result<u64> {
@@ -90,72 +60,11 @@ fn usable_disk_bytes(space: &StatVfs) -> io::Result<u64> {
 }
 
 fn available_memory(meminfo: &str) -> Option<u64> {
-    kib_bytes(meminfo, "MemAvailable:")
-}
-
-fn kib_bytes(text: &str, key: &str) -> Option<u64> {
-    let entry = text.lines().find_map(|line| line.strip_prefix(key))?;
+    let entry = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
     let kib: u64 = entry.trim().strip_suffix("kB")?.trim_end().parse().ok()?;
     kib.checked_mul(1024)
-}
-
-/// A service can have no limit of its own but share one with other
-/// processes in a parent group. Count even cache pages against the limit.
-fn group_headroom(
-    groups: &str,
-    read: impl Fn(&Path) -> io::Result<Option<String>>,
-) -> io::Result<u64> {
-    use std::path::Component;
-    let invalid = io::ErrorKind::InvalidData;
-    let number = |s: &str| s.trim().parse::<u64>().map_err(|_| invalid);
-    let mut least = u64::MAX;
-    for line in groups.lines() {
-        let mut fields = line.splitn(3, ':');
-        let id = fields.next();
-        let controllers = fields.next().ok_or(invalid)?;
-        let (root, limits, usage): (_, &[_], _) = if id == Some("0") && controllers.is_empty() {
-            (
-                "/sys/fs/cgroup",
-                &["memory.max", "memory.high"],
-                "memory.current",
-            )
-        } else if controllers
-            .split(',')
-            .any(|controller| controller == "memory")
-        {
-            (
-                "/sys/fs/cgroup/memory",
-                &["memory.limit_in_bytes"],
-                "memory.usage_in_bytes",
-            )
-        } else {
-            continue;
-        };
-        let relative = fields
-            .next()
-            .and_then(|path| path.strip_prefix('/'))
-            .ok_or(invalid)?;
-        let relative = Path::new(relative);
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Err(invalid.into());
-        }
-        for group in relative.ancestors() {
-            let directory = Path::new(root).join(group);
-            for name in limits {
-                let Some(limit) = read(&directory.join(name))? else {
-                    continue;
-                };
-                if limit.trim() != "max" {
-                    let used = read(&directory.join(usage))?.ok_or(invalid)?;
-                    least = least.min(number(&limit)?.saturating_sub(number(&used)?));
-                }
-            }
-        }
-    }
-    Ok(least)
 }
 
 /// What the machine can provide for a session.
@@ -345,27 +254,6 @@ mod tests {
         ] {
             assert_eq!(available_memory(unusable), None, "{unusable}");
         }
-    }
-
-    #[test]
-    fn playback_uses_the_least_remaining_memory_across_parent_groups() {
-        let read = |file: &Path| {
-            Ok(match file.to_str().unwrap() {
-                "/sys/fs/cgroup/jobs/session/memory.max" => Some("max\n".into()),
-                "/sys/fs/cgroup/jobs/session/memory.high" => Some("900".into()),
-                "/sys/fs/cgroup/jobs/session/memory.current" => Some("200".into()),
-                "/sys/fs/cgroup/jobs/memory.max" => Some("1100".into()),
-                "/sys/fs/cgroup/jobs/memory.current" => Some("800".into()),
-                "/sys/fs/cgroup/memory/task/memory.limit_in_bytes" => Some("1000".into()),
-                "/sys/fs/cgroup/memory/task/memory.usage_in_bytes" => Some("1001".into()),
-                _ => None,
-            })
-        };
-        assert_eq!(group_headroom("0::/jobs/session", read).unwrap(), 300);
-        assert_eq!(group_headroom("2:memory:/task", read).unwrap(), 0);
-        assert!(group_headroom("0::/../jobs", read).is_err());
-        assert!(group_headroom("0::/jobs", |_| Ok(Some("bad".into()))).is_err());
-        assert_eq!(kib_bytes("VmSize: 1024 kB", "VmSize:"), Some(1 << 20));
     }
 
     #[test]

@@ -184,6 +184,46 @@ fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
 }
 
 #[test]
+fn check_and_record_skip_preview_at_the_same_service_memory_limit() {
+    // The limit and usage come from the same fixture, so no room remains.
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "10000000000\n",
+    )
+    .unwrap();
+    let check = rig.command(&["check", "--json", "--config", &rig.session.config]);
+    let output = rig
+        .stalled_command(check, "low memory limit")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let resources = &report["recording_resources"];
+    assert_eq!(resources["preview_worker_bytes"], 0);
+    assert_eq!(resources["preview_worker_cpu_percent"], 0);
+    let child = rig.with_stall(start("", &rig.session), "low memory limit");
+    warning(&rig, child, "memory limits");
+    let log = rig.log();
+    assert_eq!(
+        one(&log, "preview-failure")["message"],
+        resources["preview_warning"]
+    );
+    assert_eq!(one(&log, "resource-preflight")["preview_worker_bytes"], 0);
+}
+
+#[test]
+fn low_task_capacity_costs_only_the_preview() {
+    // Simulate a full cgroup without changing the limits of any real process.
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    fs::write(rig.session.directory.path().join("waiting"), "50\n").unwrap();
+    let child = rig.with_stall(start("", &rig.session), "low task limit");
+    warning(&rig, child, "cgroup task limit");
+}
+
+#[test]
 fn a_low_open_file_limit_costs_only_the_preview() {
     // At 68 the limit itself would suffice, but the recorder already has files open.
     for limit in ["--nofile=32", "--nofile=68"] {
@@ -359,6 +399,25 @@ fn until(page: &mut Page, state: &str) {
         page.ask();
         assert!(start.elapsed() < page::PATIENCE, "{}", page.state);
     }
+}
+
+#[test]
+fn a_slow_camera_close_never_leaves_the_page_armed() {
+    let mut rig = configured("port = 0");
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Slow(Duration::from_secs(1)),
+    ));
+    let child = rig.start();
+    let mut page = watch(&rig);
+    until(&mut page, "armed");
+    signal(&child, Signal::INT);
+    rig.wait_on_board(|board| board.has_begun(Step::Close));
+    page.ask();
+    assert_eq!(page.state["status"]["state"], "stopping");
+    assert_eq!(page.state["is_over"], false);
+    assert!(!rig.board().closed);
+    rig.finish(child, 0);
 }
 
 #[test]
