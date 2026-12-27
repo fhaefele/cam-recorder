@@ -808,7 +808,8 @@ fn a_slow_reading_of_the_bank_leaves_a_search_and_a_cleanup_time_to_report() {
             let state = fake.state();
             let longest = state.longest_bank_read;
             assert!(longest > Duration::from_secs(2));
-            assert!(longest + opening + Duration::from_secs(1) < SHORT_RUN_LIMIT);
+            // The opening has used some of the time already.
+            assert!(longest + opening <= SHORT_RUN_LIMIT - Duration::from_secs(2));
             // All cameras are known before.
             let bank = state
                 .calls
