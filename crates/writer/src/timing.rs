@@ -1,17 +1,16 @@
-use cam_recorder_events::FrameTiming;
-use cam_recorder_segments::Frame;
+use cam_recorder_events::{DeviceNanos, FrameTiming, HostNanos};
 use cam_recorder_timing::{
     CameraCadence, CameraTiming, FrameRate, InvalidTiming, capture_deadline,
 };
 
-use crate::{CapturedImage, content::transferred_ns};
+use crate::content::{Observation, fill_unknown};
 
 /// The clock with which the frame grabber stamps the end of a transfer.
 pub(crate) const TRANSFER_CLOCK: &str = "sdk-dma-transfer";
 
 /// The regularity of the frames that a camera contributed to a segment.
 pub(crate) fn frame_timing(
-    frames: &[Frame<CapturedImage>],
+    frames: &[Observation],
     rate: FrameRate,
     exposure_us: f64,
 ) -> Result<FrameTiming, InvalidTiming> {
@@ -19,15 +18,20 @@ pub(crate) fn frame_timing(
     // time is not known here, and a few milliseconds do not matter for that.
     let settings = CameraTiming::new(exposure_us, exposure_us)?;
     let mut cadence = CameraCadence::new(rate, capture_deadline(rate, &[settings]));
-    for frame in frames {
-        cadence.observe(frame.frame_id, frame.timestamp_ns, frame.received_ns);
+    let ids = fill_unknown(frames.iter().map(|frame| frame.id));
+    for (frame, id) in frames.iter().zip(ids) {
+        let transferred = frame.transferred_ns.map(DeviceNanos);
+        let received = HostNanos(frame.received_ns.unwrap_or(0));
+        cadence.observe(id, transferred, received);
     }
     let statistics = cadence.statistics();
-    let is_timed = frames.iter().any(|frame| transferred_ns(frame).is_some());
+    let is_timed = frames.iter().any(|frame| frame.transferred_ns.is_some());
+    // An unknown time would count as an interval of any length.
+    let has_receive_times = frames.iter().all(|frame| frame.received_ns.is_some());
     Ok(FrameTiming {
         configured_rate_hz: Some(statistics.configured_rate_hz),
         observed_rate_hz: statistics.observed_rate_hz,
-        receive_rate_hz: statistics.receive_rate_hz,
+        receive_rate_hz: statistics.receive_rate_hz.filter(|_| has_receive_times),
         clock_source: if is_timed {
             TRANSFER_CLOCK
         } else {
@@ -45,4 +49,31 @@ pub(crate) fn frame_timing(
         drift_ppm: Some(statistics.drift_ppm),
         sustained_drift: statistics.sustained_drift,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_ids_are_no_gaps() {
+        for (ids, expected, gaps) in [
+            ([None, None, Some(12), Some(13)], [10, 11, 12, 13], 0),
+            ([Some(7), None, None, Some(10)], [7, 8, 9, 10], 0),
+            ([Some(7), None, Some(11), None], [7, 8, 11, 12], 2),
+            ([None; 4], [0, 1, 2, 3], 0),
+            ([None, None, Some(1), None], [0, 1, 1, 2], 0),
+        ] {
+            let frames = ids.map(|id| Observation {
+                id,
+                transferred_ns: None,
+                received_ns: None,
+            });
+            assert!(fill_unknown(ids.into_iter()).eq(expected), "{ids:?}");
+            let rate = FrameRate::from_hz(125.0).unwrap();
+            let timing = frame_timing(&frames, rate, 1500.0).unwrap();
+            assert_eq!((timing.observed_frames, timing.frame_id_gaps), (4, gaps));
+            assert_eq!(timing.receive_rate_hz, None);
+        }
+    }
 }

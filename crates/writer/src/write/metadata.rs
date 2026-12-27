@@ -4,12 +4,12 @@ use std::collections::HashMap;
 
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
 use cam_recorder_recording::layout::DICTIONARY;
-use cam_recorder_segments::Frame;
+use cam_recorder_segments::Received;
 
 use super::{CompletionState, images::chunk_rows};
 use crate::{
     CapturedImage, Failure,
-    content::{CameraContent, Content, transferred_ns},
+    content::{CameraContent, Content, fill_unknown},
     hdf5::{Column, Dataset, File, Group, ImageLayout, Images, Value},
     timing::TRANSFER_CLOCK,
 };
@@ -21,6 +21,8 @@ const HOST_CLOCK: &str = "host-monotonic";
 const TRANSFER_CLOCK_REASON: &str = "FG_TIMESTAMP_LONG / FG_TIMESTAMP_LONG_FREQUENCY";
 const NO_TRANSFER_CLOCK_REASON: &str = "device timestamp unavailable";
 const TRANSFER_CLOCK_HZ: f64 = 1e9;
+/// Stands for the receive time of a frame when nobody read the clock.
+const UNKNOWN_TIME: i64 = -1;
 
 /// Writes all metadata and returns the empty image datasets of the cameras.
 pub(super) fn write_metadata(file: &File, content: &Content) -> Result<Vec<Images>, Failure> {
@@ -201,7 +203,7 @@ fn write_camera(file: &File, content: &Content, camera: &CameraContent) -> Resul
     write_accounting(&file.create_group(&format!("{path}/accounting"))?, camera)?;
 
     let observations = file.create_group(&format!("{path}/observations"))?;
-    let observed_ids = write_observations(&observations, &camera.frames.frames)?;
+    let observed_ids = write_observations(&observations, camera)?;
     drop(observations);
     let (ids, times): (Vec<_>, Vec<_>) = camera
         .stored_frames()
@@ -321,9 +323,9 @@ fn write_accounting(group: &Group, camera: &CameraContent) -> Result<(), Failure
     ] {
         group.set(name, Value::Integer(signed(count)?))?;
     }
-    let latency = |frame: &Frame<CapturedImage>| {
-        let image = frame.image.as_ref();
-        signed(image.map_or(0, |image| image.acquisition_latency_ns))
+    let latency = |frame: &Received<CapturedImage>| {
+        let frame = frame.as_ref();
+        signed(frame.map_or(0, |frame| frame.image.acquisition_latency_ns))
     };
     let latencies = camera.frames.frames.iter().map(latency);
     let latencies = latencies.collect::<Result<Vec<_>, _>>()?;
@@ -332,18 +334,24 @@ fn write_accounting(group: &Group, camera: &CameraContent) -> Result<(), Failure
 }
 
 /// Returns the column with the frame IDs.
-fn write_observations(group: &Group, frames: &[Frame<CapturedImage>]) -> Result<Dataset, Failure> {
-    let ids: Vec<_> = frames.iter().map(|frame| frame.frame_id).collect();
+fn write_observations(group: &Group, camera: &CameraContent) -> Result<Dataset, Failure> {
+    let frames = &camera.frames.frames;
+    let observations = || camera.observations.iter();
+    // Only accepted frames have to have a number.
+    let ids: Vec<_> = observations().map(|frame| frame.id.unwrap_or(0)).collect();
     let ids = group.write("frame_id", Column::Unsigned(&ids))?;
-    let available = vec![true; frames.len()];
+    let available: Vec<_> = observations().map(|frame| frame.id.is_some()).collect();
     group.write("frame_id_available", Column::Boolean(&available))?;
 
-    let received = frames.iter().map(|frame| signed(frame.received_ns.0));
+    let received = observations().map(|frame| frame.received_ns.map_or(Ok(UNKNOWN_TIME), signed));
     let received = received.collect::<Result<Vec<_>, _>>()?;
-    group.write("timestamp_ns", Column::Signed(&received))?;
     group.write("received_timestamp_ns", Column::Signed(&received))?;
+    // Readers require that this column increases.
+    let times = fill_unknown(observations().map(|frame| frame.received_ns));
+    let times = times.map(signed).collect::<Result<Vec<_>, _>>()?;
+    group.write("timestamp_ns", Column::Signed(&times))?;
 
-    let transfers: Vec<_> = frames.iter().map(transferred_ns).collect();
+    let transfers: Vec<_> = observations().map(|frame| frame.transferred_ns).collect();
     // The clock counts nanoseconds, so its ticks are the time. Unknown ones are
     // stored as 0.
     let times: Vec<_> = transfers.iter().map(|time| time.unwrap_or(0)).collect();
@@ -361,9 +369,9 @@ fn write_observations(group: &Group, frames: &[Frame<CapturedImage>]) -> Result<
 
     let statuses: Vec<_> = frames
         .iter()
-        .map(|frame| match &frame.image {
+        .map(|frame| match frame {
             Ok(_) => FrameStatus::Accepted,
-            Err(damage) => damage.kind.into(),
+            Err(failed) => failed.damage.kind.into(),
         })
         .collect();
     write_dictionary(group, "status", statuses.iter().map(FrameStatus::as_str))?;

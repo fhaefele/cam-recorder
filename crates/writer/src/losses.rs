@@ -168,7 +168,7 @@ mod tests {
         Loss::Reported {
             camera_id: "SYN-3".into(),
             position,
-            frame_id: 40 + position,
+            frame_id: Some(40 + position),
             damage: Damage {
                 kind: DamageKind::Corrupt,
                 error_code: Some(-17),

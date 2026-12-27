@@ -37,7 +37,8 @@ fn delivered() -> impl Strategy<Value = Delivered> {
     prop_oneof![
         12 => Just(Delivered::Image),
         1 => kind.clone().prop_map(|kind| Delivered::Lost(damage(kind))),
-        1 => (kind, time).prop_map(|(kind, time)| Delivered::Untimed(damage(kind), time)),
+        1 => (kind.clone(), time).prop_map(|(kind, time)| Delivered::Untimed(damage(kind), time)),
+        1 => kind.prop_map(|kind| Delivered::Unknown(damage(kind))),
         1 => Just(Delivered::Nothing),
     ]
 }
@@ -117,7 +118,7 @@ proptest! {
         let cameras = handoff.segment.cameras().iter().zip(&setup.cameras);
         let images: Vec<Vec<_>> = cameras
             .map(|(camera, &(name, ..))| {
-                let images = camera.frames.iter().filter(|frame| frame.image.is_ok());
+                let images = camera.frames.iter().flatten();
                 images.map(|frame| frame.frame_id - first_frame_id(name)).collect()
             })
             .collect();

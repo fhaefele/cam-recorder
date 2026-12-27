@@ -133,6 +133,8 @@ pub enum Delivered {
     Lost(Damage),
     /// The driver does not know when the lost frame was transferred.
     Untimed(Damage, Option<DeviceNanos>),
+    /// Nothing but the damage is known about the lost frame.
+    Unknown(Damage),
     /// No frame at all, which ends the capture.
     Nothing,
 }
@@ -269,30 +271,37 @@ impl Rig {
         let received = self.received;
         let cameras = self.setup.cameras.iter().zip(0..);
         let frames = cameras.map(|(&(camera, ..), place)| {
-            let delivered = deliver(camera);
-            if let Delivered::Nothing = delivered {
-                return None;
-            }
             let expected = first_frame_id(camera).cast_signed() + index;
-            let transferred = TRANSFER_START_NS + elapsed + place * 7;
-            Some(Frame {
-                frame_id: match delivered {
-                    Delivered::Numbered(number) => number,
-                    _ => expected.try_into().unwrap(),
+            let expected = expected.try_into().unwrap();
+            let transferred = Some(DeviceNanos(TRANSFER_START_NS + elapsed + place * 7));
+            let received = HostNanos(received + place * 11);
+            let image = |frame_id| Frame {
+                frame_id,
+                timestamp_ns: transferred,
+                received_ns: received,
+                image: CapturedImage {
+                    image: lease.camera_image(camera).unwrap(),
+                    acquisition_latency_ns: 70 + self.pulses + place,
                 },
-                timestamp_ns: match delivered {
-                    Delivered::Untimed(_, time) => time,
-                    _ => Some(DeviceNanos(transferred)),
-                },
-                received_ns: HostNanos(received + place * 11),
-                image: match delivered {
-                    Delivered::Lost(damage) | Delivered::Untimed(damage, _) => Err(damage),
-                    Delivered::Image | Delivered::Numbered(_) => Ok(CapturedImage {
-                        image: lease.camera_image(camera).unwrap(),
-                        acquisition_latency_ns: 70 + self.pulses + place,
-                    }),
-                    Delivered::Nothing => unreachable!(),
-                },
+            };
+            let failed = |damage, timestamp_ns| FailedFrame {
+                frame_id: Some(expected),
+                timestamp_ns,
+                received_ns: Some(received),
+                damage,
+            };
+            Some(match deliver(camera) {
+                Delivered::Image => Ok(image(expected)),
+                Delivered::Numbered(number) => Ok(image(number)),
+                Delivered::Lost(damage) => Err(failed(damage, transferred)),
+                Delivered::Untimed(damage, time) => Err(failed(damage, time)),
+                Delivered::Unknown(damage) => Err(FailedFrame {
+                    frame_id: None,
+                    timestamp_ns: None,
+                    received_ns: None,
+                    damage,
+                }),
+                Delivered::Nothing => return None,
             })
         });
         let frames: Vec<_> = frames.collect();

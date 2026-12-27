@@ -4,7 +4,7 @@ use cam_recorder_config::Camera;
 use cam_recorder_events::FrameTiming;
 use cam_recorder_images::{Image, ImageShape};
 use cam_recorder_model::CameraName;
-use cam_recorder_segments::{CameraFrames, Frame, Segment, SegmentOutcome};
+use cam_recorder_segments::{CameraFrames, Received, Segment, SegmentOutcome};
 
 use crate::{
     CapturedImage, Failure, SessionRecord,
@@ -40,6 +40,8 @@ pub(crate) struct CameraContent<'a> {
     pub settings: &'a Camera,
     pub shape: ImageShape,
     pub frames: &'a CameraFrames<CapturedImage>,
+    /// One for each of `frames`.
+    pub observations: Vec<Observation>,
     pub timing: FrameTiming,
 }
 
@@ -51,9 +53,46 @@ pub(crate) struct StoredFrame<'a> {
     pub image: Image<'a>,
 }
 
-/// The end of the transfer. Drivers report an unknown time as 0.
-pub(crate) fn transferred_ns(frame: &Frame<CapturedImage>) -> Option<u64> {
-    frame.timestamp_ns.map(|time| time.0).filter(|&ns| ns > 0)
+/// What the driver told about a frame, with or without an image.
+#[derive(Clone, Copy)]
+pub(crate) struct Observation {
+    pub id: Option<u64>,
+    /// The end of the transfer.
+    pub transferred_ns: Option<u64>,
+    pub received_ns: Option<u64>,
+}
+
+impl Observation {
+    pub fn of(frame: &Received<CapturedImage>) -> Self {
+        let (id, transferred, received) = match frame {
+            Ok(frame) => (
+                Some(frame.frame_id),
+                frame.timestamp_ns,
+                Some(frame.received_ns),
+            ),
+            Err(failed) => (failed.frame_id, failed.timestamp_ns, failed.received_ns),
+        };
+        Self {
+            id,
+            // Drivers report an unknown time as 0.
+            transferred_ns: transferred.map(|time| time.0).filter(|&ns| ns > 0),
+            received_ns: received.map(|time| time.0),
+        }
+    }
+}
+
+/// Puts the least possible number after the one before it for each unknown one.
+/// What counts upwards then still does so and shows no gap.
+pub(crate) fn fill_unknown(
+    numbers: impl Iterator<Item = Option<u64>> + Clone,
+) -> impl Iterator<Item = u64> {
+    let mut known = (0..).zip(numbers.clone());
+    let first = known.find_map(|(place, number)| Some(number?.saturating_sub(place)));
+    numbers.scan(first.unwrap_or(0), |next, number| {
+        let number = number.unwrap_or(*next);
+        *next = number.saturating_add(1);
+        Some(number)
+    })
 }
 
 impl<'a> Content<'a> {
@@ -128,31 +167,35 @@ impl<'a> CameraContent<'a> {
             .find(|(_, camera)| camera.hardware_id == *id)
             .ok_or_else(|| format!("camera {id} does not belong to the session"))?;
         let shape = ImageShape::new(camera.settings.readout_region, settings.pixel_format)?;
-        for CapturedImage { image, .. } in frames.frames.iter().flat_map(|frame| &frame.image) {
+        for frame in frames.frames.iter().flatten() {
+            let image = &frame.image.image;
             if (image.camera(), image.shape()) != (name, shape) {
                 let problem = "has an image of another camera or shape";
                 return Err(format!("camera {id} {problem}").into());
             }
         }
         let exposure_us = camera.settings.exposure_time_us;
+        let observations: Vec<_> = frames.frames.iter().map(Observation::of).collect();
         Ok(Self {
             name,
             settings: camera,
             shape,
             frames,
-            timing: frame_timing(&frames.frames, session.rate, exposure_us)?,
+            timing: frame_timing(&observations, session.rate, exposure_us)?,
+            observations,
         })
     }
 
     /// The frames whose images are stored, in capture order.
     pub fn stored_frames(&self) -> impl Iterator<Item = StoredFrame<'a>> + use<'a> {
-        self.frames.frames.iter().filter_map(|frame| {
-            let captured = frame.image.as_ref().ok()?;
-            Some(StoredFrame {
+        self.frames
+            .frames
+            .iter()
+            .flatten()
+            .map(|frame| StoredFrame {
                 id: frame.frame_id,
                 received_ns: frame.received_ns.0,
-                image: captured.image.image(),
+                image: frame.image.image.image(),
             })
-        })
     }
 }

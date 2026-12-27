@@ -1,6 +1,6 @@
 //! What a stored recording says, read by the reader of recordings.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use cam_recorder_events::{
     DeviceNanos, RequestSource, SegmentIncomplete, Validity, WriterComplete,
@@ -207,6 +207,55 @@ fn an_invalid_segment_is_published_with_its_losses() {
         assert_images(&recording, ONE, &[0, 1, 2, 4], PixelFormat::Mono8);
         assert_images(&recording, THREE, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
     }
+}
+
+/// A driver can report a lost frame without its number, and nobody may have
+/// read the clock then.
+#[test]
+fn unknown_facts_about_a_lost_frame_are_not_stored_as_known() {
+    let mut rig = Rig::new(Setup::small());
+    rig.arm();
+    let reservation = rig.trigger();
+    rig.groups(1);
+    rig.group(|camera| match camera {
+        CameraName::Camera1 => Delivered::Unknown(damage(DamageKind::Dropped)),
+        _ => Delivered::Image,
+    });
+    rig.groups(1);
+    let (event, recording) = complete(rig.store_ended(reservation));
+    assert!(!cause(&event).contains("frame_id="), "{event:?}");
+    assert_eq!(recording.findings().errors().next(), None);
+    let evidence = &recording.contents().evidence.as_ref().unwrap()[0];
+    assert_eq!(evidence["expected_position"], 3);
+    assert!(!evidence.contains_key("frame_id"));
+    assert_images(&recording, ONE, &[0, 1, 2, 4], PixelFormat::Mono8);
+    assert_images(&recording, THREE, &[0, 1, 2, 3, 4], PixelFormat::Mono8);
+    let cameras = &recording.contents().cameras;
+    let [red, blue] = [0, 1].map(|index| cameras[index].timing.as_ref().unwrap());
+    assert_eq!(red.integer("observed_frames"), Some(5));
+    assert_eq!(red.integer("frame_id_gaps"), Some(0));
+    let has_receive_rate = [red, blue].map(|timing| timing.contains("receive_rate_hz"));
+    assert_eq!(has_receive_rate, [false, true]);
+
+    let file = rust_hdf5::H5File::options().no_locking();
+    let file = file.open(Path::new(&event.path)).unwrap();
+    let column = |name| {
+        let path = format!("/Video/Camera_1/observations/{name}");
+        file.dataset(&path).unwrap()
+    };
+    let ids: Vec<u64> = column("frame_id").read_raw().unwrap();
+    assert_eq!(ids, [1000, 1001, 1002, 0, 1004]);
+    for name in ["frame_id_available", "device_timestamp_available"] {
+        let known: Vec<u8> = column(name).read_raw().unwrap();
+        assert_eq!(known, [1, 1, 1, 0, 1]);
+    }
+    let received: Vec<i64> = column("received_timestamp_ns").read_raw().unwrap();
+    assert_eq!(received[3], -1);
+    // This column has to increase.
+    let mut ordered = received;
+    ordered[3] = ordered[2] + 1;
+    let times: Vec<i64> = column("timestamp_ns").read_raw().unwrap();
+    assert_eq!(times, ordered);
 }
 
 #[test]

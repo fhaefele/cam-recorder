@@ -98,6 +98,12 @@ fn export_recordings() {
             })
         });
     }
+    export("invalid-nothing-known", small(), &|rig| {
+        disturbed(rig, |camera| match camera {
+            CameraName::Camera1 => Delivered::Unknown(damage(DamageKind::Dropped)),
+            _ => Delivered::Image,
+        })
+    });
     // One frame was lost and nobody reported it.
     export("invalid-gap", small(), &|rig| {
         rig.arm();

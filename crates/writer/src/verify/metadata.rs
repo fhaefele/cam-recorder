@@ -2,7 +2,7 @@ use std::path::Path;
 
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_recording::{Compression, Contents, StoredImages};
-use cam_recorder_segments::{Damage, DamageKind, Frame, Loss};
+use cam_recorder_segments::{DamageKind, Loss, Received};
 use serde_json::{Value, json};
 
 use super::{
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     CapturedImage, Failure,
-    content::{CameraContent, Content, transferred_ns},
+    content::{CameraContent, Content, fill_unknown},
 };
 
 /// The group of a camera, which is numbered as in the session file.
@@ -400,11 +400,11 @@ fn timing(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result<(),
 
 fn accounting(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result<(), Failure> {
     let frames = &camera.frames.frames;
-    let count = |matches: fn(&Frame<CapturedImage>) -> bool| {
+    let count = |matches: fn(&Received<CapturedImage>) -> bool| {
         Expected::Integer(frames.iter().filter(|frame| matches(frame)).count() as i128)
     };
     let observed = count(|_| true);
-    let is = |frame: &Frame<CapturedImage>, kinds: &[DamageKind]| matches!(&frame.image, Err(damage) if kinds.contains(&damage.kind));
+    let is = |frame: &Received<CapturedImage>, kinds: &[DamageKind]| matches!(frame, Err(failed) if kinds.contains(&failed.damage.kind));
     let damaged = |kinds: &[DamageKind]| {
         Expected::Integer(frames.iter().filter(|frame| is(frame, kinds)).count() as i128)
     };
@@ -414,8 +414,8 @@ fn accounting(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result
             ("source", Expected::Text("framegrabber_sdk")),
             ("expected_input_pulses", observed),
             ("generated_camera_triggers", observed),
-            ("accepted_frames", count(|frame| frame.image.is_ok())),
-            ("transport_events", count(|frame| frame.image.is_err())),
+            ("accepted_frames", count(Result::is_ok)),
+            ("transport_events", count(Result::is_err)),
             (
                 "camera_dropped_frame_count",
                 damaged(&[DamageKind::Dropped]),
@@ -431,8 +431,8 @@ fn accounting(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result
             ("trigger_count_tolerance", Expected::Integer(0)),
         ],
     )?;
-    let latencies = frames.iter().map(|frame| match &frame.image {
-        Ok(image) => image.acquisition_latency_ns as i64,
+    let latencies = frames.iter().map(|frame| match frame {
+        Ok(frame) => frame.image.acquisition_latency_ns as i64,
         Err(_) => 0,
     });
     stored.numbers(
@@ -445,27 +445,34 @@ const FRAME_ID_SOURCE: (&str, Expected) = ("source", Expected::Text("sdk-dma-num
 
 fn observations(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result<(), Failure> {
     let frames = camera.frames.frames.iter();
+    let observations = camera.observations.iter();
     let path = format!("{path}/observations");
     let column = |name| format!("{path}/{name}");
     stored.group(&path, &[])?;
 
     // The column has the attribute only if it is also the one of the images.
-    let all_accepted = frames.clone().all(|frame| frame.image.is_ok());
+    let all_accepted = frames.clone().all(Result::is_ok);
     let source = if all_accepted {
         &[FRAME_ID_SOURCE][..]
     } else {
         &[]
     };
-    let ids = frames.clone().map(|frame| frame.frame_id);
+    let ids = observations.clone().map(|frame| frame.id.unwrap_or(0));
     stored.numbers_with(&column("frame_id"), ids, source)?;
-    let known = frames.clone().map(|_| Flag::from(true));
+    let known = observations.clone();
+    let known = known.map(|frame| Flag::from(frame.id.is_some()));
     stored.numbers(&column("frame_id_available"), known)?;
 
-    let received = frames.clone().map(|frame| frame.received_ns.0 as i64);
-    stored.numbers(&column("timestamp_ns"), received.clone())?;
+    let received = observations.clone().map(|frame| match frame.received_ns {
+        Some(ns) => ns as i64,
+        None => -1,
+    });
     stored.numbers(&column("received_timestamp_ns"), received)?;
+    let times: Vec<_> = fill_unknown(observations.clone().map(|frame| frame.received_ns)).collect();
+    let times = times.into_iter().map(|ns| ns as i64);
+    stored.numbers(&column("timestamp_ns"), times)?;
 
-    let transfers = frames.clone().map(transferred_ns);
+    let transfers = observations.map(|frame| frame.transferred_ns);
     let known = transfers.clone().map(|time| Flag::from(time.is_some()));
     stored.numbers(&column("device_timestamp_available"), known.clone())?;
     stored.numbers(&column("raw_ticks_available"), known)?;
@@ -478,9 +485,9 @@ fn observations(stored: &mut Stored, path: &str, camera: &CameraContent) -> Resu
     });
     stored.numbers(&column("tick_frequency_hz"), frequencies)?;
 
-    let statuses = frames.clone().map(|frame| match &frame.image {
+    let statuses = frames.clone().map(|frame| match frame {
         Ok(_) => "accepted",
-        Err(Damage { kind, .. }) => match kind {
+        Err(failed) => match failed.damage.kind {
             DamageKind::Dropped => "dropped",
             DamageKind::Corrupt => "corrupt",
             DamageKind::Incomplete => "incomplete",
@@ -509,11 +516,9 @@ fn observations(stored: &mut Stored, path: &str, camera: &CameraContent) -> Resu
 fn image_columns(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result<(), Failure> {
     let mut ids = Vec::new();
     let mut times = Vec::new();
-    for frame in &camera.frames.frames {
-        if frame.image.is_ok() {
-            ids.push(frame.frame_id);
-            times.push(frame.received_ns.0 as i64);
-        }
+    for frame in camera.frames.frames.iter().flatten() {
+        ids.push(frame.frame_id);
+        times.push(frame.received_ns.0 as i64);
     }
     let ids = ids.into_iter();
     stored.numbers_with(&format!("{path}/frame_id"), ids, &[FRAME_ID_SOURCE])?;
