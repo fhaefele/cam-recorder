@@ -175,6 +175,11 @@ impl Clip {
         if recording.file_state() != expected {
             return Err("the published recording was changed or replaced".into());
         }
+        if recording.contents().completion_state()
+            != Some(cam_recorder_recording::CompletionState::Complete)
+        {
+            return Err("recording publication is not complete".into());
+        }
         if let Playback::Unpublished(problem) = recording.playback() {
             return Err((*problem).into());
         }

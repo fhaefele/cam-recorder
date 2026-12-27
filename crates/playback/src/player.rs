@@ -3,6 +3,7 @@
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
 //! | `GET /api/collection` | | The list of recordings |
+//! | `GET /api/publication` | `collection_id`, `recording_id` | Late invalidation, only while recording |
 //! | `POST /api/selection` | `id` | Like `/api/recording`, for all browsers from now on |
 //! | `GET /api/recording` | `recording_id` | Cameras and positions, or `null` if nothing is selected |
 //! | `GET /api/frame` | `recording_id`, `position`, `alignment`, `settings`, `reduction` | A [packet](cam_recorder_web::packet) with one PNG file per image |
@@ -70,11 +71,19 @@ impl Player {
         (Self::new(collection), feed)
     }
 
+    /// Binds the recorder's status and the Player to the same run.
+    pub fn collection_id(&self) -> &str {
+        self.collection.id()
+    }
+
     /// Nothing if the path does not belong to the Player.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         type Route = fn(&Player, &Query) -> Result<Response>;
         let (method, route): (_, Route) = match request.path.as_str() {
             "/api/collection" => (Method::Get, Self::list),
+            "/api/publication" if self.collection.run().is_some() => {
+                (Method::Get, Self::publication)
+            }
             "/api/selection" => (Method::Post, Self::select),
             "/api/recording" => (Method::Get, Self::recording),
             "/api/frame" => (Method::Get, Self::frame),
@@ -83,7 +92,9 @@ impl Player {
         if request.method != method {
             return Some(Response::error(405, "method not allowed"));
         }
-        let visit = if let Some(run) = self.collection.run() {
+        let visit = if let Some(run) = self.collection.run()
+            && request.path != "/api/publication"
+        {
             let Some(visit) = run.enter() else {
                 return Some(Response::error(503, "the Player is busy"));
             };
@@ -136,6 +147,20 @@ impl Player {
             "watch": self.collection.watch(),
             "omitted_failures": overview.omitted_failures,
             "directory_error": overview.directory_problem,
+        })))
+    }
+
+    fn publication(&self, query: &Query) -> Result<Response> {
+        self.check_collection(query)?;
+        let run = self.collection.run().ok_or("no recording session")?;
+        let id = recording_id(query, "recording_id")?.ok_or("the request names no recording")?;
+        if query.get("collection_id").is_none() {
+            return Err("the request names no collection".into());
+        }
+        Ok(Response::json(&json!({
+            "collection_id": self.collection.id(),
+            "recording_id": id.0.to_string(),
+            "invalidation": run.invalidation(id)?,
         })))
     }
 
@@ -245,7 +270,11 @@ impl Player {
     fn check_collection(&self, query: &Query) -> Result<()> {
         match query.get("collection_id") {
             Some(id) if id != self.collection.id() => {
-                Err("the viewer was started again; choose a recording from the list".into())
+                if self.collection.run().is_some() {
+                    Err("Recorder restarted. Reload the Player.".into())
+                } else {
+                    Err("the viewer was started again; choose a recording from the list".into())
+                }
             }
             _ => Ok(()),
         }
@@ -254,12 +283,22 @@ impl Player {
     fn describe(&self, id: RecordingId, clip: &Clip) -> Response {
         let contents = clip.contents();
         let cameras = clip.cameras().iter().zip(&contents.cameras);
+        let invalidation = match self.collection.run().map(|run| run.invalidation(id)) {
+            Some(Ok(value)) => value,
+            Some(Err(message)) => return Response::error(422, message),
+            None => None,
+        };
         Response::json(&RecordingDocument {
             collection_id: self.collection.id(),
             recording_id: id.0.to_string(),
             label: self.collection.label(id),
             configured_rate_hz: contents.configuration.frame_rate(),
-            valid: contents.valid(),
+            valid: if invalidation.is_some() {
+                Some(false)
+            } else {
+                contents.valid()
+            },
+            invalidation,
             unfinished: clip.is_unfinished(),
             losses: contents.losses.as_deref(),
             problems: clip.problems(),
@@ -312,6 +351,8 @@ struct RecordingDocument<'a> {
     label: Option<String>,
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidation: Option<String>,
     unfinished: bool,
     losses: Option<&'a [String]>,
     /// Contradictions in the file.

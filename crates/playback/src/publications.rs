@@ -11,7 +11,7 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -27,6 +27,9 @@ pub struct Publications {
     run: Arc<Run>,
     hardware: Option<Hardware>,
     pending: BTreeMap<String, Capture>,
+    // The session has its own index, so even a late fault does not have
+    // to acquire a slot lock held by a suspended HTTP worker.
+    retained: BTreeMap<String, Arc<Publication>>,
     announced: Option<Capture>,
 }
 
@@ -38,6 +41,7 @@ struct Hardware {
 
 struct Capture {
     request: Request,
+    invalidated: OnceLock<String>,
     cameras: Arc<[u8]>,
 }
 
@@ -74,6 +78,7 @@ impl Publications {
             }),
             hardware: None,
             pending: BTreeMap::new(),
+            retained: BTreeMap::new(),
             announced: None,
         }
     }
@@ -111,10 +116,26 @@ impl Publications {
                     self.pending.insert(
                         segment.event_id.to_string(),
                         Capture {
-                            request: request.clone(),
+                            request: request.as_ref().clone(),
+                            invalidated: OnceLock::new(),
                             cameras: Arc::clone(&hardware.cameras),
                         },
                     );
+                }
+            }
+            EventBody::IntegrityFault(fault) => {
+                if let Some(segment) = &fault.segment {
+                    let key = segment.event_id.as_str();
+                    let capture = self
+                        .pending
+                        .get(key)
+                        .or_else(|| self.retained.get(key).map(|p| &p.capture));
+                    if let Some(capture) = capture.filter(|c| c.matches(segment)) {
+                        let reason: String = fault.fault.reason.chars().take(512).collect();
+                        let _ = capture
+                            .invalidated
+                            .set(format!("The session invalidated this recording. {reason}"));
+                    }
                 }
             }
             EventBody::WriterComplete(written) => {
@@ -167,9 +188,19 @@ impl Publications {
             self.run.omit();
             return;
         };
-        if slot.replace(publication).is_some() {
+        let previous = slot.replace(Arc::clone(&publication));
+        drop(slot);
+        if let Some(previous) = previous {
+            if let Decision::Accepted { segment, .. } = &previous.capture.request.decision {
+                let key = segment.event_id.as_str();
+                if self.retained.get(key).is_some_and(|p| p.id == previous.id) {
+                    self.retained.remove(key);
+                }
+            }
             self.run.omit();
         }
+        self.retained
+            .insert(segment.event_id.to_string(), publication);
         self.run.last.store(number, Ordering::Release);
     }
 
@@ -200,6 +231,13 @@ impl Run {
         slot.as_ref()
             .filter(|published| published.id == id)
             .cloned()
+    }
+
+    /// Available even when the file is already open or a slow browser
+    /// occupies the single rendering slot.
+    pub(crate) fn invalidation(&self, id: RecordingId) -> Result<Option<String>, &'static str> {
+        let publication = self.publication(id).ok_or("recording no longer listed")?;
+        Ok(publication.capture.invalidated.get().cloned())
     }
 
     pub(crate) fn range(&self) -> std::ops::RangeInclusive<u64> {

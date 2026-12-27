@@ -1,5 +1,8 @@
 use crate::{browser::Browser, synthetic::Recording};
-use cam_recorder_events::{Event, EventBody, LogReader, SegmentRef, Validity, WriterComplete};
+use cam_recorder_events::{
+    Event, EventBody, Fault, FaultEvidence, IntegrityFault, LogReader, SegmentRef, Validity,
+    WriterComplete,
+};
 use cam_recorder_playback::{Player, Publications};
 use cam_recorder_web::Method;
 use std::{fs, path::Path, time::Duration};
@@ -162,4 +165,110 @@ fn exhausted_space_keeps_recent_publications_without_recycling_ids() {
     );
     assert!(browser.select("1").is_err());
     assert_eq!(browser.select("2049").unwrap()["alignment"], "timestamps");
+}
+
+#[test]
+fn the_writer_completion_and_the_original_file_identity_are_both_required() {
+    let (browser, mut feed) = embedded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("one.h5");
+    let other = directory.path().join("two.h5");
+    let recording = Recording::simple(4);
+    recording.write(&path);
+    Recording::simple(8).write(&other);
+    let [hardware, request] = events(&recording, &path);
+    let segment = request.body.segment().unwrap();
+    feed.observe(&hardware);
+    feed.observe(&request);
+    feed.published(&path, &path.metadata().unwrap(), segment);
+    assert!(browser.names().is_empty());
+    feed.observe(&completed(&request, &path));
+    // The genuine name has been moved and another file took its place
+    // before the HTTP worker had ever visited the directory.
+    feed.published(&other, &path.metadata().unwrap(), segment);
+    assert!(browser.select("1").is_err());
+    feed.observe(&request);
+    feed.observe(&completed(&request, &path));
+    feed.published(&other, &other.metadata().unwrap(), segment);
+    assert!(
+        browser
+            .select("2")
+            .unwrap_err()
+            .contains("accepted request")
+    );
+}
+
+fn invalidation(request: &Event) -> Event {
+    Event {
+        body: EventBody::IntegrityFault(Box::new(IntegrityFault {
+            segment: request.body.segment().cloned(),
+            fault: Fault {
+                reason: "synthetic mismatch".into(),
+                evidence: FaultEvidence::InvalidObservation {},
+            },
+        })),
+        ..request.clone()
+    }
+}
+
+#[test]
+fn the_session_can_invalidate_a_valid_file_before_or_after_publication() {
+    for before in [true, false] {
+        let (browser, mut feed) = embedded();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("first.h5");
+        let recording = Recording::simple(4);
+        recording.write(&path);
+        let [hardware, request] = events(&recording, &path);
+        let fault = invalidation(&request);
+        feed.observe(&hardware);
+        feed.observe(&request);
+        if before {
+            feed.observe(&fault);
+        }
+        feed.observe(&completed(&request, &path));
+        feed.published(
+            &path,
+            &path.metadata().unwrap(),
+            request.body.segment().unwrap(),
+        );
+        let opened = browser.select("1").unwrap();
+        assert_eq!(opened["valid"], !before);
+
+        let held = browser.send(Method::Get, "/api/collection", &[]);
+        feed.pause(true);
+        if !before {
+            feed.observe(&fault);
+        }
+        let verdict = browser
+            .json(
+                Method::Get,
+                "/api/publication",
+                &[
+                    ("collection_id", opened["collection_id"].as_str().unwrap()),
+                    ("recording_id", "1"),
+                ],
+            )
+            .unwrap();
+        assert!(
+            verdict["invalidation"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic mismatch")
+        );
+        drop(held);
+
+        let mut next = hardware;
+        next.acquisition_index = std::num::NonZeroU64::new(2).unwrap();
+        feed.observe(&next);
+        feed.pause(false);
+        assert_eq!(browser.recording()["valid"], false);
+        let other = directory.path().join("second.h5");
+        recording.write(&other);
+        published(&mut feed, &recording, &other);
+        assert_eq!(browser.select("2").unwrap()["valid"], true);
+        let reopened = browser.select("1").unwrap();
+        assert_eq!(reopened["valid"], false);
+        assert_eq!(reopened["invalidation"], verdict["invalidation"]);
+    }
 }
