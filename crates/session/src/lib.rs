@@ -76,7 +76,7 @@ mod resources;
 mod run;
 mod writers;
 
-pub use core::{Outcome, Pauses, Problem};
+pub use core::{Disposition, Outcome, Pauses, Problem};
 pub use plan::{Limits, Plan, PlanError, Revision};
 pub use run::{Ended, EventSink, Report, Session};
 

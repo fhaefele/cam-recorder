@@ -239,7 +239,8 @@ impl Core {
     /// recording is open any more.
     pub(super) fn stop_pulses_if_done(&mut self) {
         let is_capturing = self.selector.as_ref().is_some_and(Selector::is_capturing);
-        if self.capture.is_lost() || !self.is_stopping() || is_capturing {
+        if self.capture.is_lost() || (!self.is_stopping() && self.faults.is_empty()) || is_capturing
+        {
             return;
         }
         match self.capture.phase {
@@ -363,7 +364,7 @@ impl Core {
         let mut selector = Selector::new(
             self.cameras.ids.clone(),
             self.capacity().recording_capacity,
-            settings.recording.auto_recovery,
+            self.managed || settings.recording.auto_recovery,
             self.now,
             start,
         )
@@ -476,6 +477,14 @@ impl Core {
 
     /// The camera process delivers no more groups.
     fn capture_fault(&mut self, fault: &CaptureFault) {
+        if self.managed
+            && (!running_error(fault.error())
+                || fault.images().any(|(name, image)| {
+                    !self.cameras.names.contains(&name) || !running_error(&image.error)
+                }))
+        {
+            self.fail(ErrorType::Hardware, fault.error().to_string());
+        }
         let is_known = mem::replace(&mut self.capture.is_last_group_known, true);
         if !is_known && !self.failed_group(fault) {
             let received = self.received_groups();
@@ -605,6 +614,13 @@ impl Core {
     }
 }
 
+fn running_error(error: &CameraError) -> bool {
+    matches!(
+        error,
+        CameraError::Failed(_) | CameraError::CamerasMissing { .. }
+    )
+}
+
 fn lost_images(camera: &str, reason: &str, count: u64, before: Option<u64>) -> Fault {
     Fault {
         reason: reason.into(),
@@ -701,5 +717,18 @@ mod tests {
                 "{noticed:?}"
             );
         }
+    }
+    #[test]
+    fn explicit_refusals_are_not_delivery_faults() {
+        assert!(running_error(&CameraError::failed("any text")));
+        assert!(!running_error(&CameraError::NotPossibleNow(
+            "any text".into()
+        )));
+        assert!(!running_error(&CameraError::SettingDiffers {
+            camera: None,
+            setting: String::new(),
+            requested: String::new(),
+            actual: String::new(),
+        }));
     }
 }

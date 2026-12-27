@@ -104,7 +104,15 @@ impl Core {
         }
     }
 
-    fn switch(&self, result: Result<Switched, CameraError>) -> OutputSwitch {
+    fn switch(&mut self, result: Result<Switched, CameraError>) -> OutputSwitch {
+        if self.managed
+            && let Err(error) = &result
+        {
+            self.fail(
+                cam_recorder_events::ErrorType::Hardware,
+                format!("Acknowledgement failed: {error}"),
+            );
+        }
         match result {
             Ok(Switched { started, completed }) => OutputSwitch {
                 started_ns: HostNanos(started.0),

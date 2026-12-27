@@ -12,7 +12,7 @@ use cam_recorder_timing::{CaptureId, QuietBoundary};
 
 use super::{Capture, Phase, acquisition_error, lost_images};
 use crate::{
-    core::{Closed, Core, Problem, faults::Found},
+    core::{Closed, Core, Disposition, Problem, faults::Found},
     counters::events_since,
     resources,
 };
@@ -27,13 +27,23 @@ impl Core {
                 self.capture.queued = self.queued(&end.boundaries.later);
                 self.show_stop(&end.triggers_stopped);
             }
-            (Phase::Restarting, Ok(end)) if end.acquisition_stopped.is_ok() => {
+            (Phase::Restarting, Ok(end))
+                if end.acquisition_stopped.is_ok() && end.triggers_stopped.is_ok() =>
+            {
                 let id = CaptureId(self.capture.id.0 + 1);
                 let settings = self.plan.revision.settings();
                 self.capture = Capture::new(id, &self.cameras, settings, self.now);
                 self.start_capture();
             }
             (Phase::Stopping, Ok(end)) => {
+                if self.managed
+                    && let Err(error) = end
+                        .triggers_stopped
+                        .as_ref()
+                        .and(end.acquisition_stopped.as_ref())
+                {
+                    self.fail(ErrorType::Hardware, format!("Camera stop failed: {error}"));
+                }
                 self.capture_ended(&end);
                 if let Err(error) = &end.acquisition_stopped {
                     // Closing the cameras is the next step anyway, and it tries this again.
@@ -45,6 +55,9 @@ impl Core {
             // There was nothing to stop, because the start had failed.
             (Phase::Stopping, Err(error)) => {
                 self.capture.early.clear();
+                if self.managed {
+                    self.fail(ErrorType::Hardware, error.to_string());
+                }
                 self.end_acquisition(Err(error.to_string()), Vec::new());
             }
             (Phase::Restarting, _) => {
@@ -211,7 +224,15 @@ impl Core {
 
     /// The camera process does not answer any more. What it had sent decides about the
     /// recordings, so nothing is judged before all of it was read.
-    pub(in crate::core) fn capture_lost(&mut self, reason: &str) {
+    pub(in crate::core) fn capture_lost(&mut self, reason: &str, delivery: bool) {
+        if self.can_recover() && delivery && self.capture.phase == Phase::Running {
+            self.disposition = Disposition::Recovering;
+            self.ready_since = None;
+        } else if self.managed {
+            self.fail(ErrorType::Hardware, reason.to_owned());
+        } else {
+            self.close_gate();
+        }
         self.capture.lost.get_or_insert_with(|| reason.to_owned());
     }
 
@@ -238,11 +259,14 @@ impl Core {
                 format!("The cameras could not be closed as usual: {reason}"),
             );
         }
-        self.close_gate();
+        if self.disposition != Disposition::Recovering {
+            self.close_gate();
+        }
         self.refuse_pending();
         self.end_pulse();
         self.log_acquisition_stopped(&closed);
         if !closed.is_safe() {
+            self.close_gate();
             self.outputs_unsafe();
         }
         self.closed = Some(closed);

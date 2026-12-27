@@ -17,7 +17,9 @@ use cam_recorder_output::RunDirectory;
 use cam_recorder_requests::Input;
 
 use crate::{
-    core::{CameraOrder, Closed, Core, Effect, Outcome, Problem},
+    core::{
+        CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem, faults::lost_delivery,
+    },
     files::{Files, FilesAnswer, FilesOrder},
     plan::{Plan, PlanError},
     writers::{WriterAnswer, Writers, message},
@@ -120,6 +122,16 @@ impl<S: EventSink> Session<S> {
         })
     }
 
+    /// Call before the first capture to handle recovery and cut interrupted windows
+    /// even when the settings forbid another start.
+    pub fn enable_recovery(&mut self) {
+        self.core.managed = true;
+    }
+
+    pub fn disposition(&self) -> Disposition {
+        self.core.disposition
+    }
+
     /// Writes an event of the start or of the end into the log, in its place between the
     /// others.
     pub fn announce(&mut self, body: EventBody) {
@@ -141,11 +153,14 @@ impl<S: EventSink> Session<S> {
         let run = AssertUnwindSafe(|| self.run(&mut process, inputs));
         if let Err(panic) = catch_unwind(run) {
             let reason = format!("internal error: {}", message(&*panic));
-            self.core.camera_failed(&reason, now());
+            self.core.camera_failed(&reason, false, now());
         }
         let mut end = process.finish();
-        if let Some(failure) = &end.failure {
-            self.core.camera_failed(&failure.to_string(), now());
+        if let Some(failure) = &end.failure
+            && !self.core.camera_lost()
+        {
+            self.core
+                .camera_failed(&failure.to_string(), lost_delivery(failure), now());
         }
         for event in end.events.drain(..) {
             self.core.camera(event, now());
@@ -180,7 +195,10 @@ impl<S: EventSink> Session<S> {
                     self.take_answers();
                     self.core.caught_up(now());
                 }
-                Err(failure) => self.core.camera_failed(&failure.to_string(), now()),
+                Err(failure) => {
+                    self.core
+                        .camera_failed(&failure.to_string(), lost_delivery(&failure), now())
+                }
             }
             self.perform(Some(process));
             self.take_inputs(inputs);
@@ -232,6 +250,7 @@ impl<S: EventSink> Session<S> {
                         self.core.log_failed(&reason, now());
                     }
                 }
+                Effect::Cameras(_) if self.core.camera_lost() => {}
                 Effect::Cameras(order) => {
                     let result = match &mut process {
                         Some(process) => send(process, order),

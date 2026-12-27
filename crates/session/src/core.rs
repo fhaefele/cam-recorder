@@ -7,7 +7,7 @@
 
 mod acknowledgement;
 mod acquisition;
-mod faults;
+pub(crate) mod faults;
 mod publication;
 mod requests;
 
@@ -101,6 +101,14 @@ pub struct Outcome {
     pub pauses: Pauses,
 }
 
+/// What the caller should do after capture and while the cameras are closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Recording,
+    Recovering,
+    Stopping,
+}
+
 pub(crate) struct Core {
     plan: Plan,
     cameras: Cameras,
@@ -132,8 +140,9 @@ pub(crate) struct Core {
 
     /// The faults of this acquisition, each once.
     faults: Vec<Fault>,
-    /// A permanent stop, even if an acquisition is already ending.
-    stopping: bool,
+    pub disposition: Disposition,
+    /// The caller can replace an acquisition and wants interrupted windows cut.
+    pub managed: bool,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
     problem: Option<Problem>,
@@ -182,7 +191,8 @@ impl Core {
             kept: Vec::new(),
             summary: RecordingSummary::default(),
             faults: Vec::new(),
-            stopping: false,
+            disposition: Disposition::Recording,
+            managed: false,
             writer_failed: false,
             problem: None,
             notices: Vec::new(),
@@ -223,9 +233,9 @@ impl Core {
 
     /// The camera process is of no use any more. What it had sent can still come, until
     /// [`cameras_closed`](Self::cameras_closed).
-    pub fn camera_failed(&mut self, reason: &str, now: HostNanos) {
+    pub fn camera_failed(&mut self, reason: &str, delivery: bool, now: HostNanos) {
         self.advance(now);
-        self.capture_lost(reason);
+        self.capture_lost(reason, delivery);
         self.settle();
     }
 
@@ -238,7 +248,7 @@ impl Core {
             }
             // The pulse ends by itself, and the request has a deadline.
             CameraOrder::LowerAcknowledgement | CameraOrder::FindBoundary(_) => {}
-            CameraOrder::Start(_) | CameraOrder::Stop(_) => self.capture_lost(&reason),
+            CameraOrder::Start(_) | CameraOrder::Stop(_) => self.capture_lost(&reason, false),
         }
         self.settle();
     }
@@ -314,6 +324,10 @@ impl Core {
         self.advance(now);
         self.fail(problem.kind, problem.message);
         self.settle();
+    }
+
+    pub fn camera_lost(&self) -> bool {
+        self.capture.is_lost()
     }
 
     /// Whether the cameras are needed no longer.
@@ -441,16 +455,20 @@ impl Core {
         self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
     }
 
+    fn can_recover(&self) -> bool {
+        self.managed && self.plan.revision.settings().recording.auto_recovery && !self.is_stopping()
+    }
+
     fn is_stopping(&self) -> bool {
-        self.stopping
+        self.disposition == Disposition::Stopping
     }
 
     fn gate_closed(&self) -> bool {
-        self.is_stopping() || self.capture.is_lost()
+        self.disposition != Disposition::Recording
     }
 
     fn close_gate(&mut self) {
-        self.stopping = true;
+        self.disposition = Disposition::Stopping;
         self.ready_since = None;
         if let Some(selector) = &mut self.selector {
             selector.stop();
