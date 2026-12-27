@@ -3,6 +3,7 @@ use crate::{
     synthetic::{Camera, Recording},
 };
 use cam_recorder_playback::{Collection, Directory, Sources};
+#[cfg(unix)]
 use cam_recorder_web::Method;
 use std::{
     collections::HashMap,
