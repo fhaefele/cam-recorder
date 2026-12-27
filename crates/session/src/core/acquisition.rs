@@ -419,6 +419,14 @@ impl Core {
                 ErrorType::Hardware,
                 format!("Front GPI polling failed: {error}"),
             ),
+            // The input can run for the whole baseline wait. Its debounce
+            // state is bounded and the closed gate refuses every request.
+            CameraEvent::Input(samples) => self.front_samples(&samples),
+            CameraEvent::InputPaused { from, to } => {
+                let length = since(HostNanos(from.0), HostNanos(to.0));
+                self.input_pauses.count += 1;
+                self.input_pauses.longest = self.input_pauses.longest.max(length);
+            }
             event if is_early && self.awaiting_lock_start() => {
                 // A faulty helper must not grow the pre-start queue indefinitely.
                 if self.capture.early.len() >= 256 {
@@ -429,12 +437,6 @@ impl Core {
                 } else {
                     self.capture.early.push(event);
                 }
-            }
-            CameraEvent::Input(samples) => self.front_samples(&samples),
-            CameraEvent::InputPaused { from, to } => {
-                let length = since(HostNanos(from.0), HostNanos(to.0));
-                self.input_pauses.count += 1;
-                self.input_pauses.longest = self.input_pauses.longest.max(length);
             }
             // They belong to before and after the capture.
             CameraEvent::Opened(_) | CameraEvent::PoolReturned(_) => {}

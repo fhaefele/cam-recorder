@@ -144,6 +144,7 @@ pub enum Trouble {
     /// Nobody can read at the end how many images the driver has lost.
     LossesUnknown,
     RefuseSecondStart,
+    SlowSecondStart,
     /// The counts before the first pulse are not final, for so many starts.
     UnsettledStart {
         starts: u64,
@@ -164,6 +165,7 @@ impl Trouble {
             Self::Late { .. }
             | Self::LinkErrors { .. }
             | Self::RefuseSecondStart
+            | Self::SlowSecondStart
             | Self::UnsettledStart { .. }
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
@@ -414,10 +416,12 @@ impl Cameras {
         self.group_limit = start.group_limit.as_nanos() as u64;
         self.reading_interval = start.pulse_reading_interval.as_nanos() as u64;
         let count = self.names.len();
-        let first_pulse = now + 12 * MS;
+        let slow = self.starts == 1 && self.troubles.contains(&Trouble::SlowSecondStart);
+        let first_pulse = now + if slow { 380 } else { 12 } * MS;
         self.origin = Some(first_pulse);
         self.first_group = self.groups.len();
         self.starts += 1;
+        self.send_report(now + MS, None);
         if self.starts == 2 && self.troubles.contains(&Trouble::RefuseSecondStart) {
             self.send(
                 first_pulse,
@@ -425,7 +429,6 @@ impl Cameras {
             );
             return;
         }
-        self.send_report(now + MS, None);
         if self.troubles.iter().any(|trouble| {
             matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
         }) {
