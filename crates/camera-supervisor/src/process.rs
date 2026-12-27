@@ -683,7 +683,11 @@ impl<'a> CameraProcess<'a> {
         let event = message.and_then(|message| self.event(message, at, arrived));
         event.unwrap_or_else(|text| {
             self.is_trusted = false;
-            self.failure.get_or_insert(Failure::WrongMessage(text));
+            // A contradiction can arrive while draining after an apparent
+            // process death. It rules out a restart even after cleanup.
+            if !matches!(self.failure, Some(Failure::WrongMessage(_))) {
+                self.failure = Some(Failure::WrongMessage(text));
+            }
             None
         })
     }

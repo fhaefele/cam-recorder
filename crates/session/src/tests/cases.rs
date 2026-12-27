@@ -716,6 +716,25 @@ fn counters_that_take_turns_to_have_no_value_end_nothing() {
     assert_eq!(done.outcome.summary.saved_valid, 1);
 }
 
+/// The counter is missing for longer than its deadline even though other
+/// counters still arrive. The request starts too late to finish its window.
+#[test]
+fn an_overdue_alternating_counter_interrupts_a_late_recording() {
+    let story = Story {
+        cameras: 2,
+        pre: 1,
+        post: 50,
+        requests_ms: vec![1200],
+        stop_ms: 1800,
+        report_every_us: 480_000,
+        troubles: vec![Trouble::Alternating { ms: 475 }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.incomplete, 1, "{}", done.log());
+    check(&story, &done);
+}
+
 /// The name of the recording comes only after the limit for the counters is over.
 #[test]
 fn no_request_is_accepted_once_a_counter_is_overdue() {
