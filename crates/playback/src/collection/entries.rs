@@ -294,12 +294,15 @@ impl Entries {
     }
 
     /// Does nothing if the recording was closed and forgotten since it was opened.
+    /// If it is open already, that copy stays, because it can have been renewed.
     pub(super) fn keep_open(&mut self, id: RecordingId, clip: &Arc<Clip>) {
         if self.entry(id).is_none() {
             return;
         }
-        self.open.retain(|(open, _)| *open != id);
-        self.open.push((id, Arc::clone(clip)));
+        let open = self.open.iter().position(|(open, _)| *open == id);
+        let kept = open.map(|index| self.open.remove(index));
+        self.open
+            .push(kept.unwrap_or_else(|| (id, Arc::clone(clip))));
         while self.open.len() > MAX_OPEN {
             let mut closable = self
                 .open

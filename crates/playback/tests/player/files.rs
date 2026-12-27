@@ -2,7 +2,7 @@ use crate::{
     browser::Browser,
     synthetic::{Camera, Recording},
 };
-use cam_recorder_playback::{Directory, Sources};
+use cam_recorder_playback::{Collection, Directory, Sources};
 use cam_recorder_web::Method;
 use std::{
     collections::HashMap,
@@ -280,6 +280,33 @@ fn a_recording_with_other_transfer_times_is_aligned_again() {
     let shown = browser.frame(&new, 1, "timestamps").unwrap();
     let samples = shown.picture(1).unwrap().samples;
     assert_eq!(samples, recording.cameras[1].samples(0, 0));
+}
+
+/// The log arrives while a request that opened the recording before still works.
+#[test]
+fn a_request_from_before_the_log_does_not_take_the_alignment_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    let recording = Recording::simple(0);
+    recording.write(&path);
+    let collection = Collection::open(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    });
+    let collection = collection.unwrap();
+    let id = collection.selected().unwrap();
+    let old = collection.clip(id).unwrap();
+    assert!(old.usual_order().is_none());
+    fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    assert!(
+        collection
+            .clip_with_log(id)
+            .unwrap()
+            .usual_order()
+            .is_some()
+    );
+    collection.keep_open(id, &old);
+    assert!(collection.clip(id).unwrap().usual_order().is_some());
 }
 
 /// Another tab plays a file that nobody can open again.
