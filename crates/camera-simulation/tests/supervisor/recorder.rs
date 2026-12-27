@@ -130,14 +130,18 @@ fn a_recorder_killed_at_any_step_leaves_safe_outputs_and_no_process() {
 #[test]
 fn the_board_stays_locked_until_the_process_of_a_killed_recorder_has_ended() {
     let bench = Bench::new();
-    // It ends itself after a while.
+    let image = Step::TakeImage {
+        camera: Camera1,
+        pulse: 3,
+    };
+    // The recorder waits for this image, and the process ends itself only after a while.
     let script = Script {
-        faults: vec![PlannedFault::new(Step::Close, Fault::Hang)],
+        faults: vec![PlannedFault::new(image, Fault::Hang)],
         board_is_shared: true,
         ..bench.script()
     };
     let mut recorder = start_recorder(&bench, script.clone());
-    bench.wait_for_board("the pulses", |board| board.pulses_running);
+    bench.wait_for_board("the image", |board| board.has_begun(image));
     let process = fs::read_to_string(bench.path("process")).unwrap();
     recorder.kill().unwrap();
     recorder.wait().unwrap();
