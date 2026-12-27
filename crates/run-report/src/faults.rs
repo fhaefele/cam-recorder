@@ -21,9 +21,11 @@ use std::{
     num::NonZeroU64,
 };
 
-/// Distinct faults that are remembered to recognise a repeated one.
-const MAX_KNOWN: usize = 4096;
-const MAX_ACQUISITIONS: usize = 4096;
+/// Four cameras for more than three days at one recovery every 12 seconds.
+/// Each camera needs seven counter histories in each acquisition.
+const MAX_CAMERA_ACQUISITIONS: usize = 4 * 24_000;
+/// Faults remembered in addition to those that caused recoveries.
+const EXTRA_FAULTS: usize = 4096;
 const MAX_CAMERAS: usize = 64;
 
 /// The number of a camera in [`Faults::cameras`].
@@ -86,6 +88,7 @@ impl fmt::Display for Doubt {
 pub(crate) struct Faults {
     acquisitions: BTreeMap<NonZeroU64, Acquisition>,
     known: HashSet<u64>,
+    pub(crate) acquisitions_omitted: bool,
     /// Why no recording of the session is beyond doubt.
     everywhere: Option<String>,
     /// The names of all cameras. There are at most [`MAX_CAMERAS`], and
@@ -115,7 +118,8 @@ struct Acquisition {
     /// the latest end up to it, because two threads can write lines in another
     /// order than their times.
     ended: Vec<(usize, HostNanos)>,
-    levels: BTreeMap<(Camera, Counter), Level>,
+    // Keep the large histories out of the unused slots of the tree.
+    levels: BTreeMap<(Camera, Counter), Box<Level>>,
     /// The last successful reading of the counters.
     reading: Option<HostNanos>,
     /// A line tells of a fault or a lost frame itself.
@@ -181,11 +185,9 @@ impl Faults {
 
     /// The cameras that skipped Frame Triggers, in one acquisition or in all.
     pub(crate) fn skipping_cameras(&self, acquisition: Option<NonZeroU64>) -> BTreeSet<&str> {
-        let is_meant = |index: NonZeroU64| acquisition.is_none_or(|wanted| wanted == index);
-        let meant = self
-            .acquisitions
-            .iter()
-            .filter(|(index, _)| is_meant(**index));
+        let first = acquisition.unwrap_or(NonZeroU64::MIN);
+        let last = acquisition.unwrap_or(NonZeroU64::MAX);
+        let meant = self.acquisitions.range(first..=last);
         let cameras = meant.flat_map(|(_, one)| one.counted.iter().chain(one.located.keys()));
         self.names(cameras)
     }
@@ -559,8 +561,14 @@ impl Faults {
     }
 
     fn acquisition(&mut self, index: NonZeroU64) -> Option<&mut Acquisition> {
-        if !self.acquisitions.contains_key(&index) && self.acquisitions.len() == MAX_ACQUISITIONS {
-            self.doubt_everything("the log has more acquisitions than can be compared".into());
+        // The log can introduce more cameras even after reaching the limit.
+        let limit = MAX_CAMERA_ACQUISITIONS / self.cameras.len().max(4);
+        let count = self.acquisitions.len();
+        if count > limit || count == limit && !self.acquisitions.contains_key(&index) {
+            if !self.acquisitions_omitted {
+                self.acquisitions_omitted = true;
+                self.doubt_everything("the log has more acquisitions than can be compared".into());
+            }
             return None;
         }
         Some(self.acquisitions.entry(index).or_default())
@@ -590,8 +598,10 @@ impl Faults {
         if self.known.contains(&known) {
             return false;
         }
-        // There are two entries for each fault.
-        if self.known.len() >= 2 * MAX_KNOWN {
+        // Allow a fault per camera at each restart. Each can have two entries.
+        let restarts = self.acquisitions.len().saturating_sub(1);
+        let limit = EXTRA_FAULTS + 4 * restarts;
+        if self.known.len() >= 2 * limit {
             self.doubt_everything("the log has more faults than can be compared".into());
         } else {
             self.known.extend([here, anywhere]);
@@ -679,17 +689,51 @@ mod tests {
         assert!(faults.doubt(NonZeroU64::MIN).is_some());
     }
 
-    /// A damaged log can repeat a line without end.
     #[test]
-    fn more_acquisitions_than_can_be_compared_raise_doubt() {
+    fn four_cameras_can_recover_every_twelve_seconds_for_three_days() {
         let mut faults = Faults::default();
-        let mut judge = |acquisition| {
-            let acquisition = NonZeroU64::new(acquisition).unwrap();
-            faults.ended(0, acquisition, HostNanos(7));
-            faults.doubt(NonZeroU64::MIN).is_some()
+        for number in 1..=1 + 3 * 24 * 3600 / 12 {
+            let index = NonZeroU64::new(number).unwrap();
+            for camera in ["A", "B", "C", "D"] {
+                faults.go_on(index, camera, Totals::of_frames(100));
+            }
+            let fault = Fault {
+                reason: format!("lost group {number}"),
+                evidence: FaultEvidence::InvalidObservation {},
+            };
+            assert!(faults.is_new(index, &fault, Place::Here));
+            assert!(!faults.is_new(index, &fault, Place::Session));
+            assert_eq!(faults.doubt(index), None, "acquisition {number}");
+        }
+    }
+
+    #[test]
+    fn many_cameras_leave_room_for_fewer_acquisitions() {
+        let cameras = |faults: &mut Faults| {
+            for number in 0..64 {
+                faults.camera(&format!("SYN-{number}"));
+            }
         };
-        assert!(!(1..=4096).any(&mut judge));
-        assert!(!judge(4096));
-        assert!(judge(4097));
+        let captures = |faults: &mut Faults, count| {
+            for number in 1..=count {
+                faults.ended(0, NonZeroU64::new(number).unwrap(), HostNanos(7));
+            }
+        };
+        let mut faults = Faults::default();
+        cameras(&mut faults);
+        captures(&mut faults, 1500);
+        faults.ended(1, NonZeroU64::MIN, HostNanos(8));
+        assert_eq!(faults.doubt(NonZeroU64::MIN), None);
+        faults.ended(2, NonZeroU64::new(1501).unwrap(), HostNanos(9));
+        assert!(faults.doubt(NonZeroU64::MIN).is_some());
+        assert_eq!(faults.acquisitions.len(), 1500);
+
+        // A log can also go back and add cameras to earlier acquisitions.
+        let mut faults = Faults::default();
+        captures(&mut faults, 1501);
+        assert_eq!(faults.doubt(NonZeroU64::MIN), None);
+        cameras(&mut faults);
+        assert!(faults.acquisition(NonZeroU64::MIN).is_none());
+        assert!(faults.acquisitions_omitted);
     }
 }
