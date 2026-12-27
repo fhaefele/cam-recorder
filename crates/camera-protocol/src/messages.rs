@@ -417,8 +417,10 @@ pub struct FrameFacts {
 /// see the same part of a period, and with some exposures it could then never show that
 /// every pulse before it was answered.
 ///
-/// The first reading begins after the generator was started, and none begins after the
-/// process has begun to stop it. Those that were missed are not made up for.
+/// The first reading begins after the generator was started, and the last one at the latest
+/// just after the process has begun to stop it. Those that were missed are not made up for.
+/// None is taken while the recorder is behind with reading its messages, because they would
+/// take the room of images and of the last report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PulseReading {
     /// Every pulse that began before this is counted.

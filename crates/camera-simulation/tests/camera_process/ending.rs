@@ -129,6 +129,13 @@ fn a_recorder_that_lives_and_does_not_read_ends_the_process() {
     assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
     assert!(begin.elapsed() + Duration::from_secs(1) >= READING_LIMIT);
     assert!(bench.board().is_safe() && bench.board().closed);
+    // Hundreds of readings of the pulses left enough room for the last message.
+    let unread = recorder.until_end();
+    let last = unread.last();
+    assert!(
+        matches!(last, Some(FromCameras::Closed(Some(_)))),
+        "{last:?}"
+    );
 }
 
 /// The socket always has room for the next message soon, but the messages get older

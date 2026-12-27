@@ -550,13 +550,15 @@ impl<C: Cameras> Context<C> {
                 None => now.checked_add(interval),
                 next => next,
             };
-            let began = MonotonicNanos::now();
-            let count = self.cameras.pulse_count();
-            self.send(FromCameras::Pulses(PulseReading {
-                began,
-                ended: MonotonicNanos::now(),
-                count,
-            }));
+            if !self.shared.out.is_crowded() {
+                let began = MonotonicNanos::now();
+                let count = self.cameras.pulse_count();
+                self.send(FromCameras::Pulses(PulseReading {
+                    began,
+                    ended: MonotonicNanos::now(),
+                    count,
+                }));
+            }
             if due.is_none() {
                 // The interval is longer than any recording.
                 return;
