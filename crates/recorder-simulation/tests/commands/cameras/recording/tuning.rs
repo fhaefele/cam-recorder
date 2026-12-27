@@ -1,6 +1,7 @@
 //! Camera tuning through Live while the record command owns the cameras.
 
 mod apply;
+mod region;
 
 use super::*;
 use live::page;
@@ -96,6 +97,12 @@ impl Operator {
         assert_eq!(edited["applied"]["pre_trigger_frames"], 4.0);
         assert_eq!(edited["has_unapplied_changes"], true);
     }
+}
+
+fn try_while_disabled(rig: &Rig, screen: &mut File, count: usize) {
+    press(screen);
+    wait_for_all(&rig.session, "request", count);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
 }
 
 #[test]
