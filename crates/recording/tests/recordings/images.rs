@@ -293,6 +293,23 @@ fn chunks_of_all_cameras_are_counted() {
     }
 }
 
+#[test]
+fn two_indexes_cannot_share_even_the_unused_space_of_a_node() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let first = first_camera_entries(bytes)[0] - 24;
+        let second = second_camera_entries(bytes)[0] - 24;
+        let address = (second as u64).to_le_bytes();
+        let pointer = bytes.windows(8).position(|part| part == address).unwrap();
+        let moved = first + 512;
+        bytes.copy_within(second..second + 24 + 10 * ENTRY_BYTES + 40, moved);
+        bytes[pointer..][..8].copy_from_slice(&(moved as u64).to_le_bytes());
+    });
+    is_refused(
+        &copy,
+        "/Video: two indexes of images share a part of the file",
+    );
+}
+
 /// A chunk of zeros has the checksum zero, and an index has many zeros.
 #[test]
 fn an_index_does_not_become_an_image() {

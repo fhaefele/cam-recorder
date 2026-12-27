@@ -179,6 +179,9 @@ fn check_camera_order(camera: &Camera, is_valid: bool, evidence: Option<&[Object
     // The recorder looks for gaps between all frames with a number.
     let observed = Some(&camera.observations.frame_ids).filter(|observed| !observed.is_empty());
     let observed = observed.unwrap_or(ids);
+    // A lost frame has no image. A tag with a wrong high bit would
+    // still give the expected step after wrapping.
+    counter.check_range(&camera.observations.frame_ids)?;
     counter.check_range(ids)?;
     if is_valid {
         return counter.check_sequence(ids);

@@ -1028,6 +1028,55 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_has_at_most_two_nodes_per_chunk_place() {
+        for count in [4, 5] {
+            let write = |file: &H5File| {
+                let dataset = checked_bytes(file, "values", [2, 3], [1, 3]);
+                dataset.write_raw(&[1, 2, 3, 4, 5, 6]).unwrap();
+            };
+            // A chain of nodes, each leading only to the next.
+            let damage = |bytes: &mut Vec<u8>| {
+                let mut node = position(bytes, b"TREE\x01");
+                bytes[node + 6..][..2].copy_from_slice(&1_u16.to_le_bytes());
+                let leaf = bytes[node..][..24 + 40 + 32].to_vec();
+                for level in (1..count).rev() {
+                    let child = bytes.len();
+                    bytes.extend_from_slice(&leaf);
+                    bytes[node + 5] = level;
+                    bytes[node + 56..][..8].copy_from_slice(&(child as u64).to_le_bytes());
+                    node = child;
+                }
+                let end = bytes.len() as u64;
+                bytes[40..48].copy_from_slice(&end.to_le_bytes());
+            };
+            let container = container(LibverBound::Earliest, write, damage).unwrap();
+            let dataset = container.dataset("/values").unwrap();
+            let result = container.chunks(dataset, &mut { MAX_CHUNKS });
+            let expected = (count > 4).then_some("the index of the chunks is damaged");
+            assert_eq!(result.err().map(|e| e.0).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn a_paged_array_reserves_its_entire_data_block() {
+        let write = |file: &H5File| {
+            let dataset = checked_bytes(file, "values", [2500, 3], [1, 3]);
+            dataset.write_chunk_at(&[0, 0], &[1, 2, 3]).unwrap();
+        };
+        let mut block = 0;
+        let container = container(LibverBound::V110, write, |bytes| {
+            block = position(bytes, b"FADB") as u64;
+        })
+        .unwrap();
+        let dataset = container.dataset("/values").unwrap();
+        let listed = container.chunks(dataset, &mut { MAX_CHUNKS }).unwrap();
+        // One byte for the page bitmap, 14 per entry and a checksum on
+        // each of three pages, even those without a chunk.
+        let end = block + 18 + 1 + 2500 * 14 + 3 * 4;
+        assert_eq!(listed.index[1], block..end);
+    }
+
+    #[test]
     fn damaged_indexes_are_refused() {
         const ENTRY_BYTES: usize = 40;
         let node = |bytes: &[u8]| position(bytes, b"TREE\x01");
