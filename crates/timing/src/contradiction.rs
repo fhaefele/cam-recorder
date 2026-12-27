@@ -42,6 +42,15 @@ pub enum Contradiction {
     },
 }
 
+/// The name of a camera in a text for the operator. The end of a recording must not fail
+/// because one is missing.
+pub(crate) fn camera_name<S: AsRef<str>>(names: &[S], camera: usize) -> String {
+    names.get(camera).map_or_else(
+        || format!("at position {}", camera.saturating_add(1)),
+        |name| name.as_ref().into(),
+    )
+}
+
 impl Contradiction {
     pub(crate) const fn refutes_every_segment(&self) -> bool {
         !matches!(self, Self::FramesMissing { .. })
@@ -54,7 +63,7 @@ impl Contradiction {
 
     /// Reason for the operator. `names` holds one name per camera, such as its serial number.
     pub fn reason<S: AsRef<str>>(&self, names: &[S]) -> String {
-        let name = |camera: usize| names[camera].as_ref();
+        let name = |camera: usize| camera_name(names, camera);
         let problem = match self {
             Self::FrameBeforePulse {
                 camera,

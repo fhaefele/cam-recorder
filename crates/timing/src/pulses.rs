@@ -4,6 +4,7 @@ use cam_recorder_events::HostNanos;
 
 use crate::{
     CaptureId, Contradiction, FrameRate, OtherCapture,
+    contradiction::camera_name,
     tolerances::{COUNTER_SPREAD_NS, at_most, signed_ns},
 };
 
@@ -165,6 +166,8 @@ pub struct BoundaryReading {
 pub struct Unsettled {
     /// The capture of the later reading.
     pub capture: CaptureId,
+    /// Number of cameras in the later reading.
+    pub cameras: usize,
     pub reason: UnsettledReason,
 }
 
@@ -187,7 +190,7 @@ impl Unsettled {
     pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self.reason {
             UnsettledReason::FramesQueued { camera } => {
-                let name = names[camera].as_ref();
+                let name = camera_name(names, camera);
                 format!("frames of camera {name} are still queued")
             }
             UnsettledReason::CountsChanged => "pulse or frame counts still change".into(),
@@ -229,7 +232,7 @@ impl QuietBoundary {
     /// and transfer of a frame.
     pub fn settled(earlier: &BoundaryReading, later: BoundaryReading) -> Result<Self, Unsettled> {
         let queued = |reading: &BoundaryReading| reading.cameras.iter().position(|c| c.queued > 0);
-        let capture = later.capture;
+        let (capture, cameras) = (later.capture, later.cameras.len());
         let reason = if earlier.capture != capture {
             UnsettledReason::DifferentCaptures {
                 earlier: earlier.capture,
@@ -243,7 +246,11 @@ impl QuietBoundary {
         } else {
             return Ok(Self(later));
         };
-        Err(Unsettled { capture, reason })
+        Err(Unsettled {
+            capture,
+            cameras,
+            reason,
+        })
     }
 }
 
@@ -313,7 +320,7 @@ impl AuditDecision {
                 let counts: Vec<String> = cameras
                     .iter()
                     .map(|c| {
-                        let name = names[c.camera].as_ref();
+                        let name = camera_name(names, c.camera);
                         format!("camera {name} delivered {} frames", c.received)
                     })
                     .collect();
@@ -531,7 +538,16 @@ mod tests {
 
     fn unsettled(reason: UnsettledReason) -> Result<QuietBoundary, Unsettled> {
         let capture = CaptureId(1);
-        Err(Unsettled { capture, reason })
+        let cameras = if reason == UnsettledReason::NoCameras {
+            0
+        } else {
+            2
+        };
+        Err(Unsettled {
+            capture,
+            cameras,
+            reason,
+        })
     }
 
     #[test]
@@ -639,6 +655,7 @@ mod tests {
                 QuietBoundary::settled(earlier, later.clone()),
                 Err(Unsettled {
                     capture: later.capture,
+                    cameras: later.cameras.len(),
                     reason: UnsettledReason::DifferentCaptures {
                         earlier: earlier_capture
                     },
@@ -654,6 +671,7 @@ mod tests {
             audit().finish(unsettled(UnsettledReason::CountsChanged), SECOND),
             AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled {
                 capture: CaptureId(1),
+                cameras: 2,
                 reason: UnsettledReason::CountsChanged,
             }))
         );
@@ -843,5 +861,24 @@ mod tests {
             "Frame Triggers and frames could not be compared: \
              no Frame Trigger was generated, so there is nothing to audit"
         );
+    }
+
+    #[test]
+    fn a_missing_name_does_not_keep_the_operator_from_the_result() {
+        let queued = unsettled(UnsettledReason::FramesQueued { camera: 1 });
+        for (end, expected) in [
+            (queued, "frames of camera at position 2 are still queued"),
+            (
+                Ok(quiet(200, &[200, 199])),
+                "camera at position 2 delivered 199 frames",
+            ),
+        ] {
+            let decision = begin(200.0, quiet(0, &[0, 0])).finish(end, SECOND);
+            let summary = decision.summary(&["left"]);
+            assert!(summary.ends_with(expected), "{summary}");
+        }
+        let decision = AuditDecision::Contradicted(Contradiction::FrameCountWentBack { camera: 1 });
+        let summary = decision.summary(&["left"]);
+        assert!(summary.contains("camera at position 2 "), "{summary}");
     }
 }

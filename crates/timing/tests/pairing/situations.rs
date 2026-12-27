@@ -880,6 +880,34 @@ fn a_final_reading_of_other_cameras_is_refused_and_a_right_one_still_decides() {
 }
 
 #[test]
+fn a_final_reading_of_other_cameras_is_refused_also_if_it_did_not_settle() {
+    let (mut run, _) = settled(START + 5);
+    let capture = run.segment(0..1).capture();
+    let mut give_up = |queued: &[u64]| {
+        let cameras = queued.iter().map(|&queued| CameraDeliveries {
+            received: 22,
+            queued,
+        });
+        let reading = BoundaryReading {
+            capture,
+            pulse_count: 0,
+            cameras: cameras.collect(),
+        };
+        run.give_up(QuietBoundary::settled(&reading, reading.clone()).unwrap_err())
+    };
+    for queued in [&[0, 0, 1][..], &[1, 0, 0], &[1]] {
+        let refused = WrongBoundary::OtherCameras {
+            counted_cameras: queued.len(),
+            cameras: 2,
+        };
+        assert_eq!(give_up(queued), Err(refused));
+    }
+    assert_eq!(give_up(&[0, 1]), Ok(()));
+    let summary = run.audit().unwrap().summary(&["left", "right"]);
+    assert!(summary.ends_with("frames of camera right are still queued"));
+}
+
+#[test]
 fn without_a_final_reading_exactly_the_compared_groups_stay_proven() {
     let all = START + 20;
     let mut rig = Rig::at(200.0, vec![Camera::steady(all); 2]);
@@ -1468,6 +1496,7 @@ fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
         settled(other, own),
         Err(Unsettled {
             capture: own,
+            cameras: 1,
             reason: UnsettledReason::DifferentCaptures { earlier: other },
         })
     );
@@ -1557,7 +1586,12 @@ fn a_boundary_of_another_capture_that_did_not_settle_changes_nothing() {
     let queued = UnsettledReason::FramesQueued { camera: 0 };
     let mixed = UnsettledReason::DifferentCaptures { earlier: other };
     for (capture, reason) in [(other, queued), (own, mixed)] {
-        assert_eq!(run.give_up(Unsettled { capture, reason }), refused);
+        let unsettled = Unsettled {
+            capture,
+            cameras: 2,
+            reason,
+        };
+        assert_eq!(run.give_up(unsettled), refused);
         assert_eq!(run.audit(), None);
     }
 }

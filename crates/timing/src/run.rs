@@ -103,7 +103,10 @@ impl From<OtherCapture> for WrongBoundary {
 impl WrongBoundary {
     fn check(boundary: &QuietBoundary, capture: CaptureId, cameras: usize) -> Result<(), Self> {
         capture.accept(boundary.capture())?;
-        let counted_cameras = boundary.camera_count();
+        Self::check_cameras(boundary.camera_count(), cameras)
+    }
+
+    const fn check_cameras(counted_cameras: usize, cameras: usize) -> Result<(), Self> {
         if counted_cameras == cameras {
             Ok(())
         } else {
@@ -663,9 +666,13 @@ impl StoppedRun {
         end: Result<QuietBoundary, Unsettled>,
         read: HostNanos,
     ) -> Result<RunEnd, WrongBoundary> {
+        let cameras = self.0.observed.len();
         match &end {
-            Ok(end) => WrongBoundary::check(end, self.0.capture, self.0.observed.len())?,
-            Err(unsettled) => unsettled.accepted_by(self.0.capture)?,
+            Ok(end) => WrongBoundary::check(end, self.0.capture, cameras)?,
+            Err(unsettled) => {
+                unsettled.accepted_by(self.0.capture)?;
+                WrongBoundary::check_cameras(unsettled.cameras, cameras)?;
+            }
         }
         let decided = self.0.audit.take().filter(|audit| {
             !matches!(

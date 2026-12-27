@@ -257,7 +257,12 @@ impl Run {
 
     fn give_up_of(&mut self, capture: CaptureId) -> Result<(), WrongBoundary> {
         let reason = UnsettledReason::CountsChanged;
-        self.give_up(Unsettled { capture, reason })
+        let cameras = self.cameras;
+        self.give_up(Unsettled {
+            capture,
+            cameras,
+            reason,
+        })
     }
 
     /// The program stops waiting for quiet counts.
