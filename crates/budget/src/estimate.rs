@@ -9,7 +9,7 @@ use std::{
 use cam_recorder_config::Settings;
 use cam_recorder_images::{ImageShape, SlotLayout, TooLarge};
 
-use crate::available::Available;
+use crate::available::{Available, System};
 
 const MIB: u128 = 1024 * 1024;
 /// Groups besides those that history and segments keep: one that is being
@@ -205,7 +205,11 @@ impl Budget {
 
     /// Keep recording first, then Live. Return their preview warning and
     /// any separate Player warning. Neither warning refuses recording.
-    pub fn fit_web(&mut self, available: u64) -> (Option<String>, Option<String>) {
+    pub fn fit_web(
+        &mut self,
+        available: u64,
+        system: &impl System,
+    ) -> (Option<String>, Option<String>) {
         let preview = self.fit_preview(available);
         if self.preview_worker_bytes == 0 || self.memory_shortage(available).is_some() {
             return (preview, None);
@@ -214,10 +218,22 @@ impl Budget {
         // The current peak fits in u64, so the extra allowance and its
         // share of the margin fit in the u128 estimate.
         self.set_player(PLAYER);
-        let warning = self.memory_shortage(available).map(|shortage| {
+        let warning = match self.memory_shortage(available) {
+            Some(shortage) => Some(format!("Player unavailable: {shortage} with playback")),
+            None => match system.playback_headroom() {
+                Ok(bytes) if u128::from(bytes) >= self.peak_memory_bytes => None,
+                Ok(bytes) => Some(format!(
+                    "Player unavailable: memory limits leave {bytes} B, playback and recording need {} B",
+                    self.peak_memory_bytes,
+                )),
+                Err(error) => Some(format!(
+                    "Player unavailable: cannot check memory limits ({error})"
+                )),
+            },
+        };
+        if warning.is_some() {
             self.set_player(0);
-            format!("Player unavailable: {shortage} with playback")
-        });
+        }
         (None, warning)
     }
 

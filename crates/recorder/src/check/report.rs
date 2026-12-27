@@ -118,7 +118,7 @@ impl Resources {
         let memory_bytes = Available::measure_memory(system);
         let mut budget = Budget::new(settings, buffer_counts);
         let (preview_warning, player_warning) = match (&mut budget, &memory_bytes) {
-            (Ok(budget), Ok(bytes)) => budget.fit_web(*bytes),
+            (Ok(budget), Ok(bytes)) => budget.fit_web(*bytes, system),
             _ => (None, None),
         };
         Self {
