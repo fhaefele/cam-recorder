@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt::Display};
 
 use basler_framegrabber::{
-    Camera, Error,
+    Camera, Error, Operation,
     parameter::{FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1},
 };
 use cam_recorder_camera_protocol::{CameraError, FailedImage, ImageStatus};
@@ -68,6 +68,26 @@ impl Channels {
                 owner(channel, parameter)
             )),
             Error::MissingCameras { missing, .. } => CameraError::CamerasMissing { missing },
+            Error::BuiltWithoutSdk => CameraError::failed(
+                "this camera program was built without the Framegrabber SDK, so it cannot use \
+                 cameras: install a release of cam-recorder, or build the program with the \
+                 feature sdk",
+            ),
+            Error::BoardCount { found } if found == "0" => CameraError::failed(
+                "no frame grabber found, check that it is plugged in and that its driver is loaded",
+            ),
+            Error::BoardCount { found } => CameraError::failed(format_args!(
+                "expected one frame grabber, found {found}, remove the others from the computer"
+            )),
+            Error::Driver {
+                channel: Some(channel),
+                fault,
+            } if fault.operation == Operation::ConnectCamera => {
+                CameraError::failed(self.name_channels(format!(
+                    "the camera on DMA channel {channel} does not connect, check the plugs and \
+                     cables of all cameras and that no other program uses them ({fault})"
+                )))
+            }
             other => CameraError::failed(self.name_channels(other.to_string())),
         }
     }

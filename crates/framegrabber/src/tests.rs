@@ -6,7 +6,7 @@ use std::{
 };
 
 use basler_framegrabber::{
-    Count, Counter, Error, Frame, OutputState, Value,
+    Count, Counter, Error, Fault, Frame, Operation, OutputState, Value,
     parameter::{self as p, FrontOutput, Reading, TriggerState},
 };
 use cam_recorder_camera_process::{
@@ -660,6 +660,43 @@ fn a_search_shows_the_supported_ones_of_the_described_pixel_formats() {
     let state = found.cameras[0].state.as_ref().unwrap();
     let error = state.pixel_formats.as_ref().unwrap_err().to_string();
     assert!(error.starts_with("camera 32 (DMA channel 2): "), "{error}");
+}
+
+#[test]
+fn an_error_of_the_library_says_what_to_do() {
+    let search = |error| {
+        let fake = installed();
+        fake.state().open_error = Some((error, OutputState::Untouched));
+        Driver::new(fake).discover().found.unwrap_err().to_string()
+    };
+    let boards = |found: &str| {
+        search(Error::BoardCount {
+            found: found.to_owned(),
+        })
+    };
+    let connect = Error::Driver {
+        channel: Some(1),
+        fault: Fault {
+            operation: Operation::ConnectCamera,
+            ..fault("synthetic reason")
+        },
+    };
+    for (text, cause, advice) in [
+        (boards("0"), "no frame grabber found", "plugged in"),
+        (boards("2"), "found 2", "remove"),
+        (
+            search(Error::BuiltWithoutSdk),
+            "without the Framegrabber SDK",
+            "install",
+        ),
+        (
+            search(connect),
+            "on DMA channel 1 does not connect",
+            "cables of all cameras",
+        ),
+    ] {
+        assert!(text.contains(cause) && text.contains(advice), "{text}");
+    }
 }
 
 /// Another program or another model can leave a camera like this.

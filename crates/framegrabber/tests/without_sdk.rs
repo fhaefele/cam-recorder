@@ -63,7 +63,11 @@ fn it_refuses_to_open_cameras_and_ends_in_order() {
     let Ok(Some(Event::Opened(Err(error)))) = event else {
         panic!("unexpected {event:?}");
     };
-    assert_eq!(error.to_string(), "built without the Framegrabber SDK");
+    let text = error.to_string();
+    assert!(
+        text.contains("built without the Framegrabber SDK"),
+        "{text}"
+    );
     let end = process.finish();
     assert!(matches!(end.exit, Exit::Reason(_)), "{:?}", end.exit);
 }

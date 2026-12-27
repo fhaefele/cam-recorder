@@ -105,6 +105,9 @@ pub use process::{
 /// How long the board may write after its process was killed.
 const BOARD_SETTLES: Duration = Duration::from_secs(1);
 
+/// The system ends a program with this code if it does not find a library of it.
+const LIBRARY_MISSING: i32 = 127;
+
 /// How long the recorder waits for each step, by its own clock. A step begins when it is
 /// asked for and those before it are done. If its time is over, whatever has arrived until
 /// half a second later still counts.
@@ -449,6 +452,12 @@ impl fmt::Display for StartError {
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
             Self::NoAnswer { exit, output } => {
                 write!(f, "the camera program did not answer: {exit}")?;
+                if *exit == Exit::Code(LIBRARY_MISSING) {
+                    f.write_str(
+                        ", because a library is missing: install the version of the Framegrabber \
+                         SDK that this release needs",
+                    )?;
+                }
                 match output.text.trim() {
                     "" => Ok(()),
                     text => write!(f, "\n{text}"),
