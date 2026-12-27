@@ -263,6 +263,9 @@ fn unknown_facts_about_a_lost_frame_are_not_stored_as_known() {
     let has_receive_rate = [red, blue].map(|timing| timing.contains("receive_rate_hz"));
     assert_eq!(has_receive_rate, [false, true]);
 
+    let clocks = cameras[0].observations.clock_sources.as_ref().unwrap();
+    assert_eq!((clocks[""], clocks["host-monotonic"]), (1, 4));
+
     let file = open(&event);
     let column = |name| {
         let path = format!("/Video/Camera_1/observations/{name}");

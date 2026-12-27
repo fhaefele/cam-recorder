@@ -383,7 +383,9 @@ fn write_observations(group: &Group, camera: &CameraContent) -> Result<Dataset, 
         "source",
         constant(FrameSource::FramegrabberSdk.as_str()),
     )?;
-    write_dictionary(group, "clock_source", constant(HOST_CLOCK))?;
+    // The time that only keeps the order comes from no clock.
+    let clocks = observations().map(|frame| frame.received_ns.map_or("", |_| HOST_CLOCK));
+    write_dictionary(group, "clock_source", clocks)?;
     let known = |yes, no| {
         transfers
             .iter()

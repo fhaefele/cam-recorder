@@ -472,7 +472,7 @@ fn observations(stored: &mut Stored, path: &str, camera: &CameraContent) -> Resu
     let times = times.into_iter().map(|ns| ns as i64);
     stored.numbers(&column("timestamp_ns"), times)?;
 
-    let transfers = observations.map(|frame| frame.transferred_ns);
+    let transfers = observations.clone().map(|frame| frame.transferred_ns);
     let known = transfers.clone().map(|time| Flag::from(time.is_some()));
     stored.numbers(&column("device_timestamp_available"), known.clone())?;
     stored.numbers(&column("raw_ticks_available"), known)?;
@@ -495,11 +495,12 @@ fn observations(stored: &mut Stored, path: &str, camera: &CameraContent) -> Resu
         },
     });
     stored.dictionary(&column("status"), statuses)?;
-    stored.dictionary(
-        &column("source"),
-        frames.clone().map(|_| "framegrabber_sdk"),
-    )?;
-    stored.dictionary(&column("clock_source"), frames.map(|_| "host-monotonic"))?;
+    stored.dictionary(&column("source"), frames.map(|_| "framegrabber_sdk"))?;
+    let clocks = observations.map(|frame| match frame.received_ns {
+        Some(_) => "host-monotonic",
+        None => "",
+    });
+    stored.dictionary(&column("clock_source"), clocks)?;
     let clocks = transfers.clone().map(|time| match time {
         Some(_) => "sdk-dma-transfer",
         None => "",
