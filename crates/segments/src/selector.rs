@@ -226,7 +226,8 @@ impl<H> Selector<H> {
     /// but it can still show a fault or a contradiction.
     ///
     /// Missing and damaged frames, gaps and wrong pairing are found here. What a
-    /// group cannot show is reported with [`fault`](Self::fault).
+    /// group cannot show is reported with [`fault`](Self::fault). A damaged frame
+    /// counts as received, so it has to be in the counts of the end too.
     ///
     /// A group with another number of cameras, or with a frame that seems to be older
     /// than the one before it, ends the session. Once a fault or the end has stopped the
@@ -550,6 +551,10 @@ impl<H> Selector<H> {
     /// first counts decide. Read them again until they settle or the program gives
     /// up, and only then report that there are none. If they come after all, they
     /// still decide about segments that were not handed over yet.
+    ///
+    /// `received` in these counts has to include every frame that was taken from the
+    /// driver, also a [failed](crate::FailedFrame) one. If a frame that was observed is not in
+    /// them, they contradict the frames, and no segment that is not published yet is valid.
     ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.

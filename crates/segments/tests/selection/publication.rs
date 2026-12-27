@@ -573,6 +573,23 @@ fn a_failed_frame_without_a_receive_time_delays_the_proof_by_a_group() {
     }
 }
 
+/// The driver has counted a damaged image like every other one. If the program leaves it
+/// out of the counts of the end, it seems to have more frames than there were.
+#[test]
+fn a_damaged_image_belongs_to_the_counts_of_the_end() {
+    for is_counted in [true, false] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        let (slot, valid) = written(&mut rig);
+        let mut group = rig.next();
+        fail(&mut group, 1, DamageKind::Corrupt);
+        assert_eq!(rig.observe_group(group).faults.len(), 1);
+        rig.silent[1] = u64::from(!is_counted);
+        assert_eq!(rig.end(), !is_counted);
+        let clearance = rig.selector.clear_for_publication(slot, &valid);
+        assert_eq!(clearance.is_ok(), is_counted);
+    }
+}
+
 /// The program takes the reading before it stops the pulses and passes it on later.
 #[test]
 fn a_reading_from_before_the_stop_command_is_still_compared() {
