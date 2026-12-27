@@ -221,6 +221,12 @@ impl<S: EventSink> Session<S> {
         self.perform(None);
     }
 
+    /// Whether the directory worker still owes the session a snapshot or
+    /// a reservation, or has stopped. Do not rearm while this is true.
+    pub fn directory_busy(&self) -> bool {
+        self.files.directory_busy()
+    }
+
     /// Whether a snapshot write or its answer is still outstanding. Even
     /// after a timeout, wait to rearm until the worker that reserves recording
     /// names has finished the write.
@@ -390,7 +396,10 @@ impl<S: EventSink> Session<S> {
 
     fn take_answer(&mut self, answer: Work) {
         match answer {
-            Work::Files(answer) => self.core.files(answer, now()),
+            Work::Files(answer) => {
+                self.files.received(&answer);
+                self.core.files(answer, now());
+            }
             Work::Writer(number, answer) => self.core.writer(number, answer, now()),
         }
     }

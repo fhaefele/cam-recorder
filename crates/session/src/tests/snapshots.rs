@@ -2,11 +2,13 @@
 
 use std::{
     fs,
-    sync::mpsc,
+    num::NonZeroU64,
+    sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 
 use cam_recorder_config::AppliedSession;
+use cam_recorder_model::RunId;
 use cam_recorder_output::RunDirectory;
 
 use super::bench::{Story, settings};
@@ -128,12 +130,14 @@ fn a_stalled_snapshot_stays_pending_after_timeout_and_cannot_answer_a_retry() {
             assert!(pending.poll().is_none());
         }
         drop(pending);
+        assert!(files.directory_busy());
         assert!(files.snapshot_pending());
         assert!(files.save_snapshot(1, applied.clone(), deadline).is_err());
         files.order(FilesOrder::CheckLocation);
         resume.send(()).unwrap();
         checks.recv_timeout(LIMIT).unwrap();
         assert!(!files.snapshot_pending());
+        assert!(!files.directory_busy());
         let mut retry = files.save_snapshot(1, applied.clone(), deadline).unwrap();
         assert!(retry.poll().is_none());
         resume.send(()).unwrap();
@@ -142,4 +146,47 @@ fn a_stalled_snapshot_stays_pending_after_timeout_and_cannot_answer_a_retry() {
         let first = run.path().join("effective-session-0001.toml");
         assert_eq!(fs::read_to_string(first).unwrap(), applied.effective_toml());
     }
+}
+
+#[test]
+fn abandoned_reservations_keep_the_directory_busy_until_their_answers_arrive() {
+    let (_root, run, applied) = setup();
+    let (resume, wait) = mpsc::channel();
+    let (sent, answers) = mpsc::channel();
+    let mut files = Files::start(run, move |answer| {
+        let pause = matches!(answer, FilesAnswer::Location(_));
+        sent.send(answer).unwrap();
+        if pause {
+            wait.recv_timeout(LIMIT).unwrap();
+        }
+    })
+    .unwrap();
+    // Stall the worker before two tickets that will both be abandoned.
+    files.order(FilesOrder::CheckLocation);
+    assert!(matches!(
+        answers.recv_timeout(LIMIT).unwrap(),
+        FilesAnswer::Location(Ok(()))
+    ));
+    for request in 1..=2 {
+        files.order(FilesOrder::Reserve {
+            request,
+            recording: NonZeroU64::MIN,
+            settings: Arc::new(applied.clone()),
+            run_id: RunId::from_bytes([9; 16]),
+        });
+    }
+    assert!(files.directory_busy());
+    resume.send(()).unwrap();
+    for expected in 1..=2 {
+        let answer = answers.recv_timeout(LIMIT).unwrap();
+        assert!(files.directory_busy());
+        files.received(&answer);
+        let FilesAnswer::Reserved { request, result } = answer else {
+            panic!("expected a reservation");
+        };
+        assert_eq!(request, expected);
+        files.order(FilesOrder::Release(result.unwrap()));
+    }
+    assert!(!files.directory_busy());
+    let _run = files.close(LIMIT).unwrap();
 }
