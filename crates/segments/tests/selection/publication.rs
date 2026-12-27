@@ -449,6 +449,22 @@ fn a_clock_that_goes_back_does_not_refute_what_was_proven() {
     }
 }
 
+/// The first camera is late in the last group of the segment. The next one shows that it has
+/// caught up, although the image of the other camera has failed.
+#[test]
+fn another_camera_can_finish_a_proof_in_the_group_of_a_failed_image() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.delay_next();
+    rig.groups(1);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    let mut group = rig.next();
+    fail(&mut group, 1, DamageKind::FailedBuffer).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
 /// before it nor contradict the counts of the end.
 #[test]
