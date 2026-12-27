@@ -1,6 +1,6 @@
 //! What a session needs to know before the pulses start.
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use cam_recorder_camera_protocol::Opened;
 use cam_recorder_config::{AppliedSession, RequestedSession, Settings};
@@ -43,6 +43,30 @@ impl Revision {
     fn is_of(&self, opened: &Opened) -> bool {
         let reported = self.requested.applied(&opened.applied);
         reported.is_ok_and(|reported| reported == *self.applied)
+    }
+
+    /// Whether the images of each camera come from the one that these settings give its name.
+    /// `requested` has the hardware IDs with which the cameras were opened.
+    ///
+    /// What the cameras have reported does not show an exchange of two cameras with equal
+    /// settings, because it only has their hardware IDs.
+    pub(crate) fn check_names(
+        &self,
+        requested: Option<&BTreeMap<CameraName, String>>,
+    ) -> Result<(), PlanError> {
+        let cameras = self.settings().cameras.iter();
+        for (name, camera) in cameras {
+            let requested = requested.and_then(|cameras| cameras.get(name));
+            let requested = requested.ok_or(PlanError::OtherCameras(*name))?;
+            if *requested != camera.hardware_id {
+                return Err(PlanError::OtherHardware {
+                    camera: *name,
+                    opened: requested.clone(),
+                    planned: camera.hardware_id.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn settings(&self) -> &Settings {
@@ -157,10 +181,7 @@ impl Cameras {
     }
 
     /// One value for each camera, by its hardware ID.
-    pub fn by_id<T>(
-        &self,
-        values: impl IntoIterator<Item = T>,
-    ) -> std::collections::BTreeMap<String, T> {
+    pub fn by_id<T>(&self, values: impl IntoIterator<Item = T>) -> BTreeMap<String, T> {
         self.ids.iter().cloned().zip(values).collect()
     }
 }
@@ -171,6 +192,12 @@ pub enum PlanError {
     Timing(InvalidTiming),
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
+    /// The images of this camera would be stored under the hardware ID of another one.
+    OtherHardware {
+        camera: CameraName,
+        opened: String,
+        planned: String,
+    },
     /// The recordings would be described with settings that the cameras do not have.
     OtherSettings,
     /// A thread of the session could not be started.
@@ -184,6 +211,14 @@ impl std::fmt::Display for PlanError {
             Self::OtherCameras(camera) => {
                 write!(f, "{camera} is not both in the settings and open")
             }
+            Self::OtherHardware {
+                camera,
+                opened,
+                planned,
+            } => write!(
+                f,
+                "{camera} was opened as {opened}, but the settings say {planned}"
+            ),
             Self::OtherSettings => {
                 f.write_str("the settings are not those that the open cameras have reported")
             }

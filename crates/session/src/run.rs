@@ -95,6 +95,7 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         sink: S,
     ) -> Result<Self, PlanError> {
+        plan.revision.check_names(process.requested_cameras())?;
         let (sender, work) = mpsc::channel();
         let answer = |sender: &Sender<Work>| sender.clone();
         let files = answer(&sender);
