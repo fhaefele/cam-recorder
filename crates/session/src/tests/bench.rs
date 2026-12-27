@@ -82,6 +82,7 @@ pub struct Story {
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
     pub replacements: Vec<Vec<Trouble>>,
+    pub retries: usize,
     /// How long the recorder does other things before it looks at the messages again.
     /// So long the session needs between the last message and its decisions.
     pub late_us: u64,
@@ -114,6 +115,7 @@ impl Default for Story {
             stop_ms: 1000,
             troubles: vec![],
             replacements: vec![],
+            retries: 0,
             late_us: 0,
             busy_ms: 0,
             boundary_timeout_ms: 1000,
@@ -398,6 +400,13 @@ impl Bench {
                 );
                 self.perform(false);
                 assert_eq!(self.core.disposition, crate::Disposition::Recovering);
+                for _ in 0..story.retries {
+                    self.core.opening();
+                    self.core.retry("camera missing".into(), now);
+                    self.core.service(now);
+                    self.perform(false);
+                }
+                self.core.opening();
                 let ids = plan
                     .revision
                     .settings()

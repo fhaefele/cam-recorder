@@ -114,8 +114,12 @@ impl Core {
     /// `capture-complete` comes later. So the recordings that are not concerned get this
     /// event first, and those that had it before are named.
     pub(super) fn found(&mut self, found: Vec<Found>) {
+        self.found_with_losses(found, Vec::new());
+    }
+
+    fn apply_faults(&mut self, found: Vec<Found>) -> Option<AfterFault> {
         if found.is_empty() {
-            return;
+            return None;
         }
         let first = self.faults.is_empty() && !self.is_stopping();
         let enabled = self.can_recover();
@@ -141,6 +145,7 @@ impl Core {
         }
         let spoiled = self.newly_spoiled();
         self.refuse_pending();
+        self.stop_pulses();
         self.log_unconcerned_captures();
         let mut names: Vec<Option<SegmentRef>> = spoiled.into_iter().map(Some).collect();
         for Found { mut fault, origin } in found {
@@ -168,11 +173,7 @@ impl Core {
                 self.faults.push(fault);
             }
         }
-        if first {
-            self.log(EventBody::ShutdownRequested(ShutdownRequested {
-                reason: StopReason::IntegrityFault,
-            }));
-        }
+        first.then_some(after)
     }
 
     /// The selector says nothing about the images that come after the first fault. They are
@@ -188,12 +189,20 @@ impl Core {
             })
         };
         let untold: Vec<_> = losses.into_iter().filter(|loss| !is_told(loss)).collect();
-        self.found(found);
+        let first = self.apply_faults(found);
         if !untold.is_empty() {
             self.log_unconcerned_captures();
         }
         for loss in untold {
             self.log(EventBody::FrameLoss(FrameLoss::Observed(loss)));
+        }
+        if let Some(after) = first {
+            self.log(EventBody::ShutdownRequested(ShutdownRequested {
+                reason: StopReason::IntegrityFault,
+            }));
+            if after == AfterFault::Recover {
+                self.start_recovery(self.faults[0].clone());
+            }
         }
     }
 

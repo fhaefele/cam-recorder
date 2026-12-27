@@ -242,11 +242,13 @@ impl Core {
         } else {
             self.close_gate();
         }
-        self.capture.lost.get_or_insert_with(|| reason.to_owned());
+        self.capture
+            .lost
+            .get_or_insert_with(|| (self.now, reason.to_owned()));
     }
 
     pub(in crate::core) fn capture_closed(&mut self, closed: Closed) {
-        let reason = self.capture.lost.clone();
+        let reason = self.capture.lost.clone().map(|(_, reason)| reason);
         if !self.capture.has_ended() {
             let reason = reason.unwrap_or_else(|| "the cameras were closed too early".into());
             // Without the start nobody knows what these belong to.

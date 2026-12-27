@@ -73,7 +73,7 @@ pub(crate) struct Capture {
     /// Whether the last group already told why no other one follows.
     is_last_group_known: bool,
     /// The camera process is of no use any more, for this reason.
-    lost: Option<String>,
+    lost: Option<(HostNanos, String)>,
     triggers_stopped: Option<bool>,
     queued: Result<BTreeMap<String, u64>, String>,
     resources: Option<ProcessResources>,
@@ -202,6 +202,10 @@ impl Capture {
         self.phase == Phase::Ended
     }
 
+    pub fn lost_at(&self) -> Option<HostNanos> {
+        self.lost.as_ref().map(|(at, _)| *at)
+    }
+
     pub fn is_lost(&self) -> bool {
         self.lost.is_some()
     }
@@ -252,6 +256,7 @@ impl Core {
             && self.selector.as_ref().is_some_and(Selector::history_ready)
         {
             self.capture.history_at = Some(self.capture.deliveries.last_received);
+            self.history_ready();
         }
     }
 
@@ -274,10 +279,7 @@ impl Core {
             return;
         };
         match selector.reopen(self.now) {
-            Ok(()) => {
-                self.disposition = Disposition::Recording;
-                self.ready_since = Some(self.now);
-            }
+            Ok(()) => self.recovered(),
             Err(NotReady::HistoryNotFull | NotReady::NoFreeSlot) => {}
             Err(error) => self.fail(ErrorType::Acquisition, error.to_string()),
         }
@@ -302,10 +304,8 @@ impl Core {
 
     /// The pulses go on until the last accepted recording has its images. After a fault no
     /// recording is open any more.
-    pub(super) fn stop_pulses_if_done(&mut self) {
-        let is_capturing = self.selector.as_ref().is_some_and(Selector::is_capturing);
-        if self.capture.is_lost() || (!self.is_stopping() && self.faults.is_empty()) || is_capturing
-        {
+    pub(super) fn stop_pulses(&mut self) {
+        if self.capture.is_lost() || self.selector.as_ref().is_some_and(Selector::is_capturing) {
             return;
         }
         match self.capture.phase {
@@ -365,6 +365,7 @@ impl Core {
             CameraEvent::Group(group) => {
                 self.group(&group);
                 self.watch_readings();
+                self.note_history();
             }
             CameraEvent::Pulses(reading) => self.pulses(&reading),
             CameraEvent::Fault(fault) => self.capture_fault(&fault),

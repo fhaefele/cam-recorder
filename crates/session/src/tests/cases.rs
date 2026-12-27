@@ -943,6 +943,12 @@ fn old_writer_can_finish_two_acquisitions_later() {
             _ => None,
         })
         .unwrap();
+    assert_eq!(
+        done.report.outcome(),
+        RunOutcome::Explained,
+        "{}",
+        done.report.text()
+    );
     assert_eq!(old.0.acquisition_index.get(), 3);
     assert_eq!(old.1.reason, cam_recorder_events::DrainReason::Recovery);
     assert!(!old.1.rearm_expected);
@@ -1065,4 +1071,142 @@ fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
     let problem = done.outcome.problem.unwrap();
     assert!(problem.message.contains("progress"), "{problem:?}");
     assert_eq!(done.outcome.unfinished.len(), 1);
+}
+
+#[test]
+fn inspect_explains_a_recovery_with_only_proven_recordings() {
+    let done = play(&Story {
+        requests_ms: vec![300, 1030],
+        stop_ms: 1450,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 130,
+        }],
+        replacements: vec![vec![]],
+        ..Story::default()
+    });
+    let text = done.report.text();
+    assert_eq!(done.report.outcome(), RunOutcome::Explained, "{text}");
+    assert_eq!(status(&done), cam_recorder_events::Outcome::Ok);
+    assert_eq!(done.report.count(RequestState::Valid), 2, "{text}");
+    let mut events = done.events.iter();
+    for (index, name) in [
+        (1, "session-start"),
+        (1, "startup"),
+        (1, "capture-complete"),
+        (1, "integrity-fault"),
+        (1, "shutdown-requested"),
+        (1, "recovery-started"),
+        (1, "acquisition-stopped"),
+        (1, "recovery-acquisition-stopped"),
+        (1, "recovery-restarting"),
+        (2, "startup"),
+        (2, "hardware-configuration"),
+        (2, "acknowledgement-startup"),
+        (2, "lifecycle"),
+        (2, "recovery-history-ready"),
+        (2, "recovery-complete"),
+        (2, "lifecycle"),
+        (2, "trigger-eligibility"),
+        (2, "acquisition-stopped"),
+        (2, "shutdown-complete"),
+    ] {
+        assert!(
+            events.any(|event| event.body.name() == name && event.acquisition_index.get() == index),
+            "missing {name} in acquisition {index}"
+        );
+    }
+    assert_eq!(done.count("session-start"), 1);
+    assert_eq!(done.count("shutdown-complete"), 1);
+}
+
+fn status(done: &Done) -> cam_recorder_events::Outcome {
+    use cam_recorder_events::{RecordStatus, StatusStream};
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    for event in &done.events {
+        status.event(event);
+    }
+    let EventBody::SessionStart(start) = &done.events[0].body else {
+        unreachable!()
+    };
+    status.finished(Some(&start.run_directory), &done.outcome.recordings)
+}
+
+#[test]
+fn faults_before_armed_keep_the_first_fault_and_all_attempts() {
+    let done = play(&Story {
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 70,
+        }],
+        replacements: vec![
+            vec![Trouble::Corrupt {
+                camera: 0,
+                pulse: 12,
+            }],
+            vec![],
+        ],
+        retries: 2,
+        ..Story::default()
+    });
+    let event = |name| done.events.iter().find(|e| e.body.name() == name).unwrap();
+    let first = event("recovery-started");
+    let last = event("recovery-complete");
+    let EventBody::RecoveryStarted(start) = &first.body else {
+        unreachable!()
+    };
+    let EventBody::RecoveryComplete(end) = &last.body else {
+        unreachable!()
+    };
+    assert_eq!(done.count("recovery-started"), 2);
+    assert_eq!(done.count("recovery-retry"), 4);
+    assert_eq!(done.count("recovery-complete"), 1);
+    assert_eq!(end.episode.episode_attempts, 6);
+    assert_eq!(end.episode.fault, start.fault);
+    assert_eq!(
+        end.episode.elapsed_ns,
+        last.monotonic_ns.0 - first.monotonic_ns.0
+    );
+    assert_eq!(
+        done.report.outcome(),
+        RunOutcome::Explained,
+        "{}",
+        done.report.text()
+    );
+    assert_eq!(status(&done), cam_recorder_events::Outcome::Ok);
+}
+
+#[test]
+fn stopping_while_collecting_history_cancels_recovery() {
+    for log_fails_ms in [None, Some(430)] {
+        let done = play(&Story {
+            troubles: vec![Trouble::Lose {
+                camera: 1,
+                pulse: 70,
+            }],
+            replacements: vec![vec![]],
+            stop_ms: 450,
+            log_fails_ms,
+            ..Story::default()
+        });
+        assert_eq!(done.count("recovery-complete"), 0);
+        assert_eq!(
+            done.count("recovery-cancelled"),
+            usize::from(log_fails_ms.is_none())
+        );
+        assert_eq!(
+            done.count("recovery-failed"),
+            usize::from(log_fails_ms.is_some())
+        );
+        assert_eq!(
+            done.report.outcome(),
+            RunOutcome::Explained,
+            "{}",
+            done.report.text()
+        );
+        assert_eq!(
+            status(&done) == cam_recorder_events::Outcome::Ok,
+            log_fails_ms.is_none()
+        );
+    }
 }

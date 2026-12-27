@@ -9,6 +9,7 @@ mod acknowledgement;
 mod acquisition;
 pub(crate) mod faults;
 mod publication;
+mod recovery;
 mod requests;
 
 use std::{collections::VecDeque, num::NonZeroU64, time::Duration};
@@ -143,6 +144,7 @@ pub(crate) struct Core {
     pub disposition: Disposition,
     /// The caller can replace an acquisition and wants interrupted windows cut.
     pub managed: bool,
+    recovery: Option<recovery::Recovery>,
     /// The first reason was a recording that could not be written.
     writer_failed: bool,
     writer_progress: Option<HostNanos>,
@@ -195,6 +197,7 @@ impl Core {
             faults: Vec::new(),
             disposition: Disposition::Recording,
             managed: false,
+            recovery: None,
             writer_failed: false,
             writer_progress: None,
             check_writers_at: now,
@@ -263,10 +266,7 @@ impl Core {
         self.capture_closed(closed);
         self.settle();
         if self.disposition == Disposition::Recovering {
-            self.acquisition = self
-                .acquisition
-                .checked_add(1)
-                .expect("acquisition number overflow");
+            self.replacing();
         }
     }
 
@@ -472,21 +472,23 @@ impl Core {
                 diagnostic: None,
             }));
         }
-        let closed = self.closed.clone();
         self.log(EventBody::ShutdownComplete(ShutdownComplete {
             summary: self.summary,
-            stopped: Stopped {
-                acknowledgement_output: closed
-                    .as_ref()
-                    .map_or(AcknowledgementOutput::Unknown, |closed| {
-                        closed.acknowledgement.clone()
-                    }),
-                frame_triggers_stopped: closed.and_then(|closed| closed.frame_triggers_stopped),
-                outstanding_segments: unfinished.len() as u64,
-            },
+            stopped: self.stopped_outputs(unfinished.len()),
         }));
         self.is_over = true;
         self.unfinished = unfinished;
+    }
+
+    fn stopped_outputs(&self, outstanding: usize) -> Stopped {
+        let closed = self.closed.as_ref();
+        Stopped {
+            acknowledgement_output: closed.map_or(AcknowledgementOutput::Unknown, |one| {
+                one.acknowledgement.clone()
+            }),
+            frame_triggers_stopped: closed.and_then(|one| one.frame_triggers_stopped),
+            outstanding_segments: outstanding as u64,
+        }
     }
 
     pub fn outcome(mut self) -> Outcome {
@@ -527,7 +529,10 @@ impl Core {
             return;
         }
         self.close_gate();
-        self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
+        self.cancel_recovery(&reason);
+        if self.faults.is_empty() || self.closed.is_some() {
+            self.log(EventBody::ShutdownRequested(ShutdownRequested { reason }));
+        }
     }
 
     fn can_recover(&self) -> bool {
@@ -566,12 +571,14 @@ impl Core {
             self.refuse_pending();
         }
         self.expire_pending();
-        self.stop_pulses_if_done();
+        if self.is_stopping() {
+            self.stop_pulses();
+        }
         self.hand_over();
         self.permit();
         self.free_slots();
         self.watch_writers();
-        self.note_history();
+        self.check_recovery();
         self.watch_history();
         self.show_state();
         self.report_handoffs();
@@ -641,7 +648,11 @@ impl Core {
             && self.shown.as_ref() != Some(&state)
         {
             self.shown = Some(state.clone());
-            let gate = (state == LifecycleState::Armed).then_some(RequestGate::Open);
+            let gate = match state {
+                LifecycleState::Armed => Some(RequestGate::Open),
+                _ if self.filling() => Some(RequestGate::Closed),
+                _ => None,
+            };
             self.log(EventBody::Lifecycle(Lifecycle {
                 state,
                 request_gate: gate,

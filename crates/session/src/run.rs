@@ -135,6 +135,27 @@ impl<S: EventSink> Session<S> {
         self.core.disposition
     }
 
+    /// Time of the first fault, including teardown and any further faults before Armed.
+    pub fn recovery_since(&self) -> Option<HostNanos> {
+        self.core.recovery_since()
+    }
+
+    /// Count a recovery open immediately before sending it.
+    pub fn opening(&mut self) {
+        self.core.opening();
+    }
+
+    /// Log a retryable opening failure after the process has safely closed.
+    pub fn retry(&mut self, reason: String) {
+        self.core.retry(reason, now());
+        self.perform(None);
+    }
+
+    /// For forwarding camera process output between captures.
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
     /// Writes an event of the start or of the end into the log, in its place between the
     /// others.
     pub fn announce(&mut self, body: EventBody) {
