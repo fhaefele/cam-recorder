@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
+use cam_recorder_recording::layout::DICTIONARY;
 use cam_recorder_segments::Frame;
 
 use super::{CompletionState, images::chunk_rows};
@@ -408,7 +409,7 @@ fn write_dictionary<'a>(
         codes.push(code);
     }
     group.write(name, Column::Codes(&codes))?;
-    group.write(&format!("{name}_dictionary"), Column::Bytes(&entries))?;
+    group.write(&format!("{name}{DICTIONARY}"), Column::Bytes(&entries))?;
     Ok(())
 }
 
