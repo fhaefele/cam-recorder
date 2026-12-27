@@ -14,8 +14,8 @@ const MAX_PART_PIXELS = 3840 * 2160;
 const PART_STEP = 16;
 
 export class LiveStage extends Stage {
-  constructor(element) {
-    super(element, LiveCard, () => {});
+  constructor(element, changed) {
+    super(element, LiveCard, changed);
   }
 
   /**
@@ -84,6 +84,7 @@ class LiveCard extends Card {
     const show = this.prepare(bitmap, this.isPart(image) ? {x: region.x, y: region.y, width, height} : {});
     return () => {
       Object.assign(this, {taken, step});
+      this.focus = image.focus;
       // First, because the line takes room from the view.
       this.showAge(this.target, this.reason, null);
       show();
@@ -117,8 +118,8 @@ class LiveCard extends Card {
     this.rate.textContent = `Target ${target ?? '—'} fps · Viewing ${this.measuredRate().toFixed(1)} fps · Age ${shownAge}`;
   }
 
-  /** In pixels of the stored image: left, top, width, height. */
-  visiblePart() {
+  /** Visible part in stored pixels, rounded out to the request grid. */
+  visiblePart(step = PART_STEP) {
     const {scrollLeft, scrollTop, clientWidth, clientHeight} = this.view;
     const scale = window.devicePixelRatio;
     const part = step => {
@@ -126,13 +127,17 @@ class LiveCard extends Card {
       const [top, height] = lines(scrollTop * scale, clientHeight * scale, this.height, step);
       return [left, top, width, height];
     };
-    let [left, top, width, height] = part(PART_STEP);
+    let [left, top, width, height] = part(step);
     if (width * height > MAX_PART_PIXELS) {
       // Give up the extra lines first, before cutting into the visible ones.
       [left, top, width, height] = part(1);
       height = Math.min(height, Math.floor(MAX_PART_PIXELS / width));
     }
-    // The way back from the upright image.
+    return this.stored([left, top, width, height]);
+  }
+
+  /** From upright pixels back to left, top, width and height in the stored image. */
+  stored([left, top, width, height]) {
     const [right, bottom] = [this.width - left - width, this.height - top - height];
     return {
       0: [left, top, width, height],

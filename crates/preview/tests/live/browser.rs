@@ -503,3 +503,69 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
     assert_eq!(browser.run("location.pathname === '/' && window.original.isConnected &&
         !document.querySelector('#adjustments').hidden && document.querySelector('#native').ariaPressed === 'true'"), true);
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn focus_box_tracks_stored_pixels_in_fit_and_native_views() {
+    let cameras = [(1, 160, 96, 90), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, x, _| {
+        if x % 16 < 8 { 64 } else { 192 }
+    });
+    let mut tab = open(&recorder, "?layout=large&panel=focus");
+    wait_for_images(&mut tab);
+    tab.click("#focus-enabled");
+    let ready = "!document.querySelector('#focus-reset').disabled";
+    tab.wait_for(ready);
+    let region = || recorder.state()["focus"]["region"].clone();
+    assert_eq!(region(), json!({"x":56,"y":24,"width":48,"height":48}));
+
+    // The full image is 96 × 160 upright. Fit leaves margins at the sides.
+    let center = tab.run(
+        "(() => {
+           const rect = document.querySelector('.card[data-selected] canvas').getBoundingClientRect();
+           return [rect.x + rect.width / 2, rect.y + rect.height / 2,
+                   Math.min(rect.width / 96, rect.height / 160)];
+         })()",
+    );
+    let [x, y, scale] = [0, 1, 2].map(|i: usize| center[i].as_f64().unwrap());
+    tab.drag([x, y], [x + 9.0 * scale, y + 12.0 * scale]);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":15,"width":48,"height":48}));
+
+    // On a scaled display, three CSS pixels cover six pixels of this image.
+    tab.resize_scaled(1200, 800, 2.0);
+    tab.click("#native");
+    tab.wait_for("document.querySelector('.focus-box').getBoundingClientRect().width === 24");
+    let corner = tab.run(
+        "(() => {
+           const rect = document.querySelector('.focus-box').getBoundingClientRect();
+           return [rect.right - 2, rect.bottom - 2];
+         })()",
+    );
+    let [x, y] = [0, 1].map(|i: usize| corner[i].as_f64().unwrap());
+    tab.drag([x, y], [x + 3.0, y + 4.0]);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":54}));
+    tab.press("ArrowLeft");
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":10,"width":56,"height":54}));
+    tab.press_with("ArrowRight", true);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":55}));
+
+    tab.click("#fit");
+    tab.click(".card:nth-child(2) .view");
+    tab.wait_for(ready);
+    assert_eq!(recorder.state()["focus"]["camera"], "camera2");
+    assert_eq!(region(), json!({"x":16,"y":16,"width":32,"height":32}));
+    tab.click(".card:first-child .view");
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":55}));
+    tab.click("#focus-enabled");
+    tab.wait_for("!document.querySelector('#focus-enabled').disabled");
+    assert_eq!(region(), Value::Null);
+    assert_eq!(
+        tab.run("document.querySelector('.focus-box') === null"),
+        true
+    );
+}

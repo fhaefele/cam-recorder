@@ -559,3 +559,66 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
     assert_eq!(shown[1]["samples"][0], 131);
     assert_eq!(shown[2]["samples"][0], 100);
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", |_, camera, x, _| {
+        if camera == CameraName::Camera2 {
+            1
+        } else if x % 16 < 8 {
+            64
+        } else {
+            192
+        }
+    });
+    let mut first = start(&recorder, "?panel=focus");
+    first.click("#focus-enabled");
+    let peak = "document.querySelector('#focus-ratio').textContent === '100.0%'";
+    let empty =
+        "[...document.querySelectorAll('#focus-values dd')].every(d => d.textContent === '—')";
+    first.wait_for(peak);
+    assert_eq!(text(&mut first, "#focus-quality"), "Reliable");
+    assert!(text(&mut first, "#focus-age").ends_with(" ms"));
+    for change in [
+        "header.cameras.shift()",
+        "delete header.cameras[0].focus",
+        "if (header.cameras[0].focus) header.cameras[0].focus.revision = '0'",
+    ] {
+        first.run(&format!(
+            "window.answer = withHeader(header => {{ {change}; }}); 0"
+        ));
+        first.wait_for(empty);
+        first.run("window.answer = null");
+        first.wait_for(peak);
+    }
+    recorder.stall(true);
+    first.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    assert_eq!(first.run(empty), true);
+    recorder.stall(false);
+    first.wait_for(peak);
+
+    // Keep the accepted reset reply in flight. A second viewer changes the camera.
+    let mut second = start(&recorder, "?panel=focus");
+    second.wait_for(peak);
+    first.run(
+        "window.answer = async (url, next) => {
+           const response = await next();
+           if (url.startsWith('/api/focus?')) {
+             window.reset = new URL(url, location.href).searchParams.get('reset');
+             await new Promise(resolve => window.resume = resolve);
+           }
+           return response;
+         }; 0",
+    );
+    first.click("#focus-reset");
+    first.wait_for("window.reset === 'true'");
+    assert_eq!(first.run(empty), true);
+    second.click(".card:nth-child(2) .view");
+    second.wait_for("document.querySelector('#focus-quality').textContent === 'Too dark'");
+    assert_eq!(text(&mut second, "#focus-peak"), "—");
+    first.run("window.resume(); 0");
+    first.wait_for("document.querySelector('#focus-state').textContent === 'Measuring camera2'");
+    assert_eq!(first.run(empty), true);
+    assert_eq!(recorder.state()["focus"]["camera"], "camera2");
+}
