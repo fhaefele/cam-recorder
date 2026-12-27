@@ -153,9 +153,15 @@ impl Block {
     /// has either the lines or only what is left without them.
     fn is_remnant(&self, new: &Path) -> Result<bool, Error> {
         let current = read(&self.file)?.unwrap_or_default();
-        Ok(read_text(new).is_ok_and(|found| {
-            count(&found, BEGIN.as_bytes()) > 0 || found == without(&current, &self.text)
-        }))
+        Ok(
+            read_text(new).is_ok_and(|found| match count(&current, BEGIN.as_bytes()) {
+                0 => found == self.append_to(current),
+                1 if count(&current, self.text.as_bytes()) == 1 => {
+                    found == without(&current, &self.text)
+                }
+                _ => false,
+            }),
+        )
     }
 
     /// Replaces the file if it still has the content that was read.
@@ -181,19 +187,23 @@ impl Block {
     /// block was made.
     pub fn write(&self, disk: &Disk) -> Result<(), Error> {
         let before = read(&self.file)?;
-        let mut content = before.clone().unwrap_or_default();
+        let content = before.clone().unwrap_or_default();
         if count(&content, BEGIN.as_bytes()) > 0 {
             return Err(self.changed());
         }
-        let is_open = !content.is_empty() && !content.ends_with(b"\n");
-        if is_open && !self.text.starts_with('\n') {
-            content.push(b'\n');
-        }
-        content.extend_from_slice(self.text.as_bytes());
+        let content = self.append_to(content);
         if let Some(parent) = real(&self.file)?.parent() {
             disk.create_directories(parent)?;
         }
         self.replace(disk, before.as_deref(), &content)
+    }
+
+    fn append_to(&self, mut content: Vec<u8>) -> Vec<u8> {
+        if !content.is_empty() && !content.ends_with(b"\n") && !self.text.starts_with('\n') {
+            content.push(b'\n');
+        }
+        content.extend_from_slice(self.text.as_bytes());
+        content
     }
 
     /// Removes the block unless a person has changed it. Everything that a person
@@ -254,11 +264,11 @@ fn text(setup: ShellSetup, commands: &Path, programs: &Path) -> Result<String, E
         };
         format!("'{text}'")
     };
-    let mut lines = vec![
-        "# `cam-recorder self uninstall` removes this. It leaves the lines alone if you \
-         change them."
-            .to_owned(),
-    ];
+    let directory = shown(programs, &['\n'])?;
+    let installer = quoted(&format!("{directory}/cam-recorder-install"));
+    let mut lines = vec![format!(
+        "# `{installer} uninstall` removes this. It leaves the lines alone if you change them."
+    )];
     if setup.search_path {
         let directory = quoted(&shown(commands, &['\n', ':'])?);
         lines.push(if is_fish {
@@ -278,7 +288,6 @@ fn text(setup: ShellSetup, commands: &Path, programs: &Path) -> Result<String, E
             );
         }
         // Every new shell runs this, so it must not start a program of somebody else.
-        let directory = shown(programs, &['\n'])?;
         for name in COMPLETED {
             let command = quoted(&format!("{directory}/{name}"));
             let shell = setup.shell;
