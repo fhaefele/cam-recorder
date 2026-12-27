@@ -214,7 +214,7 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
     let script = Script {
         incidents: vec![Incident::Silent {
             camera: Camera1,
-            from_pulse: 4,
+            from_pulse: 8,
         }],
         ..Script::default()
     };
@@ -224,12 +224,10 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
         ..START
     };
     let pool = recorder.capture(&request(3), 6, start);
-    for number in 1..=3 {
-        assert_eq!(numbers(&recorder.group(&pool).0.frames), [number; 3]);
-    }
+    counts::take_seven(&mut recorder, &pool);
     let (group, images) = recorder.group(&pool);
     assert_eq!(group.frames[&Camera1], Frame::Missing);
-    assert_images(&images, &[(Camera2, 4), (Camera3, 4)].into());
+    assert_images(&images, &[(Camera2, 8), (Camera3, 8)].into());
     let fault = recorder.fault();
     assert_eq!(
         fault.error().to_string(),
@@ -238,7 +236,7 @@ fn a_silent_camera_ends_the_groups_with_the_images_of_the_others() {
     let (groups, end) = stop(&mut recorder, &pool);
     assert_eq!(groups, 0);
     let received = |camera| end.boundaries.later.cameras[&camera].received;
-    assert_eq!([Camera1, Camera2, Camera3].map(received), [3, 4, 4]);
+    assert_eq!([Camera1, Camera2, Camera3].map(received), [7, 8, 8]);
     close(recorder);
 }
 

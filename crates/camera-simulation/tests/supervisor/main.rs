@@ -98,6 +98,7 @@ fn a_session_with_two_pools_ends_as_asked() {
         loop {
             match next(&mut process).unwrap() {
                 Event::Group(_) => pulse += 1,
+                Event::Started(Ok(_)) => {}
                 Event::Stopped(Ok(end)) => {
                     assert_eq!(
                         end.boundaries.later.cameras[&Camera1].received,
@@ -886,6 +887,8 @@ fn ending_during_a_stop_still_gets_all_groups() {
     // It would get no more slots then.
     let refused = Err(RequestError::NotAnsweredYet(Operation::Stop));
     assert_eq!(process.request_pool(), refused);
+    // Until then more images can come than there are slots.
+    bench.wait_for_board("the end of the pulses", |board| !board.pulses_running);
     // The process has asked for a slot in vain by now.
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
