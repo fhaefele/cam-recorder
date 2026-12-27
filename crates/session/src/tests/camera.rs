@@ -118,6 +118,10 @@ pub enum Trouble {
     NoPulseReadings {
         ms: u64,
     },
+    /// Every message takes this long to reach the recorder.
+    SlowMessages {
+        ms: u64,
+    },
     NoReports {
         ms: u64,
     },
@@ -153,6 +157,7 @@ impl Trouble {
             | Self::UnsettledStart { .. }
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
+            | Self::SlowMessages { .. }
             | Self::Alternating { .. }
             | Self::Away { .. }
             | Self::NoResponse { .. }
@@ -307,11 +312,19 @@ impl Cameras {
         })
     }
 
-    fn send(&mut self, at: u64, event: CameraEvent) {
-        let at = self.back(at).unwrap_or(at);
+    fn send(&mut self, at: u64, mut event: CameraEvent) {
+        let delay = self.troubles.iter().find_map(|trouble| match trouble {
+            Trouble::SlowMessages { ms } => Some(ms * MS),
+            _ => None,
+        });
+        let at = self.back(at).unwrap_or(at) + delay.unwrap_or(0);
         // The messages stay in their order.
         let last = self.messages.back().map_or(0, |(at, _)| *at);
-        self.messages.push_back((at.max(last), event));
+        let arrived = at.max(last);
+        if let CameraEvent::Group(group) = &mut event {
+            group.arrived = MonotonicNanos(arrived);
+        }
+        self.messages.push_back((arrived, event));
     }
 
     /// What has arrived until now, one after the other.
@@ -679,7 +692,6 @@ impl Cameras {
         }
         let images = self.pool.accept(slot.finish()).unwrap();
         let finished = MonotonicNanos(at);
-        let arrived = MonotonicNanos(self.back(at).unwrap_or(at));
         // The answer to the start waits for the first images, and either can come first.
         if self.report_every.is_multiple_of(2) {
             self.start_answered(running, at);
@@ -690,7 +702,7 @@ impl Cameras {
                 images,
                 frames,
                 finished,
-                arrived,
+                arrived: finished,
             }),
         );
         self.start_answered(running, at);
