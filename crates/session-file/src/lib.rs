@@ -25,6 +25,8 @@ mod document;
 mod edit;
 mod reload;
 mod save;
+#[cfg(test)]
+mod tests;
 
 pub use reload::ReloadError;
 pub use save::{SaveError, SaveProblem, Saved};

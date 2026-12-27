@@ -37,7 +37,7 @@ pub enum SaveProblem {
     /// The file was moved or removed. It is not created again, because somebody took
     /// it away on purpose.
     Gone,
-    /// Another program changed the file since it was read.
+    /// Another program changed the file since it was read, or its rights just now.
     Changed,
     /// The file must not be written, although its directory would allow to replace it.
     ReadOnly,
@@ -108,9 +108,6 @@ impl SessionFile {
     ) -> Result<Saved, SaveProblem> {
         let path = self.path();
         let (old, metadata) = self.unchanged()?;
-        if metadata.mode() & 0o222 == 0 || access(path, Access::WRITE_OK).is_err() {
-            return Err(SaveProblem::ReadOnly);
-        }
         if self.session().canonical_json() == applied.canonical_json() {
             return Ok(Saved {
                 file: self.clone(),
@@ -143,7 +140,11 @@ impl SessionFile {
         loaded.path = path.to_owned();
 
         before_replacing();
-        self.unchanged()?;
+        let (_, now) = self.unchanged()?;
+        let rights = |file: &Metadata| (file.uid(), file.gid(), file.mode());
+        if rights(&now) != rights(&metadata) {
+            return Err(SaveProblem::Changed);
+        }
         new.persist(path)
             .map_err(|error| SaveProblem::Write(error.error))?;
         let synced = File::open(directory).and_then(|directory| directory.sync_all());
@@ -153,7 +154,7 @@ impl SessionFile {
         })
     }
 
-    /// Opens the file if it still has the content that was read.
+    /// Opens the file if it still has the content that was read and may be written.
     fn unchanged(&self) -> Result<(File, Metadata), SaveProblem> {
         let path = self.path();
         let failed = |error: io::Error| match error.kind() {
@@ -180,10 +181,12 @@ impl SessionFile {
             .take(self.loaded.source.len() as u64 + 1)
             .read_to_end(&mut content)
             .map_err(failed)?;
-        if content == self.loaded.source {
-            Ok((file, metadata))
-        } else {
+        if content != self.loaded.source {
             Err(SaveProblem::Changed)
+        } else if metadata.mode() & 0o222 == 0 || access(path, Access::WRITE_OK).is_err() {
+            Err(SaveProblem::ReadOnly)
+        } else {
+            Ok((file, metadata))
         }
     }
 }

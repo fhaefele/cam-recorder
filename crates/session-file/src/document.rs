@@ -1,6 +1,6 @@
 //! Changes to single values of a TOML file that leave every other byte alone.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::{collections::BTreeMap, ops::Range};
 
 use toml_parser::{
     Source,
@@ -21,8 +21,8 @@ pub(crate) struct Document<'a> {
     /// Comments outside of values.
     comments: Vec<Span>,
     edits: Vec<(Span, String)>,
-    /// Tables that had no key and get their first ones.
-    added_tables: BTreeSet<String>,
+    /// The lines of tables that are new at the end of the file.
+    new_tables: BTreeMap<String, Vec<String>>,
 }
 
 /// `key = value`, where the value can also be a table in braces.
@@ -59,7 +59,7 @@ impl<'a> Document<'a> {
             headers: Vec::new(),
             comments: Vec::new(),
             edits: Vec::new(),
-            added_tables: BTreeSet::new(),
+            new_tables: BTreeMap::new(),
         };
         let mut header: Vec<String> = Vec::new();
         let mut in_header = false;
@@ -239,25 +239,16 @@ impl<'a> Document<'a> {
                 self.new_line(last.value.end, format!("{indent}{name} = {value}"))
             }
             (None, Some(braces), _) => {
-                let separator = if self.added_tables.insert(table.to_owned()) {
-                    " "
-                } else {
-                    ", "
-                };
-                (
-                    braces.value.start + 1,
-                    format!("{separator}{key} = {value}"),
-                )
+                let at = braces.value.start + 1;
+                let is_first = !self.edits.iter().any(|(span, _)| span.start == at);
+                let separator = if is_first { " " } else { ", " };
+                (at, format!("{separator}{key} = {value}"))
             }
             (None, None, Some((_, end))) => self.new_line(*end, format!("{key} = {value}")),
             (None, None, None) => {
-                let newline = self.newline();
-                let (at, line) = self.new_line(self.text.len(), format!("{key} = {value}"));
-                if self.added_tables.insert(table.to_owned()) {
-                    (at, format!("{newline}[{table}]{newline}{line}"))
-                } else {
-                    (at, line)
-                }
+                let lines = self.new_tables.entry(table.to_owned()).or_default();
+                lines.push(format!("{key} = {value}"));
+                return;
             }
         };
         self.edits.push((at..at, line));
@@ -295,7 +286,17 @@ impl<'a> Document<'a> {
             result += replacement;
             copied = span.end;
         }
-        result + &self.text[copied..]
+        result += &self.text[copied..];
+        // At the end, no line of another table can follow.
+        let newline = self.newline();
+        for (table, lines) in &self.new_tables {
+            if !result.ends_with('\n') {
+                result += newline;
+            }
+            let lines = lines.join(newline);
+            result += &format!("{newline}[{table}]{newline}{lines}{newline}");
+        }
+        result
     }
 
     /// The place after the line that contains `at`, and the text for a line there.
