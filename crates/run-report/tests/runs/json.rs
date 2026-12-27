@@ -162,6 +162,7 @@ fn a_name_that_is_no_unicode_has_no_path() {
 }
 
 /// The counts are about files. What the report makes of them is in the states.
+#[cfg(unix)] // Elsewhere the second name counts as another file.
 #[test]
 fn the_summary_counts_what_the_files_say_of_themselves() {
     let mut run = Run::start();
