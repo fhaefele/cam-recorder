@@ -224,6 +224,21 @@ fn a_failed_capture_is_logged_before_shutdown() {
     failed_capture(Fault::Fail("image unavailable".into()));
 }
 
+/// Nobody should look for a problem with closing the cameras.
+#[test]
+fn a_failed_start_is_not_called_a_failed_shutdown() {
+    let mut rig = Rig::recording();
+    let fault = Fault::Fail("synthetic".into());
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, fault));
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    let errors = rig.output("stderr");
+    let told = "Hardware initialization failed: The cameras cannot be started";
+    assert!(errors.contains(told), "{errors}");
+}
+
 impl Rig {
     fn with_stall(&self, command: Command, what: &str) -> Child {
         self.spawn(self.stalled_command(command, what))

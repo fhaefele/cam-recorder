@@ -247,7 +247,8 @@ fn outcome(
     let kind = match problem.kind {
         ErrorType::Acquisition => RecordProblem::Acquisition,
         ErrorType::Publication => RecordProblem::Publication,
-        ErrorType::Hardware => RecordProblem::HardwareClose,
+        ErrorType::Hardware if log.armed => RecordProblem::HardwareFault,
+        ErrorType::Hardware => RecordProblem::Hardware,
         ErrorType::Configuration => RecordProblem::Configuration,
         ErrorType::Resources => RecordProblem::Resources,
         _ => RecordProblem::Other,
