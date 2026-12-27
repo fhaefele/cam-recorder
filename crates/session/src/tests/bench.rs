@@ -73,6 +73,8 @@ pub struct Story {
     /// How long the output stays high.
     pub acknowledgement_ms: u64,
     pub report_every_us: u64,
+    /// Whether a request can also come from the front input, which stays low.
+    pub front: bool,
     pub requests_ms: Vec<u64>,
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
@@ -96,6 +98,7 @@ impl Default for Story {
             post: 6,
             acknowledgement_ms: 8,
             report_every_us: 200_000,
+            front: false,
             requests_ms: vec![],
             stop_ms: 1000,
             troubles: vec![],
@@ -116,12 +119,13 @@ impl Story {
              [camera]\npixel_format = \"Mono8\"\nexposure_time_us = 1500\ngain_db = 0\n\
              [recording]\ndirectory = \"{}\"\nfilename = \"take\"\n\
              pre_trigger_frames = {}\npost_trigger_frames = {}\nrecording_capacity = {}\n\
-             acknowledgement_pulse_ms = {}\n",
+             acknowledgement_pulse_ms = {}\nfront_gpio_enabled = {}\n",
             takes.display(),
             self.pre,
             self.post,
             self.capacity,
             self.acknowledgement_ms,
+            self.front,
         );
         for (index, camera) in CameraName::ALL.into_iter().take(self.cameras).enumerate() {
             text += &format!("[{camera}]\nhardware_id = \"SYN-{index}\"\nroi = [16, 4, 16, 4]\n");
@@ -181,6 +185,8 @@ struct Bench {
     events: Vec<Event>,
     accepted: Vec<Accepted>,
     groups_taken: usize,
+    /// Whether a request at every enabled input would be noticed.
+    watches_inputs: bool,
     was_accused: bool,
 }
 
@@ -253,6 +259,7 @@ pub fn play(story: &Story) -> Done {
         events: Vec::new(),
         accepted: Vec::new(),
         groups_taken: 0,
+        watches_inputs: !story.front,
         was_accused: false,
     };
     for body in begin {
@@ -281,6 +288,8 @@ impl Bench {
             while let Some(event) = self.cameras.next(self.now) {
                 let is_group = matches!(event, cam_recorder_camera_supervisor::Event::Group(_));
                 self.groups_taken += usize::from(is_group);
+                self.watches_inputs |=
+                    matches!(event, cam_recorder_camera_supervisor::Event::Input(_));
                 self.core.camera(event, HostNanos(self.now));
                 self.perform(true);
                 // The disk answers at any moment, also between two messages.
@@ -402,6 +411,9 @@ impl Bench {
     }
 
     fn log_event(&mut self, event: Event) {
+        if let EventBody::TriggerEligibility(event) = &event.body {
+            assert!(!event.eligible || self.watches_inputs, "nobody looks there");
+        }
         if let EventBody::Request(request) = &event.body
             && let Decision::Accepted { segment, .. } = &request.decision
         {
@@ -621,7 +633,7 @@ fn opening_events(
             pre_trigger_frames: story.pre,
             post_trigger_frames: story.post,
             keyboard_binding: Some("Ctrl+R".into()),
-            front_gpio_enabled: false,
+            front_gpio_enabled: story.front,
             resolved_configuration: json(applied.canonical_json()),
             requested_configuration: json(requested.canonical_json()),
             requested_configuration_sha256: requested.sha256().into(),

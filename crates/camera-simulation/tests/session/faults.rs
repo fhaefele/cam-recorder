@@ -177,6 +177,43 @@ fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
     }
 }
 
+/// The driver can take long for the first look at the input, or hang in it.
+#[test]
+fn a_front_input_that_nobody_looks_at_makes_no_session_eligible() {
+    let is_eligible =
+        |body: &EventBody| matches!(body, EventBody::TriggerEligibility(event) if event.eligible);
+    let look = |fault| Setup {
+        keyboard: false,
+        front: true,
+        faults: vec![PlannedFault::new(Step::ReadFrontInput, fault).times(1)],
+        limits: Limits {
+            counters: Duration::from_millis(1500),
+            ..Limits::default()
+        },
+        ..Setup::default()
+    };
+    let slow = Duration::from_millis(1000);
+    let done = look(Fault::Slow(slow)).run(move |operator| {
+        operator.wait_until("eligible", is_eligible);
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    let ready = &done.events[done.position("eligible", is_eligible)];
+    let waited = ready.monotonic_ns.0 - done.events[0].monotonic_ns.0;
+    assert!(u128::from(waited) >= slow.as_nanos(), "{}", done.log());
+
+    let done = look(Fault::Hang).run(|operator| {
+        operator.wait_for("acquisition-stopped");
+    });
+    assert!(!done.events.iter().any(|event| is_eligible(&event.body)));
+    let problem = done.outcome.problem.unwrap();
+    assert!(
+        problem.message.starts_with("The front input"),
+        "{problem:?}"
+    );
+}
+
 /// Case a of the second review of #41, for the camera process.
 #[test]
 fn a_camera_process_that_ends_or_hangs_leaves_a_fault_in_the_log_and_the_outputs_safe() {

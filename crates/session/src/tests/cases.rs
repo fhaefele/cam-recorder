@@ -380,6 +380,56 @@ fn counters_that_are_not_read_any_more_end_the_session() {
     }
 }
 
+/// The bench checks that nobody calls the session eligible before.
+#[test]
+fn a_session_waits_for_the_first_look_at_the_front_input() {
+    let story = |until_ms| Story {
+        front: true,
+        requests_ms: vec![400, 700],
+        stop_ms: 3000,
+        troubles: vec![Trouble::NoInput { ms: 0, until_ms }],
+        ..Story::default()
+    };
+    let done = play(&story(500));
+    assert_eq!(rejections(&done), [RejectionReason::NotArmed]);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert_eq!(done.outcome.problem, None);
+
+    let done = play(&story(u64::MAX / 2_000_000));
+    assert_eq!(done.outcome.summary.accepted(), 0);
+    assert_eq!(done.count("trigger-eligibility"), 0);
+    let problem = done.outcome.problem.unwrap();
+    assert!(
+        problem.message.starts_with("The front input"),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn a_front_input_that_is_not_read_any_more_ends_the_session() {
+    let story = Story {
+        front: true,
+        requests_ms: vec![1000],
+        stop_ms: 5000,
+        troubles: vec![Trouble::NoInput {
+            ms: 500,
+            until_ms: 9000,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    // Its images are not concerned.
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    let started = done.events[0].monotonic_ns.0;
+    assert!(time_of(&done, "acquisition-stopped") < started + 2_000_000_000);
+    let problem = done.outcome.problem.unwrap();
+    assert!(
+        problem.message.starts_with("The front input"),
+        "{problem:?}"
+    );
+}
+
 /// The writer has the permission, but the disk hangs before it uses it.
 #[test]
 fn no_recording_gets_its_final_name_after_the_end_of_the_session() {

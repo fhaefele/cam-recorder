@@ -53,6 +53,9 @@ pub(crate) struct Capture {
     /// What arrived before the counts from before the first pulse, in this order.
     early: Vec<CameraEvent>,
     front_input: FrontInput,
+    /// Whether somebody looks at the front input, or it is not enabled. Before that a request
+    /// there would be missed.
+    watches_input: bool,
     /// When the start was ordered.
     ordered: HostNanos,
     /// The pulse counter before the first pulse.
@@ -113,6 +116,7 @@ impl InputPauses {
 struct Watch {
     pulses: HostNanos,
     report: HostNanos,
+    input: HostNanos,
     caught_up: HostNanos,
 }
 
@@ -129,11 +133,13 @@ impl Capture {
                 recording.front_gpio_active_edge,
                 recording.front_gpio_debounce_ms,
             ),
+            watches_input: !recording.front_gpio_enabled,
             ordered: now,
             pulses_before: 0,
             watch: Watch {
                 pulses: now,
                 report: now,
+                input: now,
                 caught_up: now,
             },
             is_last_group_known: false,
@@ -158,6 +164,10 @@ impl Capture {
 
     pub fn is_lost(&self) -> bool {
         self.lost.is_some()
+    }
+
+    pub fn watches_input(&self) -> bool {
+        self.watches_input
     }
 
     /// Whether nothing can be found out any more about images that were received at this time.
@@ -305,6 +315,7 @@ impl Core {
         }
         self.capture.watch.pulses = self.now;
         self.capture.watch.report = self.now;
+        self.capture.watch.input = self.now;
         for event in mem::take(&mut self.capture.early) {
             self.capture_event(event);
         }
@@ -463,19 +474,28 @@ impl Core {
     }
 
     /// Notices that readings are missing although everything that arrived was read.
-    pub(super) fn watch_counters(&mut self) {
+    pub(super) fn watch_readings(&mut self) {
         let limit = self.plan.limits.counters;
         let watch = &mut self.capture.watch;
         let pause = since(watch.caught_up, self.now);
         watch.caught_up = self.now;
         if pause > AWAY {
-            for time in [&mut watch.pulses, &mut watch.report] {
+            for time in [&mut watch.pulses, &mut watch.report, &mut watch.input] {
                 time.0 = (time.0 + pause.as_nanos() as u64).min(self.now.0);
             }
         }
         if self.capture.phase != Phase::Running {
             return;
         }
+        let recording = &self.plan.revision.settings().recording;
+        if recording.front_gpio_enabled && !self.is_closed && since(watch.input, self.now) > limit {
+            // The images are as good as before, so this concerns no recording.
+            let limit = limit.as_secs_f64();
+            let reason = format!("The front input could not be read for {limit} s.");
+            self.fail(ErrorType::Timeout, reason);
+            return;
+        }
+        let watch = &self.capture.watch;
         let (what, first_group) = if since(watch.report, self.now) > limit {
             let unread = self.capture.counters.unread(&self.cameras);
             let what = unread.unwrap_or_else(|| "the counters of the board".into());
@@ -509,6 +529,8 @@ impl Core {
     }
 
     fn front_samples(&mut self, samples: &[InputSample]) {
+        self.capture.watches_input |= !samples.is_empty();
+        self.capture.watch.input = self.now;
         for sample in samples {
             let sample = cam_recorder_requests::InputSample {
                 at: MonotonicNanos(sample.at.0),

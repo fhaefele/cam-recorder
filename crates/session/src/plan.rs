@@ -45,7 +45,8 @@ impl Revision {
 /// How long the session waits for what may never come.
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Without a new reading of the pulse counter or of the transport counters.
+    /// Without a new reading of the pulse counter, of the transport counters or of the front
+    /// input.
     pub counters: Duration,
     /// For counts that do not change any more after the pulses were stopped.
     pub final_counts: Duration,

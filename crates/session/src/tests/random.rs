@@ -38,6 +38,12 @@ fn trouble() -> impl Strategy<Value = Trouble> {
         (1_u64..2500).prop_map(|ms| Trouble::NoReports { ms }),
         (1_u64..2500).prop_map(|ms| Trouble::Dies { ms }),
         (1_u64..500, 1_u64..30_000).prop_map(|(pulse, us)| Trouble::SlowCopy { pulse, us }),
+        (0_u64..2500, 1_u64..1500).prop_map(|(ms, length)| {
+            // Often from the start on.
+            let ms = ms.saturating_sub(800);
+            let until_ms = ms + length;
+            Trouble::NoInput { ms, until_ms }
+        }),
         Just(Trouble::NoBoundary),
         Just(Trouble::Unsettled),
         Just(Trouble::UnsettledStart { starts: 1 }),
@@ -88,6 +94,7 @@ fn story() -> impl Strategy<Value = Story> {
         ),
         hangs,
         (log_fails, accused),
+        any::<bool>(),
     )
         .prop_map(
             |(
@@ -98,6 +105,7 @@ fn story() -> impl Strategy<Value = Story> {
                 (disk, acknowledgement_ms),
                 disk_hangs_ms,
                 (log_fails_ms, accused_ms),
+                front,
             )| {
                 Story {
                     cameras: size.0,
@@ -106,6 +114,7 @@ fn story() -> impl Strategy<Value = Story> {
                     post: size.3,
                     acknowledgement_ms,
                     report_every_us: size.4,
+                    front,
                     requests_ms: requests(&time.0, &troubles),
                     stop_ms: time.1,
                     troubles,
@@ -241,14 +250,16 @@ pub fn check(story: &Story, done: &Done) {
             );
         }
     }
-    let is_healthy = |trouble: &Trouble| {
-        matches!(
+    // The bench waits 800 ms for a missing reading.
+    let is_healthy = |trouble: &Trouble| match trouble {
+        Trouble::NoInput { ms, until_ms } => !story.front || until_ms - ms < 700,
+        _ => matches!(
             trouble,
             Trouble::Late { .. }
                 | Trouble::UnsettledStart { .. }
                 | Trouble::SlowCopy { .. }
                 | Trouble::NoBoundary
-        )
+        ),
     };
     if !has_disk_trouble && !done.was_accused && story.troubles.iter().all(is_healthy) {
         assert_eq!(summary.saved_valid, summary.accepted(), "{}", show());

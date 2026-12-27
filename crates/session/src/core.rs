@@ -275,7 +275,7 @@ impl Core {
     pub fn caught_up(&mut self, now: HostNanos) {
         self.advance(now);
         self.decide_pending();
-        self.watch_counters();
+        self.watch_readings();
         self.settle();
     }
 
@@ -476,6 +476,7 @@ impl Core {
                 LifecycleState::WriterBusy
             }
             State::Filling => LifecycleState::Arming,
+            State::Armed if !self.capture.watches_input() => LifecycleState::Arming,
             State::Armed => LifecycleState::Armed,
             State::Draining | State::Tuning | State::Recovering | State::Stopping => return None,
         })
@@ -500,7 +501,8 @@ impl Core {
         let recording = &self.plan.revision.settings().recording;
         let has_input = recording.keyboard_enabled || recording.front_gpio_enabled;
         let selector = self.selector.as_ref();
-        let eligible = !self.is_closed && selector.is_some_and(Selector::is_eligible);
+        let is_ready = !self.is_closed && self.capture.watches_input();
+        let eligible = is_ready && selector.is_some_and(Selector::is_eligible);
         if has_input && self.pending.is_none() && eligible != self.eligible {
             self.eligible = eligible;
             let outstanding_segments = self.capacity().outstanding_segments;

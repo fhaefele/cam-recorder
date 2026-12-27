@@ -11,7 +11,7 @@ use std::{
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CaptureEnd, CaptureFault, CaptureStart,
     CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts, ImageStatus,
-    MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, Switched,
+    InputSample, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, Switched,
 };
 use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_images::{CameraPool, ImagePool};
@@ -73,6 +73,11 @@ pub enum Trouble {
         ms: u64,
         until_ms: u64,
     },
+    /// The front input is not read in this time after the start.
+    NoInput {
+        ms: u64,
+        until_ms: u64,
+    },
     /// The camera process copies the images of this pulse for so many microseconds longer.
     /// The next ones wait in the driver.
     SlowCopy {
@@ -109,6 +114,7 @@ impl Trouble {
             | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
             Self::Late { .. }
             | Self::UnsettledStart { .. }
+            | Self::NoInput { .. }
             | Self::SlowCopy { .. }
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
@@ -157,6 +163,8 @@ struct Running {
     sent: Vec<u64>,
     next_reading: u64,
     next_report: u64,
+    /// Of the front input, if it is watched.
+    next_input: Option<u64>,
     is_started: bool,
     has_fault: bool,
     /// When the images of the group before were copied.
@@ -295,6 +303,7 @@ impl Cameras {
             sent: vec![0; count],
             next_reading: first_pulse + MS,
             next_report: now + self.report_every,
+            next_input: start.watch_front_input.then_some(now + 2 * MS),
             is_started: false,
             has_fault: false,
             copied: 0,
@@ -337,6 +346,7 @@ impl Cameras {
         self.send_groups(&mut running, now);
         self.answer_boundary(&mut running, now);
         self.read_counters(&mut running, now);
+        self.read_input(&mut running, now);
         if !self.end(&mut running, now) {
             self.running = Some(running);
         }
@@ -581,6 +591,25 @@ impl Cameras {
             running.next_report += self.report_every;
             if at < no_reports {
                 self.send_report(at);
+            }
+        }
+    }
+
+    fn read_input(&mut self, running: &mut Running, now: u64) {
+        let is_over = running.stopped.is_some() || running.has_fault;
+        while let Some(at) = running.next_input.filter(|at| *at <= now && !is_over) {
+            running.next_input = Some(at + MS);
+            let since = (at + 12 * MS).saturating_sub(running.first_pulse);
+            let is_silent = self.troubles.iter().any(|trouble| {
+                matches!(trouble, Trouble::NoInput { ms, until_ms }
+                    if (ms * MS..until_ms * MS).contains(&since))
+            });
+            if !is_silent {
+                let sample = InputSample {
+                    at: MonotonicNanos(at),
+                    high: false,
+                };
+                self.send(at, CameraEvent::Input(vec![sample]));
             }
         }
     }

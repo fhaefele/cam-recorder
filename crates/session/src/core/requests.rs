@@ -56,7 +56,9 @@ impl Core {
             configured_input,
         };
         let details = serde_json::to_string(&self.plan.route.details).unwrap_or_default();
-        let Some(selector) = &mut self.selector else {
+        // Without the front input the session is not armed, also not for a key.
+        let is_watching = self.capture.watches_input();
+        let Some(selector) = self.selector.as_mut().filter(|_| is_watching) else {
             let reason = if self.is_closed {
                 RejectionReason::ShuttingDown
             } else {
