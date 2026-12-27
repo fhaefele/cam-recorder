@@ -568,6 +568,7 @@ enum Attempt {
     Unannounced,
     StaleOpening,
     StaleTerminal,
+    BeforeOpen,
     ProcessDeath { contradiction: bool },
 }
 
@@ -599,6 +600,11 @@ fn a_contradiction_after_lost_delivery_prevents_reuse_even_after_cleanup() {
     for contradiction in [false, true] {
         replacement(Attempt::ProcessDeath { contradiction });
     }
+}
+
+#[test]
+fn a_stop_during_the_greeting_retires_the_unused_process_without_an_open_attempt() {
+    replacement(Attempt::BeforeOpen);
 }
 
 fn replacement(attempt: Attempt) {
@@ -684,6 +690,41 @@ fn replacement(attempt: Attempt) {
         .unwrap()
         .unwrap();
     let mut replacement = supervisor.start().unwrap();
+    if matches!(attempt, Attempt::BeforeOpen) {
+        sender
+            .send(Input::Stop(StopRequest {
+                cause: StopCause::CtrlC,
+                detected: RequestTime::now(),
+            }))
+            .unwrap();
+        assert_eq!(
+            session.service(&inputs),
+            cam_recorder_session::Disposition::Stopping
+        );
+        let mut unused = session.close_before_open(replacement);
+        assert!(
+            session
+                .retire(&mut unused, supervisor.settle())
+                .unwrap()
+                .is_none()
+        );
+        let report = session.finish_retired();
+        assert!(
+            report.outcome.problem.is_none(),
+            "{:?}",
+            report.outcome.problem
+        );
+        let cancelled = events
+            .try_iter()
+            .find_map(|event| match event.body {
+                EventBody::RecoveryCancelled(cancelled) => Some(cancelled),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(cancelled.episode.episode_attempts, 0);
+        assert!(log.close(PATIENCE).failure.is_none());
+        return;
+    }
     if !matches!(attempt, Attempt::Unannounced) {
         session.opening(&replacement).unwrap();
     }
@@ -751,7 +792,10 @@ fn replacement(attempt: Attempt) {
             assert_ne!(actual.applied, opened.applied);
             assert!(matches!(refused, PlanError::OtherSettings));
         }
-        Attempt::StaleOpening | Attempt::StaleTerminal | Attempt::ProcessDeath { .. } => {
+        Attempt::BeforeOpen
+        | Attempt::StaleOpening
+        | Attempt::StaleTerminal
+        | Attempt::ProcessDeath { .. } => {
             unreachable!()
         }
         Attempt::Cancelled | Attempt::Unannounced => {

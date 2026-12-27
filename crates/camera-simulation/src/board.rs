@@ -58,6 +58,12 @@ impl Board {
         !self.pulses_running && !self.acknowledgement_high && !self.passes_pulses_on
     }
 
+    /// Number of calls of this step in the log, including failed attempts.
+    pub fn calls(&self, step: Step) -> usize {
+        let start = begun(step);
+        self.log.iter().filter(|line| **line == start).count()
+    }
+
     /// Whether this step was begun, by its name in [`Step`].
     pub fn has_begun(&self, step: Step) -> bool {
         self.log.contains(&begun(step))

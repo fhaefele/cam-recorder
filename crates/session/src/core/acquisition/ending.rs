@@ -221,7 +221,7 @@ impl Core {
         if self.can_recover() && delivery && self.capture.phase == Phase::Running {
             self.disposition = Disposition::Recovering;
             self.ready_since = None;
-        } else if self.managed {
+        } else if self.managed && !(delivery && self.capture.phase == Phase::Running) {
             self.fail(ErrorType::Hardware, reason.to_owned());
         } else {
             self.close_gate();
@@ -322,7 +322,7 @@ impl Core {
             transport_counter_error: (!has_counters)
                 .then(|| "the counters of the board were not read".into()),
             integrity_faults: self.faults.clone(),
-            preview_failure_message: None,
+            preview_failure_message: self.preview_failure_message.clone(),
             ready_frame_counts: capture.queued.clone().ok(),
             ready_frame_count_error: capture.queued.clone().err(),
             resources: resources.unwrap_or_else(|| resources::read(&self.processes)),

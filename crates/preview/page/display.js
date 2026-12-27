@@ -32,6 +32,13 @@ export class DisplayPanel {
     reset.addEventListener('click', () => this.change({...DEFAULTS}));
   }
 
+  clear() {
+    this.wanted.clear();
+    this.showHistogram(null);
+    this.problem.textContent = '';
+    this.accepted = this.shown = 0;
+  }
+
   select(camera) {
     if (this.camera === camera) return;
     this.camera = camera;
@@ -67,7 +74,9 @@ export class DisplayPanel {
         // The live answers may already have brought another page's later change.
         this.update({...this.known, [camera]: settings}, version);
       } catch (error) {
-        this.problem.textContent = `The change was not accepted: ${error.message}`;
+        if (this.wanted.get(camera) === settings) {
+          this.problem.textContent = `The change was not accepted: ${error.message}`;
+        }
       }
       if (this.wanted.get(camera) === settings) this.wanted.delete(camera);
     }

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cam_recorder_config::{LoadError, Session};
+use cam_recorder_config::{AppliedSession, LoadError, Session};
 use cam_recorder_model::CameraName;
 
 use crate::{SaveProblem, SessionFile, save::other_file};
@@ -78,6 +78,20 @@ impl SessionFile {
     /// The session keeps the recording directory that it found at the start, unless the
     /// file names another one.
     pub fn reload(&self) -> Result<Self, ReloadError> {
+        let now = self.read_again()?;
+        match fixed_changes(self.path(), self.session(), now.session()) {
+            None => Ok(now),
+            Some(error) => Err(error),
+        }
+    }
+
+    /// After an uncertain save, adopt the original file only if it gives all
+    /// the applied settings, including a pulse width rounded by the board.
+    pub fn confirm_save(&self, applied: &AppliedSession) -> Option<Self> {
+        self.read_again().ok().filter(|now| now.has(applied))
+    }
+
+    fn read_again(&self) -> Result<Self, ReloadError> {
         let other_file = |now| ReloadError::OtherFile {
             opened: self.loaded.opened.clone(),
             now,
@@ -90,10 +104,7 @@ impl SessionFile {
         if now.path() != self.path() {
             return Err(other_file(Some(now.loaded.path)));
         }
-        match fixed_changes(self.path(), self.session(), now.session()) {
-            None => Ok(now),
-            Some(error) => Err(error),
-        }
+        Ok(now)
     }
 }
 

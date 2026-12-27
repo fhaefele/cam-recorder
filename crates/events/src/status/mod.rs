@@ -186,10 +186,7 @@ impl RecordStatus {
             && failure.stage == crate::CleanupStage::HardwareClose
             && failure.error_type == crate::ErrorType::Hardware
         {
-            self.errors.send_text(
-                self.error_style
-                    .paint(Role::Warning, &bounded_line(&failure.message)),
-            );
+            self.warning(&failure.message);
         }
         match &mut self.form {
             Form::Text(renderer) => {
@@ -207,6 +204,14 @@ impl RecordStatus {
                 }
             }
         }
+    }
+
+    /// Shows a warning on stderr, even after the session log has closed.
+    pub fn warning(&self, message: &str) {
+        self.errors.send_text(
+            self.error_style
+                .paint(Role::Warning, &bounded_line(message)),
+        );
     }
 
     /// Counts from the events seen so far, for a session that lost its own summary.
@@ -259,7 +264,7 @@ impl RecordStatus {
     }
 
     /// The totals, or why the session did not simply stop.
-    fn proven_summary(
+    pub fn proven_summary(
         &self,
         run_directory: Option<&str>,
         artifact_paths: &[String],

@@ -2,14 +2,15 @@
 
 use crate::{
     board::{Board, Crop, End, Frame, Sent},
+    configuration::Shown,
     handover::Handover,
     limits::{Memory, ProcessorShare},
-    picture::{Excerpt, Picture, Region, step},
+    picture::{Excerpt, Picture, Region},
 };
-use cam_recorder_config::{Preview as Limits, Settings};
+use cam_recorder_config::Settings;
 use cam_recorder_display::Settings as Display;
 use cam_recorder_images::{Image, ImageLease};
-use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_model::CameraName;
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -33,48 +34,22 @@ const MEMORY_PAUSE: Duration = Duration::from_millis(20);
 pub(crate) struct ImageThread {
     pub(crate) board: Arc<Board>,
     pub(crate) handover: Arc<Handover>,
-    cameras: BTreeMap<CameraName, Shown>,
     share: ProcessorShare,
     pub(crate) memory: Memory,
-}
-
-/// What the images of a camera have to look like, and how small they get.
-struct Shown {
-    width: usize,
-    height: usize,
-    format: PixelFormat,
-    step: usize,
 }
 
 impl ImageThread {
     pub(crate) fn new(settings: &Settings, board: Arc<Board>, handover: Arc<Handover>) -> Self {
         let limits = &settings.preview;
-        let shown = |region: cam_recorder_model::ReadoutRegion| {
-            let (width, height) = (region.width() as usize, region.height() as usize);
-            let limit = |pixels: u16| usize::from(pixels);
-            Shown {
-                width,
-                height,
-                format: settings.pixel_format,
-                step: step(
-                    width,
-                    height,
-                    limit(limits.max_width),
-                    limit(limits.max_height),
-                ),
-            }
-        };
-        let cameras: BTreeMap<_, _> = settings
-            .cameras
-            .iter()
-            .map(|(&name, camera)| (name, shown(camera.settings.readout_region)))
-            .collect();
+        // A later acquisition may need the largest crop. Files from all
+        // generations, including ones still being sent, share the same limit.
+        let working = MAX_CROP_PIXELS as u64 * WORKING_BYTES_PER_PIXEL;
+        let limit = u64::from(limits.worker_memory_mib) << 20;
         Self {
             board,
             handover,
             share: ProcessorShare::new(limits.worker_cpu_percent),
-            memory: Memory::new(memory_for_files(limits, &cameras)),
-            cameras,
+            memory: Memory::new(limit.saturating_sub(working)),
         }
     }
 
@@ -100,6 +75,7 @@ impl ImageThread {
 
     fn show_images(&self) -> Result<(), String> {
         let mut excerpts = Excerpts::default();
+        let mut previous = None;
         loop {
             self.handover.want_nothing();
             if !self.board.wait_for_demand() {
@@ -108,18 +84,24 @@ impl ImageThread {
             let Some(group) = self.handover.take(|| self.board.is_stopping()) else {
                 return Ok(());
             };
+            let generation = group.generation;
+            let Some((config, wanted)) = self.board.for_images(generation) else {
+                continue;
+            };
             let work = self.share.start();
+            if previous != Some(generation) {
+                excerpts = Excerpts::default();
+                previous = Some(generation);
+            }
             let since = group.since;
-            excerpts.copy(
-                group.images(),
-                &self.cameras,
-                &self.board.wanted_crops(),
-                || self.board.is_stopping(),
-            )?;
+            excerpts.copy(group.images(), &config.cameras, &wanted, || {
+                self.board.is_stopping()
+            })?;
             drop(group);
             let (display_version, settings) = self.board.settings();
             match self.pictures(&excerpts, &settings) {
                 Some((cameras, crops)) => self.board.publish(Frame {
+                    generation,
                     since,
                     display_version,
                     cameras,
@@ -174,14 +156,6 @@ impl ImageThread {
 }
 
 type Pictures = (BTreeMap<CameraName, Sent>, Vec<(Crop, Sent)>);
-
-/// What is left of the limit for finished files.
-fn memory_for_files(limits: &Limits, cameras: &BTreeMap<CameraName, Shown>) -> u64 {
-    let largest = cameras.values().map(|camera| camera.width * camera.height);
-    let largest = largest.max().unwrap_or(0).min(MAX_CROP_PIXELS) as u64;
-    let limit = u64::from(limits.worker_memory_mib) << 20;
-    limit.saturating_sub(largest * WORKING_BYTES_PER_PIXEL)
-}
 
 /// Copies of what will be shown of one group.
 #[derive(Default)]
@@ -261,18 +235,24 @@ compile_error!("the preview needs panic = \"unwind\"");
 mod tests {
     use super::*;
     use crate::{
+        configuration::Configuration,
         handover,
         simulation::{Cameras, settings},
         status,
     };
+    use cam_recorder_model::PixelFormat;
+
+    fn board(settings: &Settings) -> Arc<Board> {
+        let config = Configuration::new(settings, &settings.preview);
+        Arc::new(Board::new(status::channel().1, config))
+    }
 
     #[test]
     fn a_panic_ends_the_preview_and_gives_the_images_back() {
         let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         let cameras = Cameras::new(&settings, 1);
-        let (_reporter, reports) = status::channel();
         let (mut feed, handover) = handover::channel(Duration::from_millis(1));
-        let images = ImageThread::new(&settings, Arc::new(Board::new(reports)), handover);
+        let images = ImageThread::new(&settings, board(&settings), handover);
         assert_eq!(feed.take_failure(), None);
 
         std::thread::scope(|scope| {
@@ -305,13 +285,17 @@ mod tests {
         let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         let cameras = Cameras::new(&settings, 1);
         let group = cameras.group(|_, _, _| 7).unwrap();
-        let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = board(&settings);
         let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
         let mut excerpts = Excerpts::default();
         let copied_one = std::cell::Cell::new(false);
         excerpts
-            .copy(&group, &images.cameras, &[], || copied_one.replace(true))
+            .copy(
+                &group,
+                &images.board.page(|page| Arc::clone(&page.config)).cameras,
+                &[],
+                || copied_one.replace(true),
+            )
             .unwrap();
         assert_eq!(excerpts.cameras.len(), 1);
         images.board.end(End::Session(None));
@@ -353,8 +337,7 @@ mod tests {
             200,
             preview,
         );
-        let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = board(&settings);
         let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
 
         // Measure the work in processor time. Waiting to be scheduled already
@@ -379,8 +362,7 @@ mod tests {
         let preview = "max_width = 1920\nmax_height = 1080\nworker_memory_mib = 256";
         let cameras = [(1, 8192, 8192, 0), (2, 8192, 8192, 0)];
         let settings = settings(&cameras, PixelFormat::Mono12, 5, preview);
-        let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = board(&settings);
         let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
         // Two groups with the largest pictures there can be.
         let pixels = MAX_CROP_PIXELS + 2 * 1920 * 1080;

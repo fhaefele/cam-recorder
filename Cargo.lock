@@ -76,7 +76,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 [[package]]
 name = "basler-framegrabber"
 version = "0.1.0"
-source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=34acfa44a8de28f24d396b012e84a4de9f33abc6#34acfa44a8de28f24d396b012e84a4de9f33abc6"
+source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=0382e435bd496073985d3e05e327ddb8c096e5cb#0382e435bd496073985d3e05e327ddb8c096e5cb"
 dependencies = [
  "basler-framegrabber-sys",
 ]
@@ -84,7 +84,7 @@ dependencies = [
 [[package]]
 name = "basler-framegrabber-sys"
 version = "0.1.0"
-source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=34acfa44a8de28f24d396b012e84a4de9f33abc6#34acfa44a8de28f24d396b012e84a4de9f33abc6"
+source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=0382e435bd496073985d3e05e327ddb8c096e5cb#0382e435bd496073985d3e05e327ddb8c096e5cb"
 dependencies = [
  "bindgen",
 ]
@@ -147,11 +147,13 @@ dependencies = [
  "cam-recorder-install",
  "cam-recorder-model",
  "cam-recorder-output",
+ "cam-recorder-preview",
  "cam-recorder-requests",
  "cam-recorder-session",
  "clap",
  "libc",
  "num-bigint",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -167,6 +169,7 @@ dependencies = [
  "cam-recorder-model",
  "libc",
  "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -355,11 +358,13 @@ dependencies = [
 name = "cam-recorder-preview"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-budget",
  "cam-recorder-config",
  "cam-recorder-display",
  "cam-recorder-events",
  "cam-recorder-images",
  "cam-recorder-model",
+ "cam-recorder-playback",
  "cam-recorder-web",
  "png",
  "rustix",
@@ -492,6 +497,22 @@ dependencies = [
  "cam-recorder-model",
  "cam-recorder-session-file",
  "proptest",
+ "tempfile",
+]
+
+[[package]]
+name = "cam-recorder-tuning-web"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-session-file",
+ "cam-recorder-tuning",
+ "cam-recorder-web",
+ "proptest",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

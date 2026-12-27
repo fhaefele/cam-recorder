@@ -1288,6 +1288,25 @@ fn recurring_camera_advice_is_reported_in_its_own_acquisition() {
         done.outcome.notices
     );
     for acquisition in 1..=16 {
+        let counts = format!("this session ({acquisition} in a row)");
+        let warnings: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Notice(n)
+                    if event.acquisition_index.get() == acquisition
+                        && n.message.contains("Faults in ") =>
+                {
+                    Some(&n.message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("SYN-1"), "{warnings:?}");
+        assert!(warnings[0].contains(&counts), "{warnings:?}");
+        assert!(warnings[0].contains(&format!("Faults in {acquisition} ")));
+        assert!(warnings[0].contains("cable, connector and port"));
         for advice in ["a second time", "SYN-0 did not confirm", "shorter exposure"] {
             assert!(
                 done.events.iter().any(|event| {
@@ -1623,6 +1642,111 @@ fn check_missing_reading(troubles: Vec<Trouble>) -> Done {
     assert_eq!(done.outcome.summary.saved_valid, 1);
     assert_eq!(done.accepted[0].acquisition, 3);
     done
+}
+
+/// The first ticket expires, then the acquisition dies during the second.
+/// Both reservations still occupy the directory worker after the restart.
+#[test]
+fn recovery_waits_for_every_abandoned_filename_before_rearming() {
+    let mut disk = vec![DiskTurn::PROMPT; 10];
+    disk[0].before_ms = 550;
+    disk[1].before_ms = 710;
+    let done = play(&Story {
+        requests_ms: vec![300, 400, 920, 1250],
+        boundary_timeout_ms: 70,
+        stop_ms: 1650,
+        troubles: vec![Trouble::Dies { ms: 420 }],
+        replacements: vec![vec![]],
+        disk,
+        ..Story::default()
+    });
+    let began = time_of(&done, "session-start");
+    // The cameras start without waiting for the disk. Its answers arrive
+    // near 850 ms and 1110 ms, after the history has filled.
+    assert!(time_of(&done, "recovery-history-ready") < began + 850 * MS);
+    assert!(time_of(&done, "recovery-complete") >= began + 1110 * MS);
+    assert_eq!(
+        rejections(&done),
+        [
+            RejectionReason::FilenameUnavailable,
+            RejectionReason::ShuttingDown,
+            RejectionReason::NotArmed,
+        ],
+        "{}",
+        done.log()
+    );
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    assert_eq!(done.accepted[0].acquisition, 2);
+}
+
+#[test]
+fn a_stalled_filename_during_recovery_allows_stop_and_has_its_own_deadline() {
+    let limit = crate::Limits::default().files.as_millis() as u64;
+    for cancel in [true, false] {
+        let done = play(&Story {
+            requests_ms: vec![400, 920],
+            stop_ms: if cancel { 1050 } else { limit + 2000 },
+            troubles: vec![Trouble::Dies { ms: 420 }],
+            replacements: vec![vec![]],
+            disk_hangs_ms: Some(350),
+            ..Story::default()
+        });
+        assert_eq!(done.count("recovery-history-ready"), 1);
+        assert_eq!(done.count("recovery-complete"), 0);
+        assert_eq!(done.count("acknowledgement"), 0);
+        let replacement = done
+            .events
+            .iter()
+            .filter(|event| event.acquisition_index.get() == 2);
+        for event in replacement {
+            match &event.body {
+                EventBody::TriggerEligibility(state) => assert!(!state.eligible),
+                EventBody::Lifecycle(state) => {
+                    assert_ne!(state.state, cam_recorder_events::LifecycleState::Armed);
+                }
+                _ => {}
+            }
+        }
+        if cancel {
+            assert_eq!(done.count("recovery-cancelled"), 1);
+            assert_eq!(done.outcome.problem, None);
+        } else {
+            let elapsed = time_of(&done, "recovery-failed") - time_of(&done, "recovery-restarting");
+            assert!(
+                (limit * MS..(limit + 100) * MS).contains(&elapsed),
+                "{elapsed}"
+            );
+            let problem = done.outcome.problem.unwrap();
+            assert_eq!(problem.kind, ErrorType::Timeout);
+            assert!(problem.message.contains("filename"), "{problem:?}");
+        }
+    }
+}
+
+#[test]
+fn an_expired_filename_wait_prevents_starting_a_second_replacement() {
+    let limit = crate::Limits::default().files.as_millis() as u64;
+    let done = play(&Story {
+        requests_ms: vec![400],
+        troubles: vec![Trouble::Dies { ms: 420 }],
+        disk_hangs_ms: Some(350),
+        replacements: vec![vec![Trouble::Dies { ms: 100 }], vec![]],
+        // The first replacement starts the wait. The second opens in time,
+        // but the recorder is suspended before it can request pulses.
+        restart_pauses_ms: vec![0, limit],
+        stop_ms: limit + 2000,
+        ..Story::default()
+    });
+    assert_eq!(done.count("startup"), 3, "{}", done.log());
+    assert_eq!(done.count("recovery-started"), 2);
+    assert_eq!(done.count("recovery-complete"), 0);
+    assert_eq!(done.count("recovery-failed"), 1);
+    // Even a start immediately followed by a stop would count here.
+    assert_eq!(done.starts, 0, "{}", done.log());
+    let problem = done.outcome.problem.unwrap();
+    assert_eq!(problem.kind, ErrorType::Timeout);
+    assert!(problem.message.contains("filename"), "{problem:?}");
 }
 
 #[test]
