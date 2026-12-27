@@ -458,15 +458,7 @@ impl<C: Cameras> Capture<C> {
         let later = self.context.read_counts(true, || has_ended);
         let lost = self.context.names.iter();
         let last = LastCounts {
-            boundaries: QuietBoundaries {
-                earlier: quiet.earlier,
-                // Earlier proof can survive a possible counter wrap. With no
-                // final pulse reading, only elapsed time rules out a transfer.
-                is_none_on_its_way: later.is_none_on_its_way(stopped)
-                    || (quiet.is_none_on_its_way && later.reading.pulse_count.is_ok()),
-                later: later.reading,
-                is_complete: later.has_all && !later.is_uncertain,
-            },
+            boundaries: later.final_boundaries(stopped, quiet),
             // Last, because the driver can still lose an image of the last pulses.
             lost: lost
                 .map(|&camera| (camera, self.context.cameras.lost_images(camera)))
@@ -584,6 +576,19 @@ fn wait_until(give_up: Instant, is_true: impl Fn() -> bool) -> bool {
 }
 
 impl Counts {
+    fn final_boundaries(self, stopped: Instant, quiet: QuietBoundaries) -> QuietBoundaries {
+        // A settled reading can prove the end even if the counter could
+        // have wrapped by now. A provisional one can count a single image
+        // both waiting and delivered. Keep only proof the last counts repeat.
+        let confirmed = quiet.settled() && quiet.later == self.reading;
+        QuietBoundaries {
+            earlier: quiet.earlier,
+            is_none_on_its_way: confirmed || self.is_none_on_its_way(stopped),
+            later: self.reading,
+            is_complete: self.has_all && !self.is_uncertain,
+        }
+    }
+
     /// Whether no image can come any more after the pulses have `stopped`. Nothing shows an
     /// image that is being transferred, so a missing one has some time to come.
     fn is_none_on_its_way(&self, stopped: Instant) -> bool {
@@ -1107,6 +1112,57 @@ mod tests {
     use super::*;
 
     const INTERVAL: Duration = Duration::from_micros(3090);
+
+    #[test]
+    fn only_a_repeated_settled_reading_can_prove_the_last_transfer() {
+        let reading = |received, queued| BoundaryReading {
+            cameras: [(
+                CameraName::Camera1,
+                Deliveries {
+                    received,
+                    queued: Ok(queued),
+                },
+            )]
+            .into(),
+            pulse_count: Ok(11),
+        };
+        let stopped = Instant::now();
+        let finish = |quiet, reading| {
+            Counts {
+                began: stopped,
+                reading,
+                all_answered: false,
+                is_uncertain: false,
+                has_all: true,
+            }
+            .final_boundaries(stopped, quiet)
+        };
+
+        // A transfer moved from the queue to delivered during the count.
+        // Ten delivered and the same tenth image still counted as queued
+        // appeared to account for eleven pulses at the deadline.
+        let provisional = QuietBoundaries {
+            earlier: Some(reading(9, 1)),
+            later: reading(10, 1),
+            is_none_on_its_way: true,
+            is_complete: true,
+        };
+        assert!(!finish(provisional, reading(10, 0)).is_none_on_its_way);
+
+        let quiet = QuietBoundaries {
+            earlier: Some(reading(11, 0)),
+            later: reading(11, 0),
+            is_none_on_its_way: true,
+            is_complete: true,
+        };
+        assert!(finish(quiet.clone(), reading(11, 0)).settled());
+        let mut changed = reading(11, 0);
+        changed.pulse_count = Ok(12);
+        assert!(!finish(quiet.clone(), changed).is_none_on_its_way);
+        let mut failed = reading(11, 0);
+        failed.pulse_count = Err(CameraError::failed("no final count"));
+        assert!(!finish(quiet, failed).is_none_on_its_way);
+    }
 
     #[test]
     fn a_boundary_request_belongs_to_one_capture() {
