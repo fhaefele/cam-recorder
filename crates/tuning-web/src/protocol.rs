@@ -47,7 +47,7 @@ struct Body {
     id: String,
     version: Object<Counter>,
     lease: Option<Object<Counter>>,
-    request: Edit,
+    request: BrowserRequest,
 }
 
 #[derive(Deserialize)]
@@ -84,7 +84,7 @@ fn counter(run: RunId, number: u64) -> Value {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum Edit {
+enum BrowserRequest {
     Claim,
     TakeOver,
     Release,
@@ -116,8 +116,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Order> {
     let (run, number) = version.parse()?;
     let version = Version { run, number };
     let command = match (request, lease) {
-        (Edit::Claim, None) => Command::Claim { version },
-        (Edit::TakeOver, None) => Command::TakeOver { version },
+        (BrowserRequest::Claim, None) => Command::Claim { version },
+        (BrowserRequest::TakeOver, None) => Command::TakeOver { version },
         (edit, Some(Object(lease))) => {
             let (run, number) = lease.parse()?;
             let lease = Lease { run, number };
@@ -137,12 +137,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Order> {
     })
 }
 
-fn controlled(edit: Edit) -> Option<Request> {
+fn controlled(edit: BrowserRequest) -> Option<Request> {
     Some(match edit {
-        Edit::Claim | Edit::TakeOver => return None,
-        Edit::Release => Request::Release,
-        Edit::Unlock => Request::Unlock,
-        Edit::Stage(Object(draft)) => Request::Stage(TunedValues {
+        BrowserRequest::Claim | BrowserRequest::TakeOver => return None,
+        BrowserRequest::Release => Request::Release,
+        BrowserRequest::Unlock => Request::Unlock,
+        BrowserRequest::Stage(Object(draft)) => Request::Stage(TunedValues {
             pixel_format: draft.pixel_format.parse().ok()?,
             frame_rate_hz: draft.frame_rate_hz,
             pre_trigger_frames: draft.pre_trigger_frames,
@@ -153,26 +153,26 @@ fn controlled(edit: Edit) -> Option<Request> {
                 .map(|(name, camera)| Some((name.parse().ok()?, camera.0)))
                 .collect::<Option<_>>()?,
         }),
-        Edit::Copy(key) => {
+        BrowserRequest::Copy(key) => {
             let Field::Camera(name, field) = key.parse().ok()? else {
                 return None;
             };
             Request::Copy(name, field)
         }
-        Edit::Reset(key) => Request::Reset(key.parse().ok()?),
-        Edit::Discard => Request::Discard,
-        Edit::UseSuggestion(kind) => Request::UseSuggestion(match kind.as_str() {
+        BrowserRequest::Reset(key) => Request::Reset(key.parse().ok()?),
+        BrowserRequest::Discard => Request::Discard,
+        BrowserRequest::UseSuggestion(kind) => Request::UseSuggestion(match kind.as_str() {
             "lower-rate" => SuggestionKind::LowerRate,
             "shorter-exposure" => SuggestionKind::ShorterExposure,
             "smaller-region" => SuggestionKind::SmallerRegion,
             _ => return None,
         }),
-        Edit::Apply => Request::Apply,
-        Edit::EditRegion(name) => Request::EditRegion(name.parse().ok()?),
-        Edit::EndRegionEdit => Request::EndRegionEdit,
-        Edit::Lock => Request::Lock,
-        Edit::Save => Request::Save,
-        Edit::Reload => Request::Reload,
+        BrowserRequest::Apply => Request::Apply,
+        BrowserRequest::EditRegion(name) => Request::EditRegion(name.parse().ok()?),
+        BrowserRequest::EndRegionEdit => Request::EndRegionEdit,
+        BrowserRequest::Lock => Request::Lock,
+        BrowserRequest::Save => Request::Save,
+        BrowserRequest::Reload => Request::Reload,
     })
 }
 
