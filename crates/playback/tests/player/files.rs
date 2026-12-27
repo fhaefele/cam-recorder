@@ -309,7 +309,10 @@ fn a_selection_that_fails_leaves_the_old_one() {
     assert_eq!(browser.recording()["filename"], "a.h5");
     let list = browser.list();
     assert_eq!(list["entries"][1]["error"], problem);
-    assert_eq!(list["selected_id"], list["entries"][0]["id"]);
+    assert_eq!(
+        browser.recording()["recording_id"],
+        list["entries"][0]["id"]
+    );
 
     // After a repair it can be selected under the same ID.
     Recording::simple(2).write(&path("b.h5"));

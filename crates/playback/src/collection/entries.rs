@@ -36,7 +36,6 @@ pub enum EntryState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Overview {
     pub recordings: Vec<Listed>,
-    pub selected: Option<RecordingId>,
     pub omitted_failures: usize,
     pub directory_problem: Option<String>,
 }
@@ -294,7 +293,6 @@ impl Entries {
         });
         Overview {
             recordings: recordings.collect(),
-            selected: self.selected,
             omitted_failures: failures.saturating_sub(MAX_FAILURES),
             directory_problem: self.directory_problem.clone(),
         }

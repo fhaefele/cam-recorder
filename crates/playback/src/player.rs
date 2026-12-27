@@ -2,13 +2,12 @@
 //!
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
-//! | `GET /api/workspace` | | What this server offers |
 //! | `GET /api/collection` | | The list of recordings |
 //! | `POST /api/selection` | `id` | Like `/api/recording`, for all browsers from now on |
 //! | `GET /api/recording` | `recording_id` | Cameras and positions, or `null` if nothing is selected |
 //! | `GET /api/frame` | `recording_id`, `position`, `alignment`, `settings`, `reduction` | A [packet](cam_recorder_web::packet) with one PNG file per image |
 //!
-//! Every request except the first can name the `collection_id` that it is about,
+//! Every request can name the `collection_id` that it is about,
 //! and `/api/frame` must. Errors have a text for the operator: 422 if the
 //! request cannot be fulfilled and 503 if it can be repeated soon.
 
@@ -62,7 +61,6 @@ impl Player {
     pub fn answer(&self, request: &Request) -> Option<Response> {
         type Route = fn(&Player, &Query) -> Result<Response>;
         let (method, route): (_, Route) = match request.path.as_str() {
-            "/api/workspace" => (Method::Get, Self::workspace),
             "/api/collection" => (Method::Get, Self::list),
             "/api/selection" => (Method::Post, Self::select),
             "/api/recording" => (Method::Get, Self::recording),
@@ -77,10 +75,6 @@ impl Player {
             Problem::Refused(problem) => Response::error(422, &problem),
             Problem::Busy => Response::error(503, "the viewer is busy"),
         }))
-    }
-
-    fn workspace(&self, _: &Query) -> Result<Response> {
-        Ok(Response::json(&json!({ "live": false, "player": true })))
     }
 
     fn list(&self, query: &Query) -> Result<Response> {
@@ -108,7 +102,6 @@ impl Player {
         Ok(Response::json(&json!({
             "collection_id": self.collection.id(),
             "entries": entries,
-            "selected_id": overview.selected.map(|id| id.0.to_string()),
             "watch": self.collection.watch(),
             "omitted_failures": overview.omitted_failures,
             "directory_error": overview.directory_problem,
@@ -291,7 +284,6 @@ struct CameraDocument<'a> {
     /// How far the image has to be turned clockwise to be upright.
     turn_clockwise: u16,
     pixel_format: &'static str,
-    bit_depth: u32,
     settings: Option<&'a cam_recorder_recording::Attributes>,
     timing: Option<&'a cam_recorder_recording::Attributes>,
 }
@@ -306,7 +298,6 @@ impl<'a> CameraDocument<'a> {
             // The stored image is turned this far counter-clockwise.
             turn_clockwise: shown.orientation.degrees(),
             pixel_format: shown.format.name(),
-            bit_depth: shown.format.significant_bits(),
             settings: stored.settings.as_ref(),
             timing: stored.timing.as_ref(),
         }
