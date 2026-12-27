@@ -433,7 +433,8 @@ fn accounting(stored: &mut Stored, path: &str, camera: &CameraContent) -> Result
     )?;
     let latencies = frames.iter().map(|frame| match frame {
         Ok(frame) => frame.image.acquisition_latency_ns as i64,
-        Err(_) => 0,
+        // Nobody measures it for a frame that failed.
+        Err(_) => -1,
     });
     stored.numbers(
         &format!("{path}/accounting/acquisition_latency_ns"),

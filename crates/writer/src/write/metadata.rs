@@ -331,7 +331,9 @@ fn write_accounting(group: &Group, camera: &CameraContent) -> Result<(), Failure
     }
     let latency = |frame: &Received<CapturedImage>| {
         let frame = frame.as_ref();
-        signed(frame.map_or(0, |frame| frame.image.acquisition_latency_ns))
+        frame.map_or(Ok(UNKNOWN_TIME), |frame| {
+            signed(frame.image.acquisition_latency_ns)
+        })
     };
     let latencies = camera.frames.frames.iter().map(latency);
     let latencies = latencies.collect::<Result<Vec<_>, _>>()?;
