@@ -131,6 +131,8 @@ struct Sent {
     images: BTreeMap<CameraName, Delivered>,
     /// An image without a number was counted, which may have been none.
     is_uncertain: bool,
+    /// When the most recent report before the final one finished.
+    counters_reported: Option<Instant>,
     /// The counters of the board were read once more after the pulses, and reported.
     has_last_counters: bool,
     /// The last counts were read, so nothing may follow that they do not contain.
@@ -218,6 +220,7 @@ impl<C: Cameras> Capture<C> {
             sent: Mutex::new(Sent {
                 images: images.collect(),
                 is_uncertain: false,
+                counters_reported: None,
                 has_last_counters: false,
                 is_final: false,
             }),
@@ -375,6 +378,13 @@ impl<C: Cameras> Capture<C> {
         let has_ended = wait_until(give_up.max(least), || self.has_delivered());
         // Without their last reading of the counters nobody can prove the last images.
         self.wait_for_observers(give_up.max(least));
+        // A periodic reading can still have been in progress at the stop. Give the
+        // final reading that time back, within the extra second for ending the threads.
+        let reported = self.context.sent().counters_reported;
+        if let Some(at) = reported.filter(|&at| at > stopped) {
+            let overlap = (at - stopped).min(ENDING_TIME);
+            wait_until(give_up + overlap, || self.context.sent().has_last_counters);
+        }
         let later = self.context.read_counts(true, || has_ended);
         let lost = self.context.names.iter();
         let last = LastCounts {
@@ -933,6 +943,9 @@ impl<C: Cameras> Context<C> {
         if !sent.is_final {
             self.shared.out.send(report);
             sent.has_last_counters = is_last;
+            if !is_last {
+                sent.counters_reported = Some(Instant::now());
+            }
         }
     }
 }
