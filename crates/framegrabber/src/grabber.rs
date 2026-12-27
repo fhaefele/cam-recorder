@@ -1,10 +1,14 @@
 //! What this program needs from the frame grabber. Tests put a fake in its place.
 
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use basler_framegrabber::{
     APPLET, Board, Camera, Count, Counter, Error, Frame, Image, OpenFailure, Parameter, Result,
-    Wait, parameter::Setting,
+    Wait,
+    parameter::{Limits, Number, Setting},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError};
 
@@ -26,8 +30,12 @@ pub trait Installation: Send + 'static {
     ) -> std::result::Result<Self::Grabber, OpenFailure>;
 
     /// The electrical settings of the front connector. The board keeps them, and only
-    /// a tool of the vendor can read them.
-    fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError>;
+    /// a tool of the vendor can read them. After `longest` they are unknown.
+    fn front_gpio_bank(
+        &self,
+        board_index: u64,
+        longest: Duration,
+    ) -> std::result::Result<GpioBank, CameraError>;
 
     /// How the board is connected to the computer.
     fn connection(&self) -> io::Result<BoardConnection>;
@@ -47,6 +55,13 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
     fn cameras(&self) -> Vec<Camera>;
     fn read<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>) -> Result<T::Reading>;
     fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()>;
+    fn limits<T: Number + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+    ) -> Result<Limits<T>>;
+    /// The description of its settings that the camera brings along, an XML document.
+    fn camera_xml(&self, channel: u32) -> Result<Vec<u8>>;
     fn clock_hz(&self, channel: u32) -> Result<u64>;
     fn counter(&self, channel: u32, counter: Counter) -> Result<Count>;
     /// The counters of a camera by name. [`Board::link_errors`] refuses this while a
@@ -84,8 +99,16 @@ impl Installation for InstalledBoard {
         Board::open(board_serial, cameras)
     }
 
-    fn front_gpio_bank(&self, board_index: u64) -> std::result::Result<GpioBank, CameraError> {
-        gpio_bank::read(board_index)
+    fn front_gpio_bank(
+        &self,
+        board_index: u64,
+        longest: Duration,
+    ) -> std::result::Result<GpioBank, CameraError> {
+        // Such a program opens no board, so it must not reach one through the tool either.
+        if !cfg!(feature = "sdk") {
+            return Err(CameraError::failed("built without the Framegrabber SDK"));
+        }
+        gpio_bank::read(board_index, longest)
     }
 
     fn connection(&self) -> io::Result<BoardConnection> {
@@ -115,6 +138,18 @@ impl FrameGrabber for Board {
 
     fn write<T: Readable>(&self, channel: u32, parameter: Parameter<T>, value: T) -> Result<()> {
         self.write(channel, parameter, value).map(drop)
+    }
+
+    fn limits<T: Number + 'static>(
+        &self,
+        channel: u32,
+        parameter: Parameter<T>,
+    ) -> Result<Limits<T>> {
+        self.limits(channel, parameter)
+    }
+
+    fn camera_xml(&self, channel: u32) -> Result<Vec<u8>> {
+        self.camera_xml(channel)
     }
 
     fn clock_hz(&self, channel: u32) -> Result<u64> {

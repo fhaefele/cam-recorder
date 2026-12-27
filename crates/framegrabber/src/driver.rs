@@ -1,19 +1,19 @@
 //! Opening the board, setting everything up, and giving it back.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use basler_framegrabber::{
-    Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
+    Camera, Error, OpenFailure as NotOpened, OutputState,
     parameter::{
         FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
         LINK_CONFIGURATION_STATUS, RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE,
-        ReadOnly, SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
+        SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
     },
 };
-use cam_recorder_camera_process::{CameraDriver, OpenFailure};
+use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
-    driver_buffers,
+    CAMERA_MODEL, CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened,
+    ReleaseReport, RequestedCamera, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
@@ -22,6 +22,7 @@ use cam_recorder_model::CameraName;
 use crate::{
     cameras::RealCameras,
     configuration::{self, Connected},
+    discovery,
     error::Channels,
     gpio_bank::{self, GpioBank},
     grabber::{FRONT_CONNECTOR, FrameGrabber, Installation},
@@ -29,9 +30,12 @@ use crate::{
 
 /// The part of an opening that the library does. With two cameras it takes about 2 s.
 const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
-const CAMERA_MODEL: &str = "a2A2448-210cm";
-/// The board that the library opens, as the number for the vendor's tool. A cleanup has no
-/// settings that could name it.
+/// What a search or a cleanup keeps of its time to report, after the board was given back and
+/// the bank was read. Without that the process would end itself, and the cameras that it has
+/// found would be lost.
+const REPORTING: Duration = Duration::from_secs(1);
+/// The board that the library opens, as the number for the vendor's tool. A cleanup and a
+/// discovery have no settings that could name it.
 const OPENED_BOARD: u64 = 0;
 /// With this clock a tick is a nanosecond.
 const CLOCK_HZ: u64 = 1_000_000_000;
@@ -66,12 +70,12 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let board = board_serial(&request.hardware.board_serial);
         let cameras = request.cameras.values();
         let serials: Vec<_> = cameras.map(|camera| camera.hardware_id.clone()).collect();
+        let bank = self.check_bank(request.front_gpio_board_index, gpio_bank::LONGEST_READ);
         // This stops the generators and puts both outputs to ground before it searches
-        // the cameras.
-        let index = request.front_gpio_board_index;
+        // the cameras. It is done with a wrong or unknown bank as well, because an earlier
+        // process may have left an output on.
         let opened = self.installation.open(Some(&board), &serials);
-        let grabber = opened.map_err(|failure| self.not_opened(failure, index))?;
-        let bank = self.check_bank(index);
+        let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
         let channels = Channels::new(&grabber, request);
         match self.set_up(&grabber, &channels, request, &bank) {
             Ok((opened, generator)) => {
@@ -80,19 +84,44 @@ impl<I: Installation> CameraDriver for Driver<I> {
             }
             Err(error) => Err(OpenFailure {
                 error,
-                released: Some(Box::new(give_back(grabber, &channels, bank))),
+                released: Some(Box::new(judged(give_back(grabber, &channels), bank))),
             }),
         }
     }
 
-    fn clean_up(self) -> ReleaseReport {
+    fn discover(self) -> Discovery {
+        // Not knowing it is no reason to hide the cameras.
+        let connection = self.installation.connection().ok();
+        let begin = Instant::now();
         match self.installation.open(None, &[]) {
             Ok(grabber) => {
-                let bank = self.check_bank(OPENED_BOARD);
-                give_back(grabber, &Channels::default(), bank)
+                let found = Ok(discovery::inventory(&grabber, connection));
+                let report = give_back(grabber, &Channels::default());
+                Discovery {
+                    found,
+                    released: Some(judged(report, self.bank_after(begin))),
+                }
             }
             Err(failure) => {
-                let failure = self.not_opened(failure, OPENED_BOARD);
+                let failure = not_opened(failure, || self.bank_after(begin));
+                Discovery {
+                    found: Err(failure.error),
+                    released: failure.released.map(|report| *report),
+                }
+            }
+        }
+    }
+
+    fn clean_up(self) -> ReleaseReport {
+        let begin = Instant::now();
+        match self.installation.open(None, &[]) {
+            Ok(grabber) => {
+                // Nothing comes before this, because the outputs may be on.
+                let report = give_back(grabber, &Channels::default());
+                judged(report, self.bank_after(begin))
+            }
+            Err(failure) => {
+                let failure = not_opened(failure, || self.bank_after(begin));
                 let unknown = || Err(failure.error.clone());
                 failure.released.map_or_else(
                     || ReleaseReport {
@@ -207,8 +236,11 @@ impl<I: Installation> Driver<I> {
     }
 
     /// Fails unless an output that is set to ground is known to be low.
-    fn check_bank(&self, board_index: u64) -> Result<(), CameraError> {
-        let bank = self.installation.front_gpio_bank(board_index)?;
+    ///
+    /// Call this only while the board is not open in this process. The vendor's tool crashes
+    /// much more often then.
+    fn check_bank(&self, board_index: u64, longest: Duration) -> Result<(), CameraError> {
+        let bank = self.installation.front_gpio_bank(board_index, longest)?;
         if bank != GpioBank::REQUIRED {
             return Err(CameraError::failed(format_args!(
                 "front GPIO bank 0 must be configured {}; persistent gpioTool settings are {bank}",
@@ -218,17 +250,10 @@ impl<I: Installation> Driver<I> {
         Ok(())
     }
 
-    /// The library has given back what it could.
-    fn not_opened(&self, failure: NotOpened, board_index: u64) -> OpenFailure {
-        let mut failure = not_opened(failure);
-        if let Some(report) = &mut failure.released
-            && report.outputs_are_safe()
-        {
-            let bank = self.check_bank(board_index);
-            report.triggers_stopped = bank.clone();
-            report.acknowledgement_low = bank;
-        }
-        failure
+    /// [`Self::check_bank`] with the time that is left in a search or a cleanup that began then.
+    fn bank_after(&self, begin: Instant) -> Result<(), CameraError> {
+        let left = (SHORT_RUN_LIMIT - REPORTING).saturating_sub(begin.elapsed());
+        self.check_bank(OPENED_BOARD, left)
     }
 }
 
@@ -289,12 +314,7 @@ fn connected<'a>(
         let camera = camera.ok_or_else(|| CameraError::CamerasMissing {
             missing: vec![request.hardware_id.clone()],
         })?;
-        if camera.model != CAMERA_MODEL {
-            return Err(CameraError::failed(format_args!(
-                "unsupported camera model {} of {name}, expected {CAMERA_MODEL}",
-                camera.model
-            )));
-        }
+        check_camera_model(name, &camera.model)?;
         let channel = camera.dma;
         Ok((name, Connected { channel, request }))
     };
@@ -311,23 +331,19 @@ fn inspect(
     applied: &CameraReadback,
     frame_rate_hz: f64,
 ) -> Result<CameraFacts, CameraError> {
-    let read = |parameter: Parameter<f64, ReadOnly>| {
-        let value = grabber.read(channel, parameter);
-        let value = value.map_err(|error| channels.error(error))?;
-        if value.is_finite() && value > 0.0 {
-            return Ok(value);
+    let limits = limits(grabber, channel, applied.settings.exposure_time_us);
+    let limits = limits.map_err(|error| channels.error(error))?;
+    for (value, setting) in [
+        (limits.sensor_hz, RESULTING_ACQUISITION_FRAME_RATE.name()),
+        (limits.link_hz, RESULTING_TRANSFER_FRAME_RATE.name()),
+        (limits.readout_us, SENSOR_READOUT_TIME.name()),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(CameraError::failed(format_args!(
+                "{name} reports the unusable {setting} {value}"
+            )));
         }
-        let setting = parameter.name();
-        Err(CameraError::failed(format_args!(
-            "{name} reports the unusable {setting} {value}"
-        )))
-    };
-    let limits = CameraLimits {
-        sensor_hz: read(RESULTING_ACQUISITION_FRAME_RATE)?,
-        link_hz: read(RESULTING_TRANSFER_FRAME_RATE)?,
-        exposure_us: applied.settings.exposure_time_us,
-        readout_us: read(SENSOR_READOUT_TIME)?,
-    };
+    }
     limits
         .check(name, frame_rate_hz)
         .map_err(CameraError::failed)?;
@@ -339,7 +355,7 @@ fn inspect(
     let link = grabber.read(channel, LINK_CONFIGURATION_STATUS);
     Ok(CameraFacts {
         model: CAMERA_MODEL.to_owned(),
-        connector: port as u8 + 1,
+        connector: connector(port),
         channel: channel as u8,
         driver_buffers: driver_buffers(shape, frame_rate_hz),
         sensor_readout_us: limits.readout_us,
@@ -350,6 +366,25 @@ fn inspect(
     })
 }
 
+/// What the camera reports for its current settings, of which this is the exposure.
+pub fn limits(
+    grabber: &impl FrameGrabber,
+    channel: u32,
+    exposure_us: f64,
+) -> Result<CameraLimits, Error> {
+    Ok(CameraLimits {
+        sensor_hz: grabber.read(channel, RESULTING_ACQUISITION_FRAME_RATE)?,
+        link_hz: grabber.read(channel, RESULTING_TRANSFER_FRAME_RATE)?,
+        exposure_us,
+        readout_us: grabber.read(channel, SENSOR_READOUT_TIME)?,
+    })
+}
+
+/// The number that is printed at the connector.
+pub fn connector(port: u32) -> u8 {
+    port as u8 + 1
+}
+
 /// The camera works also with a slower link, but it can carry fewer images.
 fn slow_link(name: CameraName, facts: &CameraFacts) -> Option<String> {
     let link = facts.link.as_ref().ok()?;
@@ -358,21 +393,27 @@ fn slow_link(name: CameraName, facts: &CameraFacts) -> Option<String> {
     })
 }
 
-/// Makes the outputs safe and gives the board back. Tries every step. With another `bank`
-/// than the required one, ground is written as well, but it proves no level.
-fn give_back(
-    grabber: impl FrameGrabber,
-    channels: &Channels,
-    bank: Result<(), CameraError>,
-) -> ReleaseReport {
+/// Puts the outputs to ground and gives the board back. Tries every step. Only [`judged`] says
+/// whether ground is low.
+fn give_back(grabber: impl FrameGrabber, channels: &Channels) -> ReleaseReport {
     let triggers_stopped = stop_generators(&grabber).and(ground_trigger_output(&grabber));
     let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
     ReleaseReport {
-        triggers_stopped: done(triggers_stopped).and(bank.clone()),
-        acknowledgement_low: done(acknowledgement_low).and(bank),
+        triggers_stopped: done(triggers_stopped),
+        acknowledgement_low: done(acknowledgement_low),
         released: done(released),
+    }
+}
+
+/// The report about outputs at ground. With another `bank` than the required one, or an unknown
+/// one, that proves no level.
+fn judged(report: ReleaseReport, bank: Result<(), CameraError>) -> ReleaseReport {
+    ReleaseReport {
+        triggers_stopped: report.triggers_stopped.and(bank.clone()),
+        acknowledgement_low: report.acknowledgement_low.and(bank),
+        released: report.released,
     }
 }
 
@@ -390,8 +431,12 @@ pub fn ground_trigger_output(grabber: &impl FrameGrabber) -> Result<(), Error> {
     grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_0, FrontOutput::Ground)
 }
 
-/// Takes ground for low.
-fn not_opened(NotOpened { error, outputs }: NotOpened) -> OpenFailure {
+/// The library has given back what it could. Asks for the `bank` only if the outputs are at
+/// ground.
+fn not_opened(
+    NotOpened { error, outputs }: NotOpened,
+    bank: impl FnOnce() -> Result<(), CameraError>,
+) -> OpenFailure {
     let none = Channels::default();
     let (cause, released) = match error {
         Error::Cleanup {
@@ -418,7 +463,7 @@ fn not_opened(NotOpened { error, outputs }: NotOpened) -> OpenFailure {
         released: match outputs {
             OutputState::Untouched => None,
             // The board was open for this, which has stopped its generators.
-            OutputState::Grounded => report(Ok(())),
+            OutputState::Grounded => report(bank()),
             OutputState::Unknown => report(Err(cause.clone())),
         },
         error: cause,

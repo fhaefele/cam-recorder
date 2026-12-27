@@ -3,12 +3,14 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
-    CaptureFault, CaptureStart, CompletedGroup, CounterReading, CounterReport, Deliveries,
-    ExitReason, FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input,
-    InputSample, LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest,
-    Opened, PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
-    StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    BoardConnection, BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts,
+    CameraLimits, CameraState, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup,
+    CounterReading, CounterReport, CurrentSettings, Deliveries, Discovery, ExitReason, FailedImage,
+    FoundCamera, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, Inventory,
+    LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PciLink,
+    PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
+    SettingRange, SettingRanges, StartCapture, StopCapture, Switched, ToCameras, TriggerRouting,
+    VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -125,12 +127,7 @@ fn from_cameras() -> Vec<FromCameras> {
     };
     vec![
         FromCameras::Opened(Ok(Opened {
-            board: BoardFacts {
-                serial: "board".to_owned(),
-                model: "synthetic board".to_owned(),
-                applet: "synthetic applet".to_owned(),
-                sdk_version: "1.2".to_owned(),
-            },
+            board: board(),
             applied: Readback {
                 frame_rate_hz: 199.5,
                 pulse_width_us: 40.0,
@@ -259,7 +256,100 @@ fn from_cameras() -> Vec<FromCameras> {
         }),
         FromCameras::Fault(CaptureFault::Other(error())),
         FromCameras::CleanedUp(report()),
+        FromCameras::Found(Discovery {
+            found: Ok(inventory()),
+            released: Some(report()),
+        }),
+        FromCameras::Found(Discovery {
+            found: Err(error()),
+            released: None,
+        }),
     ]
+}
+
+fn board() -> BoardFacts {
+    BoardFacts {
+        serial: "board".to_owned(),
+        model: "synthetic board".to_owned(),
+        applet: "synthetic applet".to_owned(),
+        sdk_version: "1.2".to_owned(),
+    }
+}
+
+fn inventory() -> Inventory {
+    // Every number is another one, so that no two fields can be exchanged.
+    let mut number = 300.0;
+    let mut range = |step: Option<f64>| {
+        number += 2.0;
+        Ok(SettingRange {
+            lowest: number,
+            highest: number + 1.0,
+            step,
+        })
+    };
+    let state = CameraState {
+        settings: CurrentSettings {
+            offset_x: Ok(211),
+            offset_y: Ok(212),
+            width: Ok(213),
+            height: Ok(214),
+            pixel_format: Ok("format".to_owned()),
+            exposure_time_us: Ok(215.0),
+            gain_db: Ok(216.0),
+            black_level: Ok(217.0),
+            gamma: Err(CameraError::Failed("no gamma".to_owned())),
+            reverse_horizontal: Ok(false),
+            reverse_vertical: Ok(true),
+        },
+        pixel_formats: Ok(vec![PixelFormat::Mono8, PixelFormat::Mono12]),
+        limits: Ok(CameraLimits {
+            sensor_hz: 201.0,
+            link_hz: 202.0,
+            exposure_us: 203.0,
+            readout_us: 204.0,
+        }),
+        ranges: SettingRanges {
+            offset_x: range(Some(4.0)),
+            offset_y: range(None),
+            width: range(None),
+            height: range(None),
+            exposure_time_us: range(None),
+            gain_db: range(None),
+            black_level: range(None),
+            gamma: range(None),
+            frame_rate_hz: range(None),
+            pulse_width_us: range(None),
+        },
+        trigger: TriggerRouting {
+            area_trigger_mode: Ok("mode".to_owned()),
+            link_trigger_source: Ok("source".to_owned()),
+            trigger_state: Ok("state".to_owned()),
+            pulse_width_us: Ok(205.0),
+        },
+    };
+    let camera = |connector, state| FoundCamera {
+        serial: format!("camera {connector}"),
+        model: "synthetic".to_owned(),
+        connector,
+        channel: 7 + connector,
+        link: Ok(format!("CXP6_X{connector}")),
+        state,
+    };
+    let link = |lanes| PciLink {
+        gigatransfers_per_s: 8.5,
+        lanes,
+    };
+    Inventory {
+        board: board(),
+        connection: Some(BoardConnection {
+            current: link(4),
+            highest: link(16),
+        }),
+        cameras: vec![
+            camera(1, Ok(state)),
+            camera(3, Err(CameraError::Failed("unreadable".to_owned()))),
+        ],
+    }
 }
 
 /// Reads all messages of `bytes`.
@@ -339,7 +429,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (10, 17_276_060_978_017_822_917, 11_067_652_017_617_890_689),
+        (11, 8_985_004_576_502_068_391, 14_812_247_098_572_024_017),
         "{structure}"
     );
 }

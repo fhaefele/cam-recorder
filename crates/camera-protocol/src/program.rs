@@ -4,7 +4,7 @@ use cam_recorder_images::WRITABLE_MEMORY_EXIT_CODE;
 
 /// What the recorder starts the camera program for, its last argument.
 ///
-/// Standard input is the socket to the recorder in both cases.
+/// Standard input is always the socket to the recorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// Serve the recorder for one session.
@@ -12,15 +12,18 @@ pub enum Role {
     /// Stop the pulses, lower the outputs, report and end. The recorder asks for
     /// this after a camera process ended without doing so.
     CleanUp,
+    /// Look for the board and its cameras, change no setting, report and end.
+    Discover,
 }
 
 impl Role {
-    pub const ALL: [Self; 2] = [Self::Serve, Self::CleanUp];
+    pub const ALL: [Self; 3] = [Self::Serve, Self::CleanUp, Self::Discover];
 
     pub const fn argument(self) -> &'static str {
         match self {
             Self::Serve => "serve",
             Self::CleanUp => "clean-up",
+            Self::Discover => "discover",
         }
     }
 

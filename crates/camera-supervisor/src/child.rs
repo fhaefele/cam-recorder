@@ -1,6 +1,7 @@
 use std::{
     ffi::{OsString, c_int},
     fmt,
+    fs::File,
     io::{self, ErrorKind, Read, pipe},
     os::{
         fd::OwnedFd,
@@ -11,13 +12,17 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitStatus},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::{ExitReason, Hello, Role, WrongHello, send_all};
+use cam_recorder_camera_protocol::{
+    ExitReason, FromCameras, Hello, MessageReader, ReadError, ReleaseReport, Role, WrongHello,
+    send_all,
+};
 use rustix::{
-    io::Errno,
+    io::{Errno, FdFlags, fcntl_setfd},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 
@@ -90,7 +95,14 @@ pub struct Child {
 
 impl Child {
     /// Returns the recorder's end of the socket as well.
-    pub fn start(program: &CameraProgram, role: Role) -> io::Result<(Self, UnixStream)> {
+    ///
+    /// The process gets the very same open `device`. So the lock on it lasts until the
+    /// process has ended, also if the recorder is killed before.
+    pub fn start(
+        program: &CameraProgram,
+        role: Role,
+        device: &Arc<File>,
+    ) -> io::Result<(Self, UnixStream)> {
         let (socket, theirs) = UnixStream::pair()?;
         let (reader, writer) = pipe()?;
         let output = OutputReader::start(reader)?;
@@ -102,9 +114,14 @@ impl Child {
             .stdin(OwnedFd::from(theirs))
             .stdout(writer.try_clone()?)
             .stderr(writer);
+        let device = Arc::clone(device);
+        let prepare = move || {
+            separate()?;
+            Ok(fcntl_setfd(&*device, FdFlags::empty())?)
+        };
         // SAFETY: The closure only makes system calls, which are allowed between
         // fork and exec.
-        unsafe { command.pre_exec(separate) };
+        unsafe { command.pre_exec(prepare) };
         let process = command.spawn()?;
         // It has no copy of the pipe or the socket after this.
         drop(command);
@@ -185,6 +202,48 @@ impl Child {
         Hello::from_bytes(&bytes).map_err(GreetError::Wrong)?;
         Ok(())
     }
+
+    /// The only message of a process that does one thing and ends. A process that
+    /// has not ended at the deadline is killed.
+    ///
+    /// It counts only if no other one follows and if the end of the process does not
+    /// contradict what it says about the outputs.
+    pub fn report(&mut self, socket: &UnixStream, deadline: Instant, kill: Duration) -> Report {
+        let mut reader = MessageReader::new();
+        let mut next = |deadline| reader.read(ReadUntil { socket, deadline });
+        let message = next(deadline).ok().flatten();
+        let rest = deadline.saturating_duration_since(Instant::now());
+        let mut exit = self.wait(rest);
+        let timed_out = exit == Exit::StillRunning;
+        if timed_out {
+            exit = self.kill(kill);
+        }
+        // The connection has ended with the process.
+        let is_last = matches!(
+            next(Instant::now() + kill),
+            Ok(None) | Err(ReadError::Io(_))
+        );
+        let is_denied = exit == Exit::Reason(ExitReason::OutputsUnknown)
+            && message.as_ref().is_some_and(says_that_outputs_are_safe);
+        let is_contradicted = message.is_some() && (!is_last || is_denied);
+        Report {
+            message: message.filter(|_| !is_contradicted),
+            is_contradicted,
+            timed_out,
+            exit,
+        }
+    }
+}
+
+fn says_that_outputs_are_safe(message: &FromCameras) -> bool {
+    match message {
+        FromCameras::CleanedUp(report) => report.outputs_are_safe(),
+        FromCameras::Found(discovery) => {
+            let released = discovery.released.as_ref();
+            released.is_none_or(ReleaseReport::outputs_are_safe)
+        }
+        _ => false,
+    }
 }
 
 impl Drop for Child {
@@ -208,6 +267,28 @@ fn separate() -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// See [`Child::report`].
+#[derive(Debug)]
+pub struct Report {
+    pub message: Option<FromCameras>,
+    is_contradicted: bool,
+    timed_out: bool,
+    pub exit: Exit,
+}
+
+impl Report {
+    /// Why there is no message, for the operator.
+    pub fn failure(&self, work: &str) -> String {
+        if self.is_contradicted {
+            format!("{work} contradicts its own report: {}", self.exit)
+        } else if self.timed_out {
+            format!("{work} did not end in time")
+        } else {
+            format!("{work} failed: {}", self.exit)
+        }
     }
 }
 
@@ -254,8 +335,9 @@ mod tests {
             arguments: ["-c", "exec sleep 1000"].map(Into::into).into(),
             environment: vec![],
         };
+        let device = Arc::new(File::open("/dev/null").unwrap());
         let begin = Instant::now();
-        let (mut child, _socket) = Child::start(&program, Role::Serve).unwrap();
+        let (mut child, _socket) = Child::start(&program, Role::Serve, &device).unwrap();
         assert_eq!(child.wait(Duration::ZERO), Exit::StillRunning);
         assert_eq!(child.wait(Duration::from_millis(100)), Exit::StillRunning);
         assert!(begin.elapsed() < Duration::from_secs(10));

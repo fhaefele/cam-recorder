@@ -116,7 +116,7 @@ proptest! {
     #[test]
     fn every_image_is_in_a_group_or_a_fault_or_a_count(
         cameras in 2..=3_usize,
-        hold in 0..=7_usize,
+        hold in 0..=6_usize,
         incidents in prop::collection::vec(incident(), 0..5),
         running_ms in 0..120_u64,
         limit_ms in prop::sample::select(vec![10, 500_u64]),
@@ -127,7 +127,7 @@ proptest! {
         });
         let request = request(cameras);
         let start = StartCapture { group_limit: Duration::from_millis(40), ..START };
-        let pool = recorder.capture(&request, 7, start);
+        let pool = recorder.capture(&request, 6, start);
         // An incident before this can be an error of the start.
         take_seven(&mut recorder, &pool);
         recorder.grant(&pool);

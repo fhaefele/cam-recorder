@@ -27,11 +27,12 @@ const LONGEST_OUTPUT: u64 = 64 * 1024;
 const LAST_LINES: usize = 5;
 const LAST_BYTES: u64 = 500;
 
-/// In 120 runs the tool of SDK 5.11.5 crashed 11 times, always before any output. With
-/// two attempts about 1 of 100 openings of the board would fail for this reason alone.
-/// A crash takes about 1.1 s, so even six fit into the time for an opening.
-const MOST_ATTEMPTS: usize = 6;
-/// An attempt that failed in any other way is repeated once.
+/// An attempt that failed in any other way than a crash is repeated once.
+///
+/// After crashes only the time ends the attempts. While this process had the board open, the
+/// tool crashed in 40 to 60 % of its runs, and 4 of 100 openings were refused after six crashes
+/// in a row. Otherwise it crashed in 5 to 33 % of them, 40 of 240 in all, so it runs only while
+/// the board is not open here. A crash takes 1.1 to 1.2 s and a good run 0.4 s.
 const MOST_OTHER_FAILURES: usize = 2;
 
 const LIMITS: Limits = Limits {
@@ -40,7 +41,7 @@ const LIMITS: Limits = Limits {
     pause_after_crash: Duration::from_millis(100),
     pause: Duration::from_secs(1),
 };
-/// How long [`read`] can take.
+/// How long [`read`] may take before the board is opened for a recording.
 pub const LONGEST_READ: Duration = LIMITS.all;
 
 /// How the inputs and outputs of the front connector work.
@@ -70,8 +71,8 @@ impl fmt::Display for GpioBank {
     }
 }
 
-/// Reads the settings and changes nothing.
-pub fn read(board_index: u64) -> Result<GpioBank, CameraError> {
+/// Reads the settings within the time `longest` and changes nothing.
+pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError> {
     let path = find().ok_or_else(|| {
         CameraError::failed("cannot read the front GPIO settings: no gpioTool installation found")
     })?;
@@ -83,7 +84,11 @@ pub fn read(board_index: u64) -> Result<GpioBank, CameraError> {
         }
         command
     };
-    read_with(command, LIMITS).map_err(|error| {
+    let limits = Limits {
+        all: longest,
+        ..LIMITS
+    };
+    read_with(command, limits).map_err(|error| {
         let path = path.display();
         CameraError::failed(format_args!(
             "cannot read the front GPIO settings with {path}: {error}"
@@ -183,7 +188,7 @@ fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, 
                 let number = failures.len() + 1;
                 let _ = writeln!(
                     io::stderr(),
-                    "gpioTool, attempt {number} of {MOST_ATTEMPTS}: {failure}{}",
+                    "gpioTool, attempt {number}: {failure}{}",
                     quoted(&last_words)
                 );
                 limits.pause_after_crash
@@ -194,10 +199,7 @@ fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, 
             }
         };
         failures.push(failure.to_string());
-        if failures.len() == MOST_ATTEMPTS
-            || others == MOST_OTHER_FAILURES
-            || Instant::now() + pause >= give_up
-        {
+        if others == MOST_OTHER_FAILURES || Instant::now() + pause >= give_up {
             return Err(format!("{}{}", summary(&failures), quoted(&last_words)));
         }
         thread::sleep(pause);
@@ -514,7 +516,14 @@ mod tests {
 
     const CRASH: &str = "echo 'pure virtual method called' >&2; kill -KILL $$; sleep 60";
 
-    const ALWAYS: usize = 99;
+    const ALWAYS: usize = 9999;
+
+    /// Enough for many crashes, also on a busy computer.
+    const SOON: Limits = Limits {
+        all: Duration::from_secs(2),
+        pause_after_crash: Duration::from_millis(20),
+        ..QUICK
+    };
 
     /// Runs a tool that crashes at its first `crashes` attempts and then runs `after`.
     /// Returns the result and how often it ran.
@@ -531,23 +540,23 @@ mod tests {
 
     #[test]
     fn a_tool_that_crashes_before_its_work_is_tried_again() {
-        for crashes in [1, 2, 5] {
+        for crashes in [1, 2, 9] {
             let result = crashing(crashes, "echo '0: se,pu,ni'", QUICK);
             assert_eq!(result, (Ok(GpioBank::REQUIRED), crashes + 1));
         }
     }
 
     #[test]
-    fn a_tool_that_always_crashes_is_given_up_with_its_last_words() {
-        let (result, runs) = crashing(ALWAYS, "", QUICK);
+    fn a_tool_that_always_crashes_is_tried_until_the_time_is_over() {
+        let (result, runs) = crashing(ALWAYS, "", SOON);
         let error = result.unwrap_err();
-        assert_eq!(runs, 6);
+        assert!(runs > 6, "{runs}");
         assert!(
             error.starts_with("it crashed and showed no settings of bank 0, signal: 9"),
             "{error}"
         );
-        let end = ", 6 times, its last words were \"pure virtual method called\"";
-        assert!(error.ends_with(end), "{error}");
+        // The time can also end during the last attempt.
+        assert!(error.contains(" times"), "{error}");
     }
 
     #[test]
@@ -581,21 +590,23 @@ mod tests {
 
     #[test]
     fn other_failures_are_repeated_once_also_between_crashes() {
-        let (result, runs) = crashing(2, "exit 3", QUICK);
+        let (result, runs) = crashing(2, "echo 'no board' >&2; exit 3", QUICK);
         let error = result.unwrap_err();
         assert_eq!(runs, 4);
         assert!(
             error.contains(", twice, then it showed no settings"),
             "{error}"
         );
-        assert!(error.ends_with("exit status: 3, twice"), "{error}");
+        let end = "exit status: 3, twice, its last words were \"no board\"";
+        assert!(error.ends_with(end), "{error}");
     }
 
     #[test]
     fn a_crash_in_the_middle_of_the_output_is_a_crash() {
-        let (result, runs) = crashing(0, &format!("echo 'Bank 0'; {CRASH}"), QUICK);
+        let (result, runs) = crashing(0, &format!("echo 'Bank 0'; {CRASH}"), SOON);
         assert!(result.is_err());
-        assert_eq!(runs, 6);
+        // Another failure would be repeated only once.
+        assert!(runs > 2, "{runs}");
     }
 
     #[test]
@@ -614,17 +625,15 @@ mod tests {
     /// opens in about 2 s.
     #[test]
     fn the_attempts_fit_the_time_for_opening_the_board() {
-        let crashes =
-            MOST_ATTEMPTS as u32 * (Duration::from_millis(1100) + LIMITS.pause_after_crash);
+        // A good run after eight crashes.
+        let crashes = 8 * (Duration::from_millis(1200) + LIMITS.pause_after_crash);
+        let crashes = crashes + Duration::from_millis(400);
         let hanging = MOST_OTHER_FAILURES as u32 * LIMITS.run + LIMITS.pause;
-        let longest = <Driver<InstalledBoard> as CameraDriver>::LONGEST_OPENING;
         for attempts in [crashes, hanging] {
             assert!(attempts < LIMITS.all, "{attempts:?}");
-            assert!(
-                2 * Duration::from_secs(2) + attempts < longest,
-                "{attempts:?}"
-            );
         }
+        let longest = <Driver<InstalledBoard> as CameraDriver>::LONGEST_OPENING;
+        assert!(LIMITS.all + 2 * Duration::from_secs(2) < longest);
         let recorder = cam_recorder_camera_supervisor::Limits::default().open;
         assert!(longest + ENDING_LIMIT < recorder);
     }

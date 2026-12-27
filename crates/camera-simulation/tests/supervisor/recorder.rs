@@ -10,7 +10,7 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, READING_LIMIT};
 use cam_recorder_camera_simulation::{Fault, Pace, PlannedFault, Script, Step};
-use cam_recorder_camera_supervisor::Outputs;
+use cam_recorder_camera_supervisor::{Outputs, Supervisor};
 use cam_recorder_model::CameraName::Camera1;
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -50,12 +50,8 @@ fn is_started_by_other_tests() {
     let threads = threads();
     for _ in 0..2 {
         let device = directory.join("device");
-        let mut supervisor = cam_recorder_camera_supervisor::Supervisor::new(
-            simulated(script.clone()),
-            &device,
-            long_limits(),
-        )
-        .unwrap();
+        let mut supervisor =
+            Supervisor::new(simulated(script.clone()), &device, long_limits()).unwrap();
         let mut process = supervisor.start().unwrap();
         // Written under another name first, so that nobody reads a part of it.
         fs::write(directory.join("new"), process.id().to_string()).unwrap();
@@ -128,6 +124,35 @@ fn a_recorder_killed_at_any_step_leaves_safe_outputs_and_no_process() {
     for test in tests {
         test.join().unwrap();
     }
+}
+
+/// Another recorder must not open the board while the process still ends.
+#[test]
+fn the_board_stays_locked_until_the_process_of_a_killed_recorder_has_ended() {
+    let bench = Bench::new();
+    let image = Step::TakeImage {
+        camera: Camera1,
+        pulse: 3,
+    };
+    // The recorder waits for this image, and the process ends itself only after a while.
+    let script = Script {
+        faults: vec![PlannedFault::new(image, Fault::Hang)],
+        board_is_shared: true,
+        ..bench.script()
+    };
+    let mut recorder = start_recorder(&bench, script.clone());
+    bench.wait_for_board("the image", |board| board.has_begun(image));
+    let process = fs::read_to_string(bench.path("process")).unwrap();
+    recorder.kill().unwrap();
+    recorder.wait().unwrap();
+    let start = || {
+        let program = simulated(script.clone());
+        Supervisor::new(program, &bench.path("device"), long_limits())
+    };
+    assert!(start().unwrap_err().is_in_use());
+    assert!(!has_ended(&process));
+    let _supervisor = eventually("the end of the lock", || start().ok());
+    assert!(!bench.board().pulses_running);
 }
 
 /// Nothing is sent while the cameras are open and idle, so only the missing sign of
