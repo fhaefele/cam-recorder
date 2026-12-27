@@ -31,8 +31,9 @@ use std::{
 };
 
 /// How often the preview looks for an offer while it waits for one. Short
-/// against the time between two images on the page.
-const LOOK_INTERVAL: Duration = Duration::from_millis(2);
+/// against the time between two images on the page. Tests look all the time, so
+/// that both ends meet as often as possible.
+const LOOK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 2 });
 
 /// Nobody looks at the images.
 const NOTHING: u8 = 0;
@@ -311,6 +312,7 @@ mod tests {
     use super::*;
     use crate::simulation::{Cameras, settings};
     use cam_recorder_model::PixelFormat;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
     fn cameras(slots: u32) -> Cameras {
         let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
@@ -357,6 +359,72 @@ mod tests {
         assert_eq!(cameras.pool.usage().retained, 1);
         feed.offer(&cameras.group(|_, _, _| 8).unwrap());
         assert_eq!(cameras.pool.usage().retained, 0);
+    }
+
+    /// Different numbers below a limit, the same ones in every run.
+    fn random(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |limit| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % limit
+        }
+    }
+
+    fn spin(turns: u64) {
+        for _ in 0..turns {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn one_group_at_most_is_lent_whatever_both_ends_do() {
+        const ROUNDS: u64 = 200;
+        const STEPS: u64 = 250;
+        let cameras = cameras(4);
+        let retained = || cameras.pool.usage().retained;
+        let taken = AtomicU64::new(0);
+        for round in 0..ROUNDS {
+            let (mut feed, handover) = channel(Duration::ZERO);
+            let is_stopped = AtomicBool::new(false);
+            let show_images = || {
+                let mut random = random(2 * round);
+                while !is_stopped.load(Ordering::Relaxed) {
+                    // As in the image thread, a panic gives the images back.
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let group = handover.take(|| is_stopped.load(Ordering::Relaxed));
+                        taken.fetch_add(group.is_some().into(), Ordering::Relaxed);
+                        spin(random(300));
+                        if random(8) == 0 {
+                            resume_unwind(Box::new("while borrowed"));
+                        }
+                    }));
+                    if random(4) == 0 {
+                        handover.want_nothing();
+                        spin(random(300));
+                    }
+                }
+            };
+            let first_excess = thread::scope(|scope| {
+                scope.spawn(show_images);
+                let mut random = random(2 * round + 1);
+                let first_excess = (0..STEPS).find(|_| {
+                    // The second offer often meets the preview at the first one.
+                    let groups = [7, 8].map(|sample| cameras.group(|_, _, _| sample));
+                    for group in groups {
+                        feed.offer(&group.expect("a free slot"));
+                    }
+                    spin(random(100));
+                    let is_withdrawn = random(16) == 0 && feed.withdraw();
+                    retained() > if is_withdrawn { 0 } else { 1 }
+                });
+                drop(feed);
+                is_stopped.store(true, Ordering::Relaxed);
+                first_excess
+            });
+            assert_eq!(first_excess, None, "round {round}");
+            assert_eq!(retained(), 0, "round {round}");
+        }
+        let taken = taken.into_inner();
+        assert!(taken > ROUNDS);
     }
 
     /// How many of the images at these times are taken at 30 Hz.
