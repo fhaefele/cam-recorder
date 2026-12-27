@@ -199,7 +199,9 @@ fn a_damaged_or_incomplete_archive_is_refused_at_any_place() {
         // Among many equal bytes, other compressed data can mean the same.
         if unpacked(&damaged).ok() != unpacked(&good).ok() {
             fs::write(&path, damaged).unwrap();
-            assert_refused(&scene, &path, &Options::default(), "release.tar.gz");
+            // The checksum of the archive comes last. Until then, a changed letter
+            // can look like a release for another system.
+            assert_refused(&scene, &path, &Options::default(), "release");
         }
         fs::write(&path, &good[..at]).unwrap();
         assert_refused(&scene, &path, &Options::default(), "release.tar.gz");
