@@ -201,6 +201,8 @@ pub(crate) struct Session {
     run: Option<Box<Run>>,
     /// The first reason why the end is unknown.
     problem: Option<UnknownEnd>,
+    /// The event with which it came up, if this version knows it.
+    problem_event: Option<&'static str>,
 }
 
 impl Session {
@@ -221,8 +223,9 @@ impl Session {
         } else {
             taken
         };
-        if let Err(problem) = judged {
-            self.problem.get_or_insert(problem);
+        if let (Err(problem), None) = (judged, self.problem) {
+            self.problem = Some(problem);
+            self.problem_event = facts.and_then(|facts| Some(facts.body?.name()));
         }
     }
 
@@ -255,6 +258,11 @@ impl Session {
             (None, Some(summary)) => SessionEnd::Stopped(summary),
             (None, None) => SessionEnd::Unknown(UnknownEnd::NoShutdown),
         }
+    }
+
+    /// The event that contradicts the others.
+    pub(crate) fn problem_event(&self) -> Option<&'static str> {
+        self.problem_event
     }
 
     /// See [`LogReader::reported_trouble`](super::LogReader::reported_trouble).

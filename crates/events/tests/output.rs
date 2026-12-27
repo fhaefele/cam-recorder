@@ -800,6 +800,23 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
     }
 }
 
+/// Only the log is in doubt, so that is what the operator has to look at.
+#[test]
+fn a_contradiction_names_its_event_and_the_log() {
+    let mut events = session_with(&["valid"]);
+    events.retain(|event| event.body.name() != "capture-complete");
+    let stored = |event: &Event| event.body.name() == "writer-complete";
+    let line = events.iter().position(stored).unwrap() + 1;
+    let (_, errors) = totals(&events);
+    let expected = format!(
+        "Recording failed: the session contradicts itself: line {line} of the log does not fit \
+         to what the lines before it tell (event writer-complete, {RUN}/runtime.jsonl)\n\
+         Not every recording is valid: 1 of 1 in {RUN}\n  \
+         clip-000001.h5: not proven valid\n"
+    );
+    assert_eq!(errors, expected);
+}
+
 /// It does not matter whether the evidence comes before or after the file is stored.
 #[test]
 fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
