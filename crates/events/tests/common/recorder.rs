@@ -9,7 +9,7 @@ use std::{collections::VecDeque, sync::LazyLock};
 pub const RUN: &str = "/data/record-20300102T030405.000006Z";
 
 static EXAMPLES: LazyLock<Vec<Value>> = LazyLock::new(|| {
-    let lines = SESSION.lines();
+    let lines = SESSION.lines().chain([super::RESTART]);
     lines
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()

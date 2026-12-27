@@ -144,6 +144,21 @@ pub struct TriggerEligibility {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningUnlocked {
+    /// Older sessions can restart cameras without changing the acquisition index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_restarts: bool,
+}
+
+/// Written on the retiring acquisition, with its revision and actual output state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningRestarting {
+    pub next_acquisition_index: NonZeroU64,
+    #[serde(flatten)]
+    pub stopped: Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConfigurationApplied {
     pub configuration_sha256: String,
     pub resolved_configuration: Map<String, Value>,

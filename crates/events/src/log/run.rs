@@ -1,5 +1,7 @@
 //! What a session can do in which state, and what its events have to say there.
 
+mod tuning;
+
 use super::{
     recording::{Recording, recording_name, split},
     session::{Conflict, Facts, agree},
@@ -18,6 +20,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use tuning::Tuning;
 
 /// The state of a session after the lines so far. It is not larger than they are.
 ///
@@ -32,7 +35,9 @@ use std::{
 /// | `acknowledgement-startup`, `camera-timing`, `integrity-counters` | cameras not `Stopped` | the route validated | cameras `Opening` unless already `Running` |
 /// | `hardware-configuration` | cameras not `Stopped` | exactly the cameras of the settings, also if those come later | the same |
 /// | `startup` | cameras `Unopened`, `FrontGpio` or `Opening` | the same run and the same settings as before; cameras and windows that agree with them | cameras `Running` |
-/// | `configuration-applied` | cameras `Running`, after a recovery also its `recovery-complete` | a later revision, the same cameras | |
+/// | `tuning-unlocked` with explicit restarts | cameras `Running`, all recordings drained | | no acceptance until `tuning-locked` |
+/// | `tuning-restarting` | unlocked, cameras `Stopped`, no fault | low output, stopped triggers, no recordings outstanding | next acquisition, cameras `Unopened` |
+/// | `configuration-applied` | before the new acquisition opens, or for legacy logs while running outside recovery | a later revision, the same cameras | |
 /// | `request` accepted | cameras `Running` | the running acquisition and settings, a new file in the directory of the others | |
 /// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault`, cameras `Opening` unless already `Running` |
 /// | `acquisition-stopped` | | the Frame Triggers stopped, no new fault | cameras `Stopped` |
@@ -81,6 +86,7 @@ pub(super) struct Run {
     /// An event of the session speaks for open cameras.
     has_used_cameras: bool,
     recovery: Recovery,
+    tuning: Tuning,
     /// The operator can cancel a recovery only after it has started.
     is_recovering: bool,
     /// The cameras started again, and the recovery is not complete yet.
@@ -188,6 +194,7 @@ impl Run {
             cameras: Cameras::Unopened,
             has_used_cameras: false,
             recovery: Recovery::None,
+            tuning: Tuning::default(),
             is_recovering: false,
             is_restarting: false,
             is_faulty: false,
@@ -236,6 +243,13 @@ impl Run {
     fn take(&mut self, facts: Facts, body: &EventBody) -> Result<(), Conflict> {
         match body {
             EventBody::Startup(startup) => self.open(facts.acquisition_index, startup),
+            EventBody::TuningUnlocked(event) => self.unlock(event.explicit_restarts),
+            EventBody::TuningRestarting(event) => self.restart_for_tuning(event),
+            EventBody::TuningLocked(capacity) => self.lock(capacity),
+            EventBody::TuningOperationFailed(_) => {
+                self.tuning.failed_open();
+                Ok(())
+            }
             EventBody::FrontGpioStartup(_) => {
                 self.has_used_cameras = true;
                 if self.cameras == Cameras::Unopened {
@@ -254,10 +268,12 @@ impl Run {
                 };
                 self.compare_hardware(facts.acquisition_index, is_same)
                     .and(used)
+                    .and(self.tuning.hardware())
             }
-            EventBody::AcknowledgementStartup(route) => {
-                self.use_cameras().and(fits(route.validated))
-            }
+            EventBody::AcknowledgementStartup(route) => self
+                .use_cameras()
+                .and(fits(route.validated))
+                .and(self.tuning.acknowledgement()),
             EventBody::PreviewReady(preview) => self.has_directory(&preview.run_directory),
             EventBody::Lifecycle(lifecycle) => self.pass(lifecycle),
             EventBody::ConfigurationApplied(applied) => {
@@ -290,15 +306,12 @@ impl Run {
                 self.recover(is_due && is_safe, Recovery::Closed, ENDLESS)
             }
             EventBody::RecoveryRestarting(restart) => {
-                let next = self.acquisition.checked_add(1);
-                self.acquisition = restart.next_acquisition_index;
-                self.cameras = Cameras::Unopened;
+                let index = self.advance_acquisition(restart.next_acquisition_index);
+                let tuning = self.tuning.recover();
                 self.is_restarting = true;
-                self.is_faulty = false;
                 let is_due = self.recovery == Recovery::Closed;
                 let recovered = self.recover(is_due, Recovery::Restarting, ENDLESS);
-                agree(next == Some(self.acquisition), Conflict::Acquisition)?;
-                recovered
+                index.and(tuning).and(recovered)
             }
             EventBody::RecoveryRetry(_) => {
                 if self.cameras == Cameras::FrontGpio {
@@ -318,6 +331,9 @@ impl Run {
             }
             EventBody::RecoveryComplete(complete) => {
                 fits(self.has_history(complete.pre_trigger_frames))?;
+                if self.tuning.unlocked() {
+                    fits(!complete.trigger_gate_open && !complete.trigger_eligible)?;
+                }
                 self.is_recovering = false;
                 self.is_restarting = false;
                 if self.recovery == Recovery::Fault {
@@ -374,6 +390,7 @@ impl Run {
             EventBody::TriggerEligibility(trigger) => {
                 if trigger.eligible {
                     self.note_camera_use();
+                    fits(!self.tuning.unlocked())?;
                 }
                 Ok(())
             }
@@ -382,12 +399,9 @@ impl Run {
             | EventBody::Notice(_)
             | EventBody::BoundaryUnavailable(_)
             | EventBody::PublicationMonitor(_)
-            | EventBody::TuningLocked(_)
-            | EventBody::TuningUnlocked(_)
             | EventBody::TuningOverwrite(_)
             | EventBody::TuningReload(_)
             | EventBody::TuningRearmWaitingInput(_)
-            | EventBody::TuningOperationFailed(_)
             | EventBody::TuningRoiContext(_)
             | EventBody::TuningRoiSuggestion(_) => Ok(()),
             EventBody::WriterFailure(failure) => {
@@ -405,6 +419,14 @@ impl Run {
                 None => fits(false),
             },
         }
+    }
+
+    fn advance_acquisition(&mut self, next: NonZeroU64) -> Result<(), Conflict> {
+        let expected = self.acquisition.checked_add(1);
+        self.acquisition = next;
+        self.cameras = Cameras::Unopened;
+        self.is_faulty = false;
+        agree(expected == Some(next), Conflict::Acquisition)
     }
 
     fn open(&mut self, acquisition: NonZeroU64, startup: &Startup) -> Result<(), Conflict> {
@@ -432,7 +454,8 @@ impl Run {
                 && hardware.is_none_or(|ids| settings.has_cameras(&ids))
         });
         // Also if something else is wrong.
-        let compared = self.compare_hardware(acquisition, is_same);
+        let matches_snapshot = self.tuning.start(startup);
+        let compared = self.compare_hardware(acquisition, is_same && matches_snapshot);
         self.has_directory(&startup.run_directory)?;
         self.contains(&startup.effective_configuration_path)?;
         agree(
@@ -481,7 +504,12 @@ impl Run {
             | LifecycleState::HardwareReady
             | LifecycleState::Armed
             | LifecycleState::CapturingPost
-            | LifecycleState::WriterBusy => self.note_camera_use(),
+            | LifecycleState::WriterBusy => {
+                self.note_camera_use();
+                if lifecycle.state == LifecycleState::Armed {
+                    fits(!self.tuning.unlocked())?;
+                }
+            }
             // The cameras can still be closed.
             LifecycleState::Arming | LifecycleState::TuningDraining | LifecycleState::Other(_) => {}
         }
@@ -497,7 +525,7 @@ impl Run {
         self.revision = revision;
         self.revisions.insert(revision);
         // A recovery needs the history of the settings before.
-        let is_due = self.cameras == Cameras::Running && !self.is_restarting;
+        let is_due = !self.is_restarting && self.tuning.apply(self.cameras, applied);
         let before = self.settings.take();
         let settings = Settings::read(&applied.resolved_configuration);
         // Nobody knows which settings apply after a change that cannot be.
@@ -556,6 +584,7 @@ impl Run {
 
     fn stop_cameras(&mut self, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
         self.has_used_cameras = true;
+        let closure = self.tuning.stop(self.cameras, stopped);
         self.cameras = Cameras::Stopped;
         // Repeats the faults, or tells one that has no event of its own.
         let judged = match stopped.integrity_faults.first() {
@@ -568,7 +597,7 @@ impl Run {
             Some(false) => self.troubles.shut_down_with(RUNNING.into()),
             None => self.troubles.shut_down_with(UNKNOWN.into()),
         }
-        judged
+        judged.and(closure)
     }
 
     fn end(&mut self, shutdown: &ShutdownComplete) -> Result<(), Conflict> {
@@ -593,7 +622,7 @@ impl Run {
         }
         let has_ended = matches!(self.cameras, Cameras::Unopened | Cameras::Stopped);
         // A session that reports trouble can have ended anywhere.
-        fits(has_ended || self.troubles.first().is_some())?;
+        fits(has_ended && self.tuning.can_end() || self.troubles.first().is_some())?;
         self.confirm(&shutdown.summary)?;
         // Older sessions could report a writer failure during recovery without
         // a typed failure or writer stop. A summary alone still ends normally.
@@ -667,7 +696,7 @@ impl Run {
             segment.configuration_revision == self.revision,
             Conflict::Revision,
         )?;
-        fits(self.cameras == Cameras::Running)?;
+        fits(self.cameras == Cameras::Running && !self.tuning.unlocked())?;
         agree(self.settings.is_some(), Conflict::Settings)
     }
 
@@ -694,6 +723,14 @@ impl Run {
         };
         if known.is_err() {
             recording.dispute();
+        }
+        if known.is_ok()
+            && matches!(body, EventBody::CapacityReleased(_))
+            && recording.result.is_some()
+            && !recording.released
+        {
+            recording.released = true;
+            self.tuning.released += 1;
         }
         known.and(recording.observe(body))
     }

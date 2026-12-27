@@ -1,0 +1,204 @@
+//! A planned restart drains every recording. A fault still has to go through
+//! recovery, even when it happens during the final checks for Apply.
+
+use super::{Cameras, Conflict, Recovery, Run, fits, has_stopped};
+use crate::{AcquisitionStopped, Capacity, ConfigurationApplied, Startup, TuningRestarting};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+#[derive(Default)]
+pub(super) struct Tuning {
+    phase: Phase,
+    /// Compare the next startup with the last announced settings, including
+    /// on Lock when the revision does not change. Retain no settings trees.
+    snapshot: Option<[u8; 32]>,
+    /// A release counts once per recording, after a result.
+    pub released: usize,
+    clean_stop: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Initial,
+    /// Earlier version 2 logs have no lines for individual camera restarts.
+    Legacy,
+    Locked,
+    Drained,
+    Restarting,
+    Applied,
+    Started,
+    Hardware,
+    Confirmed,
+    Failed,
+}
+
+impl Run {
+    pub(super) fn unlock(&mut self, explicit: bool) -> Result<(), Conflict> {
+        if !explicit {
+            return self.tuning.legacy();
+        }
+        fits(
+            matches!(self.tuning.phase, Phase::Initial | Phase::Locked)
+                && self.cameras == Cameras::Running
+                && self.recovery == Recovery::None
+                && self.tuning.released == self.accepted.len(),
+        )?;
+        self.tuning.phase = Phase::Drained;
+        Ok(())
+    }
+
+    pub(super) fn restart_for_tuning(&mut self, event: &TuningRestarting) -> Result<(), Conflict> {
+        let safe = has_stopped(&event.stopped) && event.stopped.outstanding_segments == 0;
+        let due = matches!(
+            self.tuning.phase,
+            Phase::Drained | Phase::Confirmed | Phase::Failed
+        ) && self.cameras == Cameras::Stopped
+            && self.tuning.clean_stop
+            && self.tuning.released == self.accepted.len()
+            && self.recovery == Recovery::None
+            && !self.is_recovering
+            && self.troubles.first().is_none();
+        let index = self.advance_acquisition(event.next_acquisition_index);
+        self.tuning.phase = Phase::Restarting;
+        self.tuning.clean_stop = false;
+        index.and(fits(safe && due))
+    }
+
+    pub(super) fn lock(&mut self, capacity: &Capacity) -> Result<(), Conflict> {
+        if matches!(self.tuning.phase, Phase::Initial | Phase::Legacy) {
+            return self.tuning.legacy();
+        }
+        fits(
+            self.tuning.phase == Phase::Confirmed
+                && self.cameras == Cameras::Running
+                && self.recovery == Recovery::None
+                && capacity.outstanding_segments == 0,
+        )?;
+        self.tuning.phase = Phase::Locked;
+        Ok(())
+    }
+}
+
+impl Tuning {
+    /// An implicit restart must never follow an explicit one, or vice versa.
+    fn legacy(&mut self) -> Result<(), Conflict> {
+        fits(matches!(self.phase, Phase::Initial | Phase::Legacy))?;
+        self.phase = Phase::Legacy;
+        Ok(())
+    }
+
+    pub fn unlocked(&self) -> bool {
+        !matches!(self.phase, Phase::Initial | Phase::Legacy | Phase::Locked)
+    }
+
+    pub fn apply(&mut self, cameras: Cameras, applied: &ConfigurationApplied) -> bool {
+        if self.phase != Phase::Restarting {
+            return cameras == Cameras::Running && self.legacy().is_ok();
+        }
+        self.phase = Phase::Applied;
+        self.snapshot = Some(snapshot(
+            &applied.snapshot,
+            &applied.configuration_sha256,
+            &applied.resolved_configuration,
+            &applied.requested_configuration,
+        ));
+        cameras == Cameras::Unopened
+    }
+
+    pub fn start(&mut self, startup: &Startup) -> bool {
+        if self.phase == Phase::Legacy {
+            return true;
+        }
+        let current = snapshot(
+            &startup.effective_configuration_path,
+            &startup.configuration_sha256,
+            &startup.resolved_configuration,
+            &startup.requested_configuration,
+        );
+        if self.phase == Phase::Initial {
+            self.snapshot = Some(current);
+            return true;
+        }
+        if matches!(
+            self.phase,
+            Phase::Restarting | Phase::Applied | Phase::Failed
+        ) {
+            self.phase = Phase::Started;
+            if startup.capacity.outstanding_segments != 0 {
+                return false;
+            }
+        }
+        self.snapshot == Some(current)
+    }
+
+    pub fn hardware(&mut self) -> Result<(), Conflict> {
+        if self.phase == Phase::Started {
+            self.phase = Phase::Hardware;
+        } else {
+            fits(!matches!(
+                self.phase,
+                Phase::Restarting | Phase::Applied | Phase::Failed
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn acknowledgement(&mut self) -> Result<(), Conflict> {
+        if self.phase == Phase::Hardware {
+            self.phase = Phase::Confirmed;
+        } else {
+            fits(!matches!(
+                self.phase,
+                Phase::Restarting | Phase::Applied | Phase::Started | Phase::Failed
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn failed_open(&mut self) {
+        if self.phase == Phase::Restarting {
+            self.phase = Phase::Failed;
+        }
+    }
+
+    pub fn stop(&mut self, cameras: Cameras, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
+        self.clean_stop = stopped.frame_triggers_stopped == Some(true)
+            && !stopped.trigger_eligible
+            && stopped.outstanding_segments == 0
+            && cameras != Cameras::Stopped;
+        if self.unlocked() {
+            fits(cameras != Cameras::Stopped && self.phase != Phase::Applied)?;
+        }
+        Ok(())
+    }
+
+    pub fn recover(&mut self) -> Result<(), Conflict> {
+        // Fresh hardware facts during recovery belong to the unchanged revision.
+        // On return a Lock still needs a clean restart and fresh history.
+        if self.unlocked() {
+            fits(self.phase != Phase::Applied)?;
+            self.phase = Phase::Drained;
+        }
+        Ok(())
+    }
+
+    pub fn can_end(&self) -> bool {
+        !matches!(
+            self.phase,
+            Phase::Restarting | Phase::Applied | Phase::Started | Phase::Hardware
+        )
+    }
+}
+
+/// A stable representation of just the values common to both event types.
+fn snapshot(
+    path: &str,
+    digest: &str,
+    resolved: &Map<String, Value>,
+    requested: &Map<String, Value>,
+) -> [u8; 32] {
+    let facts = (path, digest, resolved, requested);
+    let bytes = serde_json::to_vec(&facts).expect("strings and JSON values serialize");
+    Sha256::digest(bytes).into()
+}

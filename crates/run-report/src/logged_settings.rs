@@ -40,9 +40,9 @@ const BY_CAMERA: [&str; 15] = [
 pub(crate) struct LoggedSettings {
     cameras: Option<BTreeSet<String>>,
     revisions: BTreeMap<u64, SettingsRevision>,
-    /// The operator tunes the cameras. The recorder tries settings then that no
-    /// line tells, and starts the cameras again without a line about it.
-    is_tuning: bool,
+    /// Only legacy sessions can reset the counters without changing acquisition.
+    implicit_restarts: bool,
+    explicit_restarts: bool,
     held_bytes: usize,
 }
 
@@ -177,13 +177,19 @@ impl LoggedSettings {
     /// Returns whether it agrees with the lines before it.
     pub(crate) fn observe(&mut self, revision: u64, body: &EventBody) -> bool {
         match body {
-            EventBody::TuningUnlocked(_) | EventBody::ConfigurationApplied(_) => {
-                self.is_tuning = true;
+            EventBody::TuningUnlocked(event) => {
+                self.explicit_restarts |= event.explicit_restarts;
+                self.implicit_restarts = !self.explicit_restarts;
             }
-            EventBody::TuningLocked(_) => self.is_tuning = false,
+            EventBody::TuningRestarting(_) => {
+                self.explicit_restarts = true;
+                self.implicit_restarts = false;
+            }
+            EventBody::ConfigurationApplied(_) => self.implicit_restarts = !self.explicit_restarts,
+            EventBody::TuningLocked(_) => self.implicit_restarts = false,
             // The line that tells the end can be missing.
             EventBody::Request(request) => {
-                self.is_tuning &= matches!(request.decision, Decision::Rejected { .. });
+                self.implicit_restarts &= matches!(request.decision, Decision::Rejected { .. });
             }
             _ => {}
         }
@@ -227,8 +233,8 @@ impl LoggedSettings {
             .is_some_and(|known| !tells_request || known.requested_sha256.is_some())
     }
 
-    pub(crate) fn is_tuning(&self) -> bool {
-        self.is_tuning
+    pub(crate) fn may_have_restarted(&self) -> bool {
+        self.implicit_restarts
     }
 
     /// The first camera of a line that is not one of the session.
@@ -271,7 +277,7 @@ impl LoggedSettings {
 
     /// Nothing while the cameras can have another rate that no line tells.
     fn rate(&self, revision: u64) -> Option<f64> {
-        let known = self.revision(revision).filter(|_| !self.is_tuning);
+        let known = self.revision(revision).filter(|_| !self.implicit_restarts);
         known?.frame_rate_hz
     }
 
