@@ -86,11 +86,12 @@ impl Closed {
 
     /// Whether nothing is switched on any more, or never was.
     pub fn is_safe(&self) -> bool {
-        match self.acknowledgement {
-            AcknowledgementOutput::NotOpened => true,
-            AcknowledgementOutput::Low => self.frame_triggers_stopped == Some(true),
-            _ => false,
-        }
+        self.acknowledgement == AcknowledgementOutput::NotOpened || self.outputs_off()
+    }
+
+    fn outputs_off(&self) -> bool {
+        self.acknowledgement == AcknowledgementOutput::Low
+            && self.frame_triggers_stopped == Some(true)
     }
 }
 

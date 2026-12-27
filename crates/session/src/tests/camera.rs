@@ -123,6 +123,8 @@ pub enum Trouble {
     Dies {
         ms: u64,
     },
+    RaiseFails,
+    LowerFails,
     /// The counts of the end are not final.
     Unsettled,
     /// They have one image of each camera less than came, which cannot be.
@@ -153,6 +155,8 @@ impl Trouble {
             | Self::Alternating { .. }
             | Self::Away { .. }
             | Self::NoResponse { .. }
+            | Self::RaiseFails
+            | Self::LowerFails
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
             | Self::Unreadable { ms, .. }
@@ -331,7 +335,12 @@ impl Cameras {
                     started: MonotonicNanos(now + 10_000),
                     completed: MonotonicNanos(now + 20_000),
                 };
-                self.send(now + 30_000, CameraEvent::AcknowledgementRaised(Ok(times)));
+                let result = if self.troubles.contains(&Trouble::RaiseFails) {
+                    Err(CameraError::failed("cannot raise"))
+                } else {
+                    Ok(times)
+                };
+                self.send(now + 30_000, CameraEvent::AcknowledgementRaised(result));
                 self.pulse_low_at = Some(now + length.as_nanos() as u64);
             }
             CameraOrder::FindBoundary(request) => {
@@ -409,7 +418,12 @@ impl Cameras {
                 started: MonotonicNanos(at),
                 completed: MonotonicNanos(at + 5_000),
             };
-            self.send(at + 10_000, CameraEvent::AcknowledgementLowered(Ok(times)));
+            let result = if self.troubles.contains(&Trouble::LowerFails) {
+                Err(CameraError::failed("cannot lower"))
+            } else {
+                Ok(times)
+            };
+            self.send(at + 10_000, CameraEvent::AcknowledgementLowered(result));
         }
         let Some(mut running) = self.running.take() else {
             return;

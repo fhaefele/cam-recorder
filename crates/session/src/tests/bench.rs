@@ -992,3 +992,157 @@ fn an_unretired_open_cannot_reuse_the_last_safe_outputs() {
         assert_shutdown(bench.log, report, AcknowledgementOutput::Unknown);
     }
 }
+
+fn dies_while_high() -> Story {
+    Story {
+        acknowledgement_ms: 80,
+        requests_ms: vec![300, 800],
+        report_every_us: 20_000,
+        troubles: vec![Trouble::Dies { ms: 350 }],
+        ..Story::default()
+    }
+}
+
+#[test]
+fn cleanup_allows_a_new_acquisition_but_cannot_prove_the_interrupted_pulse() {
+    use cam_recorder_events::AcknowledgementPhase;
+    use cam_recorder_run_report::RequestState;
+
+    for (post, expected) in [(1, RequestState::Invalid), (24, RequestState::Incomplete)] {
+        let done = play(&Story {
+            post,
+            replacements: vec![vec![]],
+            ..dies_while_high()
+        });
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert_eq!(done.count("recovery-complete"), 1);
+        assert_eq!(done.usage.retained, 0);
+        assert_eq!(done.report.count(expected), 1, "{}", done.report.text());
+        assert_eq!(done.report.count(RequestState::Valid), 1);
+        assert_eq!(done.accepted[1].acquisition, 2);
+
+        let first = done
+            .events
+            .iter()
+            .filter(|event| event.acquisition_index.get() == 1);
+        let pulse: Vec<_> = first
+            .filter_map(|event| match &event.body {
+                EventBody::Acknowledgement(ack) => Some(ack),
+                _ => None,
+            })
+            .collect();
+        let [raised, failed, end] = pulse.as_slice() else {
+            panic!("{}", done.log());
+        };
+        assert_eq!(raised.phase, AcknowledgementPhase::CommandIssued);
+        assert!(raised.high_started_ns.0 > 0 && raised.failure.is_none());
+        assert_eq!(failed.phase, AcknowledgementPhase::LowFailed);
+        assert_eq!(end.phase, AcknowledgementPhase::Completed);
+        assert!(end.repeated_failure);
+        assert_eq!(end.failure, failed.failure);
+        let reason = end.failure.as_deref().unwrap();
+        assert!(reason.contains("before reporting low"));
+        for event in [failed, end] {
+            assert_eq!(event.high_completed_ns, raised.high_completed_ns);
+            assert_eq!((event.low_started_ns, event.low_completed_ns), (None, None));
+        }
+
+        let mut path = PathBuf::from(&done.accepted[0].path);
+        if expected == RequestState::Incomplete {
+            path.set_extension("incomplete.h5");
+        }
+        let recording = Recording::open(&path).unwrap();
+        let attributes = &recording.contents().trigger.as_ref().unwrap().attributes;
+        assert_eq!(attributes.text("acknowledgement_failure"), Some(reason));
+        assert_eq!(
+            attributes.integer("acknowledgement_low_started_ns"),
+            Some(0)
+        );
+        assert_eq!(
+            attributes.integer("acknowledgement_low_completed_ns"),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn explicit_acknowledgement_errors_end_a_managed_session() {
+    for (trouble, message) in [
+        (Trouble::RaiseFails, "cannot raise"),
+        (Trouble::LowerFails, "cannot lower"),
+    ] {
+        let done = play(&Story {
+            requests_ms: vec![300, 800],
+            troubles: vec![trouble],
+            replacements: vec![vec![]],
+            ..Story::default()
+        });
+        assert_eq!(done.count("startup"), 1);
+        assert_eq!(done.accepted.len(), 1);
+        assert_eq!(done.outcome.summary.saved_valid, 0);
+        assert!(done.outcome.problem.unwrap().message.contains(message));
+    }
+}
+
+#[test]
+fn retiring_a_process_lost_while_high_requires_safe_cleanup_and_exit() {
+    use crate::{Disposition, Ended, Session};
+    use cam_recorder_camera_protocol::{CameraError, ExitReason, ReleaseReport};
+    use cam_recorder_camera_supervisor::{CleanUpEnd, End, Exit, Failure, Outputs};
+
+    let safe = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    };
+    let mut triggers = safe.clone();
+    triggers.triggers_stopped = Err(CameraError::failed("still running"));
+    let mut output = safe.clone();
+    output.acknowledgement_low = Err(CameraError::failed("still high"));
+    let mut release = safe.clone();
+    release.released = Err(CameraError::failed("still held"));
+    let died = Exit::Signal(9);
+    for (exit, report, recover) in [
+        (died, Some(safe.clone()), true),
+        (died, None, false),
+        (died, Some(triggers), false),
+        (died, Some(output), false),
+        (died, Some(release), false),
+        (Exit::Reason(ExitReason::WrongMessage), Some(safe), false),
+    ] {
+        let (mut bench, _root) = captured(&dies_while_high(), true);
+        assert_eq!(bench.core.disposition, Disposition::Recovering);
+        // The simulated clock can be far behind the host clock used by Session.
+        bench.core.plan.limits.writers = Duration::from_nanos(u64::MAX);
+        let pool = bench.cameras.pool;
+        pool.reclaim_granted();
+        let id = pool.id();
+        let mut session = Session::with_core(bench.core, bench.run, Some(id), &bench.log).unwrap();
+        let mut ended = Ended {
+            process: End {
+                failure: Some(Failure::Ended),
+                exit,
+                outputs: Outputs::Unknown,
+                release: None,
+                events: vec![],
+                pool: Some(pool),
+                output: Default::default(),
+            },
+        };
+        let cleanup = report.map(|report| CleanUpEnd {
+            report: Ok(report),
+            output: Default::default(),
+        });
+        let result = session.retire(&mut ended, cleanup.as_ref());
+        if recover {
+            assert_eq!(result.unwrap().unwrap().id(), id);
+            assert_eq!(session.disposition(), Disposition::Recovering);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(session.disposition(), Disposition::Stopping);
+        }
+        let report = session.finish_retired();
+        assert_eq!(report.outcome.summary.saved_invalid, 1);
+        assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
+    }
+}

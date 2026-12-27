@@ -279,7 +279,7 @@ impl Core {
             self.close_gate();
         }
         self.refuse_pending();
-        self.end_pulse();
+        self.end_pulse(&closed);
         self.log_acquisition_stopped(&closed);
         self.set_outputs(closed);
     }

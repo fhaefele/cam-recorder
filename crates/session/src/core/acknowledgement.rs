@@ -8,7 +8,7 @@ use cam_recorder_events::{
 };
 use cam_recorder_segments::OutputSwitch;
 
-use super::{CameraOrder, Core, Effect};
+use super::{CameraOrder, Closed, Core, Disposition, Effect};
 
 /// The acknowledgement of the newest recording, until the output is low again.
 #[derive(Debug)]
@@ -22,6 +22,15 @@ pub(crate) enum Pulse {
 impl Pulse {
     pub fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
+    }
+}
+
+/// Without a switch report the file records zero for both times.
+fn failed_switch(failure: String) -> OutputSwitch {
+    OutputSwitch {
+        started_ns: HostNanos(0),
+        completed_ns: HostNanos(0),
+        failure: Some(failure),
     }
 }
 
@@ -49,14 +58,10 @@ impl Core {
             let _ = selector.acknowledged_high(high.clone());
         }
         self.log_pulse(&segment, AcknowledgementPhase::CommandIssued, &high, None);
-        let failure = high.failure.clone();
+        let refused = is_over.then(|| high.clone());
         self.pulse = Pulse::High(segment, high);
-        if is_over {
-            self.lowered_with(OutputSwitch {
-                started_ns: self.now,
-                completed_ns: self.now,
-                failure,
-            });
+        if let Some(refused) = refused {
+            self.lowered_with(refused);
         }
     }
 
@@ -86,13 +91,24 @@ impl Core {
     }
 
     /// The cameras are closed, and the answers that did not come never will.
-    pub(super) fn end_pulse(&mut self) {
-        let error = || CameraError::failed("the camera process ended before it answered");
+    pub(super) fn end_pulse(&mut self, closed: &Closed) {
         if let Pulse::Raising(_) = self.pulse {
-            self.raised(Err(error()));
+            self.raised(Err(CameraError::failed(
+                "the camera process ended before reporting high",
+            )));
         }
         if let Pulse::High(..) = self.pulse {
-            self.lowered(Err(error()));
+            let reason = "the camera process ended before reporting low";
+            // Cleanup can prove it is safe to restart, but cannot prove the pulse
+            // of this recording. Keep the missing reply as a loss in the selector.
+            if self.disposition == Disposition::Recovering
+                && self.capture.is_lost()
+                && closed.outputs_off()
+            {
+                self.lowered_with(failed_switch(reason.into()));
+            } else {
+                self.lowered(Err(CameraError::failed(reason)));
+            }
         }
     }
 
@@ -119,11 +135,7 @@ impl Core {
                 completed_ns: HostNanos(completed.0),
                 failure: None,
             },
-            Err(error) => OutputSwitch {
-                started_ns: self.now,
-                completed_ns: self.now,
-                failure: Some(error.to_string()),
-            },
+            Err(error) => failed_switch(error.to_string()),
         }
     }
 
@@ -142,8 +154,8 @@ impl Core {
             failure: low_failure.or_else(|| high.failure.clone()),
             high_started_ns: high.started_ns,
             high_completed_ns: high.completed_ns,
-            low_started_ns: low.map(|low| low.started_ns),
-            low_completed_ns: low.map(|low| low.completed_ns),
+            low_started_ns: low.map(|low| low.started_ns).filter(|time| time.0 != 0),
+            low_completed_ns: low.map(|low| low.completed_ns).filter(|time| time.0 != 0),
         }));
     }
 }
