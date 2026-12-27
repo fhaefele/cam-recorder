@@ -5,6 +5,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env::consts::{ARCH, EXE_SUFFIX, OS},
     error::Error,
@@ -27,12 +28,14 @@ const LICENSE_TEXTS: [&[u8]; 3] = [
     include_bytes!("../../../../LICENSE-MIT"),
 ];
 
-/// Names of libraries and functions of the Framegrabber SDK. A program that
-/// uses them also has them in its table of symbols or libraries, on every
-/// system.
-const VENDOR_NAMES: [&str; 6] = [
-    "fglib5",
-    "siso_genicam",
+/// Names of libraries of the Framegrabber SDK, in lower case. A program that uses
+/// them has one of these or of [`VENDOR_FUNCTIONS`] in its table of libraries or
+/// symbols, on every system. Windows does not care about the case of a file name.
+const VENDOR_LIBRARIES: [&str; 2] = ["fglib5", "siso_genicam"];
+
+/// Names of functions in those libraries. Their case matters, and other programs
+/// have names like `cfg_init`.
+const VENDOR_FUNCTIONS: [&str; 4] = [
     "Fg_Init",
     "Fg_FreeGrabber",
     "Fg_AcquireEx",
@@ -142,16 +145,19 @@ fn read_program(path: &Path, private: &[(&str, Vec<String>)]) -> Result<Built, B
         .filter(|name| is_program(name))
         .ok_or("this is not a program of cam-recorder")?;
     let content = fs::read(path)?;
-    if let Some(vendor) = find_any(&content, &VENDOR_NAMES) {
-        return Err(
-            format!("it uses the camera SDK ({vendor}), which must not be passed on").into(),
-        );
-    }
-    let comparable = comparable(&content, cfg!(windows));
-    for (directory, forms) in private {
-        let forms: Vec<_> = forms.iter().map(String::as_str).collect();
-        if find_any(&comparable, &forms).is_some() {
-            return Err(format!("it contains the path {directory} of this computer").into());
+    for text in texts_of(&content) {
+        let library = || find_any(&text.to_ascii_lowercase(), &VENDOR_LIBRARIES);
+        if let Some(vendor) = find_any(&text, &VENDOR_FUNCTIONS).or_else(library) {
+            return Err(
+                format!("it uses the camera SDK ({vendor}), which must not be passed on").into(),
+            );
+        }
+        let comparable = comparable(&text, cfg!(windows));
+        for (directory, forms) in private {
+            let forms: Vec<_> = forms.iter().map(String::as_str).collect();
+            if find_any(&comparable, &forms).is_some() {
+                return Err(format!("it contains the path {directory} of this computer").into());
+            }
         }
     }
     let command = name.strip_suffix(EXE_SUFFIX).unwrap_or(name);
@@ -173,6 +179,20 @@ fn read_program(path: &Path, private: &[(&str, Vec<String>)]) -> Result<Built, B
         version: version.to_owned(),
         content,
     })
+}
+
+/// What to search in a program: its bytes, and what they are as UTF-16, which
+/// Windows uses for many names. Such a text can begin at an even or an odd byte.
+fn texts_of(content: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
+    let utf_16 = [0, 1].into_iter().map(move |start| {
+        let (units, _) = content.get(start..).unwrap_or_default().as_chunks();
+        let units = units.iter().copied().map(u16::from_le_bytes);
+        let text: String = char::decode_utf16(units)
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        Cow::Owned(text.into_bytes())
+    });
+    [Cow::Borrowed(content)].into_iter().chain(utf_16)
 }
 
 /// What a program contains if the path of a directory is in it, as [`comparable`]
@@ -265,10 +285,18 @@ mod tests {
 
     /// Whether the path of the directory is found in a program with this text.
     fn is_found(text: &str, directory: &str, canonical: Option<&str>, is_windows: bool) -> bool {
-        let program = comparable(format!("before\0{text}\0after").as_bytes(), is_windows);
         let forms = forms_of(directory, canonical, is_windows);
         let forms: Vec<_> = forms.iter().map(String::as_str).collect();
-        find_any(&program, &forms).is_some()
+        let is_in = |program: &[u8]| {
+            texts_of(program).any(|text| find_any(&comparable(&text, is_windows), &forms).is_some())
+        };
+        let text = format!("before\0{text}\0after");
+        let wide: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let is_found = is_in(text.as_bytes());
+        for wide in [&wide[..], &[b"x", &wide[..]].concat()] {
+            assert_eq!(is_in(wide), is_found, "{text} as UTF-16");
+        }
+        is_found
     }
 
     #[test]
@@ -314,6 +342,12 @@ mod tests {
         ] {
             assert!(is_found(text, short, Some(long), true), "{text}");
         }
+    }
+
+    #[test]
+    fn a_path_with_other_letters_is_found() {
+        let text = r"C:\Users\Zoë Ä\work\main.rs";
+        assert!(is_found(text, r"C:\Users\Zoë Ä\work", None, true));
     }
 
     #[test]

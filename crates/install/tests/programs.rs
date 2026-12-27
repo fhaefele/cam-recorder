@@ -73,6 +73,16 @@ fn nothing_of_the_vendor_gets_into_an_archive() {
     );
     refused("cam-recorder-install", b"_Fg_Init\0", "uses the camera SDK");
     refused(
+        "cam-recorder-install",
+        b"FGLIB5.dll\0",
+        "uses the camera SDK",
+    );
+    let wide: Vec<_> = "Siso_GenICam.dll"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    refused("cam-recorder-install", &wide, "uses the camera SDK");
+    refused(
         "cam-recorder-framegrabber",
         b"",
         "only built where it is used",
