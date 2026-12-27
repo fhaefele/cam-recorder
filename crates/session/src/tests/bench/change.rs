@@ -239,3 +239,22 @@ fn the_controller_can_refuse_a_confirmed_camera_start_without_installing_it() {
     );
     assert_eq!(done.usage.retained, 0);
 }
+
+#[test]
+fn a_stop_flag_during_apply_waits_for_the_queued_stop_reason() {
+    let (mut bench, root) = retired(vec![]);
+    stage(&mut bench, true);
+    bench.core.cancel_pending_start();
+    bench.perform(true);
+    let story = Story::default();
+    let bench = run(bench, &story);
+    assert!(bench.now >= START + story.stop_ms * MS);
+    assert_eq!(bench.core.disposition, Disposition::Stopping);
+    let directory = bench.run.path().to_owned();
+    let done = bench.finish(directory, root);
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.count("configuration-applied"), 0);
+    assert_eq!(done.count("tuning-restarting"), 1);
+    assert_eq!(done.count("startup"), 1);
+    assert_eq!(done.count("tuning-operation-failed"), 1);
+}
