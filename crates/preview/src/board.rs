@@ -15,7 +15,10 @@ use cam_recorder_model::CameraName;
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -66,6 +69,7 @@ pub(crate) struct Wish {
 }
 
 pub(crate) struct Board {
+    generation: AtomicU64,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -147,6 +151,7 @@ pub(crate) struct Update {
 impl Board {
     pub(crate) fn new(reports: Reports, config: Configuration) -> Self {
         Self {
+            generation: AtomicU64::new(Generation::INITIAL.0),
             state: Mutex::new(State {
                 number: 0,
                 frame: None,
@@ -170,27 +175,55 @@ impl Board {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         // Every change is complete before anything can panic.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sync_generation(&mut state);
+        state
     }
 
-    /// Called between acquisitions. Keep client reservations until the last byte
-    /// of each answer has gone, even if it belongs to the old acquisition.
-    pub(crate) fn replace(&self, config: Configuration) -> Generation {
-        let config = Arc::new(config);
-        let mut state = self.lock();
-        let generation = Generation(state.page.generation.0 + 1);
+    /// The recorder must be able to restart even if a preview thread holding
+    /// the lock is suspended. Preview threads retire the pictures themselves.
+    pub(crate) fn restart(&self) -> Generation {
+        Generation(self.generation.fetch_add(1, Ordering::Release) + 1)
+    }
+
+    /// Keep client reservations until the last byte of each answer has gone,
+    /// even if it belongs to the old acquisition.
+    fn sync_generation(&self, state: &mut State) -> bool {
+        let generation = Generation(self.generation.load(Ordering::Acquire));
+        if state.page.generation == generation {
+            return false;
+        }
         state.page.generation = generation;
-        state.page.config = config;
         state.page.version += 1;
-        state.page.settings.clear();
-        state.page.display.clear();
+        state.frame = None;
         for client in &mut state.clients {
             client.crop = None;
         }
-        let older = state.frame.take();
+        true
+    }
+
+    fn refresh(&self, state: &mut State) {
+        // A restart can overlap a status read or a wait on the condition
+        // variable. Never pair an old picture with a newly armed recorder.
+        loop {
+            state.refresh();
+            if !self.sync_generation(state) {
+                return;
+            }
+        }
+    }
+
+    /// Installs a changed configuration between acquisitions.
+    pub(crate) fn replace(&self, config: Configuration) -> Generation {
+        let config = Arc::new(config);
+        let mut state = self.lock();
+        state.page.config = config;
+        state.page.settings.clear();
+        state.page.display.clear();
+        let generation = self.restart();
+        self.sync_generation(&mut state);
         drop(state);
         self.changed.notify_all();
-        drop(older);
         generation
     }
 
@@ -307,7 +340,7 @@ impl Board {
     /// Reads the state of the page, or what `read` makes of it.
     pub(crate) fn page<T>(&self, read: impl FnOnce(&PageState) -> T) -> T {
         let mut state = self.lock();
-        state.refresh();
+        self.refresh(&mut state);
         read(&state.page)
     }
 
@@ -342,7 +375,7 @@ impl Board {
         if state.is_stopping() {
             return;
         }
-        state.refresh();
+        self.refresh(&mut state);
         state.page.version += 1;
         state.page.end = Some(end);
         drop(state);
@@ -442,7 +475,7 @@ impl Visit {
         let start = Instant::now();
         let mut state = self.board.lock();
         loop {
-            state.refresh();
+            self.board.refresh(&mut state);
             let generation = state.page.generation;
             let current = wish.generation == generation;
             let is_new = current
@@ -546,6 +579,33 @@ mod tests {
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
         }
+    }
+
+    #[test]
+    fn restart_does_not_wait_for_a_suspended_page_or_give_it_old_images_when_armed() {
+        let (mut reporter, reports) = status::channel();
+        let board = Board::new(reports, Configuration::default());
+        board.publish(frame(vec![]));
+        let (send, receive) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let mut stalled = board.lock();
+            assert!(stalled.frame.is_some());
+            scope.spawn(|| {
+                let next = board.restart();
+                reporter.report(status(0));
+                send.send(next).unwrap();
+            });
+            let next = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_ne!(next, Generation::INITIAL);
+            board.refresh(&mut stalled);
+            assert_eq!(stalled.page.generation, next);
+            assert_eq!(stalled.page.status.as_deref(), Some(&status(0)));
+            assert!(stalled.frame.is_none());
+        });
+        // The image thread could also be finishing an old group.
+        board.publish(frame(vec![]));
+        assert!(board.lock().frame.is_none());
+        assert_eq!(board.replace(Configuration::default()), Generation(3));
     }
 
     #[test]
