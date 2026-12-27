@@ -216,6 +216,11 @@ pub struct StartCapture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopCapture {
     /// When to give up waiting for equal readings.
+    ///
+    /// The last pair of readings can begin at its end, and afterwards the threads of the
+    /// capture have one more second to end. So the answer can take this limit, one
+    /// [quiet time](StartCapture::quiet) and a second, and the time to switch the pulses
+    /// off and to read the counts.
     pub limit: Duration,
 }
 
