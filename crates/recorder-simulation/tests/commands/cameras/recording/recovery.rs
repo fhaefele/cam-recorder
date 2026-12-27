@@ -12,7 +12,7 @@ impl Rig {
         rig
     }
 
-    fn reopen(&mut self, script: Script) {
+    pub(super) fn reopen(&mut self, script: Script) {
         self.script.later_opens.push(script.into_argument());
     }
 
@@ -30,11 +30,11 @@ impl Rig {
     }
 }
 
-fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+pub(super) fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
     log.iter().filter(|line| line["event"] == name).collect()
 }
 
-fn check_run(log: &[Value]) {
+pub(super) fn check_run(log: &[Value]) {
     for name in ["session-start", "resource-preflight", "shutdown-complete"] {
         assert_eq!(events(log, name).len(), 1, "{name}");
     }
@@ -73,7 +73,7 @@ fn check_run(log: &[Value]) {
     assert_eq!(log[boundary]["next_acquisition_index"], 2);
 }
 
-fn live_with_fault(pulse: u64) -> Rig {
+pub(super) fn live_with_fault(pulse: u64) -> Rig {
     let mut rig = live::configured("port = 0");
     rig.script.incidents.push(Incident::CorruptImage {
         camera: CameraName::ALL[0],

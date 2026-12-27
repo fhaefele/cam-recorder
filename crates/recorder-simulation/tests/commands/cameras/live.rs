@@ -2,7 +2,7 @@
 
 #[path = "../../../../preview/tests/live/page.rs"]
 #[allow(dead_code, reason = "the preview tests use the other requests")]
-mod page;
+pub(super) mod page;
 
 use super::*;
 use page::Page;
@@ -174,7 +174,7 @@ fn a_busy_port_does_not_move_the_preview_or_cost_a_recording() {
     warning(&rig, rig.start(), &format!("port {port}"));
 }
 
-fn port(rig: &Rig) -> u16 {
+pub(super) fn port(rig: &Rig) -> u16 {
     let start = Instant::now();
     let ready: Value = loop {
         let output = rig.output("stdout");
