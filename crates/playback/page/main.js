@@ -115,7 +115,6 @@ function changeOrder(order) {
   const position = playhead.wanted + (isTriggerKnown ? old.first - next.first : 0);
   change = {next, position: Math.max(0, Math.min(next.count - 1, position)), isOldOutdated: false};
   showRecording();
-  say('Changing playback alignment…');
   loadNext();
 }
 
@@ -243,6 +242,10 @@ function showPosition() {
   $('counter').textContent = shown === null ? '' : `${shown + 1} / ${source.count}`;
   // Images on their way must not pull the handle back while somebody moves it.
   $('timeline').value = isPlaying || failure ? shown ?? 0 : playhead.wanted;
+  if (change !== null) {
+    say('Changing playback alignment…');
+    return;
+  }
   if (failure) {
     complain(`Cannot display position ${failure.position + 1}: ${failure.message}`);
     return;

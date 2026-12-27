@@ -1451,6 +1451,39 @@ fn an_image_without_the_adjustment_is_never_shown_as_adjusted() {
     }
 }
 
+/// The last step before it is still on its way, without the adjustment.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_change_of_the_order_is_named_until_it_ends() {
+    let change = "async (url, load) => {
+        const answer = await load();
+        if (url.includes('position=1&') && url.includes('alignment=timestamps')) await wait(200);
+        if (url.includes('alignment=recorded')) await wait(700);
+        return answer;
+      }";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        &[Recording::simple(0)],
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.run(
+        "window.shown = [];
+         const look = () => {
+           const [text, order] = ['#status', '#alignment'].map(id => document.querySelector(id).textContent);
+           if (order.endsWith('diagnostic')) return;
+           if (window.shown.at(-1) !== text) window.shown.push(text);
+           requestAnimationFrame(look);
+         };
+         for (const control of ['[data-step=\"1\"]', '#align', '#hdr']) document.querySelector(control).click();
+         look()",
+    );
+    browser.wait_for("document.querySelector('#counter').textContent === '2 / 10'");
+    browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    let expected = json!(["Changing playback alignment…"]);
+    assert_eq!(browser.run("window.shown"), expected);
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_failure_counts_only_until_the_same_position_is_shown() {
