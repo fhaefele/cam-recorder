@@ -37,9 +37,8 @@ use std::{
 /// sets its outputs to ground and resets its trigger settings. An exposure below
 /// 121 us can be 121 us afterwards.
 ///
-/// The check is refused while this recorder records or searches somewhere else.
-/// Other programs are not noticed: do not run it while the Python recorder or a
-/// tool of Basler uses the frame grabber, because their recording would stop.
+/// So the check is refused while any other program has the frame grabber open, such
+/// as another recorder or a tool of Basler.
 ///
 /// The highest frame rate is calculated from the size and format of the images.
 /// Only a camera that already has the settings of the session tells the exact one.
