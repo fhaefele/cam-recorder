@@ -477,6 +477,47 @@ fn nothing_is_written_without_a_change() {
 }
 
 #[test]
+fn the_noise_of_the_rate_cannot_break_the_next_recording() {
+    // With exactly 125 Hz an exposure of 8000 us would be as long as the period.
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let slower = 124.999_999_95;
+    let applied = |file: &SessionFile, exposure_time_us: f64| {
+        applied(file.session(), |values| {
+            values.frame_rate_hz = slower;
+            for camera in values.cameras.values_mut() {
+                camera.exposure_time_us = exposure_time_us;
+            }
+        })
+    };
+    let errors = |file: &SessionFile| file.session().settings().timing_errors().len();
+    let limit = applied(&file, 8000.0);
+    assert!(limit.settings().timing_errors().is_empty());
+    let saved = save(&file, &limit).file;
+    assert_eq!(errors(&rig.file()), 0);
+    assert!(rig.content().contains("frame_rate_hz = 124.99999995\n"));
+    // As with every new rate, a duration becomes a number of frames.
+    assert!(rig.content().contains("pre_trigger_frames = 40\n"));
+    assert!(saved.has(&limit));
+
+    // A file with everything but the rate does not have the settings yet.
+    let same = SESSION.replace("\"2.5 ms\"", "8000");
+    fs::write(&rig.path, same).unwrap();
+    let file = rig.file();
+    assert_eq!(errors(&file), 3);
+    assert!(!file.has(&limit));
+    save(&file, &limit);
+    assert_eq!(errors(&rig.file()), 0);
+
+    // Without a limit in the way, the rate stays as it was written.
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    save(&file, &applied(&file, 7999.999));
+    assert!(rig.content().contains("\"125 fps\""));
+    assert_eq!(errors(&rig.file()), 0);
+}
+
+#[test]
 fn whether_a_file_has_the_settings_is_what_a_save_does() {
     type Change = fn(&mut cam_recorder_config::Readback);
     let content = SESSION.replace("\"125 fps\"", "59.94");

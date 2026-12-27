@@ -36,7 +36,7 @@ pub use number::Actual;
 pub use render::Tables;
 pub use session::{
     AppliedSession, CameraReadback, DeclaredSession, Readback, ReadbackError, RequestedSession,
-    Session, is_same_frame_rate,
+    Session,
 };
 pub use settings::{
     Camera, CameraSettings, GpioEdge, Hardware, KeyboardBinding, Preview, Recording, Settings,

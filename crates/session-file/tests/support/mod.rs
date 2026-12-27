@@ -7,13 +7,22 @@ pub fn applied(
     session: &RequestedSession,
     change: impl FnOnce(&mut TunedValues),
 ) -> AppliedSession {
+    applied_with_pulse(session, session.settings().hardware.pulse_width_us, change)
+}
+
+/// The same, but the board made a trigger pulse of this width.
+pub fn applied_with_pulse(
+    session: &RequestedSession,
+    pulse_width_us: f64,
+    change: impl FnOnce(&mut TunedValues),
+) -> AppliedSession {
     let mut values = session.tuned_values();
     change(&mut values);
     let requested = session.with_tuned_values(&values).unwrap();
     let settings = requested.settings();
     let readback = Readback {
         frame_rate_hz: settings.hardware.frame_rate_hz,
-        pulse_width_us: settings.hardware.pulse_width_us,
+        pulse_width_us,
         cameras: settings
             .cameras
             .values()

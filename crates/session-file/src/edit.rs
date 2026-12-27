@@ -5,7 +5,7 @@ use std::{
     time::SystemTime,
 };
 
-use cam_recorder_config::{AppliedSession, Session, Tables, is_same_frame_rate};
+use cam_recorder_config::{AppliedSession, Session, Tables};
 use cam_recorder_model::UtcTime;
 
 use crate::document::Document;
@@ -26,12 +26,8 @@ pub(crate) fn updated(
     let before = session.tables();
     camera_tables(&mut document, &before, applied);
 
-    let rates = (
-        session.settings().hardware.frame_rate_hz,
-        applied.settings().hardware.frame_rate_hz,
-    );
+    let rate_changed = !applied.can_have_frame_rate(session.settings().hardware.frame_rate_hz);
     let applied = applied.tables();
-    let mut rate_changed = false;
     for (table, key) in [
         ("hardware", "frame_rate_hz"),
         ("hardware", "pulse_width_us"),
@@ -39,11 +35,10 @@ pub(crate) fn updated(
         ("recording", "post_trigger_frames"),
     ] {
         let value = &applied[table][key];
-        let mut changed = before[table][key] != *value;
-        if key == "frame_rate_hz" {
-            changed = !is_same_frame_rate(rates.0, rates.1);
-            rate_changed = changed;
-        }
+        let changed = match key {
+            "frame_rate_hz" => rate_changed,
+            _ => before[table][key] != *value,
+        };
         // A duration is another number of frames at another rate.
         let duration = key.ends_with("_frames")
             && document
