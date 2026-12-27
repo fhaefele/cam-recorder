@@ -2,7 +2,7 @@
 //! recovery, even when it happens during the final checks for Apply.
 
 use super::{Cameras, Conflict, Recovery, Run, fits, has_stopped};
-use crate::{AcquisitionStopped, Capacity, ConfigurationApplied, Startup, TuningRestarting};
+use crate::{AcquisitionStopped, ConfigurationApplied, Startup, TuningLocked, TuningRestarting};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -73,15 +73,17 @@ impl Run {
         index.and(fits(safe && due))
     }
 
-    pub(super) fn lock(&mut self, capacity: &Capacity) -> Result<(), Conflict> {
+    pub(super) fn lock(&mut self, locked: &TuningLocked) -> Result<(), Conflict> {
         if matches!(self.tuning.phase, Phase::Initial | Phase::Legacy) {
             return self.tuning.legacy();
         }
         fits(
             self.tuning.phase == Phase::Confirmed
-                && self.cameras == Cameras::Running
+                && locked
+                    .pre_trigger_frames
+                    .is_some_and(|frames| self.has_history(frames))
                 && self.recovery == Recovery::None
-                && capacity.outstanding_segments == 0,
+                && locked.capacity.outstanding_segments == 0,
         )?;
         self.tuning.phase = Phase::Locked;
         Ok(())

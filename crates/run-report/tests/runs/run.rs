@@ -236,6 +236,7 @@ impl Run {
             self.event("acknowledgement-startup", route(true, true));
         }
         self.lock();
+        self.events.last_mut().unwrap()["pre_trigger_frames"] = json!(2);
     }
 
     /// Applies other settings, for which the cameras are started again.

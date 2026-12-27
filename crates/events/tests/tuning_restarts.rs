@@ -64,7 +64,7 @@ fn tuned() -> Recorder {
     // Discard the images shown while editing. Lock uses the same revision.
     restart(&mut run);
     start(&mut run);
-    run.emit("tuning-locked", json!({}));
+    run.emit("tuning-locked", run.history());
     run.accept();
     run.stop()
 }
@@ -184,7 +184,7 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     );
     restart(&mut run);
     start(&mut run);
-    run.emit("tuning-locked", json!({}));
+    run.emit("tuning-locked", run.history());
     let run = run.stop();
     verify(&run.events, Some(Outcome::Ok));
     let mut lines = run.events.clone();
@@ -194,7 +194,7 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     run.emit_unnamed_fault();
     restart(&mut run);
     start(&mut run);
-    run.emit("tuning-locked", json!({}));
+    run.emit("tuning-locked", run.history());
     verify(&run.stop().events, None);
 }
 
@@ -203,8 +203,32 @@ fn an_apply_cannot_double_as_the_restart_for_lock() {
     // All acquisition numbers and revisions agree even when the start needed
     // to clear the history is omitted.
     let mut run = applied();
-    run.emit("tuning-locked", json!({}));
+    run.emit("tuning-locked", run.history());
     run.accept();
     verify(&run.stop().events, None);
     verify(&applied().stop().events, Some(Outcome::Ok));
+}
+
+#[test]
+fn explicit_lock_reports_the_full_fresh_window_even_when_it_is_empty() {
+    let run = tuned();
+    for count in [None, Some(0), Some(2), Some(4)] {
+        let mut lines = run.events.clone();
+        let lock = &mut lines[run.place("tuning-locked")];
+        if let Some(count) = count {
+            lock["pre_trigger_frames"] = json!(count);
+        } else {
+            lock.as_object_mut().unwrap().remove("pre_trigger_frames");
+        }
+        verify(&lines, None);
+    }
+    let mut run = unlocked();
+    restart(&mut run);
+    run.emit_settings([0, 5]);
+    start(&mut run);
+    restart(&mut run);
+    start(&mut run);
+    run.emit("tuning-locked", run.history());
+    run.accept();
+    verify(&run.stop().events, Some(Outcome::Ok));
 }

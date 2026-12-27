@@ -169,7 +169,7 @@ event_bodies! {
     RecoveryFailed(Box<RecoveryFailed>) = "recovery-failed",
     ConfigurationApplied(ConfigurationApplied) = "configuration-applied",
     /// Tuning ended and requests are accepted again.
-    TuningLocked(Capacity) = "tuning-locked",
+    TuningLocked(TuningLocked) = "tuning-locked",
     TuningUnlocked(TuningUnlocked) = "tuning-unlocked",
     TuningRestarting(TuningRestarting) = "tuning-restarting",
     /// The session TOML was replaced by the applied settings.

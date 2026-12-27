@@ -217,7 +217,7 @@ impl LoggedSettings {
                 _ => true,
             },
             EventBody::Request(request) => self.is_the_capacity(revision, &request.capacity),
-            EventBody::TuningLocked(capacity) => self.is_the_capacity(revision, capacity),
+            EventBody::TuningLocked(locked) => self.is_the_capacity(revision, &locked.capacity),
             EventBody::CapacityReleased(released) => {
                 self.is_the_capacity(revision, &released.capacity)
             }

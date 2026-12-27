@@ -245,7 +245,7 @@ impl Run {
             EventBody::Startup(startup) => self.open(facts.acquisition_index, startup),
             EventBody::TuningUnlocked(event) => self.unlock(event.explicit_restarts),
             EventBody::TuningRestarting(event) => self.restart_for_tuning(event),
-            EventBody::TuningLocked(capacity) => self.lock(capacity),
+            EventBody::TuningLocked(locked) => self.lock(locked),
             EventBody::TuningOperationFailed(_) => {
                 self.tuning.failed_open();
                 Ok(())

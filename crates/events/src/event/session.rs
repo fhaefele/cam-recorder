@@ -144,6 +144,15 @@ pub struct TriggerEligibility {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningLocked {
+    #[serde(flatten)]
+    pub capacity: Capacity,
+    /// Fresh history available before accepting requests. Absent in older logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_trigger_frames: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TuningUnlocked {
     /// Older sessions can restart cameras without changing the acquisition index.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

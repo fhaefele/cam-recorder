@@ -430,6 +430,7 @@ mod tests {
             log.push(line);
         }
         let hardware = first + 1;
+        log[hardware + 2]["pre_trigger_frames"] = log[first]["pre_trigger_frames"].clone();
         log[hardware]["cameras"]["SYN-LEFT"]["camera"]["sensor_readout_time_us"] = json!(23.5);
         let request = log.last_mut().unwrap();
         request["capture_acquisition_index"] = json!(2);
