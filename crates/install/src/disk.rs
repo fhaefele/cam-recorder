@@ -12,7 +12,7 @@ use std::{
 use crate::{
     Error,
     manifest::{FileRecord, Measured},
-    ownership::{INCOMPLETE, exists, is_empty_file},
+    ownership::{INCOMPLETE, exists, is_empty_file, is_link_to},
 };
 
 /// A change of the disk that is about to happen.
@@ -235,9 +235,11 @@ impl Disk {
             return Err(Error::Unexpected(unfinished.to_owned()));
         }
         self.create_link(target, unfinished)?;
-        self.replace(unfinished, link, &is_own).inspect_err(|_| {
-            let _ = self.remove(unfinished, &is_own);
-        })
+        let is_new = |path: &Path| is_link_to(path, |found| found == target);
+        self.replace(unfinished, link, is_new, &is_own)
+            .inspect_err(|_| {
+                let _ = self.remove(unfinished, &is_own);
+            })
     }
 
     /// Gives a directory a name that is free.
@@ -245,25 +247,25 @@ impl Disk {
         self.step(Step::Rename, to, || fs::rename(from, to))
     }
 
-    /// Puts a file or link in the place of another one, but only if that is
-    /// `is_own`.
+    /// Puts a file or link in the place of another one, but only if it still
+    /// `is_new` and the other one `is_own`.
     pub fn replace(
         &self,
         from: &Path,
         to: &Path,
+        is_new: impl Fn(&Path) -> bool,
         is_own: impl Fn(&Path) -> bool,
     ) -> Result<(), Error> {
-        let is_done = self.step(Step::Rename, to, || {
-            if exists(to) && !is_own(to) {
-                return Ok(false);
+        let foreign = self.step(Step::Rename, to, || {
+            if !is_new(from) {
+                return Ok(Some(from));
             }
-            fs::rename(from, to).map(|()| true)
+            if exists(to) && !is_own(to) {
+                return Ok(Some(to));
+            }
+            fs::rename(from, to).map(|()| None)
         })?;
-        if is_done {
-            Ok(())
-        } else {
-            Err(Error::Unexpected(to.to_owned()))
-        }
+        foreign.map_or(Ok(()), |path| Err(Error::Unexpected(path.to_owned())))
     }
 
     /// Removes a file or link, but only if it is `is_own` right before that.

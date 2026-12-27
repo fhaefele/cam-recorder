@@ -133,6 +133,39 @@ fn a_link_to_a_version_that_is_gone() {
     scene.assert_runs(NEW);
 }
 
+/// Otherwise the link would make it active again before it was checked.
+#[test]
+fn a_version_that_is_gone_is_not_active_before_its_check() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let release = scene.release(OLD);
+    let program = scene.camera_program(OLD, "5.11");
+    let marker = scene.path("marker");
+    let script = fs::read_to_string(&program).unwrap();
+    let needs = format!(
+        "#!/bin/sh\n[ -e '{}' ] || [ \"$0\" = '{}' ] || exit 1\n",
+        marker.display(),
+        program.display()
+    );
+    write_program(&program, &script.replacen("#!/bin/sh\n", &needs, 1));
+    fs::write(&marker, "").unwrap();
+    let options = Options {
+        camera_program: Some(program),
+        ..default()
+    };
+    installation.install(&release, &options).unwrap();
+    fs::rename(scene.active(), scene.path("moved")).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let before = state(&scene);
+    let error = installation.install(&release, &options).unwrap_err();
+    assert!(error.to_string().contains("it works there"), "{error}");
+    assert!(!scene.root().join("current").exists());
+    assert_eq!(state(&scene), before);
+    fs::write(&marker, "").unwrap();
+    installation.install(&release, &options).unwrap();
+    scene.assert_runs(OLD);
+}
+
 // Where the commands are: `settings.json`.
 
 #[test]

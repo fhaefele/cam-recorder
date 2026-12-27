@@ -59,18 +59,19 @@ impl Settings {
             problem: format!("{}: {error}", self.commands.display()),
         })?;
         let new = unfinished(path);
-        if !disk.remove(&new, is_own)? {
+        if !disk.remove(&new, is_unfinished)? {
             return Err(Error::Unexpected(new));
         }
         disk.write_text(&new, &bytes)?;
-        disk.replace(&new, path, is_own)?;
+        let is_new = |new: &Path| read_text(new).is_ok_and(|found| found == bytes);
+        disk.replace(&new, path, is_new, is_settings)?;
         disk.sync_directory(path.parent().unwrap_or(path))
     }
 
     /// Refuses something of somebody else where settings are written.
     pub fn check(path: &Path) -> Result<(), Error> {
         let new = unfinished(path);
-        if exists(&new) && !is_own(&new) {
+        if exists(&new) && !is_unfinished(&new) {
             return Err(Error::Unexpected(new));
         }
         Self::read(path).map(drop)
@@ -78,8 +79,12 @@ impl Settings {
 
     /// Removes the settings and what an interrupted change of them left.
     pub fn remove(disk: &Disk, path: &Path) -> Result<(), Error> {
-        disk.remove(&unfinished(path), is_own)?;
-        disk.remove(path, is_own).map(drop)
+        Self::remove_unfinished(disk, path)?;
+        disk.remove(path, is_settings).map(drop)
+    }
+
+    pub fn remove_unfinished(disk: &Disk, path: &Path) -> Result<(), Error> {
+        disk.remove(&unfinished(path), is_unfinished).map(drop)
     }
 }
 
@@ -88,7 +93,13 @@ fn unfinished(path: &Path) -> PathBuf {
     path.with_extension("json.new")
 }
 
-/// Whether this installer wrote a file with one of these names.
-fn is_own(path: &Path) -> bool {
-    is_incomplete(path) || matches!(Settings::read(path), Ok(Some(_)))
+/// Whether an installer wrote this file. Its permissions prove nothing, because it
+/// was complete when it got its name.
+fn is_settings(path: &Path) -> bool {
+    matches!(Settings::read(path), Ok(Some(_)))
+}
+
+/// The same for the file that is not complete yet.
+fn is_unfinished(path: &Path) -> bool {
+    is_incomplete(path) || is_settings(path)
 }

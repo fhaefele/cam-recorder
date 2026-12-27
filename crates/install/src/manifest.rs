@@ -169,11 +169,7 @@ impl Manifest {
 
     fn check(&self) -> Result<(), ManifestError> {
         let refuse = |problem: String| Err(ManifestError(problem));
-        let version_characters = |c: char| c.is_ascii_alphanumeric() || ".+-".contains(c);
-        if !(1..=64).contains(&self.version.len())
-            || !self.version.starts_with(|c: char| c.is_ascii_digit())
-            || !self.version.chars().all(version_characters)
-        {
+        if !is_version(&self.version) {
             return refuse(format!("has the unusable version {:?}", self.version));
         }
         if !matches!(self.commit.len(), 40 | 64) || !is_lower_hex(&self.commit) {
@@ -215,6 +211,14 @@ impl Manifest {
     pub fn fits_this_computer(&self) -> bool {
         self.system == OS && self.architecture == ARCH
     }
+}
+
+/// Whether a release can have this version, which becomes a part of a path.
+pub(crate) fn is_version(version: &str) -> bool {
+    let is_usable = |c: char| c.is_ascii_alphanumeric() || ".+-".contains(c);
+    version.len() <= 64
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version.chars().all(is_usable)
 }
 
 /// Names a version after its manifest, and through the checksums in there after
