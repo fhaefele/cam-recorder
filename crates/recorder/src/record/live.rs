@@ -8,7 +8,7 @@ use cam_recorder_events::{
     StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
-use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
+use cam_recorder_preview::{Ending, Generation, Outcome, Preview, Started, Status};
 use cam_recorder_requests::Step;
 use cam_recorder_session::Disposition;
 use std::{
@@ -30,6 +30,7 @@ enum Phase {
 
 pub(super) struct Live {
     started: Option<Started>,
+    generation: Generation,
     status: Status,
     publishing: HashSet<EventId>,
     changed: bool,
@@ -44,6 +45,7 @@ impl Live {
     pub fn new() -> Self {
         Self {
             started: None,
+            generation: Generation::INITIAL,
             status: Status {
                 state: "arming",
                 capacity: Capacity {
@@ -121,7 +123,7 @@ impl Live {
                 // Sample Instant first so a pause between clock reads can only age the image.
                 let now = Instant::now();
                 if let Some(since) = now.checked_sub(MonotonicNanos::now().since(finished)) {
-                    started.feed.offer_since(images, since);
+                    started.feed.offer_for(live.generation, images, since);
                 }
             }
         });
@@ -187,8 +189,13 @@ impl Live {
             }
             EventBody::AcquisitionStopped(_) => status.state = "acquisition stopped",
             // A fault stops this acquisition. The recording session can continue.
-            EventBody::RecoveryStarted(_) | EventBody::RecoveryRestarting(_) => {
+            EventBody::RecoveryStarted(_) => self.phase = Phase::Recovering,
+            EventBody::RecoveryRestarting(_) => {
                 self.phase = Phase::Recovering;
+                // Once per new acquisition, even if opening it takes several tries.
+                if let Some(started) = &mut self.started {
+                    self.generation = started.preview.restart();
+                }
             }
             EventBody::RecoveryComplete(complete) => {
                 self.phase = Phase::Recording;

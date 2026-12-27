@@ -104,6 +104,9 @@ fn live_follows_the_gate_and_new_images_across_a_replacement() {
     live::until(&mut page, "armed");
     let (after, images) = page.images();
     assert_eq!(before["session"], after["session"]);
+    assert_eq!(before["generation"], "1");
+    assert_eq!(after["generation"], "2");
+    assert_eq!(page.state["generation"], after["generation"]);
     assert_eq!(images.len(), 2);
     // A cached group from the old acquisition would predate recovery.
     let elapsed_ms = recovery.elapsed().as_secs_f64() * 1000.0;
