@@ -39,6 +39,8 @@ pub(crate) fn load(
 /// The columns of the images that the observations have too.
 struct ImageColumns {
     frame_ids: Option<Vec<u64>>,
+    /// The counter that the frame IDs come from.
+    frame_id_source: Option<String>,
     times: Option<Vec<i64>>,
 }
 
@@ -418,16 +420,16 @@ impl Loader<'_> {
         let columns = layout::CAMERA.columns;
         self.rows(Impact::Images, &group, columns, ("image row count", count));
         let column = ("frame_id", Column::U64);
-        let columns = ImageColumns {
+        let mut columns = ImageColumns {
+            frame_id_source: None,
             frame_ids: self.values(Impact::Images, &group, column, Self::unsigned),
             times: self.times(&group),
         };
-        let mut frame_id_source = None;
         let path = format!("{group}/frame_id");
         if self.container.dataset(&path).is_some() {
             let attributes = self.attributes(&path, &[]);
-            frame_id_source = attributes.text("source").map(str::to_owned);
-            if frame_id_source.is_none() {
+            columns.frame_id_source = attributes.text("source").map(str::to_owned);
+            if columns.frame_id_source.is_none() {
                 let problem = "missing required attribute source";
                 self.findings.add(Impact::Images, &path, problem);
             }
@@ -449,7 +451,7 @@ impl Loader<'_> {
             orientation: None,
             stored_orientation: None,
             stored_images,
-            frame_id_source,
+            frame_id_source: columns.frame_id_source,
             settings,
             timing,
             accounting,
@@ -593,6 +595,9 @@ impl Loader<'_> {
             self.note(Impact::Evidence, &place, result.map_err(Unreadable::from));
         }
         let column = ("frame_id", Column::U64);
+        if !has_shared_ids {
+            self.check_source(&format!("{group}/frame_id"), images);
+        }
         let own_ids = (!has_shared_ids)
             .then(|| self.values(Impact::Images, &group, column, Self::unsigned))
             .flatten();
@@ -650,6 +655,21 @@ impl Loader<'_> {
             with_raw_ticks,
             frame_ids: known_ids(own_ids, available),
             last_before_trigger,
+        }
+    }
+
+    /// Both columns of a camera have the numbers of the same counter.
+    fn check_source(&mut self, frame_ids: &str, images: &ImageColumns) {
+        if self.container.dataset(frame_ids).is_none() {
+            return;
+        }
+        let attributes = self.attributes(frame_ids, &[]);
+        let (own, of_images) = (attributes.get("source"), &images.frame_id_source);
+        if let (Some(own), Some(of_images)) = (own, of_images)
+            && *own != Value::Text(of_images.clone())
+        {
+            let problem = "source contradicts that of the images";
+            self.findings.add(Impact::Evidence, frame_ids, problem);
         }
     }
 

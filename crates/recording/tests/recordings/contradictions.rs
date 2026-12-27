@@ -531,6 +531,24 @@ fn a_loss_has_its_position_between_the_frames_around_it() {
     );
 }
 
+/// After a loss, both have a column of their own.
+#[test]
+fn observations_have_the_frame_id_source_of_their_images() {
+    let errors_with = |source: &str| {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let observations = root.at(CAMERA_3).at("observations");
+            observations.frame_ids(&[2000, 2001, 2002, 2003, 2004], source);
+        });
+        let recording = copy.open();
+        let errors = recording.findings().errors().map(ToString::to_string);
+        errors.collect::<Vec<_>>()
+    };
+    assert_eq!(errors_with("sdk-dma-number"), [""; 0]);
+    let place = "/Video/Camera_3/observations/frame_id";
+    let problem = format!("{place}: source contradicts that of the images");
+    assert_eq!(errors_with("sdk-dma-numbes"), [problem]);
+}
+
 #[test]
 fn no_counter_is_negative_even_after_a_loss() {
     let copy = Copy::of("dropped-frame.h5").edit(|root| {
