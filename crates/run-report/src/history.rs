@@ -12,9 +12,10 @@ use crate::{
     problems::{Problems, shortened},
 };
 use cam_recorder_events::{
-    AcknowledgementPhase, Conflict, Decision, Decoded, EventBody, EventId, FrameLoss, HostNanos,
-    LineProblem, LogReader, LoggedRecording, PerCamera, ReadLimits, Record, Request, SegmentRef,
-    SessionEnd, ShutdownComplete, Validity,
+    AcknowledgementPhase, AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId,
+    FaultEvidence, FrameLoss, HostNanos, LineProblem, LogReader, LoggedRecording, PerCamera,
+    ReadLimits, Record, Request, SegmentRef, SessionEnd, ShutdownComplete, TransportCounters,
+    Validity,
 };
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
@@ -259,7 +260,7 @@ impl History {
         let meaning = Meaning::of(body, self.has_started());
         self.incidents.observe(line, record, body, meaning);
         let at = self.position(line, record);
-        self.faults(at, record, body);
+        self.faults(at, record, body, problems);
         let revision = record.configuration_revision;
         self.settings(line, revision, body, problems);
         match body {
@@ -303,7 +304,11 @@ impl History {
         SinceStart::of(time, self.first_ns?)
     }
 
-    fn faults(&mut self, at: Position, record: &Record, body: &EventBody) {
+    fn faults(&mut self, at: Position, record: &Record, body: &EventBody, problems: &mut Problems) {
+        if !self.faults.is_in_order(record, body) {
+            let what = "tells what happened to the images, but is older than such a line before it";
+            self.contradicts(at.line, &what, problems);
+        }
         self.faults.lost_frame(at, record, body);
         if let EventBody::FrameLoss(FrameLoss::Observed(loss)) = body {
             let camera = std::slice::from_ref(&loss.camera_id);
@@ -317,10 +322,7 @@ impl History {
             EventBody::PublicationContinuity(event) => {
                 let has_risen =
                     |change: &counters::Change| change.before.and(change.after).is_some();
-                let recording = body.segment().and_then(|segment| {
-                    let index = *self.by_id.get(&segment.event_id)?;
-                    Some((index, segment.capture_acquisition_index))
-                });
+                let recording = self.recording_of(body);
                 for change in counters::changes(event).into_iter().filter(has_risen) {
                     self.faults
                         .blame(record, Place::Here, &[change.camera.to_owned()]);
@@ -332,7 +334,22 @@ impl History {
             }
             _ => {}
         }
+        for (acquisition, cameras) in counters::readings(record, body) {
+            for (camera, values) in cameras {
+                self.compare(at, record, (acquisition, camera, values), body, problems);
+            }
+        }
         for (fault, place) in faults::in_event(body) {
+            if let FaultEvidence::Transport(fault) = &fault.evidence {
+                if place == Place::Here {
+                    let values = (record.acquisition_index, &*fault.camera_id, &fault.before);
+                    self.compare(at, record, values, body, problems);
+                }
+                if let Some(counter) = counters::wrong_increment(fault) {
+                    let what = format!("gives another increment of {counter} than its values show");
+                    self.contradicts(at.line, &what, problems);
+                }
+            }
             let (is_new, affected) = self.faults.observe(at, record, fault, place);
             let described = Described::of(&fault.evidence);
             self.faults.blame(record, place, &described.cameras);
@@ -342,6 +359,67 @@ impl History {
                     .fault(at.line, record, body, fault, described);
             }
             self.doubt(affected);
+        }
+        if let EventBody::AcquisitionStopped(stopped) = body {
+            self.compare_totals(at.line, record.acquisition_index, stopped, problems);
+        }
+    }
+
+    /// Compares values of the transport counters with those before them. The
+    /// recorder tells of a fault if one rises, unless it stops before.
+    fn compare(
+        &mut self,
+        at: Position,
+        record: &Record,
+        (acquisition, camera, values): (NonZeroU64, &str, &TransportCounters),
+        body: &EventBody,
+        problems: &mut Problems,
+    ) {
+        let recording = self.recording_of(body);
+        for found in self.faults.compare(acquisition, camera, values) {
+            let counter = found.counter.name();
+            problems.warning(format!(
+                "Line {} of the log has the value {} for {counter} of camera {camera}, but no line \
+                 before it tells of a change from {}",
+                at.line, found.found, found.known
+            ));
+            self.faults.blame(record, Place::Here, &[camera.to_owned()]);
+            let counter = (camera, counter);
+            let affected = self
+                .faults
+                .rose_during_handover(at, record, counter, recording);
+            self.doubt(affected);
+        }
+    }
+
+    /// The recording that an event is about, with its acquisition.
+    fn recording_of(&self, body: &EventBody) -> Option<(usize, NonZeroU64)> {
+        let segment = body.segment()?;
+        let index = *self.by_id.get(&segment.event_id)?;
+        Some((index, segment.capture_acquisition_index))
+    }
+
+    /// Compares what the end of an acquisition counts with the other lines.
+    fn compare_totals(
+        &mut self,
+        line: u64,
+        acquisition: NonZeroU64,
+        stopped: &AcquisitionStopped,
+        problems: &mut Problems,
+    ) {
+        let timings = &stopped.camera_timing;
+        let has_other_count = timings.iter().any(|(camera, timing)| {
+            stopped.observed_counts.get(camera).copied().unwrap_or(0) != timing.observed_frames
+        });
+        if has_other_count {
+            let what = "gives two different numbers of observed frames";
+            self.contradicts(line, &what, problems);
+        }
+        let has_loss = stopped.observation_losses > 0
+            || timings.values().any(|timing| timing.frame_id_gaps > 0);
+        if has_loss && !self.faults.has_loss(acquisition) {
+            let what = "counts lost frames, but no line tells of them";
+            self.contradicts(line, &what, problems);
         }
     }
 
@@ -422,8 +500,9 @@ impl History {
             }
             EventBody::CaptureComplete(_) => {}
             EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
+                // The one that it was accepted in, so that there is only one.
+                let acquisition = request.recording.segment().capture_acquisition_index;
                 let index = self.by_id[&segment.event_id];
-                let acquisition = segment.capture_acquisition_index;
                 if let Some(doubt) = self.faults.judged(index, acquisition) {
                     self.requests[index].doubt.get_or_insert(doubt);
                 }

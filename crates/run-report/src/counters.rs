@@ -1,8 +1,17 @@
 //! The transport counters that count faults.
 
-use crate::history::{MAX_CAMERAS, MAX_ID_BYTES};
-use cam_recorder_events::{IntegrityCounters, PerCamera, PublicationContinuity, TransportCounters};
-use std::collections::BTreeSet;
+use crate::{
+    faults::Camera,
+    history::{MAX_CAMERAS, MAX_ID_BYTES},
+};
+use cam_recorder_events::{
+    EventBody, IntegrityCounters, PerCamera, PublicationContinuity, Record, TransportCounters,
+    TransportFault,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
 type Read = fn(&TransportCounters) -> Option<u64>;
 
@@ -70,15 +79,156 @@ impl Readings {
     }
 }
 
+/// A counter by its place in [`FAULT_COUNTERS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Counter(usize);
+
+impl Counter {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        (0..FAULT_COUNTERS.len()).map(Self)
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::all().find(|counter| counter.name() == name)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        FAULT_COUNTERS[self.0].0
+    }
+
+    fn of(self, values: &TransportCounters) -> Option<u64> {
+        FAULT_COUNTERS[self.0].1(values)
+    }
+
+    /// Whether a reading can name it, also if it counts no faults.
+    fn is_known(name: &str) -> bool {
+        matches!(name, "trigger_input_count" | "camera_trigger_output_count")
+            || Self::named(name).is_some()
+    }
+
+    /// It tells of the last moments only and can fall again.
+    fn can_fall(self) -> bool {
+        matches!(
+            self.name(),
+            "period_limit_violations" | "missing_camera_response_count"
+        )
+    }
+
+    /// By how much a fault says that it rose. The counters have 32 bits.
+    fn increment(self, before: u64, after: u64) -> u64 {
+        if self.can_fall() {
+            after.saturating_sub(before)
+        } else {
+            u64::from((after as u32).wrapping_sub(before as u32))
+        }
+    }
+}
+
+/// The lowest and the highest value of each counter in an acquisition, as far as
+/// faults explain the difference.
+///
+/// Lines about recordings wait in a queue and can come after newer ones, so an
+/// older value again says nothing new.
+#[derive(Debug, Default)]
+pub(crate) struct Levels(BTreeMap<(Camera, Counter), (u64, u64)>);
+
+/// A counter that has another value than the lines before it tell.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unexplained {
+    pub(crate) counter: Counter,
+    pub(crate) known: u64,
+    pub(crate) found: u64,
+}
+
+impl Levels {
+    pub(crate) fn take(&mut self, camera: Camera, values: &TransportCounters) -> Vec<Unexplained> {
+        let mut unexplained = Vec::new();
+        for counter in Counter::all() {
+            let Some(found) = counter.of(values) else {
+                continue;
+            };
+            let (lowest, highest) = self.0.entry((camera, counter)).or_insert((found, found));
+            let known = if found > *highest {
+                *highest
+            } else if found < *lowest && !counter.can_fall() {
+                *lowest
+            } else {
+                found
+            };
+            if known != found {
+                unexplained.push(Unexplained {
+                    counter,
+                    known,
+                    found,
+                });
+            }
+            (*lowest, *highest) = (found.min(*lowest), found.max(*highest));
+        }
+        unexplained
+    }
+
+    /// Takes the values that a line gives as the reason of a fault.
+    pub(crate) fn explain(&mut self, camera: Camera, values: &TransportCounters) {
+        self.take(camera, values);
+    }
+}
+
+/// The counter whose increment in a fault is another one than its values show.
+pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
+    let is_wrong = |counter: &Counter| {
+        let values = counter.of(&fault.before).zip(counter.of(&fault.after));
+        let told = fault.increments.get(counter.name()).copied().unwrap_or(0);
+        values.is_some_and(|(before, after)| counter.increment(before, after) != told)
+    };
+    Counter::all().find(is_wrong).map(Counter::name)
+}
+
+/// The readings of the counters that an event about something else has, with the
+/// acquisition that they are from.
+pub(crate) fn readings<'a>(
+    record: &Record,
+    body: &'a EventBody,
+) -> Vec<(NonZeroU64, &'a PerCamera<TransportCounters>)> {
+    let now = record.acquisition_index;
+    let (before, after) = match body {
+        EventBody::PublicationContinuity(event) => {
+            let captured_in = event.segment.capture_acquisition_index;
+            let after = event.transport_counters_after.as_ref();
+            (
+                Some((captured_in, &event.handoff)),
+                after.filter(|_| captured_in == now),
+            )
+        }
+        EventBody::PublicationDrained(event) => {
+            let captured_in = event.segment.capture_acquisition_index;
+            (Some((captured_in, &event.handoff)), None)
+        }
+        EventBody::AcquisitionStopped(event) => (None, event.transport_counters.as_ref()),
+        _ => (None, None),
+    };
+    let before = before.and_then(|(captured_in, handoff)| {
+        Some((captured_in, handoff.transport_counters_before.as_ref()?))
+    });
+    before
+        .into_iter()
+        .chain(after.map(|all| (now, all)))
+        .collect()
+}
+
 /// The counters of each camera that a reading has a value for.
-pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, &'static str)> {
+pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, Counter)> {
     let cameras = event.unavailable.iter().filter(|_| event.error.is_none());
     cameras.flat_map(|(camera, missing)| {
-        let is_missing = |name: &str| missing.iter().any(|one| one == name);
-        let names = FAULT_COUNTERS.iter().map(|(name, _)| *name);
-        names
-            .filter(move |name| !is_missing(name))
-            .map(move |name| (camera.as_str(), name))
+        let reasons = event.unavailable_reasons.get(camera);
+        let is_missing = move |name: &str| {
+            missing.iter().any(|one| one == name)
+                || reasons.is_some_and(|reasons| reasons.contains_key(name))
+        };
+        // A name that is no counter can stand for any of them.
+        let are_known = missing.iter().all(|name| Counter::is_known(name));
+        Counter::all()
+            .filter(move |counter| are_known && !is_missing(counter.name()))
+            .map(move |counter| (camera.as_str(), counter))
     })
 }
 

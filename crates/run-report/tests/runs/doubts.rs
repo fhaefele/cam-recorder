@@ -21,10 +21,11 @@ pub fn skipped(run: &mut Run, camera: &str, missing: u64) {
 
 /// The first camera group after a skip shows a longer interval.
 pub fn correspondence(group: u64) -> Value {
+    let time = group * 10_000_000;
     json!({"kind": "frame-trigger-correspondence", "reason": "different Frame Triggers",
         "frame_intervals_ns": {"SYN-A": 10_000_000, "SYN-C": 20_000_000},
         "frame_period_ns": 10_000_000, "frame_ids": {"SYN-A": group, "SYN-C": group},
-        "frame_timestamps_ns": {"SYN-A": 1, "SYN-C": 10_000_001}})
+        "frame_timestamps_ns": {"SYN-A": time + 1, "SYN-C": time + 10_000_001}})
 }
 
 pub fn transport(overflows: u64) -> Value {
@@ -113,7 +114,6 @@ fn a_session_is_only_complete_if_it_stopped_as_it_should() {
             json!({"frame_triggers_stopped": null}),
         ),
         ("acquisition-stopped", json!({"trigger_eligible": true})),
-        ("acquisition-stopped", json!({"observation_losses": 4})),
         (
             "acquisition-stopped",
             json!({"observed_counts": {"SYN-A": 500, "SYN-C": 499}}),
@@ -128,10 +128,6 @@ fn a_session_is_only_complete_if_it_stopped_as_it_should() {
             json!({"ready_frame_count_error": "read failed"}),
         ),
         ("acquisition-stopped", json!({"ready_frame_counts": null})),
-        (
-            "acquisition-stopped",
-            json!({"camera_timing": timing(&json!({"frame_id_gaps": 1}))}),
-        ),
     ] {
         let report = stopped_with(event, &changes);
         assert_eq!(report.outcome(), Outcome::Explained, "{event} {changes}");
@@ -880,7 +876,7 @@ fn a_fault_that_is_not_understood_makes_recordings_doubtful() {
 }
 
 /// Reads the transport counters. The cameras lack the given counters.
-fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
+pub fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
     run.wait(SECOND_NS);
     let reading = run.read_counters();
     reading["error"] = error;
@@ -1162,7 +1158,7 @@ fn settings_and_files_tell_which_cameras_the_readings_have_to_name() {
 }
 
 /// The overflows of camera SYN-C before and after a recording was handed over.
-fn handed_over(before: &Value, after: &Value) -> Value {
+pub fn handed_over(before: &Value, after: &Value) -> Value {
     let counters = |overflows: &Value| {
         let camera = |overflows: &Value| {
             json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
@@ -1304,6 +1300,8 @@ fn each_counter_is_compared_and_known_by_its_own_name() {
             run.record("one", End::Valid);
             read_counters(&mut run, Value::Null, &[("SYN-A", missing)]);
             let mut fault = transport(2);
+            fault["after"]["overflow_count"] = json!(0);
+            fault["after"][name] = json!(2);
             fault["increments"] = json!({name: 2});
             run.event("integrity-fault", fault);
             run.stop();
@@ -1563,8 +1561,9 @@ fn faults_of_more_cameras_than_can_be_compared_raise_doubt() {
     };
     let many = |count| late((0..count).map(|camera| format!("SYN-{camera}")).collect());
     for (fault, state) in [
-        (many(64), Valid),
-        (many(65), Doubtful),
+        // The fault names two more.
+        (many(62), Valid),
+        (many(63), Doubtful),
         (late(vec!["S".repeat(512)]), Valid),
         (late(vec!["S".repeat(513)]), Doubtful),
     ] {

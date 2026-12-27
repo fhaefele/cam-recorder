@@ -1,6 +1,9 @@
 //! Facts that a session tells in more than one place, and not the same.
 
-use crate::run::*;
+use crate::{
+    doubts::{correspondence, handed_over, read_counters, skipped, timing, transport},
+    run::*,
+};
 use cam_recorder_run_report::{Outcome, RequestState, RequestState::*, RunReport};
 use serde_json::{Value, json};
 
@@ -118,5 +121,172 @@ fn a_second_capture_cannot_replace_the_frame_counts() {
     run.about("one", "capture-complete", same);
     run.finish("one", End::Valid);
     run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+/// Each line looks sound on its own.
+#[test]
+fn a_counter_that_rises_between_two_lines_raises_doubt() {
+    let handovers = |last: Option<u64>| {
+        let mut run = Run::start();
+        for (name, count) in [("one", 0), ("two", last.unwrap_or(0))] {
+            run.record(name, End::Valid);
+            run.about(
+                name,
+                "publication-continuity",
+                handed_over(&json!(count), &json!(count)),
+            );
+        }
+        run
+    };
+    let mut run = handovers(None);
+    run.stop();
+    assert_eq!(run.report().outcome(), Outcome::Complete);
+
+    let mut run = handovers(Some(1));
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report)[1], ("two", Doubtful));
+    assert_eq!(report.outcome(), Outcome::Doubtful);
+    let sentence = "has the value 1 for overflow_count of camera SYN-C, but no line before it \
+                    tells of a change from 0";
+    assert!(
+        report.warnings()[0].contains(sentence),
+        "{:?}",
+        report.warnings()
+    );
+
+    // Only the end of the acquisition tells of it.
+    let mut run = handovers(None);
+    run.stop_acquisition()["transport_counters"] = json!({"SYN-C": transport(1)["after"]});
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful), ("two", Doubtful)]);
+    assert_eq!(report.outcome(), Outcome::Doubtful);
+}
+
+/// The counters can be other ones after the cameras were started again, and an
+/// older line can wait in the queue while a fault is told.
+#[test]
+fn a_counter_that_changed_for_a_known_reason_raises_no_doubt() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    read_counters(&mut run, Value::Null, &[]);
+    run.about(
+        "one",
+        "publication-continuity",
+        handed_over(&json!(0), &json!(0)),
+    );
+    let mut fault = transport(3);
+    fault["camera_id"] = json!("SYN-C");
+    run.event("integrity-fault", fault);
+    run.about(
+        "one",
+        "publication-continuity",
+        handed_over(&json!(0), &json!(0)),
+    );
+    run.recover();
+    run.record("two", End::Valid);
+    run.about(
+        "two",
+        "publication-continuity",
+        handed_over(&json!(1), &json!(1)),
+    );
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report)[1], ("two", Valid));
+    assert!(!report.warnings().iter().any(|one| one.contains("overflow")));
+}
+
+#[test]
+fn a_fault_tells_every_counter_that_rose() {
+    for (key, value) in [("after", json!(1)), ("increments", json!(1))] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        read_counters(
+            &mut run,
+            Value::Null,
+            &[("SYN-A", "camera_frame_lost_count")],
+        );
+        let mut fault = transport(1);
+        fault[key]["camera_frame_lost_count"] = value;
+        run.event("integrity-fault", fault);
+        run.stop();
+        assert_contradicts(&run.report(), Doubtful, &key);
+    }
+}
+
+/// Only one skip is located, whatever the words are.
+#[test]
+fn a_fault_in_other_words_is_the_same_fault() {
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", correspondence(41));
+        let mut again = correspondence(41);
+        change(&mut again);
+        run.event("integrity-fault", again);
+        skipped(&mut run, "SYN-C", 2);
+        run.stop();
+        states(&run.report())[0].1
+    };
+    assert_eq!(with(&|again| *again = correspondence(42)), Valid);
+    assert_eq!(with(&|_| {}), Doubtful);
+    assert_eq!(
+        with(&|again| again["reason"] = json!("SYN-C was late")),
+        Doubtful
+    );
+    for (key, value) in [
+        ("frame_ids", json!(42)),
+        ("frame_timestamps_ns", json!(999_000_000)),
+    ] {
+        let state = with(&|again| again[key]["SYN-C"] = value.clone());
+        assert_eq!(state, Doubtful, "{key}");
+    }
+}
+
+/// The place of a line tells which recordings a fault concerns.
+#[test]
+fn lines_in_another_order_than_their_times_raise_doubt() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", correspondence(41));
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+    let place = |run: &Run, name: &str| {
+        let mut events = run.events.iter();
+        events.position(|event| event["event"] == name).unwrap()
+    };
+    // The recording was judged after the fault.
+    let (judged, fault) = (place(&run, "frame-loss"), place(&run, "integrity-fault"));
+    run.events[fault]["monotonic_ns"] =
+        json!(run.events[judged]["monotonic_ns"].as_u64().unwrap() - 1);
+    assert_contradicts(&run.report(), Doubtful, &"order");
+}
+
+#[test]
+fn the_end_of_an_acquisition_counts_no_loss_that_no_line_tells_of() {
+    let gaps = timing(&json!({"frame_id_gaps": 1, "observed_frames": 900}));
+    let other = timing(&json!({"observed_frames": 899}));
+    for (key, value) in [
+        ("observation_losses", json!(4)),
+        ("camera_timing", gaps),
+        ("camera_timing", other),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.stop_acquisition()[key] = value;
+        run.shut_down();
+        assert_contradicts(&run.report(), Doubtful, &key);
+    }
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event(
+        "integrity-fault",
+        json!({"kind": "acquisition-error", "reason": "synthetic",
+        "error_type": "TimeoutError"}),
+    );
+    run.stop_acquisition()["observation_losses"] = json!(1);
+    run.shut_down();
     assert_eq!(states(&run.report()), [("one", Valid)]);
 }
