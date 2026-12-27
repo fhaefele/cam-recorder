@@ -1,6 +1,6 @@
 //! Named situations. The bounds are covered by the property tests.
 
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
@@ -1541,6 +1541,180 @@ fn fast_rises_add_up_to_an_error() {
             possible: 0,
         })
     );
+}
+
+/// Every reading comes one pulse and the longest tolerated time after the one before, or less
+/// than 1 ns later. So the first one is the strictest, and only it shows the stop.
+#[test]
+fn rounding_does_not_hide_a_stop() {
+    let mut camera = Camera::steady(37);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let late = camera.clone().delayed(0, vec![5 * MS; 37]);
+    let mut rig = Rig::at(200.0, vec![late, camera.skipping(&[0])]);
+    let readings = (0..6).map(|i| Reading::at(150_100_000 + i * 5_715_432));
+    rig.host.readings = Some(readings.collect());
+    let (mut run, _, _) = play(&rig);
+    run.read(&Reading::at(190_119_446), 37);
+    run.read(&Reading::at(195_834_874), 38);
+    assert!(rig.is_torn(35));
+    assert_eq!(judge(35..36, &run), SegmentProof::Open);
+}
+
+/// The same for the shortest tolerated time.
+#[test]
+fn rounding_does_not_weaken_the_upper_limit() {
+    let mut run = without_readings(Rig::at(200.0, vec![Camera::steady(40)])).begin();
+    for i in 0..8 {
+        run.read(&Reading::at(154_900_000 + i * 4_443_554), 31 + i as usize);
+    }
+    assert_eq!(
+        run.try_to_read(&Reading::at(190_439_545), 40),
+        Err(PulseCountError::TooManyPulses {
+            pulses: 2,
+            possible: 1,
+        })
+    );
+}
+
+/// The reading at 105 ms counts only when the one at 114 ms confirms it. Until then group 21
+/// has come, or also one more reading that confirms an unsharp one.
+#[test]
+fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
+    let sharp = [104_999_000, 114_000_000];
+    for (early, readings) in [
+        (20, sharp.to_vec()),
+        (19, [&[96 * MS], &sharp[..]].concat()),
+    ] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(24); 2]);
+        rig.early_ns = vec![0; 24];
+        rig.early_ns[early] = 1_000_000;
+        rig.host.readings = Some(readings.into_iter().map(Reading::at).collect());
+        let (run, _, _) = play(&rig);
+        assert!(
+            matches!(run.contradiction(), Some(Contradiction::FrameBeforePulse { group, .. })
+                if *group == early as u64),
+            "{early}"
+        );
+        assert_eq!(judge(early..early + 1, &run), SegmentProof::Refuted);
+    }
+}
+
+/// The readings go on without the groups. The last one has no room any more, and it is the one
+/// that the last group would contradict.
+#[test]
+fn groups_that_are_too_far_behind_end_all_proofs() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(1100); 2]));
+    let groups = rig.groups();
+    let mut run = rig.begin();
+    let read = |run: &mut Run, pulse: i64| {
+        run.try_to_read(&Reading::at(pulse * 5 * MS - 1000), pulse as usize)
+    };
+    for (pulse, group) in (1..=30).zip(&groups) {
+        read(&mut run, pulse).unwrap();
+        run.observe(group).unwrap();
+    }
+    read(&mut run, 31).unwrap();
+    assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+    // The one with 29 pulses still waits, in case the next group needs a pulse that it missed.
+    let waiting = 32..29 + 1024;
+    for pulse in waiting.clone() {
+        read(&mut run, pulse).unwrap();
+    }
+    // The same count again needs no room.
+    read(&mut run, waiting.end - 1).unwrap();
+    assert!(!run.is_counter_lost());
+    let full = Err(PulseCountError::GroupsTooFarBehind { readings: 1024 });
+    assert_eq!(read(&mut run, waiting.end), full);
+    assert!(run.is_counter_lost());
+    for group in &groups[30..] {
+        run.observe(group).unwrap();
+    }
+    assert_eq!(read(&mut run, waiting.end + 1), full);
+    rig.stop(&mut run);
+    assert_eq!(run.contradiction(), None);
+    assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+    assert_eq!(judge(31..32, &run), SegmentProof::Open);
+}
+
+/// Group 30 comes too early, and nobody remembers it when the reading before it is confirmed.
+/// So that reading does not count, and the next two do again.
+#[test]
+fn a_reading_with_too_many_groups_after_it_proves_nothing() {
+    for groups_after in [1024, 1025] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(1100); 2]);
+        rig.early_ns = vec![0; 1100];
+        rig.early_ns[30] = 1_000_000;
+        rig = without_readings(rig);
+        let groups = rig.groups();
+        let last = 30 + groups_after;
+        let mut run = rig.begin();
+        for group in &groups[..30] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(30 * 5 * MS - 1000), 30);
+        for group in &groups[30..last] {
+            run.observe(group).unwrap();
+        }
+        let read = |run: &mut Run, pulse: usize| {
+            run.read(&Reading::at(pulse as i64 * 5 * MS - 1000), pulse);
+        };
+        read(&mut run, last);
+        assert_eq!(run.has_contradiction(), groups_after == 1024);
+        if groups_after > 1024 {
+            assert_eq!(run.compared_groups(), 0);
+            run.observe(&groups[last]).unwrap();
+            read(&mut run, last + 1);
+            assert_eq!(run.compared_groups(), last as u64 + 1);
+        }
+    }
+}
+
+/// Groups without any time say nothing, but the readings before them are done.
+#[test]
+fn groups_without_timestamps_do_not_count_as_missing() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(1100); 2]));
+    let mut run = rig.begin();
+    for (pulse, mut group) in (1..).zip(rig.groups()) {
+        run.read(&Reading::at(pulse * 5 * MS - 1000), pulse as usize);
+        for frame in group.iter_mut().flatten() {
+            frame.timestamp_ns = None;
+        }
+        let _ = run.observe(&group);
+    }
+    assert!(!run.is_counter_lost());
+}
+
+/// The gap is too long whatever is read after it. Until then group 20 waits for the timestamps
+/// of the next one.
+#[test]
+fn a_gap_that_is_too_long_ends_all_proofs_whatever_is_read() {
+    let late = Camera::steady(22).deviating(20, 2_600_000);
+    let mut rig = Rig::at(200.0, vec![Camera::steady(22), late]);
+    let readings = (1..=22).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    rig.host.readings = Some(readings.collect());
+    let groups = rig.groups();
+    let last = 22 * 5 * MS - 1000;
+    let longest = 32_766 * 5 * MS;
+    for (gap, pulses, is_lost) in [
+        (longest, 22, false),
+        (longest + 1, 22, true),
+        (longest + 1, 50_000, true),
+    ] {
+        let mut run = rig.begin();
+        for group in &groups[..=20] {
+            run.observe(group).unwrap();
+        }
+        assert_eq!((run.compared_groups(), confirmed(&run).end), (21, 20));
+        let read = run.try_to_read(&Reading::at(last + gap), pulses);
+        let elapsed = Duration::from_nanos(gap as u64);
+        let ambiguous = Err(PulseCountError::AmbiguousGap { elapsed });
+        assert_eq!(read, if is_lost { ambiguous } else { Ok(()) });
+        assert_eq!(run.is_counter_lost(), is_lost);
+        run.observe(&groups[21]).unwrap();
+        assert_eq!(judge(START..20, &run), SegmentProof::Proven);
+        let expected = [SegmentProof::Proven, SegmentProof::Open][usize::from(is_lost)];
+        assert_eq!(judge(20..21, &run), expected);
+    }
 }
 
 #[test]

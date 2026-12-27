@@ -261,7 +261,8 @@ impl RunEnd {
 /// group, or if its time is missing or cannot be true. If a frame ended before its own pulse
 /// could have caused it, or a reading does not count a pulse whose frames had ended long
 /// enough before, that is a [contradiction](Self::contradiction). A reading is compared with
-/// the groups that are passed on before and after it.
+/// all groups since the reading before it that was confirmed, and with the groups that are
+/// passed on after it.
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///
@@ -336,7 +337,8 @@ impl RunEnd {
 ///
 /// A reading that fails, comes late or is left out makes nothing wrong. It only adds
 /// nothing. Without any, or if a camera has skipped a pulse that the timestamps did not
-/// show, segments stay [open](SegmentProof::Open) until the stop. The counter wraps, so
+/// show, segments stay [open](SegmentProof::Open) until the stop. A reading also adds nothing if
+/// more than 1024 groups come after it before the next one finds more pulses. The counter wraps, so
 /// two readings must not be further apart than 32766 periods. If they are, or if two in a row
 /// cannot be true, the [counter is lost](Self::is_counter_lost) and nothing more is proven.
 ///
@@ -469,7 +471,8 @@ impl PulseRun {
     /// is compared again. After two such values in a row the counter may have started again,
     /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
     /// wrapped unnoticed. Then the [counter is lost](Self::is_counter_lost): every later reading
-    /// is an error, and nothing more is proven.
+    /// is an error, and nothing more is proven. The same follows if more than 1024 readings with
+    /// different counts wait for groups that were not passed on, about 5 s at 200 Hz.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
@@ -484,8 +487,12 @@ impl PulseRun {
         let pulses = self.pulses.sample(pulse_count, began, ended);
         self.end_proofs_if_lost();
         let pulses = pulses.map_err(Refused::Failed)?;
-        if self.stopped.is_none_or(|stopped| began < stopped) {
-            self.running.read(pulses, began, ended);
+        if self.stopped.is_none_or(|stopped| began < stopped)
+            && let Err(error) = self.running.read(pulses, began, ended)
+        {
+            self.pulses.lose_counter(error);
+            self.end_proofs_if_lost();
+            return Err(Refused::Failed(error));
         }
         Ok(CountedPulses {
             pulses,
@@ -501,8 +508,10 @@ impl PulseRun {
     ///
     /// - after two values in a row that cannot be true, because the counter may have started
     ///   again,
-    /// - after a time without a value that can be true in which it may have wrapped unnoticed,
-    ///   as soon as one is read again, and
+    /// - after more than 32766 periods without a value that can be true, because it may have
+    ///   wrapped unnoticed, as soon as it is read again, whatever it shows,
+    /// - if the groups are more than 1024 readings with different counts behind, because no
+    ///   more are kept to be compared with them, and
     /// - from the start if the value of the baseline does not fit the counter.
     ///
     /// A single value that cannot be true is only left out. A count that rises too slowly or not

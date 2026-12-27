@@ -408,6 +408,63 @@ fn a_time_that_went_back_after_a_failed_image_without_a_number_is_no_contradicti
     assert_eq!(rig.observe_group(group).faults, []);
 }
 
+/// Its later times rise again, but seem to come before their pulses. All cameras share the
+/// clock, so it is enough if one of them shows the step.
+#[test]
+fn a_clock_that_goes_back_does_not_refute_what_was_proven() {
+    #[derive(Clone, Copy, Debug)]
+    enum Red {
+        Good,
+        Damaged,
+        WithoutNumber,
+    }
+    let reds = [Red::Good, Red::Damaged, Red::WithoutNumber];
+    // Whether the clock of the green camera goes back too, and whether the driver loses its
+    // frame then. The next one is later than the last one before the step.
+    let greens = [(false, false), (true, false), (true, true)];
+    for (red, (is_stepped, is_lost)) in reds.into_iter().flat_map(|red| greens.map(|g| (red, g))) {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        let (slot, valid) = written(&mut rig);
+        for number in 0..8 {
+            let is_step = number % 4 == 0;
+            if is_step {
+                rig.clock_back_ns[0] += 25_000_000;
+                rig.clock_back_ns[1] += if is_stepped { 25_000_000 } else { 0 };
+                rig.lose(1, u64::from(is_lost));
+            }
+            let mut group = rig.next();
+            match red {
+                Red::Damaged if is_step => drop(fail(&mut group, 0, DamageKind::Corrupt)),
+                Red::WithoutNumber if is_step => {
+                    fail(&mut group, 0, DamageKind::FailedBuffer).frame_id = None;
+                }
+                _ => {}
+            }
+            let faults = rig.observe_group(group).faults;
+            assert_eq!(faults.is_empty(), number > 0, "{faults:?}");
+        }
+        assert!(!rig.end(), "{red:?} {is_stepped} {is_lost}");
+        let clearance = rig.selector.clear_for_publication(slot, &valid);
+        assert!(clearance.is_ok(), "{red:?} {is_stepped} {is_lost}");
+    }
+}
+
+/// The first camera is late in the last group of the segment. The next one shows that it has
+/// caught up, although the image of the other camera has failed.
+#[test]
+fn another_camera_can_finish_a_proof_in_the_group_of_a_failed_image() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.delay_next();
+    rig.groups(1);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    let mut group = rig.next();
+    fail(&mut group, 1, DamageKind::FailedBuffer).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
 /// before it nor contradict the counts of the end.
 #[test]
@@ -645,6 +702,31 @@ fn a_lost_counter_ends_an_open_capture_and_keeps_what_was_proven() {
         assert_eq!(outcome.failure_cause().unwrap(), reason);
         assert_eq!(segment.cameras()[0].frames.len(), 2);
     }
+}
+
+/// The groups are stuck on their way, so the readings are too many to keep.
+#[test]
+fn a_counter_whose_readings_wait_too_long_for_groups_is_lost() {
+    let mut rig = Rig::new(2, 1, 1, 2);
+    let (slot, valid) = written(&mut rig);
+    rig.groups(1);
+    rig.trigger();
+    rig.reads = false;
+    let mut faults = Vec::new();
+    for _ in 0..1100 {
+        // The rig reads the clock at the pulse that it counts.
+        rig.next_group += 1;
+        faults.extend(rig.try_reading(rig.pulses()).ok().flatten());
+    }
+    assert_eq!(faults.len(), 1);
+    let lost = "can no longer be counted: the groups are more than 1024 readings behind";
+    assert!(faults[0].reason.contains(lost), "{faults:?}");
+    assert_eq!(rig.selector.state(), State::Recovering);
+    assert!(rig.selector.clear_for_publication(slot, &valid).is_ok());
+    let outcome = rig.publish().1;
+    assert!(
+        matches!(outcome, SegmentOutcome::Incomplete { cause, .. } if cause == faults[0].reason)
+    );
 }
 
 /// The frame is so late that only the next group shows its pulse. After the loss it does not.

@@ -164,6 +164,8 @@ pub struct Rig {
     pub silent: Vec<u64>,
     /// How late the next frames of a camera are, in hundredths of a period.
     pub delays: Vec<VecDeque<i64>>,
+    /// How far the clock of the timestamps of a camera has gone back.
+    pub clock_back_ns: Vec<u64>,
     /// The index of the next group.
     pub next_group: u64,
     /// Read the pulse counter just before every pulse. This proves an undisturbed
@@ -218,6 +220,7 @@ impl Rig {
             skipped: vec![0; cameras],
             silent: vec![0; cameras],
             delays: vec![VecDeque::new(); cameras],
+            clock_back_ns: vec![0; cameras],
             next_group: 0,
             reads: true,
             last_count: 0,
@@ -295,6 +298,14 @@ impl Rig {
         let received = self.first_pulse.0 + last - FIRST_TRANSFER_NS as u64;
         for (camera, frame) in (0..).zip(frames.iter_mut().flatten().flatten()) {
             frame.received_ns = HostNanos(received + camera);
+        }
+        for (frame, back_ns) in frames
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .zip(&self.clock_back_ns)
+        {
+            frame.timestamp_ns = frame.timestamp_ns.map(|time| DeviceNanos(time.0 - back_ns));
         }
         self.clock = self.clock.max(received + self.cameras as u64);
         Group {
@@ -513,6 +524,7 @@ impl Rig {
         self.skipped.fill(0);
         self.silent.fill(0);
         self.delays.fill(VecDeque::new());
+        self.clock_back_ns.fill(0);
         Ok(())
     }
 }

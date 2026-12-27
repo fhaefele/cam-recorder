@@ -3,13 +3,19 @@ use std::{fmt, time::Duration};
 use cam_recorder_events::HostNanos;
 
 use crate::{
-    CaptureId, Contradiction, FrameRate, OtherCapture, contradiction::camera_name,
-    pace::NotYetShown,
+    CaptureId, Contradiction, FrameRate, OtherCapture,
+    contradiction::camera_name,
+    pace::{NotYetShown, compare_exactly},
+    tolerances::signed_ns,
 };
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
 /// 30001 pulses after 37475 read 1940.
 const PULSE_COUNT_MODULUS: u64 = 1 << 16;
+
+/// After more periods without a reading the counter may have wrapped unnoticed, even if the
+/// generator runs at twice its rate.
+const LONGEST_GAP: u64 = PULSE_COUNT_MODULUS / 2 - 2;
 
 /// Generated pulses since a baseline cannot be told from the counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +26,9 @@ pub enum PulseCountError {
     AmbiguousGap { elapsed: Duration },
     /// More pulses than the generator can produce in this time.
     TooManyPulses { pulses: u64, possible: u64 },
+    /// So many readings with different counts waited for groups that were not passed on, and
+    /// there was no room for another one.
+    GroupsTooFarBehind { readings: usize },
 }
 
 impl fmt::Display for PulseCountError {
@@ -36,6 +45,10 @@ impl fmt::Display for PulseCountError {
             Self::TooManyPulses { pulses, possible } => write!(
                 f,
                 "pulse count rose by {pulses}, at most {possible} pulses were possible"
+            ),
+            Self::GroupsTooFarBehind { readings } => write!(
+                f,
+                "the groups are more than {readings} readings behind the pulse count"
             ),
         }
     }
@@ -87,10 +100,10 @@ impl PulseCounter {
             let error = self.follow(value, began, ended).err();
             match (std::mem::replace(&mut self.refused, error), error) {
                 (_, None) => {}
-                (None, Some(error)) => return Err(error),
+                (None, Some(error)) => return Err(self.uncertain.unwrap_or(error)),
                 (Some(first), Some(_)) => {
                     self.is_lost = true;
-                    self.uncertain.get_or_insert(first);
+                    self.lose(first);
                 }
             }
         }
@@ -105,10 +118,13 @@ impl PulseCounter {
         began: HostNanos,
         ended: HostNanos,
     ) -> Result<(), PulseCountError> {
+        // This does not depend on the value, so one that cannot be true must not hide it.
+        if let Some((_, last_began)) = self.last {
+            self.check_gap(last_began, ended);
+        }
         let value = in_range(value)?;
         let (last, last_began) = *self.last.get_or_insert((value, began));
         let limit = self.limit.unwrap_or(NotYetShown::new(0, last_began));
-        let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
         // Every rise confirms the reading before it, so more must not be accepted than the rate
         // allows.
@@ -120,13 +136,21 @@ impl PulseCounter {
         self.pulses += pulses;
         self.limit = Some(limit.stricter(self.rate, NotYetShown::new(self.pulses, began)));
         self.last = Some((value, began));
-        // A wrap must not go unnoticed even if the generator runs at twice its rate.
-        let most = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
-        if most.saturating_add(2) >= PULSE_COUNT_MODULUS {
-            let ambiguous = PulseCountError::AmbiguousGap { elapsed };
-            self.uncertain.get_or_insert(ambiguous);
-        }
         Ok(())
+    }
+
+    fn check_gap(&mut self, last_began: HostNanos, ended: HostNanos) {
+        let elapsed_ns = signed_ns(ended, last_began);
+        let period_ns = self.rate.exact_period_ns();
+        if compare_exactly(elapsed_ns, (1, 1), LONGEST_GAP, period_ns).is_gt() {
+            let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
+            self.lose(PulseCountError::AmbiguousGap { elapsed });
+        }
+    }
+
+    /// From now on nobody can tell how many pulses there are. The first reason stays.
+    fn lose(&mut self, reason: PulseCountError) {
+        self.uncertain.get_or_insert(reason);
     }
 }
 
@@ -397,6 +421,11 @@ impl PulseAudit {
         ended: HostNanos,
     ) -> Result<u64, PulseCountError> {
         self.pulses.advance(pulse_count, began, ended)
+    }
+
+    /// Gives the counter up for a reason that is not in its values.
+    pub fn lose_counter(&mut self, reason: PulseCountError) {
+        self.pulses.lose(reason);
     }
 
     /// Whether no later value can tell how many pulses there were.

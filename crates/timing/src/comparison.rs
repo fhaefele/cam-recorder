@@ -3,8 +3,8 @@ use std::{collections::VecDeque, time::Duration};
 use cam_recorder_events::HostNanos;
 
 use crate::{
-    CameraTiming, Contradiction, Delivery, FrameRate,
-    pace::AlreadyShown,
+    CameraTiming, Contradiction, Delivery, FrameRate, PulseCountError,
+    pace::{AlreadyShown, compare_exactly},
     pairing::saturate,
     tolerances::{COUNTER_SPREAD_NS, at_least, signed_ns},
 };
@@ -33,6 +33,9 @@ const READING_STEP: f64 = 0.618_034;
 /// More frequent readings add nothing.
 const SHORTEST_READING_INTERVAL_MS: f64 = 2.0;
 
+/// So many groups wait for a reading, and so many readings for a group. Normally it is a few.
+const MOST_WAITING: usize = 1024;
+
 /// Shows while pulses run that no camera has skipped one.
 ///
 /// See [`PulseRun`](crate::PulseRun#comparison-while-pulses-run) for the reasoning.
@@ -40,7 +43,9 @@ const SHORTEST_READING_INTERVAL_MS: f64 = 2.0;
 pub(crate) struct RunningComparison {
     rate: FrameRate,
     cameras: Vec<Camera>,
-    latest: Option<Transfers>,
+    /// The groups since the last reading that was confirmed, and always the last one. Only those
+    /// with a frame that says something about its pulse.
+    groups: VecDeque<Transfers>,
     readings: EarlierReadings,
     next_pulse: Option<NextPulse>,
     /// From the last reading, until a later one shows that the pulses went on.
@@ -85,7 +90,6 @@ impl Camera {
     }
 }
 
-/// The last group with a frame that says something about its pulse.
 #[derive(Debug)]
 struct Transfers {
     times: GroupTimes,
@@ -128,16 +132,17 @@ impl GroupTimes {
 struct EarlierReadings(VecDeque<(u64, HostNanos)>);
 
 impl EarlierReadings {
-    /// More only wait if the groups are far behind. Without the others a contradiction can be
-    /// missed, but none is made up.
-    const MOST: usize = 1024;
-
-    fn add(&mut self, pulses: u64, began: HostNanos) {
+    /// Fails if there is no room. Without this reading a contradiction could be missed.
+    fn add(&mut self, pulses: u64, began: HostNanos) -> Result<(), PulseCountError> {
         // The later one of two with the same count says more.
         self.0.pop_back_if(|(before, _)| *before == pulses);
-        if self.0.len() < Self::MOST {
-            self.0.push_back((pulses, began));
+        if self.0.len() == MOST_WAITING {
+            return Err(PulseCountError::GroupsTooFarBehind {
+                readings: MOST_WAITING,
+            });
         }
+        self.0.push_back((pulses, began));
+        Ok(())
     }
 
     /// The last reading that did not count the pulse of this group. Those before it are not
@@ -158,6 +163,8 @@ impl EarlierReadings {
 struct NextPulse {
     number: u64,
     not_before_ns: i128,
+    /// The last group before the reading that has shown this.
+    after_group: u64,
 }
 
 impl NextPulse {
@@ -166,6 +173,17 @@ impl NextPulse {
             not_before_ns: self.not_before_ns.max(ns),
             ..self
         }
+    }
+
+    /// The one of both after which later pulses come later. `later` is from a later reading.
+    fn stricter(self, rate: FrameRate, later: Self) -> Self {
+        let elapsed = compare_exactly(
+            later.not_before_ns - self.not_before_ns,
+            (1, 1),
+            later.number - self.number,
+            rate.shortest_period_ns(),
+        );
+        if elapsed.is_ge() { later } else { self }
     }
 }
 
@@ -183,7 +201,7 @@ impl RunningComparison {
                     is_lost: false,
                 })
                 .collect(),
-            latest: None,
+            groups: VecDeque::new(),
             readings: EarlierReadings::default(),
             next_pulse: None,
             unconfirmed: None,
@@ -236,6 +254,7 @@ impl RunningComparison {
         if self.is_over {
             return;
         }
+        let reading = self.readings.last_without(group);
         let cameras = self.cameras.iter_mut().zip(deliveries);
         let ended_ns: Vec<_> = cameras
             .map(|(camera, &delivery)| camera.end_ns(delivery))
@@ -253,52 +272,69 @@ impl RunningComparison {
             shown_ns: pulses.min().unwrap_or(i128::MAX),
             received,
         };
-        self.latest = Some(Transfers { times, ended_ns });
+        self.groups.push_back(Transfers { times, ended_ns });
+        if self.groups.len() > MOST_WAITING {
+            let left_out = self.groups.pop_front().map(|left_out| left_out.times.group);
+            // A reading counts only if all groups after it are compared with it.
+            self.unconfirmed
+                .take_if(|reading| left_out > Some(reading.after_group));
+        }
         // If a frame came too early, that says more than the count.
-        self.compare();
-        let reading = self.readings.last_without(group);
+        self.compare(self.groups.len() - 1);
         let fewer = reading.and_then(|(pulses, began)| times.contradicts(pulses, began));
         self.contradict(fewer);
     }
 
     /// Adds a reading that took place between `began` and `ended` and found that many
-    /// `pulses`.
-    pub fn read(&mut self, pulses: u64, began: HostNanos, ended: HostNanos) {
-        self.readings.add(pulses, began);
-        let latest = self.latest.as_ref();
-        let fewer = latest.and_then(|latest| latest.times.contradicts(pulses, began));
+    /// `pulses`. Fails if it cannot be compared with the groups that are still missing. Then
+    /// the comparison has to [end](Self::end).
+    pub fn read(
+        &mut self,
+        pulses: u64,
+        began: HostNanos,
+        ended: HostNanos,
+    ) -> Result<(), PulseCountError> {
+        self.readings.add(pulses, began)?;
+        let mut groups = self.groups.iter().rev();
+        let fewer = groups.find_map(|group| group.times.contradicts(pulses, began));
         self.contradict(fewer);
         self.has_ended |= self
             .shown
             .is_some_and(|shown| shown.needs_more_than(pulses, self.rate, began));
         // After a stop anything can be read, so this does not confirm the reading before either.
         if self.has_ended {
-            return;
+            return Ok(());
         }
         let shown = AlreadyShown::new(pulses, ended);
         self.shown = match (self.shown, shown) {
             (Some(before), Some(shown)) => Some(before.stricter(self.rate, shown)),
             (before, shown) => before.or(shown),
         };
-        let Some(latest) = self.latest.as_ref().filter(|_| pulses > 0) else {
-            return;
+        let Some(latest) = self.groups.back().filter(|_| pulses > 0) else {
+            return Ok(());
         };
         let next_pulse = NextPulse {
             number: pulses,
             not_before_ns: latest.times.at_least_ns(began) - COUNTER_SPREAD_NS,
+            after_group: latest.times.group,
         };
         match self.unconfirmed.replace(next_pulse) {
             Some(last) if last.number == pulses => {
-                self.unconfirmed = Some(next_pulse.not_before(last.not_before_ns));
+                self.unconfirmed = Some(last.not_before(next_pulse.not_before_ns));
             }
             Some(last) => {
                 // This pulse has come since, so it came after that reading.
-                let known_ns = self.not_before_ns(last.number);
-                self.next_pulse = Some(last.not_before(known_ns.unwrap_or(last.not_before_ns)));
-                self.compare();
+                self.next_pulse = Some(match self.next_pulse {
+                    Some(known) => known.stricter(self.rate, last),
+                    None => last,
+                });
+                self.compare(0);
+                let is_done = |group: &mut Transfers| group.times.group < last.after_group;
+                while self.groups.pop_front_if(is_done).is_some() {}
             }
             None => {}
         }
+        Ok(())
     }
 
     fn contradict(&mut self, found: Option<Contradiction>) {
@@ -315,33 +351,33 @@ impl RunningComparison {
         Some(next.not_before_ns + shift_ns)
     }
 
-    fn compare(&mut self) {
-        let Some(latest) = &self.latest else {
-            return;
-        };
-        let group = latest.times.group;
-        // A frame shows the pulse of its group or, if its camera has skipped any, at least the
-        // next one.
-        let Some(next_ns) = self.not_before_ns(group + 1) else {
-            return;
-        };
-        // Nothing is known about the time at which the counter shows the first pulse.
-        let own_ns = self.not_before_ns(group).filter(|_| group > 0);
-        let cameras = self.cameras.iter_mut().zip(&latest.ended_ns);
-        for (index, (camera, &ended_ns)) in cameras.enumerate() {
-            let Some(ended_ns) = ended_ns else {
-                continue;
+    /// Compares the groups from this position on with the pulses.
+    fn compare(&mut self, first: usize) {
+        for transfers in self.groups.range(first..) {
+            let group = transfers.times.group;
+            // A frame shows the pulse of its group or, if its camera has skipped any, at least
+            // the next one.
+            let Some(next_ns) = self.not_before_ns(group + 1) else {
+                return;
             };
-            let latest_pulse_ns = latest_pulse_ns(ended_ns, camera.frame_end_ns);
-            if let Some(own_ns) = own_ns.filter(|&own_ns| latest_pulse_ns < own_ns) {
-                let early = Contradiction::FrameBeforePulse {
-                    camera: index,
-                    group,
-                    early_ns: saturate(own_ns - latest_pulse_ns),
+            // Nothing is known about the time at which the counter shows the first pulse.
+            let own_ns = self.not_before_ns(group).filter(|_| group > 0);
+            let cameras = self.cameras.iter_mut().zip(&transfers.ended_ns);
+            for (index, (camera, &ended_ns)) in cameras.enumerate() {
+                let Some(ended_ns) = ended_ns else {
+                    continue;
                 };
-                self.contradiction.get_or_insert(early);
-            } else if !self.has_fault && latest_pulse_ns < next_ns {
-                camera.shown = group + 1;
+                let latest_pulse_ns = latest_pulse_ns(ended_ns, camera.frame_end_ns);
+                if let Some(own_ns) = own_ns.filter(|&own_ns| latest_pulse_ns < own_ns) {
+                    let early = Contradiction::FrameBeforePulse {
+                        camera: index,
+                        group,
+                        early_ns: saturate(own_ns - latest_pulse_ns),
+                    };
+                    self.contradiction.get_or_insert(early);
+                } else if !self.has_fault && latest_pulse_ns < next_ns {
+                    camera.shown = camera.shown.max(group + 1);
+                }
             }
         }
     }
@@ -377,7 +413,8 @@ mod tests {
             comparison.observe(group, &[Some(delivery)], host(ended_ns));
             let next_ns = pulse_ns(group + 1);
             for read_ns in [ended_ns + MS, next_ns - 1000] {
-                comparison.read(group + 1, host(read_ns), host(read_ns));
+                let read = comparison.read(group + 1, host(read_ns), host(read_ns));
+                assert_eq!(read, Ok(()));
             }
             shown.push(comparison.groups());
         }

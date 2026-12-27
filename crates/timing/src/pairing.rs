@@ -45,6 +45,9 @@ pub struct GroupStatus {
 pub enum PairingFaultCause {
     /// These cameras delivered frames of another pulse than their group. No skips that all
     /// cameras share explain the times together with tolerated delays.
+    ///
+    /// Close to a start this can name one camera although all have skipped the same pulse. That
+    /// happens if every frame was late until then, because the expected time is late as well.
     DifferentFrameTriggers {
         cameras: Vec<usize>,
     },
