@@ -9,13 +9,15 @@ use std::{
 };
 
 use cam_recorder_camera_process::{
-    CLEAN_UP_LIMIT, ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT,
+    CLEAN_UP_LIMIT, CameraDriver, ENDING_LIMIT, HELLO_LIMIT, READING_LIMIT,
 };
 use cam_recorder_camera_protocol::{
     ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
     send_all,
 };
-use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{
+    Fault, Incident, PlannedFault, Script, SimulatedDriver, Step,
+};
 use cam_recorder_model::CameraName::Camera2;
 use rustix::{
     io::ioctl_fionread,
@@ -29,6 +31,7 @@ use crate::{
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
+const OPENING_LIMIT: Duration = SimulatedDriver::LONGEST_OPENING;
 const TAKE_IMAGE: Step = Step::TakeImage {
     camera: Camera2,
     pulse: 3,
@@ -412,6 +415,7 @@ fn a_recorder_that_dies_during_the_opening_leaves_the_board_safe() {
             assert_eq!(recorder.reason(), Some(reason));
             assert!(begin.elapsed() < OPENING_LIMIT + ENDING_LIMIT + PATIENCE);
             let is_open = reason == ExitReason::RecorderGone;
+            assert!(is_open || begin.elapsed() >= OPENING_LIMIT);
             assert_eq!(bench.board().is_safe(), is_open);
             assert_eq!(bench.board().closed, is_open);
         },

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, FailedImage, FrameFacts, OpenRequest, Opened, ReleaseReport,
@@ -13,12 +13,16 @@ use crate::link_errors::LinkErrorCounts;
 pub trait CameraDriver: Send + 'static {
     type Cameras: Cameras;
 
+    /// How long [`open`](Self::open) can take if it still comes to an end, also when parts
+    /// of it have to be repeated. After this time it counts as hanging.
+    const LONGEST_OPENING: Duration;
+
     /// Finds the board and the cameras and applies all settings.
     ///
     /// Stopping the pulses and lowering the acknowledgement comes first, before it
     /// looks for the cameras, because an earlier process may have left both on. If the
     /// recorder ends in the meantime, the process waits for this call up to
-    /// [`OPENING_LIMIT`](crate::OPENING_LIMIT).
+    /// [`LONGEST_OPENING`](Self::LONGEST_OPENING).
     ///
     /// On success the pulses are stopped, the acknowledgement is low, and every
     /// setting was read back and accepted. A value that is not close enough to the

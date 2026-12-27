@@ -63,6 +63,8 @@ impl SimulatedDriver {
 impl CameraDriver for SimulatedDriver {
     type Cameras = SimulatedCameras;
 
+    const LONGEST_OPENING: Duration = Duration::from_secs(10);
+
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let untouched = |error| OpenFailure {
             error,
