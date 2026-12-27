@@ -25,7 +25,8 @@
 use crate::{
     board::{Board, Crop, End, MAX_CLIENTS, PageState, Refusal, Sent, Wish},
     handover::Handover,
-    image_thread::MAX_CROP_PIXELS,
+    image_thread::{ImageThread, MAX_CROP_PIXELS},
+    limits::Memory,
     page,
     picture::Region,
 };
@@ -49,6 +50,7 @@ const MAX_CLIENT_NAME: usize = 64;
 pub(crate) struct Routes {
     board: Arc<Board>,
     handover: Arc<Handover>,
+    memory: Memory,
     /// Differs between any two sessions, so that no page mixes them up.
     session: String,
     /// What does not change during a session.
@@ -71,12 +73,7 @@ impl From<&str> for Problem {
 type Result<T> = std::result::Result<T, Problem>;
 
 impl Routes {
-    pub(crate) fn new(
-        settings: &Settings,
-        run_directory: &Path,
-        board: Arc<Board>,
-        handover: Arc<Handover>,
-    ) -> Self {
+    pub(crate) fn new(settings: &Settings, run_directory: &Path, images: &ImageThread) -> Self {
         let started = SystemTime::now().duration_since(UNIX_EPOCH);
         let session = format!(
             "{:x}-{:x}",
@@ -88,8 +85,9 @@ impl Routes {
             (name, (region.width() as usize, region.height() as usize))
         });
         Self {
-            board,
-            handover,
+            board: Arc::clone(&images.board),
+            handover: Arc::clone(&images.handover),
+            memory: images.memory.clone(),
             description: describe(settings, run_directory),
             session,
             cameras: regions.collect(),
@@ -190,6 +188,7 @@ impl Routes {
         document["clients"] = self.board.clients().into();
         document["max_clients"] = MAX_CLIENTS.into();
         document["dropped"] = self.handover.dropped().into();
+        document["image_file_bytes"] = self.memory.used().into();
         Ok(Response::json(&document))
     }
 

@@ -80,13 +80,8 @@ impl Preview {
         let period = Duration::from_secs(1) / u32::from(settings.preview.frame_rate_hz.max(1));
         let feed = Feed::new(Arc::clone(&handover), period);
 
-        let routes = Routes::new(
-            settings,
-            run_directory,
-            Arc::clone(&board),
-            Arc::clone(&handover),
-        );
         let images = ImageThread::new(settings, Arc::clone(&board), handover);
+        let routes = Routes::new(settings, run_directory, &images);
         board.image_thread_runs(true);
         let image_thread = thread::Builder::new()
             .name("preview images".into())

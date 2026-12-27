@@ -2,6 +2,8 @@
 
 /** Over which time the shown rate is measured. */
 const RATE_SPAN_MS = 2000;
+/** A few images right after each other are no rate. */
+const LEAST_SPAN_MS = 250;
 
 export class Stage {
   /**
@@ -192,7 +194,7 @@ export class Card {
     const now = performance.now();
     this.times = this.times.filter(time => now - time <= RATE_SPAN_MS);
     const span = this.times.at(-1) - this.times[0];
-    return span > 0 ? (this.times.length - 1) * 1000 / span : 0;
+    return span >= LEAST_SPAN_MS ? (this.times.length - 1) * 1000 / span : 0;
   }
 }
 

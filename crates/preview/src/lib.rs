@@ -10,6 +10,10 @@ mod preview;
 mod routes;
 mod status;
 
+#[cfg(test)]
+#[path = "../examples/simulation/mod.rs"]
+mod simulation;
+
 pub use handover::Feed;
 pub use preview::{Preview, Started};
 pub use status::{Ending, Outcome, Reporter, Status, Warning};

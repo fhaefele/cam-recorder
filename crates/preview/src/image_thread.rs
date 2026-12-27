@@ -34,7 +34,7 @@ pub(crate) struct ImageThread {
     pub(crate) handover: Arc<Handover>,
     cameras: BTreeMap<CameraName, Shown>,
     share: ProcessorShare,
-    memory: Memory,
+    pub(crate) memory: Memory,
 }
 
 /// What the images of a camera have to look like, and how small they get.
@@ -80,9 +80,13 @@ impl ImageThread {
     /// Returns when the preview stops or can go on no longer. The recorder and
     /// the browsers are told why.
     pub(crate) fn run(&self) {
+        self.guard(|| self.show_images());
+    }
+
+    fn guard(&self, work: impl FnOnce() -> Result<(), String>) {
         // Nothing of this thread is used after a panic, and what it shares is
         // complete whenever something can panic.
-        let result = catch_unwind(AssertUnwindSafe(|| self.show_images()));
+        let result = catch_unwind(AssertUnwindSafe(work));
         let problem = match result {
             Ok(Ok(())) => return self.handover.want_nothing(),
             Ok(Err(problem)) => problem,
@@ -234,4 +238,64 @@ fn text_of(panic: &(dyn Any + Send)) -> &str {
     let text = panic.downcast_ref::<String>().map(String::as_str);
     text.or_else(|| panic.downcast_ref::<&str>().copied())
         .unwrap_or("unknown")
+}
+
+/// Without unwinding a panic of the preview would end the recorder.
+#[cfg(not(panic = "unwind"))]
+compile_error!("the preview needs panic = \"unwind\"");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        handover::Feed,
+        simulation::{Cameras, settings},
+        status,
+    };
+
+    #[test]
+    fn a_panic_ends_the_preview_and_gives_the_images_back() {
+        let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let cameras = Cameras::new(&settings, 1);
+        let (_reporter, reports) = status::channel();
+        let handover = Handover::new();
+        let mut feed = Feed::new(Arc::clone(&handover), Duration::from_millis(1));
+        let images = ImageThread::new(&settings, Arc::new(Board::new(reports)), handover);
+        assert_eq!(feed.take_failure(), None);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                images.guard(|| {
+                    let _group = images.handover.take(|| false);
+                    panic!("expected by a test")
+                })
+            });
+            let group = cameras.group(|_, _, _| 7).unwrap();
+            while images.board.page(|page| page.end.is_none()) {
+                feed.offer(&group);
+            }
+        });
+        feed.offer(&cameras.group(|_, _, _| 8).expect("the only slot is free"));
+        assert_eq!(cameras.pool.usage().retained, 0);
+        let failure = feed.take_failure().unwrap().message;
+        assert_eq!(
+            failure,
+            "preview stopped: internal error: expected by a test"
+        );
+        assert_eq!(feed.take_failure(), None);
+    }
+
+    #[test]
+    fn files_have_room_beside_the_working_memory() {
+        let preview = "max_width = 1920\nmax_height = 1080\nworker_memory_mib = 256";
+        let cameras = [(1, 8192, 8192, 0), (2, 8192, 8192, 0)];
+        let settings = settings(&cameras, PixelFormat::Mono12, 5, preview);
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let images = ImageThread::new(&settings, board, Handover::new());
+        // Two groups with the largest pictures there can be.
+        let pixels = MAX_CROP_PIXELS + 2 * 1920 * 1080;
+        let bytes = 2.0 * pixels as f64 * FILE_BYTES_PER_PIXEL;
+        assert!(images.memory.has_room(bytes as usize));
+    }
 }
