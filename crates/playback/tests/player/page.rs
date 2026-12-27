@@ -393,6 +393,51 @@ fn a_recording_with_a_new_name_goes_on_where_it_was() {
     assert_eq!(browser.run(elsewhere), "clip-1.h5");
 }
 
+/// Another file gets the old name, so the old list would point to it.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_list_that_arrives_late_does_not_bring_an_old_name_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = write(directory.path(), &[Recording::simple(0)]).files;
+    let mut browser = Chromium::start();
+    with_answers(
+        &mut browser,
+        "async (url, load) => {
+           const answer = await load();
+           if (url.startsWith('/api/collection') && window.holds) {
+             window.holds = false;
+             await new Promise(go => { window.go = go; });
+           }
+           return answer;
+         }",
+    );
+    browser.open(&serve(Sources {
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: true,
+        }),
+        watch: true,
+        ..Sources::default()
+    }));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.run("window.holds = true");
+    browser.wait_for("Boolean(window.go)");
+    std::fs::rename(&files[0], files[0].with_file_name("renamed.h5")).unwrap();
+    let names = "JSON.stringify([document.title, document.querySelector('#file').textContent,
+      document.querySelector('#recordings').selectedOptions[0].text])";
+    let renamed = json!(["renamed.h5 · Player", "renamed.h5", "renamed.h5"]).to_string();
+    browser.wait_for(&format!(
+        "(() => {{ document.dispatchEvent(new Event('visibilitychange'));
+           return new Promise(done => setTimeout(done, 200)); }})().then(() => {names} === {renamed:?})"
+    ));
+    browser.run("window.go()");
+    for _ in 0..10 {
+        assert_eq!(browser.run(names), renamed);
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Nothing but its content tells that it is another recording.
 #[cfg(unix)]
 #[test]
@@ -869,12 +914,12 @@ fn an_adjustment_during_a_change_of_the_order_is_applied() {
     browser.click("#about");
     browser.click("#align");
     browser.wait_for("Boolean(window.go)");
+    browser.run("(() => { window.before = window.go; return 0; })()");
     browser.click("#adjust");
     browser.click("#hdr");
-    browser.run("(() => { const go = window.go; window.go = null; go(); return 0; })()");
+    browser.wait_for("window.go !== window.before");
+    browser.run("(() => { window.before(); window.go(); return 0; })()");
     browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
-    browser.wait_for("Boolean(window.go)");
-    browser.run("(() => { window.go(); return 0; })()");
     browser.wait_for(&format!("{samples} !== {:?}", plain.as_str().unwrap()));
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 }
@@ -1010,4 +1055,328 @@ fn a_restored_tab_keeps_its_recording() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
     let selections = "window.asked.filter(url => url.startsWith('/api/selection')).length";
     assert_eq!(browser.run(selections), 0);
+}
+
+/// Changes what the page gets. `change(url, load)` returns the answer.
+fn with_answers(browser: &mut Chromium, change: &str) {
+    browser.prepare(&format!(
+        "{{
+           const load = window.fetch;
+           const wait = time => new Promise(done => setTimeout(done, time));
+           const failure = text => new Response(JSON.stringify({{error: text}}), {{status: 422}});
+           const change = {change};
+           window.asked = [];
+           window.fetch = (url, options) => {{
+             window.asked.push(url);
+             return change(url, () => load(url, options));
+           }};
+         }}"
+    ));
+}
+
+/// Changes the header of the images of one position, and nothing else of them.
+fn with_header(browser: &mut Chromium, position: usize, change: &str) {
+    with_answers(
+        browser,
+        &format!(
+            "async (url, load) => {{
+               const answer = await load();
+               if (!url.startsWith('/api/frame') || !url.includes('position={position}&')) return answer;
+               const old = await answer.arrayBuffer();
+               const start = 4 + new DataView(old).getUint32(0);
+               const header = JSON.parse(new TextDecoder().decode(new Uint8Array(old, 4, start - 4)));
+               ({change})(header);
+               const text = new TextEncoder().encode(JSON.stringify(header));
+               const length = new Uint8Array(4);
+               new DataView(length.buffer).setUint32(0, text.length);
+               return new Response(new Blob([length, text, new Uint8Array(old, start)]));
+             }}"
+        ),
+    );
+}
+
+fn start(
+    change: impl FnOnce(&mut Chromium),
+    recordings: &[Recording],
+) -> (tempfile::TempDir, Chromium) {
+    let directory = tempfile::tempdir().unwrap();
+    let url = serve(write(directory.path(), recordings));
+    let mut browser = Chromium::start();
+    change(&mut browser);
+    browser.open(&url);
+    (directory, browser)
+}
+
+fn seek(browser: &mut Chromium, positions: &[usize]) {
+    browser.run(&format!(
+        "for (const position of {positions:?}) {{
+           const handle = document.querySelector('#timeline');
+           handle.value = position;
+           handle.dispatchEvent(new Event('input'));
+         }}"
+    ));
+}
+
+/// The last position would end the playback.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_late_answer_does_not_stop_a_playback_that_started_since() {
+    let change = "async (url, load) => {
+        const answer = await load();
+        if (url.includes('position=9&')) await wait(300);
+        return answer;
+      }";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        &[Recording::simple(0)],
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.run("document.querySelector('#fps').value = 1");
+    browser.run("document.querySelector('#fps').dispatchEvent(new Event('input'))");
+    seek(&mut browser, &[9, 2]);
+    browser.run("document.querySelector('#play').click()");
+    thread::sleep(std::time::Duration::from_millis(600));
+    let playing = text(&mut browser, "status");
+    assert_eq!(playing, "Playing · position 3 · trigger-relative 0");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn images_that_cannot_be_drawn_leave_all_of_the_others_in_place() {
+    let recording = Recording::simple(0);
+    let (_directory, mut browser) = start(
+        |browser| browser.prepare(NOTE_EVERYTHING),
+        std::slice::from_ref(&recording),
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let before = browser.run(SHOWN);
+    browser.run(
+        "(() => {
+           const [draw, all] = [CanvasRenderingContext2D.prototype.drawImage, CanvasRenderingContext2D.prototype];
+           let count = 0;
+           all.drawImage = function (...rest) {
+             count += 1;
+             if (count === 2) throw new DOMException('no memory', 'InvalidStateError');
+             return draw.apply(this, rest);
+           };
+         })()",
+    );
+    browser.press("ArrowRight");
+    status(&mut browser, "Cannot display position 2: no memory");
+    assert_eq!(browser.run(SHOWN), before);
+    assert_eq!(text(&mut browser, "counter"), "1 / 10");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    for (_, samples) in notes(&mut browser) {
+        let is_whole = samples.is_empty()
+            || samples.contains(&Value::Null)
+            || (0..3).any(|pulse| samples == first_samples(&recording, pulse));
+        assert!(is_whole, "{samples:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn images_go_to_the_camera_that_they_are_from() {
+    let recording = Recording::simple(0);
+    let (_directory, mut browser) = start(
+        |browser| with_header(browser, 1, "header => header.cameras.reverse()"),
+        std::slice::from_ref(&recording),
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    let expected = json!([0, 1].map(|camera| image(&recording.cameras[camera], 0, 1)));
+    assert_eq!(browser.run(SHOWN), expected);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_answer_that_contradicts_the_description_is_not_shown() {
+    let changes = [
+        ("header => header.cameras.pop()", "other cameras"),
+        (
+            "header => { header.cameras[1].name = 'camera1'; }",
+            "other cameras",
+        ),
+        (
+            "header => { header.cameras[1].state = 'new'; }",
+            "other cameras",
+        ),
+        (
+            "header => { header.cameras[1].image = 5; }",
+            "an image is missing",
+        ),
+        (
+            "header => { header.trigger_relative = null; }",
+            "the trigger has moved",
+        ),
+        (
+            "header => { header.trigger_relative = 5; }",
+            "the trigger has moved",
+        ),
+    ];
+    for (change, reason) in changes {
+        let (_directory, mut browser) = start(
+            |browser| with_header(browser, 1, change),
+            &[Recording::simple(0)],
+        );
+        status(&mut browser, "Paused · position 1 · trigger-relative -2");
+        let before = browser.run(SHOWN);
+        browser.press("ArrowRight");
+        browser.wait_for("document.querySelector('#status').textContent.startsWith('Cannot')");
+        let problem = text(&mut browser, "status");
+        assert!(problem.contains(reason), "{problem}");
+        assert_eq!(browser.run(SHOWN), before);
+        assert_eq!(text(&mut browser, "counter"), "1 / 10");
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_image_that_is_never_decoded_ends_the_wait() {
+    let (_directory, mut browser) = open(&[Recording::simple(0)]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let get_stuck = "(() => { const decode = window.createImageBitmap;
+       window.createImageBitmap = () => {
+         window.createImageBitmap = decode;
+         return new Promise(() => {});
+       }; })()";
+    browser.run(get_stuck);
+    browser.click("#about");
+    browser.click("#align");
+    status(&mut browser, "Changing playback alignment…");
+    status(
+        &mut browser,
+        "Cannot change playback alignment: no answer within 10 seconds",
+    );
+    assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+
+    browser.run(get_stuck);
+    browser.press("ArrowRight");
+    status(
+        &mut browser,
+        "Cannot display position 3: no answer within 10 seconds",
+    );
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn native_pixels_are_asked_for_again_after_a_failure() {
+    let mut camera = Camera::new(1, 0..4);
+    (camera.width, camera.height) = (2400, 1500);
+    let change = "async (url, load) => (
+        /reduction=1(&|$)/.test(url) && !window.works ? failure('not now') : load())";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        &[Recording::new(vec![camera])],
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#native");
+    status(&mut browser, "Cannot display position 1: not now");
+    browser.click("#fit");
+    browser.run("window.works = true");
+    browser.click("#native");
+    browser.wait_for("document.querySelector('canvas').width === 2400");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+}
+
+/// The first image is on its way when the adjustment is made.
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_image_without_the_adjustment_is_never_shown_as_adjusted() {
+    let recording = Recording::new(vec![Camera::new(1, 0..6), Camera::new(2, 0..6)]);
+    let change = "async (url, load) => {
+        const answer = await load();
+        if (url.includes('position=1&') || url.includes('alignment=recorded')) {
+          await wait(url.includes('hdrEnabled%22%3Atrue') ? 600 : 200);
+        }
+        return answer;
+      }";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        std::slice::from_ref(&recording),
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let first = browser.run(SHOWN);
+    browser.run(&format!(
+        "window.shown = [];
+         const look = () => {{
+           const {{textContent: text}} = document.querySelector('#status');
+           const now = JSON.stringify([text, document.querySelector('#alignment').textContent, {SHOWN}]);
+           if (window.shown.at(-1) !== now) window.shown.push(now);
+           requestAnimationFrame(look);
+         }}; look()"
+    ));
+    browser.press("ArrowRight");
+    browser.run("document.querySelector('#hdr').click()");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    let adjusted = browser.run(SHOWN);
+    let second = json!([0, 1].map(|camera| image(&recording.cameras[camera], 0, 1)));
+    assert_ne!(adjusted, second);
+    let mut seen = Vec::new();
+    for note in browser.run("window.shown").as_array().unwrap() {
+        let note: Value = serde_json::from_str(note.as_str().unwrap()).unwrap();
+        assert_ne!(note[2], second, "the image without the adjustment");
+        if note[2] == first {
+            seen.push(note[0].as_str().unwrap().to_owned());
+        }
+    }
+    let waits = "Paused · position 1 · trigger-relative -2 · updating the images…";
+    assert_eq!(seen.last().unwrap(), waits);
+
+    // The same during a change of the order.
+    browser.run("document.querySelector('#hdr').click()");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    browser.run("window.shown.length = 0");
+    browser.run("document.querySelector('#align').click()");
+    browser.run("document.querySelector('#hdr').click()");
+    browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    for note in browser.run("window.shown").as_array().unwrap() {
+        let note: Value = serde_json::from_str(note.as_str().unwrap()).unwrap();
+        if note[1] == "Recorded positions · diagnostic" {
+            assert_eq!(note[2], adjusted);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_failure_counts_only_until_the_same_position_is_shown() {
+    let change = "(() => {
+        let count = 0;
+        return async (url, load) => {
+          if (!url.includes('position=1&')) return load();
+          count += 1;
+          if (count === 1) return wait(200).then(() => failure('not now'));
+          if (count === 3) return failure('not again');
+          return load();
+        };
+      })()";
+    let recording = Recording::simple(0);
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        std::slice::from_ref(&recording),
+    );
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let second = json!([0, 1].map(|camera| image(&recording.cameras[camera], 0, 1)));
+    seek(&mut browser, &[1, 2, 1]);
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    thread::sleep(std::time::Duration::from_millis(400));
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    assert_eq!(browser.run(SHOWN), second);
+
+    // Asking for a position that has failed is a new attempt.
+    seek(&mut browser, &[3]);
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    seek(&mut browser, &[1]);
+    status(&mut browser, "Cannot display position 2: not again");
+    seek(&mut browser, &[1]);
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    assert_eq!(browser.run(SHOWN), second);
 }

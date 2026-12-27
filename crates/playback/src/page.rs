@@ -23,6 +23,7 @@ pub(crate) fn file_of_page(request: &Request) -> Option<Response> {
     let (content_type, text) = match request.path.strip_prefix(FILES)? {
         "api.js" => (script, include_str!("../page/api.js")),
         "collection.js" => (script, include_str!("../page/collection.js")),
+        "latest.js" => (script, include_str!("../page/latest.js")),
         "main.js" => (script, include_str!("../page/main.js")),
         "playhead.js" => (script, include_str!("../page/playhead.js")),
         "stage.js" => (script, include_str!("../page/stage.js")),

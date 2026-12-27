@@ -16,11 +16,14 @@ export class Stage {
     this.selected = null;
     this.isLarge = false;
     this.isNative = false;
+    /** How much smaller the images on the screen are, or `null` without any. */
+    this.shownReductions = null;
     this.sizes = new ResizeObserver(changed);
     this.watchScale();
   }
 
   open(cameras) {
+    this.shownReductions = null;
     this.cards = cameras.map(camera => new Card(camera, () => this.select(camera.name)));
     this.element.replaceChildren(...this.cards.map(card => card.element));
     this.sizes.disconnect();
@@ -65,9 +68,12 @@ export class Stage {
     return this.cards.map(card => [4, 2].find(factor => card.isEnough(factor)) ?? 1);
   }
 
-  /** Puts all images on the screen at once. */
+  /** Puts all images on the screen at once, or none if one cannot be drawn. */
   draw(frame, alignment) {
-    this.cards.forEach((card, index) => card.draw(frame.cameras[index], GAPS[alignment]));
+    const ready = this.cards.map((card, index) => card.prepare(frame.cameras[index], GAPS[alignment]));
+    for (const show of ready) show();
+    this.shownReductions = frame.reductions;
+    for (const card of this.cards) card.count();
   }
 
   showRates(target, isPlaying) {
@@ -86,9 +92,9 @@ class Card {
     this.offset = null;
     this.times = [];
 
-    this.canvas = create('canvas');
-    this.context = this.canvas.getContext('2d', {alpha: false});
-    this.canvas.hidden = true;
+    this.canvas = create('canvas', {hidden: true});
+    /** Takes the next image, and then the place of the other one. */
+    this.spare = create('canvas');
     this.view = create('div', {className: 'view', tabIndex: 0, role: 'button', ariaLabel: `Select ${camera.name}`});
     this.view.append(this.canvas);
     this.gap = create('p', {className: 'gap', hidden: true});
@@ -135,10 +141,10 @@ class Card {
     const move = event => this.view.scrollTo(
       scrollLeft + start.clientX - event.clientX, scrollTop + start.clientY - event.clientY);
     const end = new AbortController();
-    this.canvas.setPointerCapture(start.pointerId);
-    this.canvas.addEventListener('pointermove', move, end);
+    this.view.setPointerCapture(start.pointerId);
+    this.view.addEventListener('pointermove', move, end);
     for (const name of ['pointerup', 'pointercancel']) {
-      this.canvas.addEventListener(name, () => end.abort(), end);
+      this.view.addEventListener(name, () => end.abort(), end);
     }
   }
 
@@ -169,15 +175,20 @@ class Card {
     return scale * factor <= 1;
   }
 
-  draw({state, bitmap}, gaps) {
-    const returns = this.canvas.hidden && bitmap;
-    this.canvas.hidden = !bitmap;
-    this.gap.hidden = Boolean(bitmap);
+  /**
+   * Draws out of sight, where it can fail, and returns what puts the result on the
+   * screen.
+   */
+  prepare({state, bitmap}, gaps) {
     if (!bitmap) {
-      this.gap.textContent = `Frame unavailable · ${gaps[state] ?? state}`;
-      return;
+      return () => {
+        this.canvas.hidden = true;
+        this.gap.hidden = false;
+        this.gap.textContent = `Frame unavailable · ${gaps[state] ?? state}`;
+      };
     }
-    const {canvas, context} = this;
+    const canvas = this.spare;
+    const context = canvas.getContext('2d', {alpha: false});
     const turn = this.camera.turn_clockwise;
     const [width, height] = turn % 180 ? [bitmap.height, bitmap.width] : [bitmap.width, bitmap.height];
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, {width, height});
@@ -191,8 +202,22 @@ class Card {
     context.imageSmoothingEnabled = false;
     context.setTransform(a, b, c, d, x, y);
     context.drawImage(bitmap, 0, 0);
-    if (returns && this.isNative) this.place();
-    this.times.push(performance.now());
+    return () => this.show(canvas);
+  }
+
+  show(canvas) {
+    const old = this.canvas;
+    canvas.hidden = false;
+    canvas.style.cssText = old.style.cssText;
+    old.replaceWith(canvas);
+    [this.canvas, this.spare] = [canvas, old];
+    this.gap.hidden = true;
+    if (old.hidden && this.isNative) this.place();
+  }
+
+  /** Another image is on the screen. */
+  count() {
+    if (!this.canvas.hidden) this.times.push(performance.now());
   }
 
   showRate(target, isPlaying) {
