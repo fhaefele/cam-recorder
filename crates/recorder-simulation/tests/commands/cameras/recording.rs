@@ -1,5 +1,7 @@
 //! The record command with a separate camera process and real recording files.
 
+mod recovery;
+
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
@@ -86,23 +88,35 @@ fn one<'a>(log: &'a [Value], name: &str) -> &'a Value {
 /// The first bytes carry the pulse number. Compare both cameras with the same
 /// consecutive pulses, including the rest of every row.
 fn check_images(path: &str) {
+    check_window(path, 0, None);
+}
+
+fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) {
     let file = Recording::open(path.as_ref()).unwrap();
-    assert!(file.is_published());
-    assert_eq!(file.contents().valid(), Some(true));
+    assert_eq!(file.is_published(), cut.is_none());
+    assert_eq!(file.contents().valid(), Some(cut.is_none()));
+    assert_eq!(file.contents().capture_complete(), Some(cut.is_none()));
     let cameras = &file.contents().cameras;
     assert_eq!(cameras.len(), 2);
     let mut first = None;
     for (index, camera) in cameras.iter().enumerate() {
         let name: CameraName = camera.name.parse().unwrap();
         let images = camera.stored_images.as_ref().unwrap();
-        assert_eq!(images.count, 36);
+        if let Some(counts) = cut {
+            let id = camera.hardware_id.as_deref().unwrap();
+            assert_eq!(counts[id], images.count);
+            assert!((4..36).contains(&images.count));
+        } else {
+            assert_eq!(images.count, 36);
+        }
         for at in 0..images.count {
             let Samples::Eight(data) = file.read_image(index, at).unwrap() else {
                 panic!("expected Mono8")
             };
-            let pulse = *first
-                .get_or_insert_with(|| u32::from_le_bytes(data[1..5].try_into().unwrap()) as u64)
-                + at;
+            let frame = camera.frame_ids.as_ref().unwrap()[at as usize];
+            let expected = *first.get_or_insert(frame) + at;
+            assert_eq!(frame, expected);
+            let pulse = expected + (u64::from(previous_opens) << 24);
             let format = camera.pixel_format().unwrap();
             assert_eq!(data.len(), 80 * 60);
             for (i, &byte) in data.iter().enumerate() {
@@ -302,17 +316,20 @@ fn a_stalled_status_pipe_does_not_delay_images_or_the_stop() {
 
 impl Rig {
     fn wait_for_message(&self, message: &str, child: &mut Child) {
+        self.wait_for_log(child, message, 1, Duration::from_secs(8));
+    }
+
+    fn wait_for_log(&self, child: &mut Child, message: &str, count: usize, limit: Duration) {
         let start = Instant::now();
-        while !fs::read_to_string(self.session.run_directory().join("runtime.jsonl"))
-            .unwrap()
-            .contains(message)
-        {
-            if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(8) {
+        let log = self.session.run_directory().join("runtime.jsonl");
+        let interval = (limit / 1000).min(Duration::from_millis(25));
+        while fs::read_to_string(&log).unwrap().matches(message).count() < count {
+            if child.try_wait().unwrap().is_some() || start.elapsed() > limit {
                 let _ = child.kill();
                 child.wait().unwrap();
                 panic!("missing {message}: {}", self.output("stderr"));
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(interval);
         }
     }
 

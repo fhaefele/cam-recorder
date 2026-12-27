@@ -1,0 +1,260 @@
+//! The record command with a fresh camera process after a capture fault.
+
+use super::*;
+
+impl Rig {
+    fn damaged_image() -> Self {
+        let mut rig = Self::recording();
+        rig.script.incidents.push(Incident::CorruptImage {
+            camera: CameraName::ALL[0],
+            pulse: 80,
+        });
+        rig
+    }
+
+    fn reopen(&mut self, script: Script) {
+        self.script.later_opens.push(script.into_argument());
+    }
+
+    fn missing_camera(&mut self) {
+        self.reopen(Script {
+            absent: vec!["synthetic-1".into()],
+            ..Script::default()
+        });
+    }
+
+    // Allow time for one real 12 s interval between attempts at a time.
+    fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
+        let event = format!("\"event\":\"{name}\"");
+        self.wait_for_log(child, &event, count, Duration::from_secs(30));
+    }
+}
+
+fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+    log.iter().filter(|line| line["event"] == name).collect()
+}
+
+fn check_run(log: &[Value]) {
+    for name in ["session-start", "resource-preflight", "shutdown-complete"] {
+        assert_eq!(events(log, name).len(), 1, "{name}");
+    }
+    assert!(events(log, "configuration-applied").is_empty());
+    let startups = events(log, "startup");
+    assert_eq!(startups.len(), 2);
+    assert_eq!(startups[0]["acquisition_index"], 1);
+    assert_eq!(startups[1]["acquisition_index"], 2);
+    for field in [
+        "run_id",
+        "run_directory",
+        "configuration_revision",
+        "configuration_path",
+        "effective_configuration_path",
+        "requested_configuration_sha256",
+        "configuration_sha256",
+        "resolved_configuration",
+    ] {
+        assert!(!startups[0][field].is_null(), "{field}");
+        assert_eq!(startups[0][field], startups[1][field], "{field}");
+    }
+    let settings = events(log, "hardware-configuration");
+    assert_eq!(settings.len(), 2);
+    assert_eq!(settings[0]["cameras"], settings[1]["cameras"]);
+    let boundary = log
+        .iter()
+        .position(|line| line["event"] == "recovery-restarting")
+        .unwrap();
+    let (old, replacement) = log.split_at(boundary + 1);
+    assert!(old.iter().all(|line| line["acquisition_index"] == 1));
+    assert!(
+        replacement
+            .iter()
+            .all(|line| line["acquisition_index"] == 2)
+    );
+    assert_eq!(log[boundary]["next_acquisition_index"], 2);
+}
+
+#[test]
+fn two_missing_opens_then_a_new_request_keeps_the_cut_and_new_images_apart() {
+    let mut rig = Rig::damaged_image();
+    rig.trigger();
+    rig.missing_camera();
+    rig.missing_camera();
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        front_input: vec![(Duration::from_secs(1), true)],
+        ..Script::default()
+    });
+    let mut child = rig.start();
+    wait_for(&rig.session, "request");
+    rig.wait_for_event(&mut child, "recovery-retry", 1);
+    rig.wait_for_event(&mut child, "recovery-retry", 2);
+    rig.wait_for_event(&mut child, "writer-complete", 1);
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "capture_invalid", "{last}");
+    assert_eq!(last["summary"]["accepted"], 2);
+    assert_eq!(last["summary"]["incomplete"], 1);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(rig.board().calls(Step::Open), 4);
+    assert_eq!(rig.board().calls(Step::StartTriggers), 2);
+
+    let log = rig.log();
+    check_run(&log);
+    let retries = events(&log, "recovery-retry");
+    assert_eq!(retries.len(), 2);
+    for (index, retry) in retries.iter().enumerate() {
+        assert_eq!(retry["acquisition_index"], 2);
+        assert_eq!(retry["episode_attempts"], index + 1);
+    }
+    let complete = one(&log, "recovery-complete");
+    assert_eq!(complete["episode_attempts"], 3);
+    assert_eq!(complete["trigger_gate_open"], true);
+    assert_eq!(complete["trigger_eligible"], true);
+    let mut replacement = log.iter().filter(|line| line["acquisition_index"] == 2);
+    for name in [
+        "recovery-retry",
+        "recovery-retry",
+        "front-gpio-startup",
+        "startup",
+        "hardware-configuration",
+        "acknowledgement-startup",
+        "recovery-history-ready",
+        "recovery-complete",
+        "lifecycle",
+        "request",
+        "writer-complete",
+        "shutdown-complete",
+    ] {
+        let event = replacement
+            .find(|line| line["event"] == name)
+            .unwrap_or_else(|| panic!("missing or out of order: {name}"));
+        if name == "lifecycle" {
+            assert_eq!(event["state"], "armed");
+        }
+    }
+
+    let cut = one(&log, "segment-incomplete");
+    assert!(cut["event_id"].as_str().unwrap().ends_with("clip-0001.h5"));
+    assert_eq!(cut["capture_acquisition_index"], 1);
+    check_window(cut["path"].as_str().unwrap(), 0, Some(&cut["frame_counts"]));
+    let saved = one(&log, "writer-complete");
+    assert!(saved["path"].as_str().unwrap().ends_with("clip-0002.h5"));
+    assert_eq!(saved["capture_acquisition_index"], 2);
+    check_window(saved["path"].as_str().unwrap(), 3, None);
+    assert_eq!(one(&log, "shutdown-complete")["summary"], last["summary"]);
+    let report = rig.inspect();
+    assert_eq!(report["outcome"], "explained", "{report}");
+    assert_eq!(report["summary"]["request_states"]["incomplete"], 1);
+    assert_eq!(report["summary"]["request_states"]["valid"], 1);
+}
+
+#[test]
+fn a_crash_requires_cleanup_and_the_old_writer_keeps_its_slot_until_it_finishes() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults.push(PlannedFault::new(
+        Step::TakeImage {
+            camera: CameraName::ALL[0],
+            pulse: 200,
+        },
+        Fault::Crash,
+    ));
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let mut child = rig.with_stall(start("", &rig.session), "wait for release");
+    wait_for(&rig.session, "writer-start");
+    rig.wait_for_event(&mut child, "recovery-history-ready", 1);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    rig.wait_for_event(&mut child, "recovery-complete", 1);
+    signal(&child, Signal::TERM);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert!(rig.board().has_begun(Step::CleanUp));
+    assert_eq!(rig.board().calls(Step::Open), 2);
+    let log = rig.log();
+    check_run(&log);
+    assert_eq!(events(&log, "startup")[1]["outstanding_segments"], 1);
+    assert_eq!(
+        one(&log, "recovery-history-ready")["outstanding_segments"],
+        1
+    );
+    assert_eq!(one(&log, "recovery-complete")["outstanding_segments"], 0);
+    let writer = one(&log, "writer-complete");
+    assert_eq!(writer["acquisition_index"], 2);
+    assert_eq!(writer["capture_acquisition_index"], 1);
+    assert_eq!(writer["event_id"], one(&log, "writer-start")["event_id"]);
+    check_images(writer["path"].as_str().unwrap());
+    assert_eq!(rig.inspect()["outcome"], "explained");
+}
+
+#[test]
+fn stop_during_the_retry_delay_keeps_the_empty_run_without_another_open() {
+    let mut rig = Rig::damaged_image();
+    rig.missing_camera();
+    rig.reopen(Script::default());
+    let mut child = rig.start();
+    wait_for(&rig.session, "recovery-started");
+    rig.wait_for_event(&mut child, "recovery-retry", 1);
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["accepted"], 0);
+    assert_eq!(rig.board().calls(Step::Open), 2);
+    assert_eq!(rig.board().calls(Step::StartTriggers), 1);
+    let log = rig.log();
+    assert_eq!(one(&log, "recovery-cancelled")["episode_attempts"], 1);
+    assert!(events(&log, "recovery-complete").is_empty());
+    assert!(events(&log, "recovery-failed").is_empty());
+    assert_eq!(one(&log, "shutdown-complete")["acquisition_index"], 2);
+    assert_eq!(rig.inspect()["outcome"], "explained");
+}
+
+fn terminal(rig: Rig, code: i32, reason: &str, attempts: usize) {
+    let last = rig.finish(rig.start(), code);
+    assert_eq!(last["code"], reason, "{last}");
+    assert_eq!(rig.board().calls(Step::Open), attempts + 1);
+    assert_eq!(rig.board().calls(Step::StartTriggers), 1);
+    let log = rig.log();
+    assert_eq!(one(&log, "recovery-failed")["episode_attempts"], attempts);
+    assert!(events(&log, "recovery-retry").is_empty());
+    assert!(events(&log, "recovery-complete").is_empty());
+}
+
+#[test]
+fn a_different_gain_within_tolerance_never_starts_pulses() {
+    let mut rig = Rig::damaged_image();
+    rig.reopen(Script {
+        different_settings: vec![DifferentSetting {
+            camera: CameraName::ALL[0],
+            setting: Setting::Gain,
+            value: 0.0005,
+        }],
+        ..Script::default()
+    });
+    terminal(rig, 3, "hardware_unavailable", 1);
+}
+
+#[test]
+fn the_text_of_a_missing_camera_error_does_not_allow_a_retry() {
+    let mut rig = Rig::damaged_image();
+    let message = CameraError::CamerasMissing {
+        missing: vec!["synthetic-1".into()],
+    }
+    .to_string();
+    rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Fail(message))],
+        ..Script::default()
+    });
+    terminal(rig, 1, "acquisition_failed", 1);
+}
+
+#[test]
+fn a_failed_camera_close_ends_recovery_before_reopening() {
+    let mut rig = Rig::damaged_image();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Fail("camera release failed".into()),
+    ));
+    terminal(rig, 3, "hardware_unavailable", 0);
+}
