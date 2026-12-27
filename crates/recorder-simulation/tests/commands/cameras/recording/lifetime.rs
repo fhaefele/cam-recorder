@@ -24,30 +24,30 @@ impl Recorder {
         rig.wait_on_board(|board| board.has_begun(Step::StartTriggers) && board.pulses_running);
         recorder
     }
+}
 
-    /// The recorder starts its children on worker threads. Keep a pidfd so
-    /// that neither a delayed reap nor a reused PID changes the observation.
-    fn watch(&self, executable: &str) -> Option<OwnedFd> {
-        let wanted = fs::canonicalize(executable).unwrap();
-        let tasks = fs::read_dir(format!("/proc/{}/task", self.0.id())).unwrap();
-        for task in tasks {
-            let path = task.unwrap().path().join("children");
-            // A worker can have ended since the directory was read.
-            let Ok(children) = fs::read_to_string(path) else {
+/// The recorder starts its children on worker threads. Keep a pidfd so
+/// that neither a delayed reap nor a reused PID changes the observation.
+pub(super) fn watch(child: &Child, executable: &str) -> Option<OwnedFd> {
+    let wanted = fs::canonicalize(executable).unwrap();
+    let tasks = fs::read_dir(format!("/proc/{}/task", child.id())).unwrap();
+    for task in tasks {
+        let path = task.unwrap().path().join("children");
+        // A worker can have ended since the directory was read.
+        let Ok(children) = fs::read_to_string(path) else {
+            continue;
+        };
+        for id in children.split_whitespace() {
+            let pid = Pid::from_raw(id.parse().unwrap()).unwrap();
+            let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else {
                 continue;
             };
-            for id in children.split_whitespace() {
-                let pid = Pid::from_raw(id.parse().unwrap()).unwrap();
-                let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else {
-                    continue;
-                };
-                if fs::read_link(format!("/proc/{id}/exe")).is_ok_and(|exe| exe == wanted) {
-                    return Some(fd);
-                }
+            if fs::read_link(format!("/proc/{id}/exe")).is_ok_and(|exe| exe == wanted) {
+                return Some(fd);
             }
         }
-        None
     }
+    None
 }
 
 fn ended(process: &OwnedFd) -> bool {
@@ -68,8 +68,8 @@ fn locked(file: &File) -> bool {
 fn a_clean_close_returns_the_device_by_the_time_record_exits() {
     let rig = Rig::recording();
     let mut recorder = Recorder::running(&rig);
-    let cameras = recorder.watch(CAMERAS).expect("camera process");
-    let keeper = recorder.watch(PROGRAM);
+    let cameras = watch(&recorder.0, CAMERAS).expect("camera process");
+    let keeper = watch(&recorder.0, PROGRAM);
     let device = File::open(&rig.device).unwrap();
     assert!(locked(&device));
     wait_for(&rig.session, "trigger-eligibility");
@@ -104,8 +104,8 @@ fn orphan(step: Step, fault: Fault) {
     let mut rig = Rig::recording();
     rig.script.faults.push(PlannedFault::new(step, fault));
     let mut recorder = Recorder::running(&rig);
-    let cameras = recorder.watch(CAMERAS).expect("camera process");
-    let keeper = recorder.watch(PROGRAM);
+    let cameras = watch(&recorder.0, CAMERAS).expect("camera process");
+    let keeper = watch(&recorder.0, PROGRAM);
     let device = File::open(&rig.device).unwrap();
     assert!(locked(&device));
     assert!(!rig.board().has_begun(step));
