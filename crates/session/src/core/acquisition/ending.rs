@@ -288,9 +288,17 @@ impl Core {
     }
 
     fn log_acquisition_stopped(&mut self, closed: &Closed) {
-        let capture = &self.capture;
-        let transport_counters = capture.counters.last(&self.cameras);
+        let capture = &mut self.capture;
+        let mut transport_counters = capture.counters.last(&self.cameras);
+        // Link diagnostics alone cannot stand in for a missing board report.
         let has_counters = transport_counters.is_some();
+        for (id, rises) in std::mem::take(&mut capture.link_rises) {
+            let counters = transport_counters
+                .get_or_insert_default()
+                .entry(id)
+                .or_default();
+            counters.raw_diagnostics.extend(rises);
+        }
         let resources = capture.resources.clone();
         let ids = &self.cameras.ids;
         let numbers = ids.iter().zip(&capture.deliveries.numbers);
@@ -314,7 +322,7 @@ impl Core {
             transport_counter_error: (!has_counters)
                 .then(|| "the counters of the board were not read".into()),
             integrity_faults: self.faults.clone(),
-            preview_failure_message: None,
+            preview_failure_message: self.preview_failure_message.clone(),
             ready_frame_counts: capture.queued.clone().ok(),
             ready_frame_count_error: capture.queued.clone().err(),
             resources: resources.unwrap_or_else(|| resources::read(&self.processes)),

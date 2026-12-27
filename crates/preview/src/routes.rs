@@ -3,9 +3,9 @@
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
 //! | `GET /` | | The page |
-//! | `GET /api/live` | `client`, `session`, `seen`, `version`, `crop`, `histogram` | A [packet](cam_recorder_web::packet) with the newest images |
+//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `crop`, `histogram` | A [packet](cam_recorder_web::packet) with the newest images |
 //! | `GET /api/state` | | The state as JSON, for scripts |
-//! | `POST /api/display` | `session`, `camera`, `settings` | How the images of a camera are shown, for all pages |
+//! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
 //!
 //! # Images
 //!
@@ -24,20 +24,18 @@
 
 use crate::{
     board::{Board, Crop, End, MAX_CLIENTS, PageState, Refusal, Sent, Wish},
+    configuration::{Configuration, Generation},
     handover::Handover,
     image_thread::{ImageThread, MAX_CROP_PIXELS},
     limits::Memory,
     page,
     picture::Region,
 };
-use cam_recorder_config::Settings;
 use cam_recorder_display::Settings as Display;
-use cam_recorder_model::CameraName;
 use cam_recorder_web::{Method, Piece, Query, Request, Response, packet};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -53,9 +51,7 @@ pub(crate) struct Routes {
     memory: Memory,
     /// Differs between any two sessions, so that no page mixes them up.
     session: String,
-    /// What does not change during a session.
-    description: Value,
-    cameras: Vec<(CameraName, (usize, usize))>,
+    run_directory: String,
 }
 
 /// Why a request has no result.
@@ -73,43 +69,38 @@ impl From<&str> for Problem {
 type Result<T> = std::result::Result<T, Problem>;
 
 impl Routes {
-    pub(crate) fn new(settings: &Settings, run_directory: &Path, images: &ImageThread) -> Self {
+    pub(crate) fn new(run_directory: &str, images: &ImageThread) -> Self {
         let started = SystemTime::now().duration_since(UNIX_EPOCH);
         let session = format!(
             "{:x}-{:x}",
             std::process::id(),
             started.unwrap_or_default().as_nanos()
         );
-        let regions = settings.cameras.iter().map(|(&name, camera)| {
-            let region = camera.settings.readout_region;
-            (name, (region.width() as usize, region.height() as usize))
-        });
         Self {
             board: Arc::clone(&images.board),
             handover: Arc::clone(&images.handover),
             memory: images.memory.clone(),
-            description: describe(settings, run_directory),
+            run_directory: run_directory.to_owned(),
             session,
-            cameras: regions.collect(),
         }
     }
 
-    pub(crate) fn answer(&self, request: &Request) -> Response {
+    pub(crate) fn answer(&self, request: &Request, player: bool) -> Option<Response> {
         type Route = fn(&Routes, &Query) -> Result<Response>;
         let (method, route): (_, Route) = match request.path.as_str() {
             "/api/live" => (Method::Get, Self::live),
             "/api/state" => (Method::Get, Self::state),
             "/api/display" => (Method::Post, Self::display),
-            _ => return page::answer(request),
+            _ => return page::answer(request, player),
         };
         if request.method != method {
-            return Response::error(405, "method not allowed");
+            return Some(Response::error(405, "method not allowed"));
         }
         let result = route(self, &request.query);
-        result.unwrap_or_else(|problem| match problem {
+        Some(result.unwrap_or_else(|problem| match problem {
             Problem::Refused(problem) => Response::error(422, &problem),
             Problem::Busy(problem) => Response::error(503, &problem),
-        })
+        }))
     }
 
     fn live(&self, query: &Query) -> Result<Response> {
@@ -125,11 +116,18 @@ impl Routes {
         // Other cameras can have been there then. Only an answer tells the page
         // that this is another session.
         let is_earlier = !session.is_empty() && session != self.session;
+        let generation = generation(query)?;
         let crop = query.get("crop").filter(|_| !is_earlier);
+        let crop = self.board.page(|page| {
+            crop.filter(|_| generation == page.generation)
+                .map(|text| Self::crop(&page.config, text))
+                .transpose()
+        })?;
         let mut wish = Wish {
             seen: number("seen")?,
             version: number("version")?,
-            crop: crop.map(|text| self.crop(text)).transpose()?,
+            generation,
+            crop,
         };
         if session != self.session {
             // The page comes from an earlier session or is new.
@@ -172,11 +170,10 @@ impl Routes {
                 });
             }
         }
-        let state = self
-            .board
-            .page(|page| (page.version != wish.version).then(|| self.document(page)));
+        let state = update.page.as_ref().map(|page| self.document(page));
         let header = UpdateDocument {
             session: &self.session,
+            generation: update.generation.0.to_string(),
             number: update.frame.as_ref().map(|(number, _)| *number),
             display_version: update
                 .frame
@@ -206,17 +203,18 @@ impl Routes {
             return Err("the recorder was started again. Reload the page.".into());
         }
         let camera = query.get("camera").and_then(|name| name.parse().ok());
-        let known = |name: &CameraName| self.cameras.iter().any(|(camera, _)| camera == name);
-        let camera = camera.filter(known).ok_or("unknown camera")?;
+        let camera = camera.ok_or("unknown camera")?;
         let text = query.get("settings").ok_or("the request has no settings")?;
         let settings = Display::from_json(text);
         let settings = settings.map_err(|error| Problem::Refused(error.to_string()))?;
         let fields = serde_json::from_str(text).map_err(|_| "invalid display settings")?;
-        let version = self.board.set_display(camera, fields, settings);
+        let version = self
+            .board
+            .set_display(generation(query)?, camera, fields, settings)?;
         Ok(Response::json(&json!({ "version": version })))
     }
 
-    fn crop(&self, text: &str) -> Result<Crop> {
+    fn crop(config: &Configuration, text: &str) -> Result<Crop> {
         let malformed = "a part of an image is camera:x,y,width,height";
         let (camera, numbers) = text.split_once(':').ok_or(malformed)?;
         let numbers: Option<Vec<usize>> = numbers.split(',').map(|n| n.parse().ok()).collect();
@@ -229,22 +227,19 @@ impl Routes {
             width: *width,
             height: *height,
         };
-        let mut cameras = self.cameras.iter();
-        let (camera, (width, height)) = cameras
-            .find(|(name, _)| name.as_str() == camera)
-            .ok_or("unknown camera")?;
-        if !region.is_within(*width, *height) || region.pixels() > MAX_CROP_PIXELS {
+        let camera = camera.parse().map_err(|_| "unknown camera")?;
+        let shown = config.cameras.get(&camera).ok_or("unknown camera")?;
+        if !region.is_within(shown.width, shown.height) || region.pixels() > MAX_CROP_PIXELS {
             return Err("this part of the image cannot be shown".into());
         }
-        Ok(Crop {
-            camera: *camera,
-            region,
-        })
+        Ok(Crop { camera, region })
     }
 
     /// Everything but the images. The description holds the fixed parts.
     fn document(&self, page: &PageState) -> Value {
-        let mut document = self.description.clone();
+        let mut document = page.config.description.clone();
+        document["run_directory"] = self.run_directory.as_str().into();
+        document["generation"] = page.generation.0.to_string().into();
         document["version"] = page.version.into();
         document["status"] = page.status.as_ref().map(|status| status.document()).into();
         let display = page.display.iter();
@@ -271,6 +266,7 @@ impl Routes {
 #[derive(Serialize)]
 struct UpdateDocument<'a> {
     session: &'a str,
+    generation: String,
     /// Of these images. Nothing if there are no new ones.
     number: Option<u64>,
     /// The version of the state whose display settings the images have.
@@ -298,33 +294,13 @@ struct ImageDocument<'a> {
     histogram: Option<&'a [u32]>,
 }
 
-fn describe(settings: &Settings, run_directory: &Path) -> Value {
-    let cameras = settings.cameras.iter().map(|(name, camera)| {
-        let applied = &camera.settings;
-        let region = applied.readout_region;
-        json!({
-            "name": name.as_str(),
-            "hardware_id": camera.hardware_id,
-            "width": region.width(),
-            "height": region.height(),
-            // The stored image is turned this far counter-clockwise.
-            "turn_clockwise": camera.orientation.degrees(),
-            "pixel_format": settings.pixel_format.name(),
-            "settings": {
-                "roi": [region.x(), region.y(), region.width(), region.height()],
-                "exposure_time_us": applied.exposure_time_us,
-                "gain_db": applied.gain_db,
-                "black_level": applied.black_level,
-                "gamma": applied.gamma,
-                "reverse_horizontal": applied.reverse_horizontal,
-                "reverse_vertical": applied.reverse_vertical,
-            },
-        })
-    });
-    json!({
-        "run_directory": run_directory.to_string_lossy(),
-        "target_rate_hz": settings.preview.frame_rate_hz,
-        "frame_rate_hz": settings.hardware.frame_rate_hz,
-        "cameras": cameras.collect::<Vec<_>>(),
-    })
+// Clients of the original protocol know only the first acquisition.
+fn generation(query: &Query) -> Result<Generation> {
+    match query.get("generation") {
+        None => Ok(Generation::INITIAL),
+        Some(text) => text
+            .parse()
+            .map(Generation)
+            .map_err(|_| "invalid generation".into()),
+    }
 }

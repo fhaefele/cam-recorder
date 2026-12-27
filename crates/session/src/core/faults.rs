@@ -87,11 +87,7 @@ fn told(fault: &Fault) -> String {
             let (before, now) = (number(frame.previous_frame_id), number(frame.frame_id));
             (&frame.camera_id, format!("{now} after {before}"))
         }
-        FaultEvidence::Transport(fault) => {
-            let rises = fault.increments.iter();
-            let rises = rises.map(|(counter, more)| format!("{counter} +{more}"));
-            (&fault.camera_id, rises.collect::<Vec<_>>().join(", "))
-        }
+        FaultEvidence::Transport(fault) => (&fault.camera_id, fault.describe_increments()),
         // The reason names the cameras if there are some.
         _ => return fault.reason.clone(),
     };
@@ -381,6 +377,7 @@ mod tests {
                 Transport(Box::new(TransportFault {
                     camera_id: "A".into(),
                     increments: Default::default(),
+                    unknown_increments: None,
                     before: Default::default(),
                     after: Default::default(),
                 })),

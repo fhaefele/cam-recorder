@@ -1,4 +1,4 @@
-//! Keeps the preview within its share of the processor and the memory.
+//! Keeps the preview within its share of the recorder's resources.
 
 use rustix::{process, time};
 use std::{
@@ -9,6 +9,71 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Check just before binding, when the recorder already has its log, settings,
+/// image pool and connections to the camera process. Leave room for the keyboard,
+/// directory scans and the pipes and sockets of a fresh camera or cleanup process.
+/// Each writer can hold the staged file, reopen it and use both a memory file and
+/// an HDF5 handle for a rewrite. Allow twice that many per writer.
+pub(crate) fn check_file_descriptors(writers: u64) -> Result<(), String> {
+    let Some(limit) = process::getrlimit(process::Resource::Nofile).current else {
+        return Ok(());
+    };
+    let sockets = cam_recorder_web::Server::MAX_OPEN_SOCKETS as u64;
+    let needed = (sockets + 24).saturating_add(writers.saturating_mul(8));
+    let shortage = || {
+        format!(
+            "preview and recording need at least {needed} free file descriptors under the open file limit of {limit}"
+        )
+    };
+    let mut spare = limit.checked_sub(needed).ok_or_else(shortage)?;
+    let unknown = |error| format!("cannot count open files for preview: {error}");
+    // Count even the directory itself and inherited handles above a lowered limit.
+    // Stop as soon as the remaining space would be insufficient.
+    for entry in std::fs::read_dir("/proc/self/fd").map_err(unknown)? {
+        entry.map_err(unknown)?;
+        spare = spare.checked_sub(1).ok_or_else(shortage)?;
+    }
+    Ok(())
+}
+
+/// At this point the writer threads exist, but each writer still has to spawn
+/// compression and verification helpers. They run in separate stages. The
+/// recorder assigns at most eight helpers total, or one per writer if more.
+/// Reserve another 32 tasks for capture (four readers and three copy helpers),
+/// the keyboard, replacement and cleanup processes, their guards and supervision.
+pub(crate) fn check_tasks(writers: u64) -> Result<(), String> {
+    let preview = cam_recorder_web::Server::MAX_THREADS as u64 + 1; // Image thread.
+    let needed = writers.max(8).saturating_add(preview + 32);
+    cam_recorder_budget::require_free_tasks(needed)
+        .map_err(|error| format!("cannot ensure enough tasks for preview and recording: {error}"))
+}
+
+/// Address space left for the session after reserving the Live threads.
+/// Service and host limits already apply to the entire recording budget.
+pub fn memory_headroom() -> io::Result<u64> {
+    let Some(available) = cam_recorder_budget::address_space()? else {
+        return Ok(u64::MAX);
+    };
+    let stack = match std::env::var("RUST_MIN_STACK") {
+        Ok(stack) => stack
+            .trim()
+            .parse()
+            .map_err(|_| io::ErrorKind::InvalidData)?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    Ok(with_preview_threads(available, stack))
+}
+
+fn with_preview_threads(available: u64, stack: u64) -> u64 {
+    // A listener, its clients, the image worker and both startup threads.
+    // Besides the stack allow for thread-local data, guard pages and an
+    // allocator arena, including temporary space to align its mapping.
+    let threads = cam_recorder_web::Server::MAX_THREADS as u64 + 3;
+    let per_thread = stack.max(8 << 20).saturating_add(128 << 20);
+    available.saturating_sub(threads.saturating_mul(per_thread))
+}
 
 /// As low as possible, except for work that is only done on an idle computer.
 fn preview_niceness(current: i32) -> i32 {
@@ -128,6 +193,20 @@ impl Drop for Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_virtual_memory_limit_must_also_cover_preview_threads() {
+        let available = 16_u64 << 30;
+        let headroom = with_preview_threads(available, 0);
+        let threads = cam_recorder_web::Server::MAX_THREADS as u64 + 3;
+        assert_eq!(headroom, available - threads * (136 << 20));
+        assert_eq!(
+            with_preview_threads(available, 32 << 20),
+            headroom - threads * (24 << 20)
+        );
+        assert_eq!(with_preview_threads(1 << 30, 0), 0);
+        assert_eq!(with_preview_threads(available, u64::MAX), 0);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

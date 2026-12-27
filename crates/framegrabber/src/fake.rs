@@ -10,8 +10,8 @@ use std::{
 };
 
 use basler_framegrabber::{
-    Camera, Count, Counter, Error, Fault, Frame, Library, OpenFailure, Operation, OutputState,
-    Parameter, Result, Value,
+    Camera, Count, Counter, Error, Fault, Frame, ImageLayout, Library, OpenFailure, Operation,
+    OutputState, Parameter, Result, Value,
     parameter::{self as p, FrontOutput, Limits, Number, Reading, TriggerState},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError, PciLink};
@@ -542,7 +542,22 @@ impl FrameGrabber for Fake {
         Ok(70 + u64::from(channel))
     }
 
-    fn start(&self, channel: u32, buffers: u32) -> Result<()> {
+    fn start_checked(&self, channel: u32, buffers: u32, expected: ImageLayout) -> Result<()> {
+        let Reading::Known(format) = self.get(channel, p::PIXEL_FORMAT).unwrap() else {
+            panic!("the fake camera has no pixel format");
+        };
+        let actual = ImageLayout {
+            width: self.get(channel, p::WIDTH).unwrap().try_into().unwrap(),
+            height: self.get(channel, p::HEIGHT).unwrap().try_into().unwrap(),
+            format,
+        };
+        if actual != expected {
+            return Err(Error::LayoutMismatch {
+                channel,
+                expected,
+                actual,
+            });
+        }
         self.state().acquiring.insert(channel, buffers);
         self.try_call(channel, "start")
     }

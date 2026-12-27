@@ -13,7 +13,7 @@ mod response;
 mod server;
 
 pub use packet::{MAX_PARTS, PacketTooLarge, packet};
-pub use page::{HTML, SCRIPT, STYLE, SVG, file, shared_file};
+pub use page::{HTML, Page, SCRIPT, STYLE, SVG, file, shared_file};
 pub use request::{Method, Query, Request};
 pub use response::{Piece, Response};
 #[cfg(unix)]
