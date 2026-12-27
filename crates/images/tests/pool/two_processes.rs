@@ -97,7 +97,7 @@ fn camera_process() {
             }
             STOP_WHILE_FILLING => {
                 let group = receive_group(&socket);
-                let mut slot = pool.begin().unwrap();
+                let slot = pool.begin().unwrap();
                 let image = slot.images().next().unwrap();
                 let source = delivered(group, image.camera(), image.shape());
                 image.fill(&source).unwrap();

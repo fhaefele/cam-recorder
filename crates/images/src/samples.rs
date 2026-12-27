@@ -34,14 +34,50 @@ fn store_words(words: &[AtomicU64], delivered: &[u8], convert: impl Fn(u64) -> u
     let (chunks, rest) = delivered.as_chunks::<WORD_BYTES>();
     let (whole, last) = words.split_at(chunks.len());
     for (word, chunk) in whole.iter().zip(chunks) {
-        word.store(convert(u64::from_le_bytes(*chunk)).to_le(), Relaxed);
+        store_uncached(word, convert(u64::from_le_bytes(*chunk)).to_le());
     }
     if !rest.is_empty() {
         let mut chunk = [0; WORD_BYTES];
         chunk[..rest.len()].copy_from_slice(rest);
-        last[0].store(convert(u64::from_le_bytes(chunk)).to_le(), Relaxed);
+        store_uncached(&last[0], convert(u64::from_le_bytes(chunk)).to_le());
+    }
+    order_uncached_stores();
+}
+
+/// A relaxed store that does not load the old content of the memory first.
+///
+/// The images of one group do not fit into the caches, so loading them would only
+/// use the memory a second time. The caller has to call [`order_uncached_stores`]
+/// afterwards.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn store_uncached(word: &AtomicU64, value: u64) {
+    // SAFETY: The address belongs to an atomic word, and the processor stores an
+    // aligned word as a whole.
+    unsafe {
+        std::arch::asm!(
+            "movnti [{word}], {value}",
+            word = in(reg) word.as_ptr(),
+            value = in(reg) value,
+            options(nostack, preserves_flags),
+        );
     }
 }
+
+/// Without this other stores of this thread could be seen earlier, also the one that
+/// says that the image is complete.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn order_uncached_stores() {
+    // SAFETY: The instruction only orders stores.
+    unsafe { std::arch::asm!("sfence", options(nostack, preserves_flags)) };
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(miri))))]
+fn store_uncached(word: &AtomicU64, value: u64) {
+    word.store(value, Relaxed);
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(miri))))]
+fn order_uncached_stores() {}
 
 /// Copies the stored bytes from byte `start` on until `target` is full.
 ///
