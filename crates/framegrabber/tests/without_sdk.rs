@@ -1,12 +1,30 @@
 //! The program as the recorder starts it. With the SDK it would open a board.
 #![cfg(not(feature = "sdk"))]
 
-use std::time::{Duration, Instant};
+use std::{
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 use cam_recorder_camera_protocol::{OpenRequest, RequestedCamera};
 use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Limits, Supervisor};
 use cam_recorder_config::{CameraSettings, Hardware};
 use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
+
+/// The installer asks for this, without a socket.
+#[test]
+fn it_tells_its_version_without_a_recorder() {
+    let mut program = Command::new(env!("CARGO_BIN_EXE_cam-recorder-framegrabber"));
+    let output = program.arg("--version").stdin(Stdio::null()).output();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    let first = concat!("cam-recorder-framegrabber ", env!("CARGO_PKG_VERSION"));
+    assert_eq!(lines.next(), Some(first));
+    // Nobody may take this program for one that can open cameras.
+    assert!(lines.all(|line| !line.starts_with("sdk")), "{text}");
+}
 
 #[test]
 fn it_refuses_to_open_cameras_and_ends_in_order() {
