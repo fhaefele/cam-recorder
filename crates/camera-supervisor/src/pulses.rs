@@ -19,6 +19,8 @@ enum Capture {
     #[default]
     Idle,
     Active(u64),
+    /// The delivery thread has ended. Its observers can still report.
+    Faulted(u64),
     /// No more reports, but another stop can finish the acquisition.
     RetryStop(u64),
 }
@@ -48,6 +50,13 @@ impl Pulses {
             Capture::Active(id) => Some(id),
             Capture::Idle if self.starting => Some(self.latest),
             _ => None,
+        }
+    }
+
+    fn reading(self) -> Option<u64> {
+        match self.capture {
+            Capture::Faulted(id) => Some(id),
+            _ => self.delivering(),
         }
     }
 
@@ -81,9 +90,12 @@ impl Pulses {
                     return Err("an unexpected stop answer");
                 }
                 match (self.capture, result) {
-                    (Capture::Active(active) | Capture::RetryStop(active), Ok(end))
-                        if active == *id =>
-                    {
+                    (
+                        Capture::Active(active)
+                        | Capture::Faulted(active)
+                        | Capture::RetryStop(active),
+                        Ok(end),
+                    ) if active == *id => {
                         self.capture = if end.acquisition_stopped.is_ok() {
                             Capture::Idle
                         } else {
@@ -98,21 +110,25 @@ impl Pulses {
                 self.stopping = false;
             }
             Fault(id, _) => {
-                if self.capture != Capture::Active(*id) || !self.running {
+                if self.capture != Capture::Active(*id) {
                     return Err("a fault outside its capture");
                 }
+                self.capture = Capture::Faulted(*id);
                 // The process stops pulses itself then, and ends if it cannot.
                 self.running = false;
             }
-            Group(id, _)
-            | Counters(id, _)
+            Group(id, _) | BoundaryFound { capture: id, .. } => {
+                if self.delivering() != Some(*id) {
+                    return Err("image delivery outside its capture");
+                }
+            }
+            Counters(id, _)
             | Pulses(id, _)
             | Input(id, _)
             | InputFailed(id, _)
-            | InputPaused { capture: id, .. }
-            | BoundaryFound { capture: id, .. } => {
-                if self.delivering() != Some(*id) {
-                    return Err("a report outside its capture");
+            | InputPaused { capture: id, .. } => {
+                if self.reading() != Some(*id) {
+                    return Err("a reading outside its capture");
                 }
             }
             Opened(_) | PoolReturned { .. } | Closed(_) | CleanedUp(_) | Found(_) => {}
@@ -239,6 +255,51 @@ mod tests {
         pulses.note(&links).unwrap();
         assert!(pulses.note(&links).is_err());
         pulses.note(&started(3)).unwrap();
+    }
+
+    #[test]
+    fn a_fault_ends_delivery_but_the_observers_and_stop_still_report() {
+        let mut pulses = Pulses::default();
+        pulses.starting();
+        pulses.note(&started(1)).unwrap();
+        pulses
+            .note(&FromCameras::Fault(1, failed().into()))
+            .unwrap();
+        assert_eq!(pulses.delivering(), None);
+        pulses.starting();
+        assert_eq!(pulses.delivering(), None);
+        pulses.note(&FromCameras::Input(1, vec![])).unwrap();
+        pulses
+            .note(&FromCameras::Started(2, Err(refused())))
+            .unwrap();
+        assert_eq!(pulses.delivering(), None);
+        pulses.stopping();
+        let at = MonotonicNanos(1);
+        pulses
+            .note(&FromCameras::Pulses(
+                1,
+                PulseReading {
+                    began: at,
+                    ended: at,
+                    count: Ok(1),
+                },
+            ))
+            .unwrap();
+        pulses
+            .note(&FromCameras::Counters(
+                1,
+                CounterReport {
+                    at,
+                    cameras: BTreeMap::new(),
+                },
+            ))
+            .unwrap();
+        pulses.note(&stopped(Ok(()))).unwrap();
+        pulses
+            .note(&FromCameras::LinkErrors(1, BTreeMap::new()))
+            .unwrap();
+        pulses.starting();
+        assert_eq!(pulses.delivering(), Some(3));
     }
 
     #[test]
