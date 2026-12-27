@@ -859,7 +859,29 @@ fn an_id_never_shows_two_recordings() {
     fs::write(&paths[0], &sources[0]).unwrap();
     let browser = Browser::watching(directory.path());
     let mut known: HashMap<String, u16> = HashMap::new();
-    let mut refused = 0;
+    let mut read = |id: &str| {
+        let sample = shade(&browser, id).ok()?;
+        assert_eq!(
+            *known.entry(id.to_owned()).or_insert(sample),
+            sample,
+            "{id}"
+        );
+        Some(sample)
+    };
+
+    // On a slow reader only the selected recording may still be readable
+    // during the race. Check two IDs and a stale request at a known point.
+    let first = browser.ids("a.h5").remove(0);
+    assert_eq!(read(&first), Some(0));
+    fs::write(&paths[1], &sources[27]).unwrap();
+    wait_until("the second file is listed", || {
+        !browser.ids("b.h5").is_empty()
+    });
+    let second = browser.ids("b.h5").remove(0);
+    assert_eq!(read(&second), Some(27));
+    fs::write(&paths[1], &sources[1][..8]).unwrap();
+    assert_eq!(read(&second), None);
+
     thread::scope(|scope| {
         let writer = scope.spawn(|| {
             for round in 1..120 {
@@ -874,28 +896,22 @@ fn an_id_never_shows_two_recordings() {
                 thread::sleep(Duration::from_millis(15));
             }
         });
-        while !writer.is_finished() {
+        loop {
             for id in [browser.ids("a.h5"), browser.ids("b.h5")].concat() {
-                match shade(&browser, &id) {
-                    Ok(shade) => assert_eq!(*known.entry(id).or_insert(shade), shade),
-                    Err(_) => refused += 1,
-                }
+                // Refusals are allowed while a file changes.
+                let _ = read(&id);
+            }
+            if writer.is_finished() {
+                break;
             }
         }
     });
-    assert!(
-        known.len() > 1 && refused > 0,
-        "{known:?}, {refused} refused"
-    );
     for (path, content) in paths.iter().zip([&sources[118 % 30], &sources[119 % 30]]) {
         assert_eq!(&fs::read(path).unwrap(), content);
     }
     wait_until("the last files are listed", || {
-        let shades = |name| {
-            let ids = browser.ids(name);
-            ids.last().map(|id| shade(&browser, id))
-        };
-        (shades("a.h5"), shades("b.h5")) == (Some(Ok(28)), Some(Ok(29)))
+        let mut latest = |name| browser.ids(name).last().and_then(|id| read(id));
+        (latest("a.h5"), latest("b.h5")) == (Some(28), Some(29))
     });
 }
 
