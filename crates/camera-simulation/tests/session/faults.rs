@@ -580,6 +580,14 @@ fn errors_that_only_the_camera_counts_are_told_and_spoil_nothing() {
             panic!("{:?}", done.outcome.notices);
         };
         assert!(notice.contains("SYN-2"), "{notice}");
+        let details = done
+            .report
+            .incidents()
+            .iter()
+            .find(|incident| incident.description.contains("(SimulatedErrors)"))
+            .expect("inspect reports the rise from the camera process");
+        assert_eq!(details.event, "acquisition-stopped");
+        assert_eq!(details.cameras, ["SYN-2"]);
         assert_eq!(done.report.outcome(), Outcome::Complete);
     });
 }

@@ -10,7 +10,16 @@ use serde::{
     de::{DeserializeOwned, Error},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    time::Duration,
+};
+
+/// In `acquisition-stopped`, prefix the camera's counter name with this in
+/// [`TransportCounters::raw_diagnostics`] for its rise since opening the camera.
+/// Omit unknown rises and those that do not fit. They never prove frame loss.
+pub const LINK_ERROR_RISE_PREFIX: &str = "link_error_rise.";
 
 /// Counters of the CoaXPress transport of one camera. `None` means that a
 /// counter could not be read, which is not the same as zero.
@@ -29,6 +38,12 @@ pub struct TransportCounters {
     pub unavailable_reasons: BTreeMap<String, String>,
     /// Values that were read but prove nothing, by their key.
     pub raw_diagnostics: BTreeMap<String, Option<i64>>,
+}
+
+impl TransportCounters {
+    /// An overflow invalidates the number but proves that the counter rose
+    /// if a previous reading was known. Other unavailable readings do not.
+    pub const OVERFLOWED: &str = "the counter overflowed";
 }
 
 /// A reading of the transport counters, at most once per second.
@@ -155,10 +170,42 @@ impl TryFrom<Fields> for FaultEvidence {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TransportFault {
     pub camera_id: String,
-    /// By the key of the counter.
+    /// Minimum known increases, by counter name.
     pub increments: BTreeMap<String, u64>,
+    /// Counters that fell or overflowed, proving a fault of unknown size.
+    /// New faults always have this field, even when empty. Earlier version 2
+    /// logs omit it and can report numeric increases with 16-bit wrapping.
+    #[serde(
+        default,
+        deserialize_with = "unknown_increments",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unknown_increments: Option<BTreeSet<String>>,
     pub before: TransportCounters,
     pub after: TransportCounters,
+}
+
+// Only an omitted field denotes the old format. Reject an explicit null.
+fn unknown_increments<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<BTreeSet<String>>, D::Error> {
+    BTreeSet::deserialize(reader).map(Some)
+}
+
+impl TransportFault {
+    /// The increases as shown in the session status and run report.
+    pub fn describe_increments(&self) -> String {
+        let known = self
+            .increments
+            .iter()
+            .map(|(name, count)| format!("{name} +{count}"));
+        let unknown = self
+            .unknown_increments
+            .iter()
+            .flatten()
+            .map(|name| format!("{name} increased by an unknown amount"));
+        known.chain(unknown).collect::<Vec<_>>().join(", ")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

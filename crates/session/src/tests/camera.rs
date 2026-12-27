@@ -11,8 +11,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CaptureEnd, CaptureFault, CaptureStart,
     CounterReading, CounterReport, Deliveries, FailedImage, Frame, FrameFacts, ImageStatus,
-    InputSample, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, SwitchError,
-    Switched,
+    InputSample, LinkErrorRise, MonotonicNanos, PulseReading, QuietBoundaries, StartCapture,
+    SwitchError, Switched,
 };
 use cam_recorder_camera_supervisor::{Event as CameraEvent, Group};
 use cam_recorder_images::{CameraPool, ImagePool};
@@ -70,6 +70,11 @@ pub enum Trouble {
         camera: usize,
         pulse: u64,
         us: u64,
+    },
+    /// Camera-side diagnostics at the end of one acquisition.
+    LinkErrors {
+        camera: usize,
+        count: u64,
     },
     /// A counter of the board rises, and no image tells of it.
     BoardLoss {
@@ -154,6 +159,7 @@ impl Trouble {
             | Self::Silent { pulse, .. }
             | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
             Self::Late { .. }
+            | Self::LinkErrors { .. }
             | Self::UnsettledStart { .. }
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
@@ -867,6 +873,29 @@ impl Cameras {
             acquisition_stopped: Ok(()),
         };
         self.send(now + 300_000, CameraEvent::Stopped(Ok(Box::new(end))));
+        let mut errors = BTreeMap::new();
+        for &trouble in &self.troubles {
+            if let Trouble::LinkErrors { camera, count } = trouble {
+                let rises = vec![
+                    LinkErrorRise {
+                        counter: "Crc".into(),
+                        errors: Ok(count),
+                    },
+                    LinkErrorRise {
+                        counter: "Unavailable".into(),
+                        errors: Err(unknown()),
+                    },
+                    LinkErrorRise {
+                        counter: "TooLarge".into(),
+                        errors: Ok(u64::MAX),
+                    },
+                ];
+                errors.insert(self.names[camera], Ok(rises));
+            }
+        }
+        if !errors.is_empty() {
+            self.send(now + 300_000, CameraEvent::LinkErrors(errors));
+        }
         true
     }
 }

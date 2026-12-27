@@ -110,8 +110,21 @@ impl Counter {
         )
     }
 
-    /// Whether a fault says by how much it rose. The recorder calculates with 16
-    /// bits.
+    /// Older Rust recordings left an overflow out of the numeric increases.
+    /// A later successful reading does not undo that evidence.
+    fn legacy_overflow(self, fault: &TransportFault) -> bool {
+        fault.unknown_increments.is_none()
+            && self.proves_loss()
+            && self.of(&fault.before).is_some()
+            && self.of(&fault.after).is_none()
+            && fault
+                .after
+                .unavailable_reasons
+                .get(self.name())
+                .is_some_and(|why| why == TransportCounters::OVERFLOWED)
+    }
+
+    /// Python and older version 2 recordings can report 16-bit wrapping.
     fn is_increment(self, told: u64, before: u64, after: u64) -> bool {
         if self.can_fall() {
             return told == after.saturating_sub(before);
@@ -119,12 +132,66 @@ impl Counter {
         after.checked_sub(before) == Some(told)
             || u64::from((after as u16).wrapping_sub(before as u16)) == told
     }
+
+    /// The monitor reports only counters that prove a fault. A smaller
+    /// hardware value gives no wrap size. The software counter starts at
+    /// zero again, so its new value is a lower bound.
+    fn agrees(self, fault: &TransportFault, unknown: bool) -> bool {
+        let name = self.name();
+        let told = fault.increments.get(name).copied();
+        let absent = !unknown && told.is_none();
+        if [&fault.before, &fault.after].into_iter().any(|values| {
+            self.of(values).is_some() && values.unavailable_reasons.contains_key(name)
+        }) {
+            return false;
+        }
+        let Some(before) = self.of(&fault.before).filter(|_| self.proves_loss()) else {
+            return absent;
+        };
+        let Some(after) = self.of(&fault.after) else {
+            let why = fault.after.unavailable_reasons.get(name);
+            let overflowed = why.is_some_and(|why| why == TransportCounters::OVERFLOWED);
+            return told.is_none() && unknown == overflowed;
+        };
+        if after > before {
+            return !unknown && told == Some(after - before);
+        }
+        if after == before || self.can_fall() {
+            return absent;
+        }
+        if name == "frame_trigger_missed_count" {
+            return !unknown && told == (after > 0).then_some(after);
+        }
+        unknown && told.is_none()
+    }
 }
 
-/// The counter whose increment in a fault is another one than its values show. The
-/// recorder calculates it from two values.
+pub(crate) fn describe_increases(fault: &TransportFault) -> String {
+    let mut description = fault.describe_increments();
+    for counter in Counter::all().filter(|counter| counter.legacy_overflow(fault)) {
+        if !description.is_empty() {
+            description.push_str(", ");
+        }
+        description.push_str(counter.name());
+        description.push_str(" increased by an unknown amount");
+    }
+    description
+}
+
+/// The counter whose reported increase disagrees with its readings.
 pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
+    if fault
+        .unknown_increments
+        .as_ref()
+        .is_some_and(BTreeSet::is_empty)
+        && fault.increments.is_empty()
+    {
+        return Some("the transport counters");
+    }
     let is_wrong = |counter: &Counter| {
+        if let Some(unknown) = &fault.unknown_increments {
+            return !counter.agrees(fault, unknown.contains(counter.name()));
+        }
         let values = counter.of(&fault.before).zip(counter.of(&fault.after));
         let told = fault.increments.get(counter.name()).copied().unwrap_or(0);
         values.map_or(told > 0, |(before, after)| {
@@ -151,14 +218,36 @@ pub(crate) struct Moment {
 /// Values of cameras in a line.
 pub(crate) struct Told<'a> {
     pub(crate) cameras: Vec<(&'a String, &'a TransportCounters)>,
-    /// By how much the counters rose since the values before, as a fault tells.
-    pub(crate) increments: Option<&'a BTreeMap<String, u64>>,
+    /// Only the second snapshot of a fault describes an increase.
+    fault: Option<&'a TransportFault>,
     /// The recorder read them at some time after the recording that the line is
     /// about.
     pub(crate) is_after: bool,
 }
 
 impl Told<'_> {
+    pub(crate) fn rose(&self, counter: Counter) -> bool {
+        self.fault.is_some_and(|fault| {
+            let name = counter.name();
+            fault.increments.get(name).is_some_and(|count| *count > 0)
+                || counter.legacy_overflow(fault)
+                || fault
+                    .unknown_increments
+                    .as_ref()
+                    .is_some_and(|unknown| unknown.contains(name))
+        })
+    }
+
+    pub(crate) fn has_unrecognized_counter(&self) -> bool {
+        self.fault.is_some_and(|fault| {
+            fault
+                .increments
+                .keys()
+                .chain(fault.unknown_increments.iter().flatten())
+                .any(|name| Counter::named(name).is_none())
+        })
+    }
+
     /// The cameras without a counter that has no value although it should.
     pub(crate) fn whole_cameras(&self) -> impl Iterator<Item = &String> {
         let whole = self.cameras.iter().filter(|(_, values)| {
@@ -175,9 +264,9 @@ impl Told<'_> {
 
 /// All values that an event tells, the oldest first.
 pub(crate) fn told_by(body: &EventBody) -> Vec<Told<'_>> {
-    let of = |cameras, increments| Told {
+    let of = |cameras, fault| Told {
         cameras,
-        increments,
+        fault,
         is_after: false,
     };
     let (first, second) = match body {
@@ -194,7 +283,7 @@ pub(crate) fn told_by(body: &EventBody) -> Vec<Told<'_>> {
             let camera = &fault.camera_id;
             return vec![
                 of(vec![(camera, &fault.before)], None),
-                of(vec![(camera, &fault.after)], Some(&fault.increments)),
+                of(vec![(camera, &fault.after)], Some(fault.as_ref())),
             ];
         }
         _ => return Vec::new(),
@@ -425,10 +514,94 @@ mod tests {
         }
     }
 
-    /// The recorder calculates with 16 bits.
+    #[test]
+    fn only_legacy_faults_can_report_a_wrapped_increment() {
+        use serde_json::json;
+        let check = |name: &str,
+                     before: u64,
+                     after: Option<u64>,
+                     why: Option<&str>,
+                     told: Option<u64>,
+                     unknown: bool| {
+            let mut fault = TransportFault {
+                camera_id: "SYN-A".into(),
+                increments: told
+                    .into_iter()
+                    .map(|count| (name.to_owned(), count))
+                    .collect(),
+                unknown_increments: Some(unknown.then(|| name.to_owned()).into_iter().collect()),
+                before: TransportCounters::default(),
+                after: TransportCounters::default(),
+            };
+            if let Some(reason) = why {
+                fault
+                    .after
+                    .unavailable_reasons
+                    .insert(name.into(), reason.into());
+            }
+            // The monitor emits a fault only if at least one counter rose.
+            fault.before.camera_frame_corrupt_count = Some(0);
+            fault.after.camera_frame_corrupt_count = Some(1);
+            fault
+                .increments
+                .insert("camera_frame_corrupt_count".into(), 1);
+            let mut line = serde_json::to_value(fault).unwrap();
+            line["before"][name] = json!(before);
+            line["after"][name] = json!(after);
+            wrong_increment(&serde_json::from_value(line).unwrap()).is_none()
+        };
+        assert!(check(OVERFLOWS, 4094, Some(1), None, None, true));
+        assert!(!check(OVERFLOWS, 4094, Some(1), None, Some(61_443), false));
+        assert!(!check(OVERFLOWS, 4094, Some(1), None, Some(61_443), true));
+        assert!(!check(OVERFLOWS, 1, Some(2), None, None, true));
+        assert!(!check(OVERFLOWS, 1, Some(1), None, None, true));
+        assert!(!check(VIOLATIONS, 1, Some(0), None, None, true));
+        assert!(check(VIOLATIONS, 0, Some(1), None, Some(1), false));
+        let lost = "camera_frame_lost_count";
+        let overflow = Some(TransportCounters::OVERFLOWED);
+        assert!(check(lost, 7, None, overflow, None, true));
+        assert!(!check(lost, 7, None, overflow, None, false));
+        assert!(!check(lost, 7, Some(1), overflow, None, true));
+        assert!(!check(lost, 7, None, Some("unread"), None, true));
+        assert!(!check(lost, 7, None, None, None, true));
+        assert!(!check(lost, 7, None, overflow, Some(1), false));
+        assert!(check(lost, 1, Some(70_000), None, Some(69_999), false));
+        assert!(!check(lost, 1, Some(70_000), None, Some(4463), false));
+        let software = "frame_trigger_missed_count";
+        assert!(check(software, 8, Some(3), None, Some(3), false));
+        assert!(check(software, 8, Some(0), None, None, false));
+        assert!(!check(software, 8, Some(3), None, None, true));
+    }
+
+    #[test]
+    fn only_a_missing_field_denotes_a_legacy_fault() {
+        let mut line = serde_json::json!({
+            "camera_id": "SYN-A", "increments": {},
+            "before": TransportCounters::default(), "after": TransportCounters::default()
+        });
+        let legacy = serde_json::from_value::<TransportFault>(line.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), line);
+        assert_eq!(wrong_increment(&legacy), None);
+        line["unknown_increments"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<TransportFault>(line.clone()).is_err());
+        line["unknown_increments"] = serde_json::json!([]);
+        // With the monitor format, a fault must report at least one rise.
+        assert!(wrong_increment(&serde_json::from_value(line.clone()).unwrap()).is_some());
+        line["unknown_increments"] = serde_json::json!([OVERFLOWS]);
+        line["after"]["unavailable_reasons"][OVERFLOWS] =
+            serde_json::json!(TransportCounters::OVERFLOWED);
+        // No known value before the overflow, so this cannot prove a rise.
+        assert_eq!(
+            wrong_increment(&serde_json::from_value(line).unwrap()),
+            Some(OVERFLOWS)
+        );
+    }
+
+    /// Older recorders calculate with 16 bits.
     #[test]
     fn an_increment_can_go_beyond_the_highest_value() {
         for (before, after, told, is_right) in [
+            (4094, 1, 61_443, true),
             (65_535, 3, 4, true),
             (65_535, 3, 5, false),
             (2, 70_000, 69_998, true),
