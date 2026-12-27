@@ -5,10 +5,9 @@ use std::time::Duration;
 use basler_framegrabber::{
     Camera, Error, OpenFailure as NotOpened, OutputState, Parameter,
     parameter::{
-        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
-        LINK_CONFIGURATION_STATUS, PULSE_GENERATOR_WIDTH, RESULTING_ACQUISITION_FRAME_RATE,
-        RESULTING_TRANSFER_FRAME_RATE, ReadOnly, SENSOR_READOUT_TIME, TRIGGER_OUTPUT_FREQUENCY,
-        TRIGGER_STATE, TriggerState,
+        FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
+        LINK_CONFIGURATION_STATUS, RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE,
+        ReadOnly, SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure};
@@ -16,7 +15,7 @@ use cam_recorder_camera_protocol::{
     CameraError, CameraFacts, CameraLimits, OpenRequest, Opened, ReleaseReport, RequestedCamera,
     driver_buffers,
 };
-use cam_recorder_config::{CameraReadback, Hardware, Readback, TimingLimit};
+use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::CameraName;
 
@@ -144,41 +143,32 @@ impl<I: Installation> Driver<I> {
             .ok_or_else(|| CameraError::failed("the board has no such channel"))?;
         let (hardware, format) = (&request.hardware, request.pixel_format);
         let all: Vec<_> = cameras.iter().map(|&(_, camera)| camera).collect();
-        configuration::apply(grabber, hardware, format, &all, source).map_err(library)?;
+        let applied = configuration::apply(grabber, hardware, format, &all, source);
+        let applied = applied.map_err(library)?;
         // The generators of the other cameras run idle, and nobody asks about them.
         grabber
             .count_missed_events(triggering.channel)
             .map_err(library)?;
 
-        let read = |channel, parameter| grabber.read(channel, parameter).map_err(library);
         let mut opened = Opened {
             board: grabber.board(),
-            applied: Readback {
-                frame_rate_hz: read(triggering.channel, TRIGGER_OUTPUT_FREQUENCY)?,
-                pulse_width_us: read(triggering.channel, PULSE_GENERATOR_WIDTH)?,
-                cameras: [].into(),
-            },
+            applied,
             cameras: [].into(),
             generator,
             warnings: Vec::new(),
         };
         for (name, camera) in cameras {
-            let applied = configuration::read_back(grabber, camera.channel).map_err(library)?;
-            let applied = applied.map_err(|reason| {
-                CameraError::failed(format_args!("{name} has unusable settings: {reason}"))
-            })?;
+            let applied = &opened.applied.cameras[&camera.request.hardware_id];
             let facts = inspect(
                 grabber,
                 channels,
                 name,
                 camera.channel,
-                &applied,
+                applied,
                 hardware.frame_rate_hz,
             )?;
             opened.warnings.extend(slow_link(name, &facts));
             opened.cameras.insert(name, facts);
-            let hardware_id = camera.request.hardware_id.clone();
-            opened.applied.cameras.insert(hardware_id, applied);
         }
         self.check_connection(request, &mut opened)?;
         Ok((opened, triggering.channel))
@@ -323,11 +313,10 @@ fn inspect(
             "{name} reports the unusable {setting} {value}"
         )))
     };
-    let exposure_us = grabber.read(channel, EXPOSURE_TIME);
     let limits = CameraLimits {
         sensor_hz: read(RESULTING_ACQUISITION_FRAME_RATE)?,
         link_hz: read(RESULTING_TRANSFER_FRAME_RATE)?,
-        exposure_us: exposure_us.map_err(|error| channels.error(error))?,
+        exposure_us: applied.settings.exposure_time_us,
         readout_us: read(SENSOR_READOUT_TIME)?,
     };
     limits

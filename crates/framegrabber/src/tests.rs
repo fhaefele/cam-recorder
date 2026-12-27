@@ -240,6 +240,37 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
     );
 }
 
+/// The recording would describe itself with values that nobody has compared.
+#[test]
+fn a_last_reading_of_a_setting_that_differs_is_refused() {
+    let probe = Fake::new(&SERIALS);
+    assert!(open(&probe).is_ok());
+    let calls = probe.state().calls.clone();
+    for setting in [
+        "0 OffsetX",
+        "1 Width",
+        "0 PixelFormat",
+        "1 ExposureTime",
+        "0 Gain",
+        "1 BlackLevel",
+        "0 Gamma",
+        "1 ReverseY",
+        "1 TriggerOutputFrequency",
+        "1 TriggerPulseFormGenerator0Width",
+    ] {
+        let read = format!("read {setting}");
+        let last = calls.iter().rposition(|call| *call == read).unwrap();
+        let fake = Fake::new(&SERIALS);
+        fake.state().trouble = Some((last, Trouble::OtherValue));
+        let failure = error(open(&fake));
+        assert!(
+            matches!(failure.error, CameraError::SettingDiffers { .. }),
+            "{setting}: {}",
+            failure.error
+        );
+    }
+}
+
 #[test]
 fn hardware_that_cannot_do_the_recording_is_refused() {
     let check = |change: &dyn Fn(&Fake), expected: &str| {

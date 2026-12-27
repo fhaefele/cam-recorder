@@ -7,8 +7,8 @@ use basler_framegrabber::{
     parameter::{self as p, Generator},
 };
 use cam_recorder_camera_protocol::RequestedCamera;
-use cam_recorder_config::{CameraReadback, CameraSettings, Hardware};
-use cam_recorder_model::{PixelFormat, ReadoutRegion};
+use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
+use cam_recorder_model::PixelFormat;
 
 use crate::grabber::{FRONT_CONNECTOR, FrameGrabber, Readable};
 
@@ -23,25 +23,35 @@ pub struct Connected<'a> {
 /// stopped, and checks each one.
 ///
 /// Every write is read back at once. Afterwards everything is read again, because a
-/// later setting can change an earlier one.
+/// later setting can change an earlier one. The result has the values that were compared then.
 pub fn apply(
     grabber: &impl FrameGrabber,
     hardware: &Hardware,
     format: PixelFormat,
     cameras: &[Connected<'_>],
     generator: Generator,
-) -> Result<()> {
-    for run in [Run::Write, Run::Check] {
+) -> Result<Readback> {
+    let run = |run| {
         let settings = |channel| Settings {
             grabber,
             channel,
             run,
         };
+        let mut applied = Readback {
+            frame_rate_hz: hardware.frame_rate_hz,
+            pulse_width_us: hardware.pulse_width_us,
+            cameras: [].into(),
+        };
         for camera in cameras {
-            settings(camera.channel).camera(format, &camera.request.settings)?;
+            let readback = settings(camera.channel).camera(format, &camera.request.settings)?;
+            let hardware_id = camera.request.hardware_id.clone();
+            applied.cameras.insert(hardware_id, readback);
         }
         for camera in cameras {
-            settings(camera.channel).board_side(hardware, generator)?;
+            let (rate, width) = settings(camera.channel).board_side(hardware, generator)?;
+            if Generator::of_channel(camera.channel) == Some(generator) {
+                (applied.frame_rate_hz, applied.pulse_width_us) = (rate, width);
+            }
         }
         // Without an export this stays at ground, where opening has put it.
         let exported = if hardware.frame_trigger_output_enabled {
@@ -50,8 +60,10 @@ pub fn apply(
             p::FrontOutput::Ground
         };
         settings(FRONT_CONNECTOR).set(p::FRONT_OUTPUT_0, exported)?;
-    }
-    Ok(())
+        Ok(applied)
+    };
+    run(Run::Write)?;
+    run(Run::Check)
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +79,7 @@ struct Settings<'a, G> {
 }
 
 impl<G: FrameGrabber> Settings<'_, G> {
-    fn camera(&self, format: PixelFormat, settings: &CameraSettings) -> Result<()> {
+    fn camera(&self, format: PixelFormat, settings: &CameraSettings) -> Result<CameraReadback> {
         let [x, y, width, height] = settings.readout_region.to_array();
         self.text(p::TRIGGER_SELECTOR, "FrameStart")?;
         self.for_now(p::TRIGGER_MODE, "Off".to_owned())?;
@@ -84,10 +96,14 @@ impl<G: FrameGrabber> Settings<'_, G> {
         self.set(p::PIXEL_FORMAT, of_library(format))?;
         self.text(p::EXPOSURE_AUTO, "Off")?;
         self.text(p::GAIN_AUTO, "Off")?;
-        self.number(p::EXPOSURE_TIME, settings.exposure_time_us)?;
-        self.number(p::GAIN, settings.gain_db)?;
-        self.number(p::BLACK_LEVEL, settings.black_level)?;
-        self.number(p::GAMMA, settings.gamma)?;
+        // All others must be exactly as requested.
+        let applied = CameraSettings {
+            exposure_time_us: self.number(p::EXPOSURE_TIME, settings.exposure_time_us)?,
+            gain_db: self.number(p::GAIN, settings.gain_db)?,
+            black_level: self.number(p::BLACK_LEVEL, settings.black_level)?,
+            gamma: self.number(p::GAMMA, settings.gamma)?,
+            ..settings.clone()
+        };
         self.text(p::TEST_PATTERN, "Off")?;
         self.text(p::TRIGGER_SOURCE, "CxpTrigger0")?;
         self.set(p::ACQUISITION_FRAME_RATE_ENABLE, false)?;
@@ -97,21 +113,29 @@ impl<G: FrameGrabber> Settings<'_, G> {
             Err(Error::Unreadable { .. }) => {}
             Err(error) => return Err(error),
         }
-        self.text(p::TRIGGER_MODE, "On")
+        self.text(p::TRIGGER_MODE, "On")?;
+        Ok(CameraReadback {
+            pixel_format: format,
+            settings: applied,
+        })
     }
 
-    /// The board's side of one camera. All cameras listen to the same `generator`.
-    fn board_side(&self, hardware: &Hardware, generator: Generator) -> Result<()> {
+    /// The board's side of one camera. All cameras listen to the same `generator`. Returns the
+    /// rate and the pulse width of the one of this channel.
+    fn board_side(&self, hardware: &Hardware, generator: Generator) -> Result<(f64, f64)> {
         self.set(p::TRIGGER_STATE, p::TriggerState::SyncStop)?;
         self.set(p::AREA_TRIGGER_MODE, p::AreaTriggerMode::Generator)?;
-        self.number(p::TRIGGER_OUTPUT_FREQUENCY, hardware.frame_rate_hz)?;
-        self.number(p::PULSE_GENERATOR_WIDTH, hardware.pulse_width_us)?;
+        let timing = (
+            self.number(p::TRIGGER_OUTPUT_FREQUENCY, hardware.frame_rate_hz)?,
+            self.number(p::PULSE_GENERATOR_WIDTH, hardware.pulse_width_us)?,
+        );
         self.set(p::LINK_TRIGGER_SOURCE, p::LinkTriggerSource(generator))?;
         self.set(
             p::TRIGGER_OUT_STATISTICS_SOURCE,
             p::StatisticsSource::PulseGenerator0,
         )?;
-        self.set(p::OVERFLOW_EVENT_SELECT, p::OverflowEvents::IncompleteLost)
+        self.set(p::OVERFLOW_EVENT_SELECT, p::OverflowEvents::IncompleteLost)?;
+        Ok(timing)
     }
 
     fn set<T>(&self, parameter: Parameter<T>, value: T) -> Result<()>
@@ -136,9 +160,13 @@ impl<G: FrameGrabber> Settings<'_, G> {
         self.set(parameter, value.to_owned())
     }
 
-    fn number(&self, parameter: Parameter<f64>, value: f64) -> Result<()> {
+    /// Returns the value that was compared.
+    fn number(&self, parameter: Parameter<f64>, value: f64) -> Result<f64> {
         match self.run {
-            Run::Write => self.grabber.write(self.channel, parameter, value),
+            Run::Write => {
+                self.grabber.write(self.channel, parameter, value)?;
+                Ok(value)
+            }
             Run::Check => {
                 let actual = self.grabber.read(self.channel, parameter)?;
                 let accepted = match parameter.tolerance() {
@@ -146,7 +174,7 @@ impl<G: FrameGrabber> Settings<'_, G> {
                     None => value == actual,
                 };
                 if accepted {
-                    return Ok(());
+                    return Ok(actual);
                 }
                 Err(self.differs(parameter, Value::Float(value), Value::Float(actual)))
             }
@@ -172,44 +200,6 @@ impl<G: FrameGrabber> Settings<'_, G> {
     }
 }
 
-/// The settings in effect, or the reason why they cannot describe a recording.
-pub fn read_back(
-    grabber: &impl FrameGrabber,
-    channel: u32,
-) -> Result<std::result::Result<CameraReadback, String>> {
-    let read = |parameter| grabber.read(channel, parameter);
-    let [x, y, width, height] = [
-        read(p::OFFSET_X)?,
-        read(p::OFFSET_Y)?,
-        read(p::WIDTH)?,
-        read(p::HEIGHT)?,
-    ]
-    .map(|pixels| u64::try_from(pixels).unwrap_or(0));
-    let format = grabber.read(channel, p::PIXEL_FORMAT)?;
-    let settings = |readout_region| {
-        Ok::<_, Error>(CameraSettings {
-            readout_region,
-            exposure_time_us: grabber.read(channel, p::EXPOSURE_TIME)?,
-            gain_db: grabber.read(channel, p::GAIN)?,
-            black_level: grabber.read(channel, p::BLACK_LEVEL)?,
-            gamma: grabber.read(channel, p::GAMMA)?,
-            reverse_horizontal: grabber.read(channel, p::REVERSE_X)?,
-            reverse_vertical: grabber.read(channel, p::REVERSE_Y)?,
-        })
-    };
-    let region = match ReadoutRegion::new(x, y, width, height) {
-        Ok(region) => region,
-        Err(error) => return Ok(Err(error.to_string())),
-    };
-    let Some(pixel_format) = format.clone().known().map(of_model) else {
-        return Ok(Err(format!("pixel format {format} is not supported")));
-    };
-    Ok(Ok(CameraReadback {
-        pixel_format,
-        settings: settings(region)?,
-    }))
-}
-
 /// A number that is too large for the camera is refused by it.
 fn pixels(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
@@ -220,13 +210,5 @@ fn of_library(format: PixelFormat) -> p::PixelFormat {
         PixelFormat::Mono8 => p::PixelFormat::Mono8,
         PixelFormat::Mono10 => p::PixelFormat::Mono10,
         PixelFormat::Mono12 => p::PixelFormat::Mono12,
-    }
-}
-
-fn of_model(format: p::PixelFormat) -> PixelFormat {
-    match format {
-        p::PixelFormat::Mono8 => PixelFormat::Mono8,
-        p::PixelFormat::Mono10 => PixelFormat::Mono10,
-        p::PixelFormat::Mono12 => PixelFormat::Mono12,
     }
 }
