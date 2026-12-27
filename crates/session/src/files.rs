@@ -90,6 +90,10 @@ pub(crate) enum FilesAnswer {
 
 pub(crate) struct Files {
     orders: Sender<FilesOrder>,
+    worker: thread::JoinHandle<()>,
+    /// A ticket can expire or be rejected by Unlock while the worker is
+    /// still looking for a name. Count every order until its answer arrives.
+    reservations: usize,
     /// Both the worker and the pending answer hold the same settings. Neither
     /// a stalled write nor an uncollected result may be overtaken.
     snapshot: Weak<AppliedSession>,
@@ -105,7 +109,7 @@ impl Files {
         let (orders, received) = mpsc::channel();
         let (give_back, returned) = mpsc::channel();
         let thread = thread::Builder::new().name("run-directory".into());
-        thread.spawn(move || {
+        let worker = thread.spawn(move || {
             for order in received {
                 if let Some(result) = follow(&mut run, order) {
                     answer(result);
@@ -116,9 +120,15 @@ impl Files {
         })?;
         Ok(Self {
             orders,
+            worker,
+            reservations: 0,
             snapshot: Weak::new(),
             returned,
         })
+    }
+
+    pub fn directory_busy(&self) -> bool {
+        self.reservations != 0 || self.snapshot_pending() || self.worker.is_finished()
     }
 
     pub fn snapshot_pending(&self) -> bool {
@@ -152,8 +162,17 @@ impl Files {
     }
 
     /// Without its thread no answer comes, which the session notices by itself.
-    pub fn order(&self, order: FilesOrder) {
+    pub fn order(&mut self, order: FilesOrder) {
+        if matches!(order, FilesOrder::Reserve { .. }) {
+            self.reservations += 1;
+        }
         let _ = self.orders.send(order);
+    }
+
+    pub fn received(&mut self, answer: &FilesAnswer) {
+        if matches!(answer, FilesAnswer::Reserved { .. }) {
+            self.reservations -= 1;
+        }
     }
 
     /// The directory, unless the disk still keeps the thread after `limit`.
