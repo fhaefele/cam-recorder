@@ -1600,6 +1600,86 @@ fn check_missing_reading(troubles: Vec<Trouble>) -> Done {
     done
 }
 
+/// The first ticket expires, then the acquisition dies during the second.
+/// Both reservations still occupy the directory worker after the restart.
+#[test]
+fn recovery_waits_for_every_abandoned_filename_before_rearming() {
+    let mut disk = vec![DiskTurn::PROMPT; 10];
+    disk[0].before_ms = 550;
+    disk[1].before_ms = 710;
+    let done = play(&Story {
+        requests_ms: vec![300, 400, 920, 1250],
+        boundary_timeout_ms: 70,
+        stop_ms: 1650,
+        troubles: vec![Trouble::Dies { ms: 420 }],
+        replacements: vec![vec![]],
+        disk,
+        ..Story::default()
+    });
+    let began = time_of(&done, "session-start");
+    // The cameras start without waiting for the disk. Its answers arrive
+    // near 850 ms and 1110 ms, after the history has filled.
+    assert!(time_of(&done, "recovery-history-ready") < began + 850 * MS);
+    assert!(time_of(&done, "recovery-complete") >= began + 1110 * MS);
+    assert_eq!(
+        rejections(&done),
+        [
+            RejectionReason::FilenameUnavailable,
+            RejectionReason::ShuttingDown,
+            RejectionReason::NotArmed,
+        ],
+        "{}",
+        done.log()
+    );
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    assert_eq!(done.accepted[0].acquisition, 2);
+}
+
+#[test]
+fn a_stalled_filename_during_recovery_allows_stop_and_has_its_own_deadline() {
+    let limit = crate::Limits::default().files.as_millis() as u64;
+    for cancel in [true, false] {
+        let done = play(&Story {
+            requests_ms: vec![400, 920],
+            stop_ms: if cancel { 1050 } else { limit + 2000 },
+            troubles: vec![Trouble::Dies { ms: 420 }],
+            replacements: vec![vec![]],
+            disk_hangs_ms: Some(350),
+            ..Story::default()
+        });
+        assert_eq!(done.count("recovery-history-ready"), 1);
+        assert_eq!(done.count("recovery-complete"), 0);
+        assert_eq!(done.count("acknowledgement"), 0);
+        let replacement = done
+            .events
+            .iter()
+            .filter(|event| event.acquisition_index.get() == 2);
+        for event in replacement {
+            match &event.body {
+                EventBody::TriggerEligibility(state) => assert!(!state.eligible),
+                EventBody::Lifecycle(state) => {
+                    assert_ne!(state.state, cam_recorder_events::LifecycleState::Armed);
+                }
+                _ => {}
+            }
+        }
+        if cancel {
+            assert_eq!(done.count("recovery-cancelled"), 1);
+            assert_eq!(done.outcome.problem, None);
+        } else {
+            let elapsed = time_of(&done, "recovery-failed") - time_of(&done, "recovery-restarting");
+            assert!(
+                (limit * MS..(limit + 100) * MS).contains(&elapsed),
+                "{elapsed}"
+            );
+            let problem = done.outcome.problem.unwrap();
+            assert_eq!(problem.kind, ErrorType::Timeout);
+            assert!(problem.message.contains("filename"), "{problem:?}");
+        }
+    }
+}
+
 #[test]
 fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
     let done = play(&Story {
