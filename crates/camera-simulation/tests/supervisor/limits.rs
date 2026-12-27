@@ -313,6 +313,31 @@ fn a_stop_may_take_the_quiet_time_of_its_start() {
     assert_ends_well(process);
 }
 
+/// The process waits for an image that is being taken, which here waits for a slot itself.
+#[test]
+fn a_stop_may_take_two_quiet_times_more_while_leases_hold_all_slots() {
+    let bench = Bench::new();
+    let limits = Limits {
+        stop: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
+    let mut process = supervisor.start().unwrap();
+    let quiet = Duration::from_secs(2);
+    capture(
+        &mut process,
+        &request(2),
+        2,
+        StartCapture { quiet, ..START },
+    )
+    .unwrap();
+    let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
+    process.stop_capture(StopCapture { limit: quiet }).unwrap();
+    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    drop(held);
+    assert_ends_well(process);
+}
+
 /// A recorder that does not stay here for long still has to notice a hang.
 #[test]
 fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
