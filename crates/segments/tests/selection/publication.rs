@@ -305,6 +305,23 @@ fn a_group_after_a_fault_can_show_a_contradiction() {
     assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
 }
 
+/// A number that the driver does not tell must not look like a counter that started again.
+/// The frames of the camera would then say nothing any more.
+#[test]
+fn a_frame_after_one_without_a_number_can_show_a_contradiction() {
+    let mut rig = Rig::new(1, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    let mut group = rig.next();
+    fail(&mut group, 0, DamageKind::Corrupt).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    rig.delays[0].push_back(-25);
+    let faults = rig.observe().faults;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].reason.starts_with(CONTRADICTION));
+    let refusal = rig.selector.clear_for_publication(slot, &valid);
+    assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
+}
+
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
 /// before it nor contradict the counts of the end.
 #[test]
