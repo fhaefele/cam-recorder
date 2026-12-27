@@ -8,7 +8,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseReport};
-use cam_recorder_camera_supervisor::{CameraProcess, CleanUpEnd, End, Exit, LaunchId, Outputs};
+use cam_recorder_camera_supervisor::{
+    CameraProcess, CleanUpEnd, End, Exit, Failure, LaunchId, Outputs,
+};
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
     SessionLog,
@@ -419,7 +421,9 @@ impl<S: EventSink> Session<S> {
         if end.outputs == Outputs::Untouched {
             state.acknowledgement = AcknowledgementOutput::Unknown;
         }
-        let problem = if attempt && (end.failure.is_some() || end.pool.is_some()) {
+        let problem = if matches!(end.failure, Some(Failure::WrongMessage(_))) {
+            Some("The camera process broke the protocol, so acquisition cannot restart")
+        } else if attempt && (end.failure.is_some() || end.pool.is_some()) {
             Some("Unexpected process failure or image pool during recovery open")
         } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")

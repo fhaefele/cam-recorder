@@ -561,7 +561,16 @@ impl Run {
 
     fn end(&mut self, shutdown: &ShutdownComplete) -> Result<(), Conflict> {
         let used = self.has_used_cameras || self.has_camera_notice;
-        if let Some(reason) = unsafe_outputs(&shutdown.stopped, used) {
+        // An interrupted open can need cleanup before the first camera event.
+        // A confirmed stop then says nothing against the startup failure.
+        if !used && has_stopped(&shutdown.stopped) {
+            self.troubles
+                .shut_down_with("the session stopped cameras that it never opened".into());
+        } else if let Some(mut reason) = unsafe_outputs(&shutdown.stopped, used) {
+            if !used && let Some(startup) = self.troubles.first() {
+                reason.push_str(". ");
+                reason.push_str(&startup.reason);
+            }
             self.troubles.outputs_unsafe(reason);
         }
         let count = shutdown.stopped.outstanding_segments;
@@ -758,9 +767,8 @@ fn unsafe_outputs(stopped: &Stopped, has_used_cameras: bool) -> Option<String> {
     let output = &stopped.acknowledgement_output;
     let is_unused =
         *output == AcknowledgementOutput::NotOpened && stopped.frame_triggers_stopped.is_none();
-    if !has_used_cameras {
-        let reason = "the session stopped cameras that it never opened";
-        return (!is_unused).then(|| reason.into());
+    if !has_used_cameras && is_unused {
+        return None;
     }
     match stopped.frame_triggers_stopped {
         Some(true) if has_stopped(stopped) => None,
