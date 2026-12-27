@@ -94,15 +94,17 @@ impl Frame {
         // A bright speck cannot rescue a dark patch. Keep dim detail if at
         // least one percent of the selection rises above the bottom 1/64.
         let mut lit = 0;
+        // The first native code at or above 99.5% of the sensor range.
+        let near_white = full - full / 200;
         let mut clipped = 0;
         for &sample in &self.samples {
             lit += usize::from(sample > full / 64);
-            clipped += usize::from(sample >= full);
+            clipped += usize::from(sample >= near_white);
         }
         if lit < pixels.div_ceil(100).max(2) {
             return Err(Quality::Dark);
         }
-        if clipped * 8 >= pixels {
+        if clipped * 20 >= pixels {
             return Err(Quality::Clipped);
         }
 

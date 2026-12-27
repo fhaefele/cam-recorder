@@ -102,6 +102,39 @@ fn a_flat_dark_clipped_or_noisy_patch_cannot_set_a_peak() {
 }
 
 #[test]
+fn five_percent_near_white_disqualifies_an_otherwise_sharp_edge() {
+    for (format, near_white) in [
+        (PixelFormat::Mono8, 254),
+        (PixelFormat::Mono10, 1018),
+        (PixelFormat::Mono12, 4075),
+    ] {
+        let middle = format.max_sample() / 2;
+        let stripe = |bright| patch(format, |x, _| if x < 4 { bright } else { middle });
+        assert_eq!(stripe(format.max_sample()).score(), Err(Quality::Clipped));
+        assert_eq!(stripe(near_white).score(), Err(Quality::Clipped));
+        assert!(stripe(near_white - 1).score().is_ok());
+
+        // One column is exactly five percent. Cross the limit by one pixel.
+        let source = camera(format, 20, 16);
+        let area = Area::new(0, 0, 20, 16).unwrap();
+        let edge = |height| {
+            let group = source
+                .group(|_, x, y| {
+                    if x == 0 && y < height {
+                        near_white
+                    } else {
+                        middle
+                    }
+                })
+                .unwrap();
+            Frame::copy(&group.image(Camera1).unwrap(), area).unwrap()
+        };
+        assert_eq!(edge(16).score(), Err(Quality::Clipped));
+        assert!(edge(15).score().is_ok());
+    }
+}
+
+#[test]
 fn the_copy_uses_sensor_coordinates_and_releases_the_single_slot() {
     let area = Area::new(3, 5, 13, 11).unwrap();
     for format in PixelFormat::ALL {
