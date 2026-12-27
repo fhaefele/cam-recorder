@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     os::{fd::AsFd, unix::net::UnixStream},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{
@@ -14,7 +14,7 @@ use cam_recorder_camera_protocol::{
     Hello, MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReleaseReport,
     ToCameras, encode, send_all,
 };
-use cam_recorder_camera_supervisor::{CameraProgram, Event, Failure, Limits, Outputs};
+use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::{CameraPool, SlotLayout};
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
@@ -45,6 +45,11 @@ fn is_started_as_a_camera_process() {
     };
     let send = |message| send_all(&socket, &encode(message).unwrap()).unwrap();
     match case.as_str() {
+        "closes unasked and hangs" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            send(FromCameras::Closed(Some(safe())));
+        }
         "pool returned twice" => {
             assert_eq!(next(), ToCameras::TakePool { handover: 1 });
             CameraPool::receive_from(&socket).unwrap();
@@ -314,6 +319,26 @@ fn an_answer_from_before_a_request_returns_no_other_pool() {
         // The process has ended, so nobody writes to it any more.
         assert_eq!(process.finish().pool.unwrap().usage().free, 3);
     }
+}
+
+/// Nothing else would tell the recorder, because it expects no answer.
+#[test]
+fn a_process_that_closes_unasked_is_a_failure_although_it_goes_on() {
+    let bench = Bench::new();
+    let limits = Limits {
+        exit: Duration::from_millis(100),
+        ..limits()
+    };
+    let mut supervisor = bench.supervisor(rule_breaker("closes unasked and hangs"), limits);
+    let mut process = supervisor.start().unwrap();
+    process.open(request(2)).unwrap();
+    let opened = next(&mut process).unwrap();
+    assert!(matches!(opened, Event::Opened(Ok(_))));
+    let result = process.next(Instant::now() + Duration::from_secs(5));
+    assert_eq!(result.unwrap_err(), Failure::Ended);
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Signal(9));
+    assert_eq!(end.outputs, Outputs::Safe);
 }
 
 /// None of the reports counts then.

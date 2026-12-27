@@ -696,7 +696,11 @@ impl<'a> CameraProcess<'a> {
                 Event::AcknowledgementLowered(result)
             }
             FromCameras::Closed(report) => {
-                // It also comes without a request, if the process has to end.
+                // It also comes without a request, if the process has to end. Nothing can be
+                // asked of it any more then, also if it hangs before its end.
+                if !self.expected.has(Operation::Close) {
+                    self.failure.get_or_insert(Failure::Ended);
+                }
                 self.expected.end(Operation::Close, arrived);
                 let denies_use = report.is_none() && self.has_used_board;
                 self.closed = Some(report);
