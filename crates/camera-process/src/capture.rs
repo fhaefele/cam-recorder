@@ -301,7 +301,11 @@ impl<C: Cameras> Capture<C> {
             let images = self.context.read_images(false, || self.has_call_returned());
             let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
             let mut has_come = images.taken.values().any(is_taken);
-            for waiting in images.waiting.into_values() {
+            // The late call can be for one camera while the image is from another. It can have
+            // come after the driver was asked, so this asks once more.
+            let names = self.context.names.iter();
+            let now = names.map(|&camera| self.context.cameras.waiting_images(camera));
+            for waiting in images.waiting.into_values().chain(now) {
                 has_come |= waiting? > 0;
             }
             if has_come || images.has_all {

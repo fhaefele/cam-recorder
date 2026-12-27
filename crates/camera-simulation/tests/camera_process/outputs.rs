@@ -217,6 +217,39 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
     }
 }
 
+/// The calls for the first camera say nothing about an image of the second one. It comes while
+/// the last look before the pulses waits for such a call.
+#[test]
+fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start() {
+    let ms = Duration::from_millis;
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        // The last look begins with the fourth call and ends with it. On a busy computer it is
+        // later, and then the image has come before.
+        incidents: vec![Incident::StrayImage {
+            camera: Camera2,
+            after: ms(890),
+        }],
+        faults: vec![PlannedFault::new(step, Fault::Slow(ms(250)))],
+        ..bench.script()
+    });
+    let start = StartCapture {
+        quiet: ms(300),
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 4, start);
+    assert_eq!(
+        start_error(&mut recorder),
+        "images or pulses arrive although the generator is stopped"
+    );
+    close(recorder);
+    assert!(!bench.board().log.contains(&"pulses on".to_owned()));
+}
+
 /// The board was opened, so what an earlier process left on is off.
 #[test]
 fn a_missing_camera_does_not_leave_the_outputs_on() {
