@@ -84,9 +84,10 @@ pub enum LastingTask {
     /// [`drained`](crate::Tuning::drained). A recording that failed is finished, too.
     Drain,
     /// Write these settings to the session file and call
-    /// [`file_done`](crate::Tuning::file_done), with the warning if there was one.
+    /// [`file_done`](crate::Tuning::file_done).
     Save(Box<AppliedSession>),
-    /// Read the session file again and call [`file_done`](crate::Tuning::file_done).
+    /// Read the session file again and call [`file_done`](crate::Tuning::file_done). If
+    /// that fails, it is not known what the file says.
     Reload,
 }
 
@@ -94,9 +95,19 @@ pub enum LastingTask {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileContent {
     pub settings: RequestedSession,
-    /// Why a save could be lost again, although it succeeded: for example if the disk did
-    /// not confirm it. The operator sees it until a save succeeds without one.
-    pub save_warning: Option<String>,
+    /// Why the disk did not confirm a save. The operator sees it until it confirms one.
+    pub not_synced: Option<String>,
+}
+
+/// Why a [`LastingTask::Save`] or a [`LastingTask::Reload`] did not succeed, with what
+/// that means for the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileProblem {
+    /// The file is certainly as it was last read or saved.
+    AsKnown(String),
+    /// The file can say something else now: the save may have replaced it, or somebody
+    /// else changed it.
+    Unknown(String),
 }
 
 /// What the end of [`CameraTask::Commit`] means.

@@ -80,7 +80,18 @@
 //! **The session file**
 //!
 //! - Report the settings that the file has after a save, not those that were to be saved,
-//!   and the warning of a save that may not last.
+//!   and the reason if the disk did not confirm it.
+//! - Report [`FileProblem::AsKnown`] only if the file certainly did not change. For a save,
+//!   `SaveProblem::is_file_as_known` of the session file says that. A reload that failed
+//!   is always [`FileProblem::Unknown`].
+//! - If a save does not come back, for example from a network disk, call
+//!   [`Tuning::file_overdue`] after some seconds, so that the operator can change settings
+//!   and record again. Do not report its end before it ended: a save that hangs can still
+//!   replace the file. If a second one ran before that, the first one would put its older
+//!   settings over the newer ones. That is why [`Tuning`] refuses it.
+//! - If the thread of a save ended without a result, read the file again and report what
+//!   it says, with a reason why the disk may not have confirmed it. If that fails as well,
+//!   report [`FileProblem::Unknown`].
 //! - A reload changes only the draft. The cameras keep their settings until an Apply.
 //!
 //! **For the server**
@@ -106,8 +117,8 @@ mod region;
 mod status;
 
 pub use action::{
-    Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, LastingAction,
-    LastingActionId, LastingTask, RecoveryId, Revision, RunId,
+    Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, FileProblem,
+    LastingAction, LastingActionId, LastingTask, RecoveryId, Revision, RunId,
 };
 pub use apply::{
     ApplyReport, ApplyResult, CameraOutcome, CameraReport, NoReport, NotStarted, Rejected, Trial,
@@ -119,4 +130,4 @@ pub use field::{CameraField, Field, UnknownField, changes};
 pub use limits::{CameraRanges, FieldError, Limits, Problem, SettingRange, check_draft};
 pub use rate::{CameraSpeed, Conflict, Suggestion, SuggestionKind, check_exposure, check_rate};
 pub use region::{from_upright, nearest_region, smaller_region, to_upright};
-pub use status::{CameraState, Operation, OperationState, Phase, Status};
+pub use status::{CameraState, FileState, Operation, OperationState, Phase, Status};

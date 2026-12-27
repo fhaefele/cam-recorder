@@ -11,8 +11,8 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
-    LastingAction, LastingTask, Lease, NoReport, NotStarted, Phase, RecoveryId, RefusalReason,
-    Request, RunId, Status, SuggestionKind, Trial, Version,
+    FileContent, FileProblem, FileState, LastingAction, LastingTask, Lease, NoReport, NotStarted,
+    Phase, RecoveryId, RefusalReason, Request, RunId, Status, SuggestionKind, Trial, Version,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -35,7 +35,11 @@ enum Step {
     /// The hardware does the open task.
     Work(Outcome),
     /// The open work that does not need the cameras ends.
-    Finish(bool),
+    Finish(FileOutcome),
+    /// The session does not wait any longer for the session file.
+    Overdue,
+    /// The work with the file that nobody waited for ends after all.
+    HangingEnds(FileOutcome),
     /// The result of one of the last tasks arrives again.
     LateResult(usize),
     /// Everything that an earlier run of the recorder left behind arrives.
@@ -47,6 +51,18 @@ enum Step {
     /// and not in their order.
     Recovered(usize),
     Stop,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FileOutcome {
+    Works,
+    NotSynced,
+    /// Nothing was changed.
+    Fails,
+    /// The answer is lost after the file was replaced, or before.
+    Lost {
+        is_replaced: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +90,15 @@ fn outcome() -> impl Strategy<Value = Outcome> {
         1 => camera().prop_map(Outcome::Foreign),
         1 => Just(Outcome::Silent),
         1 => Just(Outcome::NotStarted),
+    ]
+}
+
+fn file_outcome() -> impl Strategy<Value = FileOutcome> {
+    prop_oneof![
+        6 => Just(FileOutcome::Works),
+        1 => Just(FileOutcome::NotSynced),
+        1 => Just(FileOutcome::Fails),
+        2 => any::<bool>().prop_map(|is_replaced| FileOutcome::Lost { is_replaced }),
     ]
 }
 
@@ -106,7 +131,7 @@ fn request() -> impl Strategy<Value = Request> {
         1 => Just(Request::Copy(Camera2, CameraField::ExposureTime)),
         1 => Just(Request::Reset(Field::FrameRate)),
         1 => select(kinds.to_vec()).prop_map(Request::UseSuggestion),
-        1 => Just(Request::Save),
+        2 => Just(Request::Save),
         1 => Just(Request::Reload),
         1 => Just(Request::Release),
     ]
@@ -121,7 +146,9 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (0..2_usize).prop_map(Step::Claim),
         1 => (0..20_usize).prop_map(Step::Repeat),
         24 => outcome().prop_map(Step::Work),
-        8 => prop::bool::weighted(0.8).prop_map(Step::Finish),
+        8 => file_outcome().prop_map(Step::Finish),
+        2 => Just(Step::Overdue),
+        1 => file_outcome().prop_map(Step::HangingEnds),
         2 => (0..5_usize).prop_map(Step::LateResult),
         1 => Just(Step::EarlierRun),
         2 => Just(Step::Lose),
@@ -210,6 +237,12 @@ struct World {
     /// Images that go on until new settings are really written.
     behind: Option<CameraAction>,
     lasting: Option<LastingAction>,
+    /// Work with the session file that nobody waits for any more.
+    hanging: Option<LastingAction>,
+    /// What the session file really says.
+    file: TunedValues,
+    /// Whether the disk confirmed that.
+    is_file_synced: bool,
     /// The cameras have to be opened again.
     lost: Option<RecoveryId>,
     /// The result of this attempt was not reported yet.
@@ -235,7 +268,10 @@ impl World {
             status: rig.tuning.status(),
             rig,
             now: 100,
-            hardware: Some(applied),
+            hardware: Some(applied.clone()),
+            file: applied,
+            is_file_synced: true,
+            hanging: None,
             history: None,
             open: Some(action),
             behind: None,
@@ -319,25 +355,29 @@ impl World {
                 }
             }
             Step::Work(outcome) => self.work(outcome),
-            Step::Finish(works) => {
+            Step::Finish(outcome) => {
                 if let Some(action) = self.lasting.take() {
-                    let too_much = changed(|values| camera(values, Camera1).gain_db = 40.0);
-                    let content = |values| session().with_tuned_values(values).unwrap();
-                    let tuning = &mut self.rig.tuning;
-                    match &action.task {
-                        LastingTask::Drain => {
-                            assert_eq!(tuning.drained(action.id), !self.stopped);
-                        }
-                        _ if !works => tuning.file_done(action.id, Err("no access".into())),
-                        LastingTask::Save(applied) => {
-                            tuning.file_done(action.id, in_file(content(&applied.tuned_values())));
-                        }
-                        LastingTask::Reload if self.now.is_multiple_of(3) => {
-                            tuning.file_done(action.id, in_file(content(&too_much)));
-                        }
-                        LastingTask::Reload => tuning.file_done(action.id, in_file(session())),
+                    if action.task == LastingTask::Drain {
+                        let unlocked = self.rig.tuning.drained(action.id);
+                        assert_eq!(unlocked, !self.stopped);
+                        self.ended.push(Action::Lasting(action));
+                    } else {
+                        self.use_file(action, outcome);
                     }
-                    self.ended.push(Action::Lasting(action));
+                }
+            }
+            Step::Overdue => {
+                if let Some(action) = self.lasting.take_if(|now| now.task != LastingTask::Drain) {
+                    let reason = "no answer".to_owned();
+                    self.rig.tuning.file_overdue(action.id, reason);
+                    assert!(self.hanging.replace(action).is_none());
+                }
+            }
+            Step::HangingEnds(outcome) => {
+                if let Some(action) = self.hanging.take() {
+                    let draft = self.status.draft.clone();
+                    self.use_file(action, outcome);
+                    assert_eq!(self.rig.tuning.status().draft, draft);
                 }
             }
             Step::LateResult(which) => {
@@ -445,7 +485,11 @@ impl World {
             self.sent.push((tab, id, command));
         }
         match handled.action {
-            Some(Action::Lasting(action)) => assert_eq!(self.lasting.replace(action), None),
+            Some(Action::Lasting(action)) => {
+                // An old save that hangs would replace a newer one.
+                assert!(action.task == LastingTask::Drain || self.hanging.is_none());
+                assert_eq!(self.lasting.replace(action), None);
+            }
             Some(Action::Cameras(action)) => {
                 // Only images can still be open here.
                 let old = self.open.replace(action);
@@ -466,6 +510,40 @@ impl World {
         if !self.open.as_ref().is_some_and(|action| keeps(&action.task)) {
             self.ended.extend(self.behind.take().map(Action::Cameras));
         }
+    }
+
+    /// Writes or reads the session file.
+    fn use_file(&mut self, action: LastingAction, outcome: FileOutcome) {
+        let is_replaced = match outcome {
+            FileOutcome::Works | FileOutcome::NotSynced => true,
+            FileOutcome::Fails => false,
+            FileOutcome::Lost { is_replaced } => is_replaced,
+        };
+        match &action.task {
+            LastingTask::Save(applied) if is_replaced => {
+                self.file = applied.tuned_values();
+                self.is_file_synced = matches!(outcome, FileOutcome::Works);
+            }
+            // Somebody else changed the file before it was read.
+            LastingTask::Reload if self.now.is_multiple_of(3) => {
+                self.file = changed(|values| camera(values, Camera1).gain_db = 40.0);
+            }
+            LastingTask::Reload => self.file = session().tuned_values(),
+            _ => {}
+        }
+        let content = FileContent {
+            settings: session().with_tuned_values(&self.file).unwrap(),
+            not_synced: matches!(outcome, FileOutcome::NotSynced).then(|| "disk failed".into()),
+        };
+        let result = match outcome {
+            FileOutcome::Works | FileOutcome::NotSynced => Ok(content),
+            FileOutcome::Fails if action.task != LastingTask::Reload => {
+                Err(FileProblem::AsKnown("no access".into()))
+            }
+            _ => Err(FileProblem::Unknown("no answer".into())),
+        };
+        self.rig.tuning.file_done(action.id, result);
+        self.ended.push(Action::Lasting(action));
     }
 
     /// Writes settings to the cameras and reads them back.
@@ -581,6 +659,11 @@ impl World {
             assert_eq!(self.history.as_ref(), Some(&applied));
         }
         let status = &self.status;
+        if !matches!(status.file, FileState::Unknown(_)) {
+            assert_eq!(status.saved, self.file);
+        }
+        assert!(status.has_unsaved_changes || self.file == applied);
+        assert!(status.file != FileState::Known || self.is_file_synced);
         assert!(self.stopped || (status.phase == Phase::Locked) == allowed.is_ok());
         if status.cameras == CameraState::Verified && self.open.is_none() {
             assert_eq!(self.hardware.as_ref(), Some(&applied), "{status:?}");
@@ -628,7 +711,7 @@ impl World {
     }
 
     fn finish_everything(&mut self) {
-        self.step(Step::Finish(true));
+        self.step(Step::Finish(FileOutcome::Works));
         self.step(Step::Open(Outcome::Works));
         self.step(Step::Recovered(0));
         while self.open.is_some() {

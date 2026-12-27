@@ -5,8 +5,9 @@ use cam_recorder_events::{HostNanos, RejectionReason};
 use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
-    Command, Committed, Field, FileContent, LastingTask, NoReport, NotStarted, OperationState,
-    Phase, RefusalReason, Request, RunId, SuggestionKind, Trial, Tuning, Version, changes,
+    Command, Committed, Field, FileContent, FileProblem, FileState, LastingTask, NoReport,
+    NotStarted, OperationState, Phase, RefusalReason, Request, RunId, SuggestionKind, Trial,
+    Tuning, Version, changes,
 };
 
 use crate::support::*;
@@ -826,30 +827,149 @@ fn a_rounded_pulse_width_is_named_from_the_start() {
 }
 
 #[test]
-fn a_save_that_may_not_last_is_shown_until_another_one_does() {
+fn a_save_that_the_disk_did_not_confirm_is_shown_until_it_does() {
     let mut rig = Rig::unlocked();
-    let warning = |rig: &Rig| rig.tuning.status().save_warning;
-    let not_synced = Some("the disk did not confirm it".to_owned());
+    let not_synced = FileState::NotSynced("the disk failed".into());
     let save = rig.begin_lasting(Request::Save);
-    let file = FileContent {
+    let content = FileContent {
         settings: session(),
-        save_warning: not_synced.clone(),
+        not_synced: Some("the disk failed".into()),
     };
-    rig.tuning.file_done(save.id, Ok(file));
+    rig.tuning.file_done(save.id, Ok(content));
     let status = rig.tuning.status();
-    assert_eq!(status.save_warning, not_synced);
+    assert_eq!(status.file, not_synced);
+    assert!(!status.has_unsaved_changes);
     assert_eq!(status.operation.unwrap().state, OperationState::Complete);
 
     // Neither a failed save nor a reload makes the file safe.
     let save = rig.begin_lasting(Request::Save);
-    rig.tuning.file_done(save.id, Err("no access".into()));
-    assert_eq!(warning(&rig), not_synced);
+    let failed = FileProblem::AsKnown("disk full".into());
+    rig.tuning.file_done(save.id, Err(failed));
+    assert_eq!(rig.tuning.status().file, not_synced);
     let reload = rig.begin_lasting(Request::Reload);
     rig.tuning.file_done(reload.id, in_file(session()));
-    assert_eq!(warning(&rig), not_synced);
+    assert_eq!(rig.tuning.status().file, not_synced);
+    // A save asks the disk also if the file has the settings already.
     let save = rig.begin_lasting(Request::Save);
     rig.tuning.file_done(save.id, in_file(session()));
-    assert_eq!(warning(&rig), None);
+    assert_eq!(rig.tuning.status().file, FileState::Known);
+}
+
+/// The file had 100 Hz, and a save of 80 Hz ended like this. Then 100 Hz are applied again.
+fn after_a_save_that_ended_with(problem: FileProblem) -> Rig {
+    let mut rig = rig_with_change();
+    rig.apply();
+    let save = rig.begin_lasting(Request::Save);
+    rig.tuning.file_done(save.id, Err(problem));
+    rig.stage(|values| values.frame_rate_hz = 100.0);
+    rig.apply();
+    rig
+}
+
+#[test]
+fn a_file_that_a_save_may_have_replaced_has_to_be_checked() {
+    let rig = after_a_save_that_ended_with(FileProblem::AsKnown("disk full".into()));
+    let status = rig.tuning.status();
+    assert_eq!(status.file, FileState::Known);
+    assert!(!status.has_unsaved_changes);
+
+    // The file can have 80 Hz now.
+    let uncertain = || FileProblem::Unknown("no answer".into());
+    let mut rig = after_a_save_that_ended_with(uncertain());
+    let status = rig.tuning.status();
+    assert_eq!(status.file, FileState::Unknown("no answer".into()));
+    assert!(status.has_unsaved_changes);
+    // A reload that fails does not settle it.
+    let reload = rig.begin_lasting(Request::Reload);
+    let unreadable = FileProblem::Unknown("no access".into());
+    rig.tuning.file_done(reload.id, Err(unreadable));
+    let status = rig.tuning.status();
+    assert_eq!(status.file, FileState::Unknown("no access".into()));
+    // One that works does, but only a save asks the disk.
+    let reload = rig.begin_lasting(Request::Reload);
+    let content = changed(|values| values.frame_rate_hz = 80.0);
+    let content = session().with_tuned_values(&content).unwrap();
+    rig.tuning.file_done(reload.id, in_file(content));
+    let status = rig.tuning.status();
+    assert!(matches!(status.file, FileState::NotSynced(_)));
+    assert!(status.has_unsaved_changes);
+    assert_eq!(status.saved.frame_rate_hz, 80.0);
+
+    // Or a save that works, or that finds the file as it was.
+    for (result, state) in [
+        (in_file(session()), FileState::Known),
+        (
+            Err(FileProblem::AsKnown("disk full".into())),
+            FileState::NotSynced(String::new()),
+        ),
+    ] {
+        let mut rig = after_a_save_that_ended_with(uncertain());
+        let save = rig.begin_lasting(Request::Save);
+        rig.tuning.file_done(save.id, result);
+        let status = rig.tuning.status();
+        assert!(!status.has_unsaved_changes);
+        let kind = std::mem::discriminant::<FileState>;
+        assert_eq!(kind(&status.file), kind(&state));
+    }
+}
+
+#[test]
+fn a_save_that_hangs_stops_neither_the_operator_nor_recordings_but_other_saves() {
+    let mut rig = rig_with_change();
+    rig.apply();
+    let save = rig.begin_lasting(Request::Save);
+    assert_eq!(rig.refused(Request::Lock), RefusalReason::Busy);
+    rig.tuning
+        .file_overdue(save.id, "no answer for 10 s".into());
+    let status = rig.tuning.status();
+    let reason = "no answer for 10 s".to_owned();
+    assert_eq!(status.file, FileState::Unknown(reason.clone()));
+    assert!(status.has_unsaved_changes);
+    let failed = OperationState::Failed(reason);
+    assert_eq!(status.operation.unwrap().state, failed);
+    // Only the first time counts.
+    let status = rig.tuning.status();
+    rig.tuning.file_overdue(save.id, "still no answer".into());
+    assert_eq!(rig.tuning.status(), status);
+
+    for request in [Request::Save, Request::Reload] {
+        assert_eq!(rig.refused(request), RefusalReason::Busy);
+    }
+    rig.stage(|values| values.frame_rate_hz = 90.0);
+    assert_eq!(rig.apply(), 2);
+    let restart = rig.begin(Request::Lock);
+    assert!(rig.tuning.ready(restart.id, HostNanos(9000)));
+    assert!(rig.can_record());
+    let drain = rig.begin_lasting(Request::Unlock);
+
+    // The end of the save says what the file has, and nothing about the last command.
+    let eighty = changed(|values| values.frame_rate_hz = 80.0);
+    let eighty = session().with_tuned_values(&eighty).unwrap();
+    rig.tuning.file_done(save.id, in_file(eighty));
+    let status = rig.tuning.status();
+    assert_eq!(status.file, FileState::Known);
+    assert_eq!(status.saved.frame_rate_hz, 80.0);
+    assert!(status.has_unsaved_changes);
+    assert_eq!(status.operation.unwrap().state, OperationState::Running);
+    assert!(rig.tuning.drained(drain.id));
+    let _ = rig.begin_lasting(Request::Save);
+}
+
+#[test]
+fn a_late_reload_does_not_replace_a_newer_draft() {
+    let mut rig = Rig::unlocked();
+    let reload = rig.begin_lasting(Request::Reload);
+    rig.tuning.file_overdue(reload.id, "no answer".into());
+    rig.stage(|values| values.frame_rate_hz = 90.0);
+    let eighty = changed(|values| values.frame_rate_hz = 80.0);
+    let eighty = session().with_tuned_values(&eighty).unwrap();
+    rig.tuning.file_done(reload.id, in_file(eighty));
+    let status = rig.tuning.status();
+    assert_eq!(
+        (status.draft.frame_rate_hz, status.saved.frame_rate_hz),
+        (90.0, 80.0)
+    );
+    assert_eq!(status.file, FileState::Known);
 }
 
 #[test]
@@ -1079,10 +1199,10 @@ fn the_session_file_is_saved_and_read_without_touching_the_cameras() {
     // A fault of the cameras does not matter for the file.
     let recovery = rig.lose();
     rig.tuning
-        .file_done(save.id, Err("changed by another program".into()));
+        .file_done(save.id, Err(FileProblem::AsKnown("disk full".into())));
     let status = rig.tuning.status();
     assert!(status.has_unsaved_changes);
-    let failed = OperationState::Failed("changed by another program".into());
+    let failed = OperationState::Failed("disk full".into());
     assert_eq!(status.operation.unwrap().state, failed);
     assert_eq!(status.saved.cameras[&Camera4].gain_db, 0.0);
 

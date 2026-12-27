@@ -5,8 +5,8 @@ use cam_recorder_events::{HostNanos, RejectionReason};
 
 use crate::{
     action::{
-        Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, LastingAction,
-        LastingActionId, LastingTask, RecoveryId, Revision, RunId,
+        Action, CameraAction, CameraActionId, CameraTask, Committed, FileContent, FileProblem,
+        LastingAction, LastingActionId, LastingTask, RecoveryId, Revision, RunId,
     },
     apply::{ApplyReport, ApplyResult, NotStarted, Rejected, Trial, judge, rounded},
     command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request, Version},
@@ -14,10 +14,12 @@ use crate::{
     limits::{FieldError, Limits, check_draft, check_edit},
     rate::{Conflict, Suggestion, SuggestionKind, check_exposure},
     receipts::{Known, Receipts},
-    status::{CameraState, Operation, OperationState, Phase, Status},
+    status::{CameraState, FileState, Operation, OperationState, Phase, Status},
 };
 
 const STOPPING: &str = "the recorder is stopping";
+const NOT_CONFIRMED: &str =
+    "it is not certain that the disk keeps the session file after a power failure";
 
 #[derive(Clone, Debug)]
 enum State {
@@ -59,6 +61,15 @@ enum Images {
     Resume(CameraActionId),
 }
 
+/// Work with the session file that has not ended.
+#[derive(Clone, Copy, Debug)]
+struct FileWork {
+    action: LastingActionId,
+    kind: FileKind,
+    /// Nobody waits for it any more, but it can still change the file.
+    is_overdue: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileKind {
     Save,
@@ -84,7 +95,10 @@ pub struct Tuning {
     current: Revision,
     draft: RequestedSession,
     saved: RequestedSession,
-    save_warning: Option<String>,
+    /// Why this may not be what the file says now.
+    file_unknown: Option<String>,
+    /// Why the file could be an older one after a power failure.
+    not_synced: Option<String>,
     /// What the session was started with. No revision changes it.
     pulse_width_us: f64,
     limits: Limits,
@@ -96,7 +110,7 @@ pub struct Tuning {
     version: u64,
     images: Option<Images>,
     recovery: Option<RecoveryId>,
-    file: Option<(LastingActionId, FileKind)>,
+    file: Option<FileWork>,
     operation: Option<Operation>,
     last_apply: Option<ApplyReport>,
     receipts: Receipts,
@@ -121,7 +135,8 @@ impl Tuning {
             cameras: CameraState::Verified,
             draft: draft_of(&applied, &requested),
             saved: requested.clone(),
-            save_warning: None,
+            file_unknown: None,
+            not_synced: None,
             pulse_width_us: requested.settings().hardware.pulse_width_us,
             current: Revision {
                 number: 0,
@@ -191,9 +206,14 @@ impl Tuning {
             ),
             draft: self.draft.tuned_values(),
             saved: self.saved.tuned_values(),
-            save_warning: self.save_warning.clone(),
+            file: match (&self.file_unknown, &self.not_synced) {
+                (Some(reason), _) => FileState::Unknown(reason.clone()),
+                (None, Some(reason)) => FileState::NotSynced(reason.clone()),
+                (None, None) => FileState::Known,
+            },
             has_unapplied_changes: self.has_unapplied_changes(),
-            has_unsaved_changes: !self.saved.has_same_settings(&self.current.applied),
+            has_unsaved_changes: self.file_unknown.is_some()
+                || !self.saved.has_same_settings(&self.current.applied),
             invalid: self.check_draft().err().unwrap_or_default(),
             conflict: self.conflict(),
             waiting_for_input: matches!(
@@ -317,7 +337,9 @@ impl Tuning {
             return Ok(None);
         }
         let running = matches!(self.state, State::Draining(_) | State::Applying(_));
-        if running || self.file.is_some() {
+        let needs_file = matches!(request, Request::Save | Request::Reload);
+        let waits_for_file = self.file.is_some_and(|file| needs_file || !file.is_overdue);
+        if running || waits_for_file {
             return Err(no(RefusalReason::Busy));
         }
         let unlocked = matches!(self.state, State::Unlocked);
@@ -659,31 +681,74 @@ impl Tuning {
         matches!(self.state, State::Locking { .. })
     }
 
-    /// The end of [`LastingTask::Save`] or [`LastingTask::Reload`], with what the file says now.
-    pub fn file_done(&mut self, id: LastingActionId, result: Result<FileContent, String>) {
-        let Some((_, kind)) = self.file.take_if(|(action, _)| *action == id) else {
+    /// The end of [`LastingTask::Save`] or [`LastingTask::Reload`], with what the file says
+    /// now. This also counts after [`Self::file_overdue`].
+    pub fn file_done(&mut self, id: LastingActionId, result: Result<FileContent, FileProblem>) {
+        let Some(FileWork {
+            kind, is_overdue, ..
+        }) = self.file.take_if(|file| file.action == id)
+        else {
             return;
         };
         self.version += 1;
-        let result = result.and_then(|file| {
-            match kind {
-                FileKind::Save => self.save_warning = file.save_warning,
-                FileKind::Reload => {
-                    let values = file.settings.tuned_values();
-                    let draft = self.current.applied.with_tuned_values(&values);
-                    self.draft = draft.map_err(|errors| {
-                        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-                        errors.join(", ")
-                    })?;
+        let state = match result {
+            Ok(file) => {
+                self.file_unknown = None;
+                if kind == FileKind::Save {
+                    self.not_synced = file.not_synced;
+                }
+                self.saved = file.settings;
+                // The operator may have changed the draft since then.
+                match kind {
+                    FileKind::Reload if !is_overdue => self.take_over_saved(),
+                    _ => OperationState::Complete,
                 }
             }
-            self.saved = file.settings;
-            Ok(())
-        });
-        self.finish_operation(match result {
-            Ok(()) => OperationState::Complete,
-            Err(reason) => OperationState::Failed(reason),
-        });
+            Err(FileProblem::AsKnown(reason)) => {
+                self.file_unknown = None;
+                OperationState::Failed(reason)
+            }
+            Err(FileProblem::Unknown(reason)) => {
+                self.file_unknown = Some(reason.clone());
+                if kind == FileKind::Save {
+                    self.not_synced = Some(NOT_CONFIRMED.to_owned());
+                }
+                OperationState::Failed(reason)
+            }
+        };
+        if !is_overdue {
+            self.finish_operation(state);
+        }
+    }
+
+    fn take_over_saved(&mut self) -> OperationState {
+        let values = self.saved.tuned_values();
+        match self.current.applied.with_tuned_values(&values) {
+            Ok(draft) => {
+                self.draft = draft;
+                OperationState::Complete
+            }
+            Err(errors) => {
+                let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                OperationState::Failed(errors.join(", "))
+            }
+        }
+    }
+
+    /// A [`LastingTask::Save`] or [`LastingTask::Reload`] did not end in time, for this
+    /// reason. The operator can go on, but neither save nor reload before
+    /// [`Self::file_done`], because this one can still replace the file.
+    pub fn file_overdue(&mut self, id: LastingActionId, reason: String) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        if file.action != id || file.is_overdue {
+            return;
+        }
+        file.is_overdue = true;
+        self.version += 1;
+        self.file_unknown = Some(reason.clone());
+        self.finish_operation(OperationState::Failed(reason));
     }
 
     /// The cameras stopped by themselves or their images cannot be trusted.
@@ -789,7 +854,11 @@ impl Tuning {
             FileKind::Save => LastingTask::Save(Box::new(self.current.applied.clone())),
             FileKind::Reload => LastingTask::Reload,
         });
-        self.file = Some((action.id, kind));
+        self.file = Some(FileWork {
+            action: action.id,
+            kind,
+            is_overdue: false,
+        });
         action
     }
 

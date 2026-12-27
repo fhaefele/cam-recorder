@@ -10,8 +10,8 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::{CameraName, PixelFormat};
 use cam_recorder_tuning::{
     Accepted, Action, CameraAction, CameraRanges, CameraReport, CameraSpeed, CameraTask, Command,
-    Committed, FileContent, LastingAction, LastingTask, Lease, Limits, RecoveryId, Refusal,
-    RefusalReason, Request, RunId, SettingRange, Trial, TriggerReadback, Tuning, judge,
+    Committed, FileContent, FileProblem, LastingAction, LastingTask, Lease, Limits, RecoveryId,
+    Refusal, RefusalReason, Request, RunId, SettingRange, Trial, TriggerReadback, Tuning, judge,
 };
 
 pub const SESSION: &str = r#"
@@ -324,16 +324,17 @@ pub fn end_with(tuning: &mut Tuning, action: &Action, requested: &RequestedSessi
         }
         Action::Lasting(LastingAction { id, .. }) => {
             assert!(!tuning.drained(*id));
+            tuning.file_overdue(*id, "too slow".into());
             tuning.file_done(*id, in_file(requested.clone()));
         }
     }
 }
 
 /// A save or a reload that worked.
-pub fn in_file(settings: RequestedSession) -> Result<FileContent, String> {
+pub fn in_file(settings: RequestedSession) -> Result<FileContent, FileProblem> {
     Ok(FileContent {
         settings,
-        save_warning: None,
+        not_synced: None,
     })
 }
 

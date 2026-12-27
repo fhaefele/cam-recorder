@@ -32,6 +32,18 @@ pub enum CameraState {
     Unverified(String),
 }
 
+/// What is known about the session file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileState {
+    /// It says [`Status::saved`], unless somebody else changed it since then.
+    Known,
+    /// The same, but for this reason it could be an older one after a power failure. To
+    /// save again settles it.
+    NotSynced(String),
+    /// It has to be checked, for this reason. To reload it settles that.
+    Unknown(String),
+}
+
 /// The last command that changed something.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Operation {
@@ -68,11 +80,11 @@ pub struct Status {
     /// effect.
     pub rounded: Vec<FieldError>,
     pub draft: TunedValues,
-    /// What the session file says.
+    /// What the session file said when it was last read or saved.
     pub saved: TunedValues,
-    /// Why the last save could be lost again, although it succeeded.
-    pub save_warning: Option<String>,
+    pub file: FileState,
     pub has_unapplied_changes: bool,
+    /// Whether the session file has other settings than the revision, or can have them.
     pub has_unsaved_changes: bool,
     /// The values of the draft that the cameras cannot have. Only a draft from the
     /// session file can have some.
