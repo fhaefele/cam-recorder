@@ -253,6 +253,8 @@ pub struct QuietBoundaries {
     /// Whether each camera has as many images as pulses were counted since the start, with
     /// those that cannot be used and those that the driver lost, or
     /// [`Self::LATEST_IMAGE`] had passed since the pulses were stopped when the reading began.
+    /// Only the time counts if 65,536 pulses can have come, because the counter wraps then
+    /// and equal numbers prove nothing.
     pub is_none_on_its_way: bool,
 }
 
@@ -261,7 +263,7 @@ impl QuietBoundaries {
     /// some milliseconds.
     ///
     /// A [limit](StopCapture::limit) that is shorter cannot give settled counts if a camera
-    /// has skipped a pulse.
+    /// has skipped a pulse, or after about 65,000 pulses.
     pub const LATEST_IMAGE: Duration = Duration::from_millis(500);
 
     /// Whether the readings are complete and equal, no image waits, and none is on its way.

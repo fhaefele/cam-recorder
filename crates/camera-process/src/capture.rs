@@ -28,6 +28,9 @@ use crate::{
 
 /// How often a thread that waits for the next group looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
+/// The counter wraps after 65,536 pulses. The rest is for the time between the first pulse and
+/// the note of it.
+const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the threads of a capture have at least to end. They notice it within
 /// some milliseconds, unless a call to the cameras takes longer. Only one that can have
@@ -82,8 +85,9 @@ struct Context<C: Cameras> {
     calls: AtomicU64,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
-    /// The count of the pulses before the first one of this capture.
-    count_before: OnceLock<u64>,
+    frame_rate_hz: f64,
+    /// When the pulses of this capture began, and their count before the first one.
+    count_before: OnceLock<(Instant, u64)>,
 }
 
 /// What the recorder has been told.
@@ -153,6 +157,7 @@ impl<C: Cameras> Capture<C> {
         cameras: &Arc<C>,
         shared: &Arc<Shared>,
         pool: Arc<CameraPool>,
+        frame_rate_hz: f64,
         request: StartCapture,
     ) -> io::Result<Self> {
         let names: Vec<_> = pool.layout().shapes().map(|(camera, _)| camera).collect();
@@ -172,6 +177,7 @@ impl<C: Cameras> Capture<C> {
             ending: AtomicBool::new(false),
             calls: AtomicU64::new(0),
             pulses_since: Mutex::new(None),
+            frame_rate_hz,
             count_before: OnceLock::new(),
         });
         let mut capture = Self {
@@ -330,7 +336,7 @@ impl<C: Cameras> Capture<C> {
     pub fn expect_images(&self, before: &QuietBoundaries) {
         if let Ok(count) = before.later.pulse_count {
             // Only the first start of a capture counts.
-            let _ = self.context.count_before.set(count);
+            let _ = self.context.count_before.set((Instant::now(), count));
         }
         *self.context.pulses_since() = Some(Instant::now());
     }
@@ -465,8 +471,8 @@ impl<C: Cameras> Context<C> {
         // Before the first pulse no image is expected.
         let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
         // The counter has at least 16 bits and wraps.
-        let pulses = pulses.map(|(before, count)| count.wrapping_sub(*before) as u16);
-        let mut all_answered = !is_uncertain;
+        let pulses = pulses.map(|((_, before), count)| count.wrapping_sub(*before) as u16);
+        let mut all_answered = !is_uncertain && !self.can_have_wrapped();
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = delivered[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
@@ -493,6 +499,15 @@ impl<C: Cameras> Context<C> {
             is_uncertain,
             has_all,
         }
+    }
+
+    /// Whether so many pulses can have come that equal numbers can differ by a whole turn of
+    /// the counter.
+    fn can_have_wrapped(&self) -> bool {
+        let began = self.count_before.get();
+        began.is_some_and(|(began, _)| {
+            began.elapsed().as_secs_f64() * self.frame_rate_hz >= PULSES_WITHOUT_WRAP
+        })
     }
 
     fn deliver_groups(&self, pool: &CameraPool, group_limit: Duration) {

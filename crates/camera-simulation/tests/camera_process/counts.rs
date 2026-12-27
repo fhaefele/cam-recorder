@@ -291,6 +291,26 @@ fn images_that_are_still_on_their_way_are_not_lost() {
     }
 }
 
+/// The counter has made a whole turn then, so missing images can look like none.
+#[test]
+fn equal_numbers_are_no_reason_to_stop_early_once_the_counter_can_have_wrapped() {
+    let mut recorder = Recorder::start(Script::default());
+    // Here a pulse comes only when somebody waits for it. The process knows only the rate.
+    let mut fast = request(2);
+    fast.hardware.frame_rate_hz = 100_000.0;
+    let pool = recorder.default_capture(&fast);
+    recorder.group(&pool);
+    std::thread::sleep(Duration::from_millis(700));
+    let begin = Instant::now();
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(begin.elapsed() >= QuietBoundaries::LATEST_IMAGE);
+    assert!(end.boundaries.settled());
+    assert_eq!(
+        end.boundaries.later.cameras[&Camera1].received,
+        pulses(&end)
+    );
+}
+
 /// An image that comes while the counts are being read is not among them. The time for it is
 /// over only for a reading that began after that.
 #[test]
