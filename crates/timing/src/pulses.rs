@@ -50,6 +50,11 @@ struct PulseCounter {
     pulses: u64,
     /// Why there may have been more pulses, which no later value can tell.
     uncertain: Option<PulseCountError>,
+    /// Why the last value cannot be true.
+    refused: Option<PulseCountError>,
+    /// Two values in a row could not be true, so the counter may have started again. A later
+    /// value only becomes possible because time passes.
+    is_lost: bool,
 }
 
 impl PulseCounter {
@@ -60,6 +65,8 @@ impl PulseCounter {
             last: baseline.ok().map(|value| (value, began)),
             pulses: 0,
             uncertain: baseline.err(),
+            refused: None,
+            is_lost: false,
         }
     }
 
@@ -70,8 +77,28 @@ impl PulseCounter {
         began: HostNanos,
         ended: HostNanos,
     ) -> Result<u64, PulseCountError> {
-        // A value that cannot be true changes nothing, so the next one is compared with the
-        // last one that can.
+        if !self.is_lost {
+            let error = self.follow(value, began, ended).err();
+            match (std::mem::replace(&mut self.refused, error), error) {
+                (_, None) => {}
+                (None, Some(error)) => return Err(error),
+                (Some(first), Some(_)) => {
+                    self.is_lost = true;
+                    self.uncertain.get_or_insert(first);
+                }
+            }
+        }
+        self.uncertain.map_or(Ok(self.pulses), Err)
+    }
+
+    /// A value that cannot be true changes nothing, so the next one is compared with the last
+    /// one that can.
+    fn follow(
+        &mut self,
+        value: u64,
+        began: HostNanos,
+        ended: HostNanos,
+    ) -> Result<(), PulseCountError> {
         let value = in_range(value)?;
         let (last, last_began) = *self.last.get_or_insert((value, began));
         let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
@@ -88,7 +115,7 @@ impl PulseCounter {
             let ambiguous = PulseCountError::AmbiguousGap { elapsed };
             self.uncertain.get_or_insert(ambiguous);
         }
-        self.uncertain.map_or(Ok(self.pulses), Err)
+        Ok(())
     }
 }
 
@@ -278,10 +305,13 @@ impl AuditDecision {
             Self::Mismatch { pulses, cameras } => {
                 let counts: Vec<String> = cameras
                     .iter()
-                    .map(|c| format!("{} delivered {}", names[c.camera].as_ref(), c.received))
+                    .map(|c| {
+                        let name = names[c.camera].as_ref();
+                        format!("camera {name} delivered {} frames", c.received)
+                    })
                     .collect();
                 format!(
-                    "{pulses} Frame Triggers were generated, but {} frames",
+                    "{pulses} Frame Triggers were generated, but {}",
                     counts.join(" and ")
                 )
             }
@@ -328,8 +358,8 @@ impl PulseAudit {
     /// Follows the counter while pulses are generated. The value was read between
     /// `began` and `ended`.
     ///
-    /// A value that cannot be true is left out. After a gap in which the counter may have
-    /// wrapped unnoticed, the audit can only end as inconclusive.
+    /// A value that cannot be true is left out. After two of them in a row, or a gap in which
+    /// the counter may have wrapped unnoticed, the audit can only end as inconclusive.
     pub fn sample(
         &mut self,
         pulse_count: u64,
@@ -672,6 +702,31 @@ mod tests {
         }
     }
 
+    /// The counter starts again at 0 after 1000 pulses. After 73 s its value would be possible
+    /// again, as if there had been 14536 more pulses than there were.
+    #[test]
+    fn a_counter_that_starts_again_makes_the_end_inconclusive() {
+        let reading = Duration::from_millis(5);
+        let mut audit = begin(200.0, quiet(50_000, &[0, 0]));
+        for pulses in 1..=1000 {
+            assert_eq!(audit.sample(50_000 + pulses, reading), Ok(pulses));
+        }
+        for pulses in 1..39_000 {
+            let error = PulseCountError::TooManyPulses {
+                pulses: 14_537,
+                possible: 4,
+            };
+            assert_eq!(audit.sample(pulses, reading), Err(error));
+        }
+        let end = quiet(39_000, &[40_000, 40_000]);
+        let decision = audit.finish(Ok(end), reading);
+        assert!(matches!(
+            decision,
+            AuditDecision::Inconclusive(Inconclusive::PulseCount(_))
+        ));
+        assert_eq!(audit.audit.contradiction(&[40_000, 40_000]), None);
+    }
+
     /// The value at 1 s is no value of the counter. So the next one follows 1.005 s after
     /// the baseline and can be true, and the last one 326.775 s later must have wrapped.
     #[test]
@@ -766,7 +821,8 @@ mod tests {
         );
         assert_eq!(
             run(Ok(quiet(200, &[199, 201]))),
-            "200 Frame Triggers were generated, but left delivered 199 and right delivered 201 frames"
+            "200 Frame Triggers were generated, but camera left delivered 199 frames \
+             and camera right delivered 201 frames"
         );
         assert_eq!(
             run(unsettled(UnsettledReason::FramesQueued { camera: 1 })),

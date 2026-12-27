@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use cam_recorder_events::DeviceNanos;
 use cam_recorder_timing::{AuditDecision, Delivery, InvalidSegment, PairingFault, SegmentProof};
 use proptest::{prelude::*, sample::Index};
 
@@ -84,9 +85,11 @@ impl Trouble {
             let frame = groups[group][camera].as_mut().unwrap();
             frame.timestamp_ns = match clock {
                 Clock::Missing => None,
-                Clock::Zero => Some(0),
+                Clock::Zero => Some(DeviceNanos(0)),
                 Clock::Frozen => before,
-                Clock::Backward => before.map(|ns| ns.saturating_sub(12_345)),
+                Clock::Backward => {
+                    before.map(|DeviceNanos(ns)| DeviceNanos(ns.saturating_sub(12_345)))
+                }
             };
         }
         if let Some((camera, from)) = self.silent {

@@ -3,6 +3,8 @@ use std::{
     ops::{Range, RangeInclusive},
 };
 
+use cam_recorder_events::DeviceNanos;
+
 use crate::{CameraTiming, FrameRate, applied::TransferOffsets};
 
 /// A delay that ends comes closer to its pulse by at least one part in this many
@@ -18,9 +20,9 @@ const LONGEST_DELAY_MS: f64 = 80.0;
 pub struct Delivery {
     /// Counts the deliveries of this camera. It does not reveal skipped pulses.
     pub number: u64,
-    /// End of the transfer in ns. Drivers report an unavailable time as 0,
-    /// which is treated like `None`.
-    pub timestamp_ns: Option<u64>,
+    /// End of the transfer. Drivers report an unavailable time as 0, which is treated
+    /// like `None`.
+    pub timestamp_ns: Option<DeviceNanos>,
 }
 
 /// A frame at least half a period behind its group.
@@ -643,7 +645,10 @@ impl Frame {
         before: Option<Delivery>,
         phase_ns: impl Fn(u64) -> i128,
     ) -> Self {
-        let time = |delivery: Option<Delivery>| delivery?.timestamp_ns.filter(|&ns| ns > 0);
+        let time = |delivery: Option<Delivery>| {
+            let DeviceNanos(ns) = delivery?.timestamp_ns?;
+            (ns > 0).then_some(ns)
+        };
         let interval_ns = time(delivery)
             .zip(time(before))
             .map(|(now, then)| saturate(i128::from(now) - i128::from(then)));

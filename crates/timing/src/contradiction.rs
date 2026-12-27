@@ -52,7 +52,7 @@ impl Contradiction {
         "frame-trigger-correspondence"
     }
 
-    /// Reason for the operator. `names` holds one name per camera.
+    /// Reason for the operator. `names` holds one name per camera, such as its serial number.
     pub fn reason<S: AsRef<str>>(&self, names: &[S]) -> String {
         let name = |camera: usize| names[camera].as_ref();
         let problem = match self {
@@ -61,8 +61,10 @@ impl Contradiction {
                 group,
                 early_ns,
             } => format!(
-                "the frame of {} in group {group} ended {:.1} us before its Frame Trigger can \
-                 have caused it",
+                "the frame of camera {} in group {group} ended {:.1} us before its Frame Trigger \
+                 can have caused it. Either the generator is faster than its setting, or a \
+                 setting of the camera differs from the one read back, or the counter misses \
+                 pulses",
                 name(*camera),
                 *early_ns as f64 / 1e3
             ),
@@ -75,7 +77,7 @@ impl Contradiction {
                 frames,
                 pulses,
             } => format!(
-                "{} delivered {frames} frames for {pulses} Frame Triggers",
+                "camera {} delivered {frames} frames for {pulses} Frame Triggers",
                 name(*camera)
             ),
             Self::MoreFramesThanCounted {
@@ -83,23 +85,90 @@ impl Contradiction {
                 frames,
                 counted,
             } => format!(
-                "{frames} frames of {} were received, but only {counted} were counted",
+                "{frames} frames were received from camera {}, but only {counted} were counted",
                 name(*camera)
             ),
             Self::FrameCountWentBack { camera } => {
-                format!("the frame count of {} went back", name(*camera))
+                format!("the frame count of camera {} went back", name(*camera))
             }
             Self::FramesMissing { pulses, cameras } => {
                 let counts = cameras.iter();
-                let counts = counts.map(|c| format!("{} of {}", c.received, name(c.camera)));
+                let counts = counts.map(|c| {
+                    let name = name(c.camera);
+                    format!("camera {name} delivered only {} frames", c.received)
+                });
                 let counts: Vec<String> = counts.collect();
                 format!(
-                    "at least {pulses} Frame Triggers were generated, but only {} frames were \
-                     received, and no timestamp shows why",
+                    "at least {pulses} Frame Triggers were generated, but {}, and no timestamp \
+                     shows why",
                     counts.join(" and ")
                 )
             }
         };
         format!("imaWorx pulses and frames contradict each other: {problem}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cameras are named by their serial numbers, which must not look like a count.
+    #[test]
+    fn every_contradiction_has_a_sentence_for_the_operator() {
+        let missing =
+            [(0, 29), (1, 30)].map(|(camera, received)| FrameMismatch { camera, received });
+        for (contradiction, expected) in [
+            (
+                Contradiction::FrameBeforePulse {
+                    camera: 0,
+                    group: 736,
+                    early_ns: 1200,
+                },
+                "the frame of camera 40123456 in group 736 ended 1.2 us before its Frame Trigger \
+                 can have caused it. Either the generator is faster than its setting, or a setting \
+                 of the camera differs from the one read back, or the counter misses pulses",
+            ),
+            (
+                Contradiction::FewerPulsesThanGroups {
+                    group: 29,
+                    pulses: 29,
+                },
+                "30 groups were received, but only 29 Frame Triggers were counted",
+            ),
+            (
+                Contradiction::MoreFramesThanPulses {
+                    camera: 1,
+                    frames: 31,
+                    pulses: 30,
+                },
+                "camera 40123457 delivered 31 frames for 30 Frame Triggers",
+            ),
+            (
+                Contradiction::MoreFramesThanCounted {
+                    camera: 1,
+                    frames: 31,
+                    counted: 30,
+                },
+                "31 frames were received from camera 40123457, but only 30 were counted",
+            ),
+            (
+                Contradiction::FrameCountWentBack { camera: 1 },
+                "the frame count of camera 40123457 went back",
+            ),
+            (
+                Contradiction::FramesMissing {
+                    pulses: 31,
+                    cameras: missing.to_vec(),
+                },
+                "at least 31 Frame Triggers were generated, but camera 40123456 delivered only 29 \
+                 frames and camera 40123457 delivered only 30 frames, and no timestamp shows why",
+            ),
+        ] {
+            assert_eq!(
+                contradiction.reason(&["40123456", "40123457"]),
+                format!("imaWorx pulses and frames contradict each other: {expected}")
+            );
+        }
     }
 }

@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use cam_recorder_events::HostNanos;
+use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId,
     Contradiction, Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseReading,
@@ -157,7 +157,9 @@ impl Run {
         &mut self,
         deliveries: &[Option<Delivery>],
     ) -> Result<GroupStatus, PairingFault> {
-        let ends = deliveries.iter().filter_map(|frame| (*frame)?.timestamp_ns);
+        let ends = deliveries
+            .iter()
+            .filter_map(|frame| Some((*frame)?.timestamp_ns?.0));
         let ends = ends.map(|end| end.saturating_sub(FIRST_PULSE_NS) as i64);
         let group = self.groups.len();
         let latency = self
@@ -422,9 +424,9 @@ impl Rig {
     }
 
     /// Gives the end of a transfer on the clock of the frame grabber.
-    pub fn timestamps_ns(&self) -> impl Fn(&Camera, usize) -> u64 {
+    pub fn timestamps_ns(&self) -> impl Fn(&Camera, usize) -> DeviceNanos {
         let link_ns = self.link_ns();
-        move |camera, pulse| self.transfer_ns(camera, pulse) + link_ns - self.early_ns
+        move |camera, pulse| DeviceNanos(self.transfer_ns(camera, pulse) + link_ns - self.early_ns)
     }
 
     /// Groups as a receiver sees them: the next frame of every camera, with

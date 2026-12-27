@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use cam_recorder_events::HostNanos;
+use cam_recorder_events::{DeviceNanos, HostNanos};
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Contradiction,
     Delivery, FrameMismatch, FrameRate, GroupStatus, Inconclusive, InvalidSegment, OtherCapture,
@@ -618,7 +618,7 @@ fn skips_of_two_cameras_right_after_each_other_do_not_cancel() {
 fn a_transfer_clock_that_starts_again_ends_the_run() {
     let at = START + 3;
     let (mut run, [left, mut right]) = settled(at);
-    right.timestamp_ns = Some(12_345);
+    right.timestamp_ns = Some(DeviceNanos(12_345));
     let fault = run.observe(&[Some(left), Some(right)]).unwrap_err();
     assert_eq!(
         fault.cause,
@@ -666,9 +666,9 @@ fn the_reason_of_a_fault_names_the_cameras() {
 fn a_missing_timestamp_is_never_accepted() {
     for (at, timestamp_ns) in [
         (0, None),
-        (0, Some(0)),
+        (0, Some(DeviceNanos(0))),
         (START + 4, None),
-        (START + 4, Some(0)),
+        (START + 4, Some(DeviceNanos(0))),
     ] {
         let (mut run, [left, mut right]) = settled(at);
         right.timestamp_ns = timestamp_ns;
@@ -689,7 +689,7 @@ fn nothing_is_called_on_time_before_the_time_is_known() {
     let frame = |number, ms: u64| {
         Some(Delivery {
             number,
-            timestamp_ns: Some(1_000_000_000 + ms * 1_000_000),
+            timestamp_ns: Some(DeviceNanos(1_000_000_000 + ms * 1_000_000)),
         })
     };
     run.observe(&[frame(1, 10), frame(1, 9)]).unwrap();
@@ -1076,8 +1076,10 @@ fn a_generator_faster_than_its_rate_is_reported_with_a_camera_and_a_group() {
     assert_eq!(
         audit,
         format!(
-            "imaWorx pulses and frames contradict each other: the frame of left in group {group} \
-             ended {early_us:.1} us before its Frame Trigger can have caused it"
+            "imaWorx pulses and frames contradict each other: the frame of camera left in \
+             group {group} ended {early_us:.1} us before its Frame Trigger can have caused it. \
+             Either the generator is faster than its setting, or a setting of the camera \
+             differs from the one read back, or the counter misses pulses"
         )
     );
 }
@@ -1116,6 +1118,29 @@ fn a_reading_after_a_fault_proves_nothing_more() {
     run.read(&before(21), 21);
     assert_eq!(judge(START..20, &run), proof);
     assert_eq!(run.compared_groups(), compared);
+}
+
+#[test]
+fn a_reading_has_to_be_passed_on_before_a_later_group_with_a_fault() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(START + 9); 2]));
+    let mut groups = rig.groups();
+    groups[21][1].as_mut().unwrap().number += 1;
+    let before = |pulse: usize| Reading::at(pulse as i64 * 5 * MS - 1000);
+    for (is_late, proof) in [(false, SegmentProof::Proven), (true, SegmentProof::Refuted)] {
+        let mut run = rig.begin();
+        for group in &groups[..21] {
+            run.observe(group).unwrap();
+        }
+        run.read(&before(22), 22);
+        if !is_late {
+            run.read(&before(23), 23);
+        }
+        let _ = run.observe(&groups[21]).unwrap_err();
+        if is_late {
+            run.read(&before(23), 23);
+        }
+        assert_eq!(judge(START..21, &run), proof);
+    }
 }
 
 #[test]
@@ -1365,12 +1390,12 @@ fn a_boundary_of_another_capture_that_did_not_settle_changes_nothing() {
 }
 
 /// Timestamps that say nothing, from the one of the frame before.
-fn unusable_clocks() -> [fn(Option<u64>) -> Option<u64>; 4] {
+fn unusable_clocks() -> [fn(Option<DeviceNanos>) -> Option<DeviceNanos>; 4] {
     [
         |_| None,
-        |_| Some(0),
+        |_| Some(DeviceNanos(0)),
         |before| before,
-        |before| before.map(|ns| ns - 1),
+        |before| before.map(|DeviceNanos(ns)| DeviceNanos(ns - 1)),
     ]
 }
 

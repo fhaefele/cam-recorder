@@ -116,6 +116,9 @@ impl WrongBoundary {
 }
 
 /// A group that a [`PulseRun`] has taken.
+///
+/// Take it apart with `let ReceivedGroup { group, status, contradiction } = …`. Then the
+/// compiler warns if the contradiction is not used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct ReceivedGroup {
@@ -369,7 +372,9 @@ impl PulseRun {
             *observed += u64::from(delivery.is_some());
         }
         // A group without a fault has a timestamp for every camera.
-        let ended = deliveries.iter().map(|frame| frame.as_ref()?.timestamp_ns);
+        let ended = deliveries
+            .iter()
+            .map(|frame| Some(frame.as_ref()?.timestamp_ns?.0));
         if let (Ok(status), Some(ended_ns)) = (&status, ended.collect()) {
             self.running.observe(status.group, ended_ns, received);
         }
@@ -381,8 +386,9 @@ impl PulseRun {
     }
 
     /// Compares a reading of the pulse counter with the frames. Pass the readings in
-    /// the order in which they were taken. It does not matter whether groups that
-    /// were received later have already been observed.
+    /// the order in which they were taken, and each one before the groups that were received
+    /// after it. If such a group has shown a fault before the reading is passed on, the reading
+    /// proves nothing any more, and segments that it would have proven are refuted.
     ///
     /// Readings that began after the program told the generator to stop only follow the
     /// counter and are not compared. Readings after a fault prove nothing more, but can still
@@ -390,9 +396,10 @@ impl PulseRun {
     /// counts an older value cannot be true.
     ///
     /// A value that cannot be true is an error and proves nothing, and the next one that can
-    /// is compared again. If the counter may have wrapped unnoticed since the last such value,
-    /// which is possible after more than 32766 periods (163 s at 200 Hz), no later reading
-    /// counts and the comparison at the stop can only be inconclusive.
+    /// is compared again. After two such values in a row the counter may have started again,
+    /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
+    /// wrapped unnoticed. Then no later reading counts, and the comparison at the stop can only
+    /// be inconclusive.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
