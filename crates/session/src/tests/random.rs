@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cam_recorder_events::{Decision, EventBody, RejectionReason};
+use cam_recorder_events::{AcknowledgementPhase, Decision, EventBody, RejectionReason};
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 use proptest::{collection::vec, prelude::*};
 
@@ -344,7 +344,7 @@ pub fn check(story: &Story, done: &Done) {
         assert!(is_good, "{outcome:?}\n{}", show());
     }
     let highs = done.events.iter().filter(|event| {
-        matches!(&event.body, EventBody::Acknowledgement(event) if event.low_started_ns.is_none())
+        matches!(&event.body, EventBody::Acknowledgement(event) if event.phase == AcknowledgementPhase::CommandIssued)
     });
     assert_eq!(highs.count() as u64, summary.accepted(), "{}", show());
 }
