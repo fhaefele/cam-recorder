@@ -1,74 +1,28 @@
 //! Reading values with the size known before the value.
 
 use crate::{
-    container::{ByteOrder, Container, Dataset, Element, Owner, Storage, Unreadable, product},
+    budget::{MAX_VALUE_BYTES, MetadataUse},
+    container::{
+        ByteOrder, Container, Dataset, Element, Place, Storage, Unreadable, WRONG_SIZE, product,
+    },
+    contents::Counts,
     findings::{Findings, Impact},
+    layout::{Column, DICTIONARY, Group},
     value::{Attributes, Value, booleans, decode, numbers, texts, unsupported},
 };
 
 /// Rows of a column, and frames of a recording window.
 pub(crate) const MAX_ROWS: u64 = 100_000;
-/// One text, column or attribute.
-pub(crate) const MAX_VALUE_BYTES: u64 = 4 << 20;
-/// Everything that is read to describe one file.
-pub(crate) const MAX_METADATA_BYTES: u64 = 64 << 20;
 const MAX_ATTRIBUTES: usize = 128;
 const MAX_ATTRIBUTE_ELEMENTS: u64 = 1024;
 const MAX_STATUS_BYTES: usize = 64;
 
 type Result<T> = std::result::Result<T, Unreadable>;
 
-/// How much was read, and the first value that was too large.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MetadataUse {
-    pub bytes_read: u64,
-    pub exhausted: bool,
-    pub first_refusal: Option<RefusedValue>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RefusedValue {
-    pub requested_bytes: u64,
-    pub available_bytes: u64,
-}
-
-impl MetadataUse {
-    fn reserve(&mut self, bytes: u64) -> Result<()> {
-        let remaining = MAX_METADATA_BYTES - self.bytes_read;
-        let available_bytes = remaining.min(MAX_VALUE_BYTES);
-        if bytes <= available_bytes {
-            self.bytes_read += bytes;
-            return Ok(());
-        }
-        self.first_refusal.get_or_insert(RefusedValue {
-            requested_bytes: bytes,
-            available_bytes,
-        });
-        if bytes > MAX_VALUE_BYTES {
-            return Err("metadata value exceeds bounded inspection size".into());
-        }
-        self.exhausted = true;
-        Err("metadata exceeds bounded inspection budget".into())
-    }
-}
-
-/// The type of a column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Column {
-    U8,
-    U32,
-    U64,
-    I64,
-    F64,
-    Boolean,
-    Text,
-}
-
 impl Column {
-    /// Bytes are dictionaries, everything else has a value per row.
     fn max_rows(self) -> u64 {
         match self {
-            Self::U8 => MAX_VALUE_BYTES,
+            Self::DictionaryTexts => MAX_VALUE_BYTES,
             _ => MAX_ROWS,
         }
     }
@@ -76,8 +30,8 @@ impl Column {
     fn matches(self, element: &Element) -> bool {
         match element {
             Element::Unsigned { bytes, .. } => match self {
-                Self::U8 => *bytes == 1,
-                Self::U32 => *bytes == 4,
+                Self::DictionaryTexts => *bytes == 1,
+                Self::Dictionary => *bytes == 4,
                 Self::U64 => *bytes == 8,
                 _ => false,
             },
@@ -99,11 +53,12 @@ pub(crate) struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    pub(crate) fn new(container: &'a Container) -> Self {
+    /// `used` is what finding the objects took.
+    pub(crate) fn new(container: &'a Container, used: MetadataUse) -> Self {
         Self {
             container,
             findings: Findings::default(),
-            used: MetadataUse::default(),
+            used,
         }
     }
 
@@ -134,10 +89,9 @@ impl<'a> Loader<'a> {
         None
     }
 
-    pub(crate) fn attributes(&mut self, owner: Owner, required: &[&str]) -> Attributes {
+    pub(crate) fn attributes(&mut self, place: &str, required: &[&str]) -> Attributes {
         let mut attributes = Attributes::default();
-        let (Owner::Group(place) | Owner::Dataset(place)) = owner;
-        let names = self.container.attribute_names(owner);
+        let names = self.container.attribute_names(place);
         let Some(mut names) = self.note(Impact::Evidence, place, names) else {
             return attributes;
         };
@@ -147,7 +101,7 @@ impl<'a> Loader<'a> {
             self.findings.add(Impact::Evidence, place, problem);
         }
         for name in names {
-            let value = self.attribute(owner, &name);
+            let value = attribute(self.container, place, &name);
             let place = format!("{place}/@{name}");
             attributes.insert(name, self.note(Impact::Evidence, &place, value));
         }
@@ -160,27 +114,31 @@ impl<'a> Loader<'a> {
         attributes
     }
 
-    pub(crate) fn attribute(&mut self, owner: Owner, name: &str) -> Result<Value> {
-        let attribute = self.container.attribute(owner, name)?;
-        let count = product(&attribute.shape).unwrap_or(u64::MAX);
-        if attribute.shape.len() > 1 || count > MAX_ATTRIBUTE_ELEMENTS {
-            return Err("excessive recording attribute array".into());
+    /// The attributes of a group with known names. An unknown name can be a known
+    /// one that was damaged, so that its part would seem to be missing.
+    pub(crate) fn known_group(&mut self, place: &str, layout: &Group) -> Attributes {
+        for name in self.container.members(place).unwrap_or_default() {
+            if !layout.has_member(name) {
+                let problem = format!("unexpected member {name}");
+                self.findings.add(Impact::Evidence, place, problem);
+            }
         }
-        let bytes = self.reserve_values(&attribute.element, count)?;
-        let stored = attribute.read()?;
-        let mut values = decode(&attribute.element, exactly(&stored, bytes)?)?;
-        if !attribute.shape.is_empty() {
-            return Ok(Value::List(values));
+        self.known_attributes(place, layout)
+    }
+
+    pub(crate) fn known_attributes(&mut self, place: &str, layout: &Group) -> Attributes {
+        let attributes = self.attributes(place, layout.required);
+        for (name, _) in attributes.iter() {
+            if !layout.has_attribute(name) {
+                let problem = format!("unexpected attribute {name}");
+                self.findings.add(Impact::Evidence, place, problem);
+            }
         }
-        values.pop().ok_or("an attribute without a value".into())
+        attributes
     }
 
     fn reserve_values(&mut self, element: &Element, count: u64) -> Result<u64> {
-        let width = match element {
-            Element::Unsupported(what) => return Err(unsupported(what)),
-            element => element.bytes().unwrap_or(u64::MAX),
-        };
-        let bytes = width.saturating_mul(count);
+        let bytes = width(element)?.saturating_mul(count);
         self.used.reserve(bytes)?;
         Ok(bytes)
     }
@@ -196,24 +154,38 @@ impl<'a> Loader<'a> {
             .filter(|dataset| {
                 dataset.shape.len() == 1
                     && dataset.shape[0] <= column.max_rows()
-                    && dataset.storage == Storage::Whole
+                    && matches!(dataset.storage, Storage::Whole(_))
                     && column.matches(&dataset.element)
             })
             .ok_or_else(|| Unreadable(format!("{name}: unsupported or excessive metadata vector")))
+            .and_then(|dataset| match dataset.storage {
+                // Other readers see zeros here, which can look like real values.
+                Storage::Whole(Place::Nowhere) if dataset.shape[0] > 0 => {
+                    Err(Unreadable(format!("{name}: was never written")))
+                }
+                Storage::Whole(Place::OfAnotherSize) => Err(WRONG_SIZE.into()),
+                _ => Ok(dataset),
+            })
     }
 
     fn stored(&mut self, dataset: &Dataset) -> Result<Vec<u8>> {
         let count = product(&dataset.shape).unwrap_or(u64::MAX);
         let bytes = self.reserve_values(&dataset.element, count)?;
-        let stored = self.container.read(dataset)?;
-        exactly(&stored, bytes)?;
-        Ok(stored)
+        self.container.read(dataset, bytes)
     }
 
     pub(crate) fn unsigned(&mut self, group: &str, name: &str) -> Result<Vec<u64>> {
         let dataset = self.column(group, name, Column::U64)?;
         let order = byte_order(&dataset.element);
         Ok(numbers(&self.stored(dataset)?, 8, order, |bits| bits))
+    }
+
+    pub(crate) fn signed(&mut self, group: &str, name: &str) -> Result<Vec<i64>> {
+        let dataset = self.column(group, name, Column::I64)?;
+        let order = byte_order(&dataset.element);
+        Ok(numbers(&self.stored(dataset)?, 8, order, |bits| {
+            bits as i64
+        }))
     }
 
     pub(crate) fn booleans(&mut self, group: &str, name: &str) -> Result<Vec<bool>> {
@@ -231,27 +203,27 @@ impl<'a> Loader<'a> {
 
     /// One text that is the whole dataset.
     pub(crate) fn text(&mut self, path: &str) -> Result<String> {
-        let dataset = self
-            .container
-            .dataset(path)
-            .filter(|dataset| dataset.shape.is_empty() && dataset.storage == Storage::Whole);
-        let Some(
-            dataset @ Dataset {
-                element: Element::Text { bytes, padding },
-                ..
-            },
-        ) = dataset
-        else {
-            return Err("expected one text of a fixed size".into());
+        let dataset = self.container.dataset(path);
+        let dataset = dataset.filter(|dataset| dataset.shape.is_empty());
+        let (dataset, bytes, padding) = match dataset.map(|found| (found, &found.element)) {
+            Some((dataset, &Element::Text { bytes, padding })) => (dataset, bytes, padding),
+            _ => return Err("expected one text of a fixed size".into()),
         };
-        let text = texts(&self.stored(dataset)?, *bytes, *padding)?.pop();
+        if dataset.storage == Storage::Whole(Place::OfAnotherSize) {
+            return Err(WRONG_SIZE.into());
+        }
+        let text = texts(&self.stored(dataset)?, bytes, padding)?.pop();
         text.ok_or("the text is missing".into())
     }
 
     /// Text that is stored as codes of a dictionary.
     pub(crate) fn dictionary(&mut self, group: &str, name: &str) -> Result<DictionaryColumn> {
-        let codes = self.column(group, name, Column::U32)?;
-        let dictionary = self.column(group, &format!("{name}_dictionary"), Column::U8)?;
+        let codes = self.column(group, name, Column::Dictionary)?;
+        let dictionary = self.column(
+            group,
+            &format!("{name}{DICTIONARY}"),
+            Column::DictionaryTexts,
+        )?;
         let order = byte_order(&codes.element);
         let codes = numbers(&self.stored(codes)?, 4, order, |bits| bits as usize);
         let longest = if name == "status" {
@@ -268,11 +240,33 @@ impl<'a> Loader<'a> {
     }
 }
 
+pub(crate) fn attribute(container: &Container, owner: &str, name: &str) -> Result<Value> {
+    let attribute = container.attribute(owner, name)?;
+    let count = product(&attribute.shape).unwrap_or(u64::MAX);
+    if attribute.shape.len() > 1 || count > MAX_ATTRIBUTE_ELEMENTS {
+        return Err("excessive recording attribute array".into());
+    }
+    let width = width(&attribute.element)?;
+    let bytes = exactly(attribute.bytes, width.saturating_mul(count))?;
+    let mut values = decode(&attribute.element, bytes)?;
+    if !attribute.shape.is_empty() {
+        return Ok(Value::List(values));
+    }
+    values.pop().ok_or("an attribute without a value".into())
+}
+
+fn width(element: &Element) -> Result<u64> {
+    match element {
+        Element::Unsupported(what) => Err(unsupported(what)),
+        element => Ok(element.bytes().unwrap_or(u64::MAX)),
+    }
+}
+
 fn exactly(stored: &[u8], bytes: u64) -> Result<&[u8]> {
     if stored.len() as u64 == bytes {
         Ok(stored)
     } else {
-        Err("the stored value does not have its declared size".into())
+        Err(WRONG_SIZE.into())
     }
 }
 
@@ -300,6 +294,22 @@ impl DictionaryColumn {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
         self.codes.iter().map(|&code| self.entries[code].as_str())
     }
+
+    /// How many rows have each text. Many rows can share one long text, so the
+    /// texts are not looked at row by row.
+    pub(crate) fn counts(&self) -> Counts {
+        let mut of_code = vec![0; self.entries.len()];
+        for &code in &self.codes {
+            of_code[code] += 1;
+        }
+        let mut counts = Counts::new();
+        for (entry, count) in self.entries.iter().zip(of_code) {
+            if count > 0 {
+                *counts.entry(entry.clone()).or_default() += count;
+            }
+        }
+        counts
+    }
 }
 
 /// Entries are a length in four little-endian bytes and that much UTF-8.
@@ -326,28 +336,6 @@ fn unpack(mut packed: &[u8], rows: usize, longest: usize) -> Result<Vec<String>>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_value_that_is_too_large_costs_nothing_and_is_remembered() {
-        let mut used = MetadataUse::default();
-        assert!(used.reserve(MAX_VALUE_BYTES + 1).is_err());
-        assert!(!used.exhausted);
-        for _ in 0..16 {
-            used.reserve(MAX_VALUE_BYTES).unwrap();
-        }
-        assert!(used.reserve(1).is_err());
-        assert_eq!(
-            used,
-            MetadataUse {
-                bytes_read: MAX_METADATA_BYTES,
-                exhausted: true,
-                first_refusal: Some(RefusedValue {
-                    requested_bytes: MAX_VALUE_BYTES + 1,
-                    available_bytes: MAX_VALUE_BYTES,
-                }),
-            }
-        );
-    }
 
     #[test]
     fn dictionaries_are_refused_unless_they_fit_exactly() {
