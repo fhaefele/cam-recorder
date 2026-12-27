@@ -395,7 +395,7 @@ impl Entries {
         let open: Vec<_> = self.open.iter().map(|(id, _)| *id).collect();
         self.all
             .retain(|entry| entry.state != EntryState::Gone || open.contains(&entry.id));
-        self.selected = self.selected.filter(|id| open.contains(id));
+        self.selected = self.selected.filter(|id| self.entry(*id).is_some());
     }
 
     pub(super) fn selected(&self) -> Option<RecordingId> {

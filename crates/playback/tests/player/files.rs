@@ -681,11 +681,11 @@ fn deleting_the_overwritten_selection_leaves_no_default_recording() {
     let path = directory.path().join("a.h5");
     Recording::simple(1).write(&path);
     let browser = Browser::watching(directory.path());
-    assert_eq!(browser.recording()["label"], "a.h5");
+    let id = browser.ids("a.h5").remove(0);
     fs::write(&path, "partial copy").unwrap();
     fs::remove_file(&path).unwrap();
-    // Asking for the recording closes the overwritten file before the search.
-    assert!(browser.recording().is_null());
+    // This closes the file before the search.
+    assert!(shade(&browser, &id).is_err());
     wait_until("the deletion is noticed", || browser.names().is_empty());
     assert!(browser.recording().is_null());
 }
