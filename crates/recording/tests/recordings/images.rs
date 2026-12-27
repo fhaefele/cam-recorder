@@ -202,7 +202,7 @@ fn an_image_that_was_partly_written_is_missing() {
 #[test]
 fn images_of_which_nothing_was_written_all_fail() {
     let never_written = Copy::of("valid.h5").edit(|root| {
-        let layout = Images::new([5, 5, 7], [1, 5, 7], false);
+        let layout = Images::new([5, 5, 7], [1, 5, 7], 1);
         root.at(CAMERA_1).images(&layout);
     });
     assert_eq!(
@@ -233,7 +233,7 @@ fn images_of_which_nothing_was_written_all_fail() {
 #[test]
 fn a_missing_chunk_can_belong_to_several_images() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let layout = Images::new([5, 5, 7], [2, 5, 7], false);
+        let layout = Images::new([5, 5, 7], [2, 5, 7], 1);
         let images = root.at(CAMERA_1).images(&layout);
         let second = &first_camera_samples()[2 * 35..4 * 35];
         images.write_chunk_at(&[1, 0, 0], second).unwrap();
@@ -258,7 +258,7 @@ fn a_missing_chunk_can_belong_to_several_images() {
 fn chunks_of_all_cameras_are_counted() {
     let with = |write_last: bool| {
         Copy::of("valid.h5").edit(|root| {
-            let layout = Images::new([1024, 64, 64], [1, 1, 1], false);
+            let layout = Images::new([1024, 64, 64], [1, 1, 1], 1);
             let images = root.at(CAMERA_1).images(&layout);
             if write_last {
                 images.write_chunk_at(&[1023, 63, 63], &[1]).unwrap();
@@ -293,7 +293,7 @@ fn first_camera_samples() -> Vec<u8> {
 #[test]
 fn images_without_checksums_are_refused() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let mut layout = Images::new([5, 5, 7], [1, 5, 7], false);
+        let mut layout = Images::new([5, 5, 7], [1, 5, 7], 1);
         layout.filters.pop();
         root.at(CAMERA_1)
             .images(&layout)
@@ -310,7 +310,7 @@ fn images_without_checksums_are_refused() {
 #[test]
 fn chunks_can_have_several_images_and_parts_of_lines() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let layout = Images::new([5, 5, 7], [2, 3, 4], false);
+        let layout = Images::new([5, 5, 7], [2, 3, 4], 1);
         root.at(CAMERA_1)
             .images(&layout)
             .write_raw_bytes(&first_camera_samples())
@@ -324,27 +324,27 @@ fn chunks_can_have_several_images_and_parts_of_lines() {
     }
 }
 
+/// No checksum covers the type of the samples, and these are so dark that both
+/// orders of their bytes give 12 bits.
 #[test]
-fn samples_with_the_high_byte_first_are_read_as_such() {
-    let copy = Copy::of("valid.h5").edit(|root| {
-        let samples = (0..5 * 300 * 4)
-            .map(|i| sample(1, i / 1200, i % 1200 / 4, i % 4, 12))
-            .flat_map(u16::to_be_bytes);
-        let layout = Images::new([5, 300, 4], [1, 256, 4], true);
-        root.at(CAMERA_3)
-            .images(&layout)
-            .write_raw_bytes(&samples.collect::<Vec<_>>())
-            .unwrap();
+fn a_changed_byte_order_does_not_change_the_samples() {
+    let copy = Copy::of("bare.h5");
+    let dark = |value: u16| (value % 15) + 1;
+    let first = (0..6).map(|i| dark(sample(0, 0, i / 3, i % 3, 12)));
+    let first = Samples::Sixteen(first.collect());
+    assert_eq!(copy.open().read_image(0, 0).unwrap(), first);
+    let copy = copy.patch(|bytes| {
+        // An unsigned number of two bytes, all of them used.
+        let datatype = [0x10, 0, 0, 0, 2, 0, 0, 0, 0, 0, 16, 0];
+        let mut parts = bytes.windows(datatype.len());
+        let datatype = parts.position(|part| part == datatype).unwrap();
+        bytes[datatype + 1] ^= 1;
     });
-    assert_eq!(copy.problems(), [""; 0]);
-    let recording = copy.open();
-    let images = recording.contents().cameras[1].stored_images.as_ref();
-    assert_eq!(images.unwrap().sample_type, ">u2");
-    for position in 0..5 {
-        let image = timeline(&recording).image(1, position).unwrap();
-        let samples = recording.read_image(1, image).unwrap();
-        assert_eq!(samples, second_camera(position as usize));
-    }
+    is_refused(
+        &copy,
+        "/Video/Camera_1/images: unsupported native grayscale pixel dtype",
+    );
+    assert!(copy.open().read_image(0, 0).is_err());
 }
 
 /// As from a writer that swaps bytes, or damage that a checksum covers.
@@ -352,7 +352,7 @@ fn samples_with_the_high_byte_first_are_read_as_such() {
 fn samples_above_the_bit_depth_are_refused() {
     let with = |samples: Vec<u8>| {
         Copy::of("valid.h5").edit(|root| {
-            let layout = Images::new([5, 300, 4], [1, 256, 4], true);
+            let layout = Images::new([5, 300, 4], [1, 256, 4], 2);
             root.at(CAMERA_3)
                 .images(&layout)
                 .write_raw_bytes(&samples)
@@ -360,9 +360,9 @@ fn samples_above_the_bit_depth_are_refused() {
         })
     };
     let samples = (0..5 * 300 * 4).map(|i| sample(1, i / 1200, i % 1200 / 4, i % 4, 12));
-    let swapped = with(samples.flat_map(u16::to_le_bytes).collect());
+    let swapped = with(samples.flat_map(u16::to_be_bytes).collect());
     let mut one_sample = vec![0; 5 * 300 * 4 * 2];
-    one_sample[2 * 1200 * 2 + 1198 * 2] = 0x10;
+    one_sample[2 * 1200 * 2 + 1198 * 2 + 1] = 0x10;
     let one_sample = with(one_sample);
     for copy in [swapped, one_sample] {
         let error = copy.open().read_image(1, 2).unwrap_err();
@@ -373,7 +373,7 @@ fn samples_above_the_bit_depth_are_refused() {
     }
 
     let mut largest = vec![0; 5 * 300 * 4 * 2];
-    largest[..2].copy_from_slice(&4095_u16.to_be_bytes());
+    largest[..2].copy_from_slice(&4095_u16.to_le_bytes());
     let Samples::Sixteen(samples) = with(largest).open().read_image(1, 0).unwrap() else {
         panic!("one byte per sample");
     };

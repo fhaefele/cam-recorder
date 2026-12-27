@@ -139,7 +139,7 @@ fn text_shows_the_values_of_every_camera_and_of_the_configuration() {
             timing.set_attr_numeric(name, &rate).unwrap();
         }
         let observations = camera.at("observations");
-        let sources = ["exposure-start", "", "unused"];
+        let sources = ["exposure-start", ""];
         observations.dictionary("device_clock_source", &[0, 1, 1, 0, 0], &sources);
         observations.dictionary("clock_source", &[0; 5], &["host-\u{202e}boot"]);
         let has_ticks = [true, false, true, true, false].map(HBool::from);
@@ -185,17 +185,8 @@ fn text_says_what_is_not_in_the_file() {
         let camera = root.at(CAMERA_1);
         camera.delete_link("accounting").unwrap();
         camera.delete_link("frame_id").unwrap();
-        let ids = root.at(CAMERA_3).dataset_writer("frame_id").unwrap();
-        ids.set_attr_typed(
-            "source",
-            rust_hdf5::DatatypeMessage::FixedString {
-                size: 20,
-                padding: 1,
-                charset: 1,
-            },
-            b"another\ncounter\0\0\0\0\0".to_vec(),
-        )
-        .unwrap();
+        let ids = [2000, 2001, 2002, 2003, 2004];
+        root.at(CAMERA_3).frame_ids(&ids, "another\ncounter");
     });
     assert_lines(
         &copy,
@@ -368,7 +359,7 @@ fn the_report_names_the_file_that_was_read() {
 #[test]
 fn json_describes_how_images_are_stored() {
     let change = |root: &H5Group| {
-        let mut layout = Images::new([5, 5, 7], [2, 3, 4], false);
+        let mut layout = Images::new([5, 5, 7], [2, 3, 4], 1);
         layout.filters.remove(0);
         root.at(CAMERA_1).images(&layout);
     };

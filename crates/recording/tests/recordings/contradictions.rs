@@ -472,7 +472,7 @@ fn an_unknown_member_makes_the_list_of_cameras_incomplete() {
 #[test]
 fn the_images_of_all_cameras_together_are_limited() {
     let copy = Copy::of("valid.h5").edit(|root| {
-        let mut layout = Images::new([1, 4096, 6000], [1, 4096, 6000], false);
+        let mut layout = Images::new([1, 4096, 6000], [1, 4096, 6000], 1);
         layout.filters.remove(0);
         let images = root.at(CAMERA_1).images(&layout);
         images.write_raw_bytes(&vec![0; 4096 * 6000]).unwrap();
@@ -847,11 +847,9 @@ fn a_boundary_is_not_compared_with_a_frame_whose_number_is_unknown() {
 /// The other camera lost a frame, and only a known counter tells where.
 #[test]
 fn an_undeclared_source_of_frame_ids_gives_no_positions_after_a_loss() {
-    let copy = Copy::of("dropped-frame.h5").patch(|bytes| {
-        let source = b"sdk-dma-number";
-        let mut parts = bytes.windows(source.len());
-        let position = parts.position(|part| part == source).unwrap();
-        bytes[position..position + source.len()].copy_from_slice(b"unknown\0\0\0\0\0\0\0");
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let ids = [1000, 1001, 1002, 1003, 1004];
+        root.at(CAMERA_1).frame_ids(&ids, "unknown");
     });
     let problem = "camera1: unknown frame identifier provenance";
     let playback = Playback::PositionsUnknown(problem.into());
@@ -908,5 +906,65 @@ fn the_session_file_has_the_applied_settings() {
         let refusal = format!("invalid embedded effective-session.toml: {problem}");
         let expected = (vec![format!("{place}: {problem}")], Err(refusal));
         assert_eq!(with(text), expected, "{text}");
+    }
+}
+
+/// The Python recorder writes every text with exactly as many bytes as it has.
+#[test]
+fn a_text_has_the_length_that_it_declares() {
+    let zeros = |text: &str, from: usize, to: usize| {
+        Copy::of("valid.h5").patch(|bytes| {
+            let mut parts = bytes.windows(text.len());
+            let start = parts.position(|part| part == text.as_bytes()).unwrap();
+            bytes[start + from..start + to].fill(0);
+        })
+    };
+    let session = "schema_version = 2\n# måling\n[camera1]\nhardware_id = \"SYN-A\"\n";
+    for (from, to) in [
+        (19, session.len()),
+        (session.len() - 1, session.len()),
+        (20, 21),
+    ] {
+        let copy = zeros(session, from, to);
+        let error = copy.open().effective_toml().unwrap_err();
+        let problem = "a text has zeros where its characters should be";
+        let expected = format!("invalid embedded effective-session.toml: {problem}");
+        assert_eq!(error, expected);
+        let place = "/Video/recording/configuration/effective-session.toml";
+        assert_eq!(copy.problems(), [format!("{place}: {problem}")]);
+    }
+    for text in [
+        "/synthetic/clip.h5",
+        "Ctrl+R",
+        "front-gpi0",
+        "writer_busy",
+        "host-monotonic",
+    ] {
+        for (from, to) in [(0, text.len()), (text.len() - 1, text.len()), (1, 2)] {
+            let copy = zeros(text, from, to);
+            assert!(!copy.problems().is_empty(), "{text} {from}..{to}");
+        }
+    }
+}
+
+/// Python adds a text to a dictionary when a row needs it for the first time.
+#[test]
+fn codes_of_a_dictionary_are_in_the_order_of_their_first_use() {
+    let cases: [([u32; 5], &[&str], bool); 5] = [
+        ([0, 1, 0, 1, 2], &["a", "b", "c"], true),
+        ([1, 0, 0, 1, 1], &["a", "b"], false),
+        ([0, 0, 2, 1, 1], &["a", "b", "c"], false),
+        ([0, 0, 0, 0, 0], &["a", "b"], false),
+        ([0, 0, 0, 1, 0], &["a"], false),
+    ];
+    for (codes, texts, is_sound) in cases {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let observations = root.at(CAMERA_1).at("observations");
+            observations.dictionary("clock_source", &codes, texts);
+        });
+        let problem = "/Video/Camera_1/observations/clock_source: \
+                       clock_source: invalid dictionary code";
+        let problems = copy.problems();
+        assert_eq!(problems, if is_sound { vec![] } else { vec![problem] });
     }
 }

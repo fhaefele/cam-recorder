@@ -18,7 +18,7 @@ mod structure;
 use crate::{budget::MetadataUse, file::PinnedFile};
 use extents::{Allocated, Extents, Use};
 use rust_hdf5::{
-    DatatypeMessage, FloatNormalization,
+    ByteOrder, DatatypeMessage, FloatNormalization,
     format::{
         FormatError, UNDEF_ADDR,
         messages::{
@@ -44,6 +44,8 @@ const MAX_MEMBERS: usize = 4096;
 /// The recorder nests four groups. A limit also ends a group that contains
 /// itself.
 const MAX_DEPTH: usize = 16;
+/// The padding of text in the file format.
+const FILLED_WITH_ZEROS: u8 = 1;
 const MAX_CHUNK_BYTES: u64 = 64 << 20;
 
 pub(crate) const WRONG_SIZE: &str = "the stored value does not have its declared size";
@@ -82,51 +84,33 @@ impl From<std::io::Error> for Unreadable {
 
 pub(crate) type Result<T> = std::result::Result<T, Unreadable>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ByteOrder {
-    Little,
-    Big,
-}
-
-/// The types of a recording.
+/// The types of a recording. Every recorder writes numbers with the low byte
+/// first, so another order is damage. It would turn a dark image into another
+/// one that nothing tells from a sound one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Element {
     Unsigned {
         bytes: u8,
-        order: ByteOrder,
     },
     Signed {
         bytes: u8,
-        order: ByteOrder,
     },
     Float {
         bytes: u8,
-        order: ByteOrder,
     },
     Boolean,
-    /// Text of a fixed number of bytes, filled up with `padding`.
+    /// Text of a fixed number of bytes. One that is shorter has zeros at its end.
     Text {
         bytes: u32,
-        padding: Padding,
     },
     Unsupported(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Padding {
-    /// Ends at the first zero byte.
-    Terminated,
-    Zeros,
-    Spaces,
-}
-
 impl Element {
     fn of(datatype: &DatatypeMessage) -> Self {
-        let order = |order: &rust_hdf5::ByteOrder| match order {
-            rust_hdf5::ByteOrder::LittleEndian => Some(ByteOrder::Little),
-            rust_hdf5::ByteOrder::BigEndian => Some(ByteOrder::Big),
-            rust_hdf5::ByteOrder::Vax => None,
-        };
+        // A single byte has no order.
+        let is_little =
+            |size: u32, order: &ByteOrder| size == 1 || *order == ByteOrder::LittleEndian;
         let supported = match datatype {
             DatatypeMessage::FixedPoint {
                 size: size @ (1 | 2 | 4 | 8),
@@ -135,14 +119,14 @@ impl Element {
                 bit_offset: 0,
                 bit_precision,
                 ..
-            } if u32::from(*bit_precision) == size * 8 => order(byte_order).map(|order| {
+            } if u32::from(*bit_precision) == size * 8 && is_little(*size, byte_order) => {
                 let bytes = *size as u8;
-                if *signed {
-                    Self::Signed { bytes, order }
+                Some(if *signed {
+                    Self::Signed { bytes }
                 } else {
-                    Self::Unsigned { bytes, order }
-                }
-            }),
+                    Self::Unsigned { bytes }
+                })
+            }
             DatatypeMessage::FloatingPoint {
                 size,
                 byte_order,
@@ -155,7 +139,7 @@ impl Element {
                 exponent_bias,
                 normalization: FloatNormalization::Implied,
                 ..
-            } => {
+            } if is_little(*size, byte_order) => {
                 let layout = (
                     *sign_location,
                     *exponent_location,
@@ -164,11 +148,9 @@ impl Element {
                     *exponent_bias,
                 );
                 match (size, layout) {
-                    (4, (31, 23, 8, 23, 127)) | (8, (63, 52, 11, 52, 1023)) => order(byte_order)
-                        .map(|order| Self::Float {
-                            bytes: *size as u8,
-                            order,
-                        }),
+                    (4, (31, 23, 8, 23, 127)) | (8, (63, 52, 11, 52, 1023)) => {
+                        Some(Self::Float { bytes: *size as u8 })
+                    }
                     _ => None,
                 }
             }
@@ -180,16 +162,11 @@ impl Element {
             {
                 Some(Self::Boolean)
             }
-            DatatypeMessage::FixedString { size, padding, .. } if *size > 0 => match padding {
-                0 => Some(Padding::Terminated),
-                1 => Some(Padding::Zeros),
-                2 => Some(Padding::Spaces),
-                _ => None,
-            }
-            .map(|padding| Self::Text {
-                bytes: *size,
-                padding,
-            }),
+            DatatypeMessage::FixedString {
+                size: size @ 1..,
+                padding: FILLED_WITH_ZEROS,
+                ..
+            } => Some(Self::Text { bytes: *size }),
             _ => None,
         };
         supported.unwrap_or_else(|| {
@@ -200,7 +177,7 @@ impl Element {
                     DatatypeMessage::Compound { .. } => "compound data",
                     DatatypeMessage::Reference { .. } => "references",
                     DatatypeMessage::Enum { .. } => "an enumeration that is not Boolean",
-                    _ => "an unusual number or data type",
+                    _ => "such numbers or other data",
                 }
                 .into(),
             )
@@ -210,11 +187,11 @@ impl Element {
     /// The size of one value, unless values of this type are never read.
     pub(crate) fn bytes(&self) -> Option<u64> {
         match self {
-            Self::Unsigned { bytes, .. }
-            | Self::Signed { bytes, .. }
-            | Self::Float { bytes, .. } => Some(u64::from(*bytes)),
+            Self::Unsigned { bytes } | Self::Signed { bytes } | Self::Float { bytes } => {
+                Some(u64::from(*bytes))
+            }
             Self::Boolean => Some(1),
-            Self::Text { bytes, .. } => Some(u64::from(*bytes)),
+            Self::Text { bytes } => Some(u64::from(*bytes)),
             Self::Unsupported(_) => None,
         }
     }

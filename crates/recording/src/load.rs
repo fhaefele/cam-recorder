@@ -783,18 +783,13 @@ fn hexadecimal(bytes: &[u8]) -> String {
 
 /// The name that readers of the JSON report know from Python.
 fn sample_type(element: &Element) -> String {
-    use crate::container::ByteOrder::Big;
-    let (kind, short, bytes, order) = match element {
-        Element::Unsigned { bytes, order } => ("uint", 'u', bytes, order),
-        Element::Signed { bytes, order } => ("int", 'i', bytes, order),
-        Element::Float { bytes, order } => ("float", 'f', bytes, order),
+    let (kind, bytes) = match element {
+        Element::Unsigned { bytes } => ("uint", bytes),
+        Element::Signed { bytes } => ("int", bytes),
+        Element::Float { bytes } => ("float", bytes),
         Element::Boolean => return "bool".into(),
-        Element::Text { bytes, .. } => return format!("|S{bytes}"),
+        Element::Text { bytes } => return format!("|S{bytes}"),
         Element::Unsupported(what) => return what.clone(),
     };
-    if *order == Big && *bytes > 1 {
-        format!(">{short}{bytes}")
-    } else {
-        format!("{kind}{}", 8 * bytes)
-    }
+    format!("{kind}{}", 8 * bytes)
 }

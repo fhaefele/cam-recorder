@@ -3,9 +3,7 @@
 //! This is deliberately not the code of an HDF5 library: the same code later
 //! proves that a recording was written correctly.
 
-use crate::container::{
-    ByteOrder, Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product,
-};
+use crate::container::{Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product};
 use cam_recorder_model::PixelFormat;
 use flate2::bufread::ZlibDecoder;
 use std::{fmt, io::Read, ops::Range, sync::Arc};
@@ -62,7 +60,6 @@ pub(crate) struct Images {
     pub(crate) height: u64,
     pub(crate) width: u64,
     pub(crate) sample_bytes: u8,
-    order: ByteOrder,
     /// Rows, height and width of a chunk.
     chunk: [u64; 3],
     filters: Vec<Filter>,
@@ -116,7 +113,6 @@ impl Images {
         };
         let Element::Unsigned {
             bytes: sample_bytes @ (1 | 2),
-            order,
         } = dataset.element
         else {
             return Err("unsupported native grayscale pixel dtype".into());
@@ -132,7 +128,6 @@ impl Images {
             height,
             width,
             sample_bytes,
-            order,
             chunk: shape[..]
                 .try_into()
                 .map_err(|_| "the image chunks do not have three dimensions")?,
@@ -229,11 +224,8 @@ impl Images {
         if sample_bytes == 1 {
             return Ok(Samples::Eight(frame));
         }
-        let join = match self.order {
-            ByteOrder::Little => u16::from_le_bytes,
-            ByteOrder::Big => u16::from_be_bytes,
-        };
-        let samples: Vec<_> = frame.as_chunks().0.iter().map(|&pair| join(pair)).collect();
+        let pairs = frame.as_chunks().0.iter().copied();
+        let samples: Vec<_> = pairs.map(u16::from_le_bytes).collect();
         // Swapped bytes and other mistakes of a writer show here.
         if samples.iter().fold(0, |all, sample| all | sample) > format.max_sample() {
             return Err(FrameError(format!(
@@ -512,10 +504,7 @@ mod tests {
 
     fn dataset(shape: [u64; 3], chunk: [u64; 3], filters: &[Filter]) -> Dataset {
         Dataset {
-            element: Element::Unsigned {
-                bytes: 2,
-                order: ByteOrder::Little,
-            },
+            element: Element::Unsigned { bytes: 2 },
             shape: shape.into(),
             storage: Storage::Chunked {
                 shape: chunk.into(),

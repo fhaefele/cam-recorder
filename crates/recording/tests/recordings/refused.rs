@@ -277,7 +277,7 @@ fn a_damaged_session_file_is_not_returned() {
     let start = "invalid embedded effective-session.toml: line 2: ";
     assert!(problem.starts_with(start), "{problem}");
     assert!(!problem.contains("secret"), "{problem}");
-    let problem = with("schema_version = 2\n\0x = 1").unwrap_err();
+    let problem = with("schema_version = 2\n\u{1}x = 1").unwrap_err();
     assert!(problem.starts_with(start), "{problem}");
 }
 
