@@ -1003,7 +1003,7 @@ fn the_process_gets_nothing_of_the_recorder_but_its_socket_and_the_device_file()
     // This one stays open in every child that does not close it.
     let inherited = rustix::io::dup(&secret).unwrap();
     assert!(fs::exists(format!("/proc/self/fd/{}", inherited.as_raw_fd())).unwrap());
-    let script = "ls -l /proc/$$/fd; cat /proc/$$/stat; echo $$ $SYNTHETIC; exit 1";
+    let script = "ls -lv /proc/$$/fd; cat /proc/$$/stat; echo $$ $SYNTHETIC; exit 1";
     let file = bench.path("unused");
     let mut supervisor = bench.supervisor(shell(script, &file), long_limits());
     let Err(StartError::NoAnswer { output, .. }) = supervisor.start() else {
