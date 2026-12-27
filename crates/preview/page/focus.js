@@ -56,6 +56,8 @@ function move(card, region, corner, dx, dy) {
 }
 
 export class FocusPanel {
+  authority = {};
+
   constructor(stage, send) {
     this.stage = stage;
     this.send = send;
@@ -87,14 +89,30 @@ export class FocusPanel {
     box.addEventListener('keydown', event => this.key(event));
   }
 
+  authorize(authority) {
+    if (authority === this.authority) return;
+    this.authority = authority;
+    this.cancelChanges();
+    this.box.inert = !authority;
+    this.render();
+  }
+
+  cancelChanges() {
+    this.stopDrag();
+    this.box.blur();
+    this.pending = null;
+    // Keep requests serial, but ignore the old reply even if control returns.
+    if (this.sending) this.sending.cancelled = true;
+    this.problem.textContent = '';
+  }
+
   update({generation, version, focus}) {
     if (this.generation !== generation) {
       this.generation = generation;
       this.version = 0;
       this.boxes.clear();
-      this.card = this.pending = this.active = null;
-      this.problem.textContent = '';
-      this.stopDrag();
+      this.card = this.active = null;
+      this.cancelChanges();
     }
     this.accept(version, focus);
   }
@@ -131,7 +149,7 @@ export class FocusPanel {
       this.card = card;
       this.stopDrag();
       this.problem.textContent = '';
-      if (follow && !this.panel.hidden && !reason && this.canMeasure()) {
+      if (follow && this.authority && !this.panel.hidden && !reason && this.canMeasure()) {
         this.change(this.preferred());
       }
     }
@@ -143,8 +161,9 @@ export class FocusPanel {
   }
 
   change(region, reset = false) {
+    if (!this.authority) return;
     const camera = this.stage.selected;
-    this.pending = {camera, region, reset};
+    this.pending = {camera, region, reset, authority: this.authority};
     this.problem.textContent = '';
     this.render();
     if (!this.sending) this.sendChanges();
@@ -152,25 +171,24 @@ export class FocusPanel {
 
   /** Coalesce repeated keys. Never retry a stale edit on another tab's region. */
   async sendChanges() {
-    this.sending = true;
     while (this.pending) {
       const change = this.pending;
-      const {camera, region, reset} = change;
-      const {generation} = this;
+      this.sending = change;
+      const {camera, region, reset, authority} = change;
       const {revision} = this.active;
       try {
         const {version, focus} = await this.send({
           revision, camera, enabled: Boolean(region), reset,
           ...(region && {region: region.join()}),
-        });
-        if (this.generation !== generation) continue;
+        }, authority);
+        if (change.cancelled) continue;
         if (!focus) throw Error('the answer is incomplete');
         this.accept(version, focus);
         // A newer change from another viewer also retires any keys queued
         // against the old region. Never replay them on the new selection.
         if (focus.revision !== this.active.revision || this.pending === change) this.pending = null;
       } catch (error) {
-        if (this.generation !== generation) continue;
+        if (change.cancelled) continue;
         if (this.active.revision === revision) {
           const outcome = error.refused ? 'refused' : 'unconfirmed';
           this.problem.textContent = `Focus change ${outcome}. ${error.message}`;
@@ -178,7 +196,7 @@ export class FocusPanel {
         this.pending = null;
       }
     }
-    this.sending = false;
+    this.sending = null;
     this.render();
   }
 
@@ -197,11 +215,11 @@ export class FocusPanel {
       if (this.box.parentNode !== this.card.view) this.card.view.append(this.box);
       this.place();
     }
+    this.enable.checked = Boolean(selected);
+    this.enable.disabled = Boolean(!this.authority || this.pending || !this.active || this.reason || !this.canMeasure());
+    this.reset.disabled = this.enable.disabled || !selected;
     if (this.panel.hidden) return;
     $('focus-camera').textContent = camera ?? '';
-    this.enable.checked = Boolean(selected);
-    this.enable.disabled = Boolean(this.pending || !this.active || this.reason || !this.canMeasure());
-    this.reset.disabled = this.enable.disabled || !selected;
     const other = target?.camera;
     const status = $('focus-state');
     const text = this.reason ?? (!this.canMeasure() ? 'Needs at least 8 × 8 pixels'
@@ -249,7 +267,7 @@ export class FocusPanel {
 
   start(event) {
     event.stopPropagation();
-    if (event.button !== 0 || this.drag || this.pending || this.reason || !this.sx || !this.sy) return;
+    if (!this.authority || event.button !== 0 || this.drag || this.pending || this.reason || !this.sx || !this.sy) return;
     this.box.focus({preventScroll: true});
     this.box.setPointerCapture(event.pointerId);
     this.drag = {event, original: this.region, region: this.region};
@@ -289,7 +307,7 @@ export class FocusPanel {
 
   key(event) {
     const direction = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
-    if (!direction || this.drag || this.reason) return;
+    if (!this.authority || !direction || this.drag || this.reason) return;
     event.preventDefault();
     event.stopPropagation();
     const region = move(this.card, this.region, event.shiftKey ? 'se' : '', ...direction);
