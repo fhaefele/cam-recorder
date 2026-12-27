@@ -695,6 +695,15 @@ fn the_counts_of_a_stop_do_not_wait_for_the_errors_of_the_connections() {
     let (_, end) = stop(&mut recorder, &pool);
     assert!(begin.elapsed() < slow / 2, "{:?}", begin.elapsed());
     assert!(end.boundaries.settled());
+    // An acknowledgement does not wait for them either.
+    recorder.raise_acknowledgement(Duration::from_millis(100));
+    let raised = recorder.receive().unwrap();
+    assert!(matches!(raised, FromCameras::AcknowledgementRaised(Ok(_))));
+    let lowered = recorder.receive().unwrap();
+    assert!(matches!(
+        lowered,
+        FromCameras::AcknowledgementLowered(Ok(_))
+    ));
     let errors = link_errors(&mut recorder);
     let took = begin.elapsed();
     assert!(took >= LINK_ERRORS_LIMIT && took < slow, "{took:?}");

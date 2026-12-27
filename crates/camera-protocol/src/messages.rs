@@ -91,9 +91,10 @@ pub enum FromCameras {
     /// What each camera counted from before the first pulse until after the last image, one
     /// entry for each of its counters. An error is a reason why nothing is known.
     ///
-    /// It comes once after each stop and before the answer to any later request. The counts of
-    /// the stop do not wait for it, because the cameras can take long to answer. After
-    /// [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
+    /// It comes once after each stop and before the answer to a later request to start, to
+    /// return the image slots or to close. An acknowledgement and new image slots do not wait
+    /// for it. Neither do the counts of the stop, because the cameras can take long to answer.
+    /// After [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
     ///
     /// They are a hint at a bad cable and no fault of the recording. A link can have such
     /// errors for each image and lose none.
