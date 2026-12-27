@@ -403,7 +403,8 @@ fn a_camera_that_misses_an_early_pulse_is_found_despite_delays_of_the_others() {
         ],
     );
     let (run, _, fault) = play(&rig);
-    assert_eq!(fault.unwrap().cause, different(&[1]));
+    // Both could also have skipped a pulse after they were late together.
+    assert_eq!(fault.unwrap().cause, PairingFaultCause::UnexplainedInterval);
     assert!(confirmed(&run).is_empty());
 
     let delayed = Camera::steady(START + 9).delayed(0, [9 * MS]);
@@ -417,7 +418,7 @@ fn a_camera_that_misses_an_early_pulse_is_found_despite_delays_of_the_others() {
     );
     // The first group looked fine and is measured again later.
     let fault = self::fault(&rig);
-    assert_eq!(fault.cause, different(&[1]));
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
     assert_eq!(fault.first_group(), 0);
 }
 
@@ -1889,8 +1890,66 @@ fn cameras_that_may_have_skipped_equally_many_pulses_are_not_called_different() 
     let deviating = camera.clone().deviating(31, 2_495_000);
     let equal = Rig::at(200.0, vec![camera.clone(), deviating]);
     assert_eq!(fault(&equal).cause, PairingFaultCause::UnexplainedInterval);
-    let more = Rig::at(200.0, vec![camera.clone(), camera.skipping(&[30])]);
-    assert_eq!(fault(&more).cause, different(&[0, 1]));
+}
+
+#[test]
+fn a_common_skip_with_isolated_delays_stays_common() {
+    let camera = Camera::steady(24).skipping(&[20]);
+    let left = camera.clone().deviating(22, 4 * MS);
+    let right = camera.deviating(21, 500_000);
+    let rig = Rig::at(200.0, vec![left, right]);
+    assert!((0..23).all(|group| !rig.is_torn(group)));
+    assert_eq!(fault(&rig).cause, PairingFaultCause::UnexplainedInterval);
+}
+
+/// If two cameras that skip different pulses send their frames at the same times as two that
+/// skip the same one, nothing can tell which of both it was.
+#[test]
+fn no_camera_is_blamed_if_a_common_skip_gives_the_same_times() {
+    let steady = Camera::steady(24);
+    let late = |first, periods: &[i64]| {
+        let delays = periods.iter().map(|periods| periods * 5 * MS);
+        steady.clone().delayed(first, delays)
+    };
+    let skipping = |pulses: &[usize]| steady.clone().skipping(pulses);
+    for (different, common, last) in [
+        // One pulse and two. Instead both skip the second one after a delay.
+        (
+            [skipping(&[20]), skipping(&[20, 21])],
+            [
+                late(20, &[1]).skipping(&[21]),
+                late(20, &[2, 0, 1]).skipping(&[21]),
+            ],
+            21,
+        ),
+        // The first pulse and none. Instead both start late.
+        (
+            [skipping(&[0]), skipping(&[])],
+            [
+                late(0, &[2, 0, 1]).skipping(&[1]),
+                late(0, &[1]).skipping(&[1]),
+            ],
+            1,
+        ),
+    ] {
+        let different = Rig::at(200.0, different.to_vec());
+        let common = Rig::at(200.0, common.to_vec());
+        // Relative to the first transfer, because nobody knows the time of the first pulse.
+        let times = |rig: &Rig| {
+            let ns = |frame: Option<Delivery>| frame.unwrap().timestamp_ns.unwrap().0;
+            let groups = &rig.groups()[..=last];
+            let first = groups[0].iter().map(|&frame| ns(frame)).min().unwrap();
+            let frames = groups.iter().flatten();
+            frames.map(|&frame| ns(frame) - first).collect::<Vec<_>>()
+        };
+        assert_eq!(times(&different), times(&common));
+        assert!(different.is_torn(last) && !common.is_torn(last));
+        for rig in [different, common] {
+            let fault = fault(&rig);
+            assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+            assert_eq!(fault.groups.last().unwrap().group as usize, last);
+        }
+    }
 }
 
 /// Camera 1 may have skipped the same pulse if its last frame has no timestamp, even if it was

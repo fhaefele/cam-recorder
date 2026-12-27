@@ -1,15 +1,13 @@
-use std::{
-    collections::VecDeque,
-    ops::{Range, RangeInclusive},
-};
+use std::{collections::VecDeque, ops::Range};
 
 use cam_recorder_events::DeviceNanos;
 
-use crate::{CameraTiming, FrameRate, applied::TransferOffsets, contradiction::camera_name};
-
-/// A delay that ends comes closer to its pulse by at least one part in this many
-/// of a period with every frame.
-const DELAY_RECOVERY: i128 = 20;
+use crate::{
+    CameraTiming, FrameRate,
+    applied::TransferOffsets,
+    contradiction::camera_name,
+    delays::{Delays, TimedFrame},
+};
 
 /// Delays come from the host and the link, so they last for some time and not
 /// for some number of groups.
@@ -45,13 +43,14 @@ pub struct GroupStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairingFaultCause {
-    /// These cameras delivered frames of another pulse than their group.
+    /// These cameras delivered frames of another pulse than their group. No skips that all
+    /// cameras share explain the times together with tolerated delays.
     DifferentFrameTriggers {
         cameras: Vec<usize>,
     },
-    /// All cameras are late and may have moved by the same number of pulses, which can also be
-    /// if the last frame of some has no usable timestamp. Or a camera was late and an
-    /// incomplete group ends the run before the reason is known.
+    /// All cameras may have skipped the same pulses, because tolerated delays explain what is
+    /// left of their lags. Or a camera was late and an incomplete group ends the run before the
+    /// reason is known.
     UnexplainedInterval,
     /// A frame arrived before its pulse could have caused it, so the expected
     /// time was wrong. That can have any camera as its origin, and nothing that
@@ -320,10 +319,9 @@ impl PairingFault {
 /// [`PulseRun`](crate::PulseRun) shows that.
 pub(crate) struct PairingMonitor {
     offsets: TransferOffsets,
-    rate: FrameRate,
+    delays: Delays,
     /// Most by which the pulses move against the applied period per group.
     drift_ns: i64,
-    longest_delay: u64,
     settling_groups: u64,
     received: u64,
     confirmed_end: u64,
@@ -367,9 +365,11 @@ impl PairingMonitor {
         let settling_groups = Self::settling_groups(rate);
         Self {
             offsets: TransferOffsets::new(cameras),
-            rate,
+            delays: Delays {
+                rate,
+                longest: Self::longest_delay(rate),
+            },
             drift_ns: rate.drift_ns(),
-            longest_delay: Self::longest_delay(rate),
             settling_groups,
             received: 0,
             confirmed_end: settling_groups,
@@ -442,7 +442,7 @@ impl PairingMonitor {
     }
 
     fn judge(&mut self, deliveries: &[Option<Delivery>]) -> Result<GroupStatus, PairingFault> {
-        let period = i128::from(self.rate.period_ns());
+        let period = i128::from(self.delays.rate.period_ns());
         let index = self.received;
         self.received += 1;
 
@@ -499,7 +499,7 @@ impl PairingMonitor {
             let groups = self.open.iter().filter(|group| group.index >= first);
             let trusted = |group: &Group| !too_early && group.index >= self.settling_groups;
             return Err(PairingFault {
-                period_ns: self.rate.period_ns(),
+                period_ns: self.delays.rate.period_ns(),
                 groups: groups.map(|group| group.evidence(trusted(group))).collect(),
                 cause,
             });
@@ -528,35 +528,24 @@ impl PairingMonitor {
     /// The uninterrupted late frames of a camera up to now, if there are any. A last
     /// group that says nothing about the camera is left out.
     fn late_run(&self, camera: usize) -> Option<LateRun> {
-        let period = i128::from(self.rate.period_ns());
-        let drift = i128::from(self.drift_ns);
         let groups = self.open.iter().rev();
-        let mut run: Vec<(u64, i128, i128)> = groups
+        let run = groups
             .skip_while(|group| group.frames[camera].phase_ns.is_err())
             .take_while(|group| group.position(camera) == Some(Position::Late))
-            .filter_map(|group| {
-                let phase_ns = group.frames[camera].phase_ns.ok()?;
-                Some((group.index, phase_ns, group.lag_ns(camera)?))
-            })
-            .collect();
+            .filter_map(|group| Some((group.index, group.timed_frame(camera, self.delays.rate)?)));
+        let mut run: Vec<(u64, TimedFrame)> = run.collect();
         run.reverse();
-        let &(first_group, mut closest_ns, _) = run.first()?;
-        let &(.., latest_lag_ns) = run.last()?;
-        // A slow generator hides a part of the recovery.
-        let recovers = run.iter().skip(1).all(|&(_, phase_ns, _)| {
-            let recovered_ns = closest_ns - phase_ns + drift;
-            closest_ns = closest_ns.min(phase_ns);
-            DELAY_RECOVERY * recovered_ns >= period
-        });
-        let ends_in_time = run.iter().zip(0..).all(|(&(.., lag_ns), late_before)| {
-            // The groups that the delay may still last, and the one that ends it.
-            let left = self.longest_delay.saturating_sub(late_before);
-            *self.rate.periods_in(lag_ns).start() <= left
+        let &(first_group, _) = run.first()?;
+        let mut pairs = run.iter().zip(run.iter().skip(1));
+        let recovers = pairs.all(|((_, late), (_, next))| self.delays.recovers(late, next, 0));
+        let ends_in_time = (0..).zip(&run).all(|(late_before, (_, frame))| {
+            // Half a period may count as none here, but it still is a late frame.
+            let periods = (*frame.behind.start()).max(1);
+            self.delays.ends_in_time(periods, late_before)
         });
         Some(LateRun {
             first_group,
-            is_skip: !recovers || !ends_in_time || run.len() as u64 > self.longest_delay,
-            periods_behind: self.rate.periods_in(latest_lag_ns),
+            is_skip: !recovers || !ends_in_time,
         })
     }
 
@@ -567,25 +556,17 @@ impl PairingMonitor {
         let group = self.open.back()?;
         // Wrong pairing says more about the images than a failed delivery, so
         // it is reported even if both happen in one group.
-        let is_skip = |run: &&LateRun| run.is_skip;
         let cameras: Vec<usize> = (0..runs.len())
             .filter(|&camera| runs[camera].as_ref().is_some_and(|run| run.is_skip))
             .collect();
         if !cameras.is_empty() {
-            // All cameras may have skipped the same pulses if one number fits them all. A
-            // camera that is only delayed may be further behind, and one whose last frame says
-            // nothing may have skipped any number.
-            let has_kept_up = |camera| {
-                let position = group.position(camera);
-                matches!(position, Some(Position::OnTime | Position::Early))
-            };
-            let is_known = |camera| group.position(camera).is_some();
-            let least = runs.iter().flatten().filter(is_skip);
-            let least = least.map(|run| *run.periods_behind.start());
-            let known = (0..runs.len()).filter(|&camera| is_known(camera));
-            let most =
-                known.filter_map(|camera| Some(*runs[camera].as_ref()?.periods_behind.end()));
-            let together = !(0..runs.len()).any(has_kept_up) && least.max() <= most.min();
+            let groups = self.open.iter().map(|group| {
+                let cameras = 0..group.frames.len();
+                let frames = cameras.map(|camera| group.timed_frame(camera, self.delays.rate));
+                (group.index, frames.collect())
+            });
+            let groups: Vec<_> = groups.collect();
+            let together = self.delays.explain_common_skips(&groups);
             return Some(if together {
                 PairingFaultCause::UnexplainedInterval
             } else {
@@ -624,8 +605,6 @@ struct LateRun {
     first_group: u64,
     /// The lag does not end the way a delay does.
     is_skip: bool,
-    /// Lag of the last frame in whole periods. A delay may be a part of it.
-    periods_behind: RangeInclusive<u64>,
 }
 
 /// Why a frame says nothing about its pulse.
@@ -698,6 +677,13 @@ struct Group {
 impl Group {
     fn lag_ns(&self, camera: usize) -> Option<i128> {
         Some(self.frames[camera].phase_ns.ok()? - self.expected_ns?)
+    }
+
+    fn timed_frame(&self, camera: usize, rate: FrameRate) -> Option<TimedFrame> {
+        Some(TimedFrame {
+            phase_ns: self.frames[camera].phase_ns.ok()?,
+            behind: rate.periods_in(self.lag_ns(camera)?),
+        })
     }
 
     fn position(&self, camera: usize) -> Option<Position> {
