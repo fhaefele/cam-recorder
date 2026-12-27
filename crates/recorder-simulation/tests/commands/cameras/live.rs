@@ -88,7 +88,24 @@ fn a_player_shortage_still_allows_live_and_recording() {
     )
     .unwrap();
     let child = rig.with_stall(start("", &rig.session), "small memory");
-    let port = port(&rig);
+    let log = live_without_player(&rig, child);
+    assert_eq!(one(&log, "resource-preflight")["player_bytes"], 0);
+    assert!(player_notice(&log).contains("memory"));
+}
+
+fn player_notice(log: &[Value]) -> &str {
+    log.iter()
+        .filter(|e| e["event"] == "notice")
+        .filter_map(|e| e["message"].as_str())
+        .find(|message| message.starts_with("Player unavailable:"))
+        .expect("missing notice about unavailable playback")
+}
+
+fn live_without_player(rig: &Rig, child: Child) -> Vec<Value> {
+    let port = port(rig);
+    let state = page::get(port, "/api/state");
+    assert_eq!(state.status, 200);
+    assert!(state.json().get("player_id").is_none());
     let home = page::get(port, "/");
     assert!(
         !String::from_utf8(home.body)
@@ -98,20 +115,15 @@ fn a_player_shortage_still_allows_live_and_recording() {
     assert_eq!(page::get(port, "/api/collection").status, 404);
     wait_for(&rig.session, "request");
     signal(&child, Signal::INT);
-    verified(&rig, child);
+    verified(rig, child);
     let log = rig.log();
-    let preflight = one(&log, "resource-preflight");
-    assert_eq!(preflight["preview_worker_bytes"], 512 << 20);
-    assert_eq!(preflight["player_bytes"], 0);
-    assert!(log.iter().any(|e| {
-        e["event"] == "notice"
-            && e["message"]
-                .as_str()
-                .unwrap()
-                .contains("Player unavailable")
-    }));
+    assert_eq!(
+        one(&log, "resource-preflight")["preview_worker_bytes"],
+        512 << 20
+    );
     ordered(&log, "preview-ready");
     assert!(!log.iter().any(|e| e["event"] == "preview-failure"));
+    log
 }
 
 #[test]
@@ -120,18 +132,13 @@ fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
     let rig = configured("port = 0");
     let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
     let port = port(&rig);
-    // A later line of the active log may still be in progress.
-    let logged = |name: &str| {
-        fs::read_to_string(rig.session.run_directory().join("runtime.jsonl"))
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|event| event["event"] == name)
-            .unwrap()
-    };
-    let enabled = logged("resource-preflight")["player_bytes"] != 0;
+    // A task or file limit can still prevent playback after memory preflight.
+    let state = page::get(port, "/api/state");
+    assert_eq!(state.status, 200);
+    let state = state.json();
+    let player = state.get("player_id").map(|id| id.as_str().unwrap());
     let collection = || page::get(port, "/api/collection");
-    if enabled {
+    if player.is_some() {
         assert!(
             String::from_utf8(page::get(port, "/").body)
                 .unwrap()
@@ -144,14 +151,14 @@ fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
     }
     press(&mut screen);
     wait_for(&rig.session, "writer-start");
-    if enabled {
+    if player.is_some() {
         assert_eq!(collection().json()["entries"], serde_json::json!([]));
         assert_eq!(page::post(port, "/api/selection?id=1").status, 503);
     }
     fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
     wait_for(&rig.session, "writer-complete");
     wait_for(&rig.session, "capacity-released");
-    if enabled {
+    let listed_path = player.map(|id| {
         let start = Instant::now();
         let list = loop {
             let list = collection().json();
@@ -165,11 +172,7 @@ fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(list["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            list["entries"][0]["path"],
-            logged("writer-complete")["path"]
-        );
-        let id = list["collection_id"].as_str().unwrap();
+        assert_eq!(list["collection_id"], id);
         let selection = page::post(port, &format!("/api/selection?id=1&collection_id={id}")).json();
         assert_eq!(selection["valid"], true, "{selection}");
         let url =
@@ -178,9 +181,29 @@ fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
         assert_eq!(header["recording_id"], "1");
         assert_eq!(files.len(), 2);
         assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
-    }
+        list["entries"][0]["path"].clone()
+    });
     signal(&child, Signal::INT);
     verified(&rig, child);
+    let log = rig.log();
+    let reserved = one(&log, "resource-preflight")["player_bytes"]
+        .as_u64()
+        .unwrap()
+        > 0;
+    if let Some(path) = listed_path {
+        assert!(reserved);
+        assert_eq!(path, one(&log, "writer-complete")["path"]);
+    } else {
+        let notice = player_notice(&log);
+        if reserved {
+            assert!(
+                notice.contains("task") || notice.contains("file"),
+                "{notice}"
+            );
+        } else {
+            assert!(notice.contains("memory"), "{notice}");
+        }
+    }
 }
 
 #[test]
@@ -213,14 +236,39 @@ fn check_and_record_skip_preview_at_the_same_service_memory_limit() {
     assert_eq!(one(&log, "resource-preflight")["preview_worker_bytes"], 0);
 }
 
+// Simulate task headroom without changing any process limits.
+fn with_spare_tasks(rig: &Rig, spare: u64) -> Child {
+    let directory = rig.session.directory.path();
+    let maximum = directory.join("pids.max");
+    fs::write(directory.join("waiting"), "50\n").unwrap();
+    fs::write(&maximum, format!("{}\n", 50 + spare)).unwrap();
+    let mut command = start("", &rig.session);
+    command.env("STALLED_PIDS_MAX", maximum);
+    rig.with_stall(command, "low task limit")
+}
+
 #[test]
 fn low_task_capacity_costs_only_the_preview() {
-    // Simulate a full cgroup without changing the limits of any real process.
     let mut rig = configured("port = 0");
     rig.trigger();
-    fs::write(rig.session.directory.path().join("waiting"), "50\n").unwrap();
-    let child = rig.with_stall(start("", &rig.session), "low task limit");
-    warning(&rig, child, "cgroup task limit");
+    warning(&rig, with_spare_tasks(&rig, 0), "cgroup task limit");
+}
+
+#[test]
+fn enough_tasks_for_live_but_not_the_player_reader() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    // Writer helpers, listener and connections, Live images, recording reserve.
+    let child = with_spare_tasks(&rig, 8 + 33 + 1 + 32);
+    let log = live_without_player(&rig, child);
+    let notice = player_notice(&log);
+    if one(&log, "resource-preflight")["player_bytes"] == 0 {
+        // A tight memory limit can rule out the Player even earlier.
+        assert!(notice.contains("memory"), "{notice}");
+    } else {
+        assert!(notice.contains("cgroup task limit"), "{notice}");
+    }
 }
 
 #[test]
