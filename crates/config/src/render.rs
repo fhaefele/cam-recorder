@@ -10,6 +10,9 @@ use crate::{
     settings::{Camera, Hardware, Preview, Recording, Settings},
 };
 
+/// The values of a session as TOML text, by table and key.
+pub type Tables = BTreeMap<&'static str, BTreeMap<&'static str, String>>;
+
 /// Keys and their values as JSON text.
 ///
 /// Except for a DEL character in a string, the JSON text of a string, number,
@@ -42,19 +45,32 @@ pub(crate) fn canonical_json(settings: &Settings, directory: &str) -> String {
 
 /// A short TOML document that reads back as the same session.
 pub(crate) fn effective_toml(settings: &Settings, directory: &str) -> String {
-    let mut sections = sections(settings, directory);
-    move_common_values(&mut sections, settings);
     let mut text = format!("schema_version = {SCHEMA_VERSION}\n");
-    for (name, section) in &sections {
+    for (name, table) in compact_tables(settings, directory) {
         text += &format!("\n[{name}]\n");
-        for (key, value) in section {
-            text += &format!("{key} = {}\n", value.replace('\u{7f}', "\\u007F"));
+        for (key, value) in table {
+            text += &format!("{key} = {value}\n");
         }
     }
     text
 }
 
-/// Moves each value that more than half of the cameras share to `[camera]`.
+pub(crate) fn tables(settings: &Settings, directory: &str) -> Tables {
+    let mut tables = sections(settings, directory);
+    for value in tables.values_mut().flat_map(BTreeMap::values_mut) {
+        *value = value.replace('\u{7f}', "\\u007F");
+    }
+    tables
+}
+
+/// The tables with each value that more than half of the cameras share moved to
+/// `[camera]`.
+pub(crate) fn compact_tables(settings: &Settings, directory: &str) -> Tables {
+    let mut tables = tables(settings, directory);
+    move_common_values(&mut tables, settings);
+    tables
+}
+
 fn move_common_values(sections: &mut BTreeMap<&'static str, Section>, settings: &Settings) {
     let names: Vec<&str> = settings.cameras.keys().map(|name| name.as_str()).collect();
     let Some(keys) = names.first().and_then(|name| sections.get(name)) else {
