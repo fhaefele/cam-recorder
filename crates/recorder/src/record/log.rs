@@ -49,6 +49,8 @@ pub(super) struct Log<'a> {
     pub status: &'a mut RecordStatus,
     log: SessionLog,
     saved: Receiver<[u8; 32]>,
+    acquisition_index: NonZeroU64,
+    configuration_revision: u64,
     shutdown: Option<ShutdownComplete>,
     pub armed: bool,
     routine: bool,
@@ -67,6 +69,8 @@ impl<'a> Log<'a> {
             status,
             log,
             saved,
+            acquisition_index: NonZeroU64::MIN,
+            configuration_revision: 0,
             shutdown: None,
             armed: false,
             routine: true,
@@ -76,8 +80,8 @@ impl<'a> Log<'a> {
     pub fn emit(&mut self, body: EventBody) {
         self.write(&Event {
             monotonic_ns: HostNanos(MonotonicNanos::now().0),
-            acquisition_index: NonZeroU64::MIN,
-            configuration_revision: 0,
+            acquisition_index: self.acquisition_index,
+            configuration_revision: self.configuration_revision,
             body,
         });
     }
@@ -93,7 +97,38 @@ impl<'a> Log<'a> {
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
             }
+            EventBody::AcquisitionStopped(end)
+                if end.frame_triggers_stopped != Some(true)
+                    || end.observation_losses != 0
+                    || !end.integrity_faults.is_empty()
+                    || end.transport_counter_error.is_some()
+                    || end.ready_frame_count_error.is_some() =>
+            {
+                self.routine = false;
+            }
+            EventBody::ShutdownComplete(end)
+                if end.stopped.outstanding_segments != 0
+                    || end.summary.accepted() != 0
+                    || end.summary.rejected != 0
+                    || !matches!(
+                        (
+                            &end.stopped.acknowledgement_output,
+                            end.stopped.frame_triggers_stopped
+                        ),
+                        (AcknowledgementOutput::Low, Some(true))
+                            | (AcknowledgementOutput::NotOpened, None)
+                    ) =>
+            {
+                self.routine = false;
+            }
             EventBody::Request(_)
+            | EventBody::FrameLoss(_)
+            | EventBody::WriterFailure(_)
+            | EventBody::PreviewFailure(_)
+            | EventBody::RecoveryStarted(_)
+            | EventBody::RecoveryRetry(_)
+            | EventBody::RecoveryCancelled(_)
+            | EventBody::RecoveryFailed(_)
             | EventBody::CleanupFailure(_)
             | EventBody::IntegrityFault(_)
             | EventBody::Failure(_)
@@ -110,6 +145,7 @@ impl<'a> Log<'a> {
             || end.failure.is_some()
             || end.exit != Exit::Reason(ExitReason::Finished)
             || end.release.as_ref().is_some_and(|r| r.released.is_err());
+        self.routine &= !failed;
         self.status.camera_output(&end.output.text, failed);
         if let Some(release) = &end.release
             && let Err(error) = &release.released
@@ -207,6 +243,16 @@ impl<'a> Log<'a> {
 
 impl EventSink for &mut Log<'_> {
     fn append(&mut self, event: &Event) {
+        // The next open, including a failed one, belongs to the new acquisition.
+        // Keep this context even when we defer the final event until after cleanup.
+        self.acquisition_index = match &event.body {
+            EventBody::RecoveryRestarting(restart) => restart.next_acquisition_index,
+            _ => event.acquisition_index,
+        };
+        // A writer can still be reporting a recording made with older settings.
+        if event.body.segment().is_none() {
+            self.configuration_revision = event.configuration_revision;
+        }
         if let EventBody::ShutdownComplete(shutdown) = &event.body {
             self.shutdown = Some(shutdown.clone());
         } else {
@@ -243,4 +289,75 @@ fn a_panic_before_the_summary_keeps_the_counts_of_the_recordings() {
     let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!(last["summary"]["saved_valid"], 1);
     assert_eq!(last["acknowledgement_output"], "low");
+}
+
+#[cfg(test)]
+fn example(name: &str) -> Event {
+    let events = include_bytes!("../../../events/tests/session.jsonl");
+    cam_recorder_events::LogReader::new(&events[..])
+        .map(|entry| entry.content.unwrap().into_event().unwrap())
+        .find(|event| event.body.name() == name)
+        .unwrap()
+}
+
+#[test]
+fn command_events_follow_the_restart_even_before_startup_and_during_cleanup() {
+    use cam_recorder_events::{LogReader, StatusStream};
+
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut log = Log::start(file.reopen().unwrap(), &mut status).unwrap();
+    let mut restart = example("recovery-restarting");
+    restart.configuration_revision = 3;
+    (&mut log).append(&restart);
+    log.notice("Reopening");
+    let mut writer = example("writer-complete");
+    writer.acquisition_index = NonZeroU64::new(2).unwrap();
+    writer.monotonic_ns = HostNanos(MonotonicNanos::now().0);
+    (&mut log).append(&writer);
+    log.notice("Saving");
+    let mut end = example("shutdown-complete");
+    end.configuration_revision = 3;
+    end.monotonic_ns = HostNanos(MonotonicNanos::now().0);
+    (&mut log).append(&end);
+    log.notice("Cleanup");
+    log.close(None, Outputs::Safe).unwrap();
+
+    let bytes = std::fs::read(file.path()).unwrap();
+    let events: Vec<_> = LogReader::new(&bytes[..])
+        .map(|entry| {
+            let event = entry.content.unwrap().into_event().unwrap();
+            (
+                event.body.name(),
+                event.acquisition_index.get(),
+                event.configuration_revision,
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("recovery-restarting", 1, 3),
+            ("notice", 2, 3),
+            ("writer-complete", 2, writer.configuration_revision),
+            ("notice", 2, 3),
+            ("notice", 2, 3),
+            ("shutdown-complete", 2, 3),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_open_keeps_even_a_run_without_requests() {
+    use cam_recorder_events::StatusStream;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut run = RunDirectory::create(directory.path(), std::time::SystemTime::now()).unwrap();
+    let path = run.path().to_owned();
+    run.save_settings(0, "# synthetic settings").unwrap();
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let mut log = Log::start(run.create_log().unwrap(), &mut status).unwrap();
+    (&mut log).append(&example("recovery-retry"));
+    assert!(!log.close(Some(run), Outputs::Safe).unwrap());
+    assert!(path.join("runtime.jsonl").is_file());
 }
