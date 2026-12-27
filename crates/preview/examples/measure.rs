@@ -1,13 +1,17 @@
 //! Measures how long the thread that receives images is held up by the preview.
 //!
 //! ```text
-//! cargo run --release -p cam-recorder-preview --example measure -- [SECONDS]
+//! cargo run --release -p cam-recorder-preview --example measure -- [SECONDS] [CAMERAS]
 //! ```
 //!
 //! Groups of full-size images are offered at 200 Hz, without browsers, with four
 //! that read, and with four that stopped reading, each on an idle and on a busy
 //! computer. For comparison, the same thread also makes the reduced copies
-//! itself, which is the design that was not chosen.
+//! itself, which is the design that was not chosen, and only wakes a thread that
+//! does nothing. Waking the preview is the only system call in an offer, and a
+//! busy computer can suspend a thread there. The number of suspensions in the
+//! calls is shown. Run this with a normal priority: a program that has the lowest
+//! one already leaves no lower one to the preview.
 
 use cam_recorder_images::ImageLease;
 use cam_recorder_model::PixelFormat;
@@ -40,10 +44,15 @@ enum Browsers {
 fn main() {
     let seconds = std::env::args().nth(1);
     let seconds: u32 = seconds.map_or(5, |text| text.parse().expect("a number of seconds"));
+    let only = std::env::args().nth(2);
+    let only: Option<u8> = only.map(|text| text.parse().expect("a number of cameras"));
     println!(
-        "cameras format  computer browsers  design |  median    99.9 %   longest | waits | shown/s"
+        "cameras format  computer browsers  design |  median    99.9 %   longest | waits | suspended | shown/s"
     );
     for cameras in [2, 4] {
+        if only.is_some_and(|only| only != cameras) {
+            continue;
+        }
         for format in [PixelFormat::Mono8, PixelFormat::Mono12] {
             for is_busy in [false, true] {
                 let load = is_busy.then(Load::start);
@@ -51,6 +60,7 @@ fn main() {
                     measure(cameras, format, browsers, seconds, is_busy);
                 }
                 compare(cameras, format, seconds, is_busy);
+                wake(cameras, format, seconds, is_busy);
                 drop(load);
             }
         }
@@ -140,40 +150,63 @@ fn compare(count: u8, format: PixelFormat, seconds: u32, is_busy: bool) {
     report(count, format, is_busy, "-", "copy", times, waits, f64::NAN);
 }
 
+/// Wakes a thread that does nothing, 30 times per second.
+fn wake(count: u8, format: PixelFormat, seconds: u32, is_busy: bool) {
+    let (_settings, _cameras, groups) = groups(count, format);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let sleeper = thread::spawn({
+        let is_over = Arc::clone(&is_over);
+        move || {
+            while !is_over.load(Ordering::Relaxed) {
+                thread::park();
+            }
+        }
+    });
+    let mut number = 0;
+    let (times, waits) = offer_all(&groups, seconds, |_| {
+        number += 1;
+        if number % 7 == 0 {
+            sleeper.thread().unpark();
+        }
+    });
+    is_over.store(true, Ordering::Relaxed);
+    sleeper.thread().unpark();
+    sleeper.join().unwrap();
+    report(count, format, is_busy, "-", "wake", times, waits, f64::NAN);
+}
+
 /// The time of every call and how often this thread had to wait in one.
 fn offer_all(
     groups: &[ImageLease],
     seconds: u32,
     mut offer: impl FnMut(&ImageLease),
-) -> (Vec<Duration>, i64) {
+) -> (Vec<Duration>, [i64; 2]) {
     let period = Duration::from_secs(1) / RATE_HZ;
     let mut times = Vec::with_capacity((seconds * RATE_HZ) as usize);
-    let mut waits = 0;
+    let mut waits = [0; 2];
     let start = Instant::now();
     for number in 0..seconds * RATE_HZ {
         let due = start + period * number;
         thread::sleep(due.saturating_duration_since(Instant::now()));
         let group = &groups[number as usize % groups.len()];
-        let before = voluntary_switches();
+        let before = switches();
         let began = Instant::now();
         offer(group);
         times.push(began.elapsed());
-        waits += voluntary_switches() - before;
+        for (sum, (now, before)) in waits.iter_mut().zip(switches().into_iter().zip(before)) {
+            *sum += now - before;
+        }
     }
     (times, waits)
 }
 
-fn voluntary_switches() -> i64 {
+/// How often this thread waited, and how often it was suspended.
+fn switches() -> [i64; 2] {
     let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-    let line = status
-        .lines()
-        .find(|line| line.starts_with("voluntary_ctxt_switches"));
-    line.unwrap()
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .parse()
-        .unwrap()
+    ["voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:"].map(|name| {
+        let count = status.lines().find_map(|line| line.strip_prefix(name));
+        count.unwrap().trim().parse().unwrap()
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "one line of a table")]
@@ -184,13 +217,13 @@ fn report(
     browsers: &str,
     design: &str,
     mut times: Vec<Duration>,
-    waits: i64,
+    [waits, suspended]: [i64; 2],
     shown: f64,
 ) {
     times.sort();
     let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize].as_secs_f64() * 1e6;
     println!(
-        "{count:>7} {:<7} {:<8} {browsers:<9} {design:<6} | {:>7.1} {:>9.1} {:>9.1} us | {waits:>5} | {shown:>5.1}",
+        "{count:>7} {:<7} {:<8} {browsers:<9} {design:<6} | {:>7.1} {:>9.1} {:>9.1} us | {waits:>5} | {suspended:>9} | {shown:>5.1}",
         format.name(),
         if is_busy { "busy" } else { "idle" },
         at(0.5),
