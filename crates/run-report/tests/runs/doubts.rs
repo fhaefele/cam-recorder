@@ -140,10 +140,6 @@ fn every_event_that_is_not_known_to_be_harmless_counts() {
             json!({"reason": "runtime-log-failure"}),
         ),
         ("shutdown-requested", json!({"reason": "writer-failure"})),
-        (
-            "shutdown-requested",
-            json!({"reason": "acquisition-integrity-fault"}),
-        ),
         ("shutdown-requested", json!({"reason": "earthquake"})),
         (
             "failure",

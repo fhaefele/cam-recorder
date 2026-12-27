@@ -941,3 +941,56 @@ fn a_fault_counts_for_the_recordings_of_every_acquisition() {
     let expected = [("one", Doubtful), ("two", Valid)];
     assert_eq!(states(&report), expected, "{}", report.text());
 }
+
+/// Every event that tells of a fault speaks against the recordings that ended
+/// after it, wherever its line is.
+#[test]
+fn a_stop_for_a_fault_counts_like_the_fault() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let reason = json!({"reason": "acquisition-integrity-fault"});
+    run.event("shutdown-requested", reason.clone());
+    move_last(&mut run, "capture-complete", false, -1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+
+    // The fault before it is known to be harmless.
+    for (difference, state) in [(-1, Doubtful), (5, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", acquisition_error());
+        run.event("shutdown-requested", reason.clone());
+        move_last(&mut run, "capture-complete", false, difference);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{difference}");
+
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.recover();
+        let at = line_of(&run, "recovery-started");
+        let ended = line_of(&run, "capture-complete");
+        let time = run.events[ended]["monotonic_ns"].as_i64().unwrap();
+        run.events[at]["monotonic_ns"] = json!(time + difference);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{difference}");
+    }
+}
+
+/// Nothing tells what it was and when.
+#[test]
+fn a_stop_for_a_fault_that_no_line_tells_raises_doubt() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let reason = json!({"reason": "acquisition-integrity-fault"});
+    run.event("shutdown-requested", reason.clone());
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+
+    // Another thread can write the line of the fault later.
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("shutdown-requested", reason);
+    run.event("integrity-fault", acquisition_error());
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}

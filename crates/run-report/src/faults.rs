@@ -10,8 +10,8 @@ use crate::{
     problems::{plural, shortened},
 };
 use cam_recorder_events::{
-    CorrespondenceFault, DeviceNanos, EventBody, Fault, FaultEvidence, HostNanos,
-    IntegrityCounters, Record, SkippedFrameTriggers, TransportCounters,
+    CorrespondenceFault, DeviceNanos, EventBody, Fault, FaultEvidence, FrameLoss, HostNanos,
+    IntegrityCounters, Record, SkippedFrameTriggers, StopReason, TransportCounters,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -117,6 +117,10 @@ struct Acquisition {
     levels: BTreeMap<(Camera, Counter), Level>,
     /// The last successful reading of the counters.
     reading: Option<HostNanos>,
+    /// A line tells of a fault or a lost frame itself.
+    has_fault: bool,
+    /// The session was stopped for a fault.
+    stopped: Option<Position>,
     /// A line tells of a frame that did not arrive intact.
     has_loss: bool,
     /// The cameras that such lines name.
@@ -147,6 +151,20 @@ pub(crate) fn in_event(body: &EventBody) -> Vec<(&Fault, Place)> {
         EventBody::RecoveryFailed(event) => of_episode(&event.episode.fault),
         _ => Vec::new(),
     }
+}
+
+/// Whether there was a fault or a lost frame at the time of an event or before it,
+/// after which no recording of the acquisition is valid.
+fn is_after_fault(body: &EventBody) -> bool {
+    stops_for_fault(body)
+        || matches!(body, EventBody::FrameLoss(FrameLoss::Observed(_)))
+        || in_event(body)
+            .iter()
+            .any(|(_, place)| *place != Place::Session)
+}
+
+fn stops_for_fault(body: &EventBody) -> bool {
+    matches!(body, EventBody::ShutdownRequested(stop) if stop.reason == StopReason::IntegrityFault)
 }
 
 impl Faults {
@@ -250,9 +268,24 @@ impl Faults {
         }
     }
 
-    /// Notes the time of a fault or a lost frame. Returns the recordings that ended
-    /// later although their lines come first.
-    pub(crate) fn happened(&mut self, at: Position, record: &Record) -> Vec<(usize, Doubt)> {
+    /// Notes the time of an event if it tells of a fault or a lost frame. Returns the
+    /// recordings that ended later although their lines come first.
+    pub(crate) fn happened(
+        &mut self,
+        at: Position,
+        record: &Record,
+        body: &EventBody,
+    ) -> Vec<(usize, Doubt)> {
+        if !is_after_fault(body) {
+            return Vec::new();
+        }
+        if let Some(acquisition) = self.acquisition(record.acquisition_index) {
+            if stops_for_fault(body) {
+                acquisition.stopped.get_or_insert(at);
+            } else {
+                acquisition.has_fault = true;
+            }
+        }
         let time = Some(record.monotonic_ns);
         if time >= self.latest_end {
             return Vec::new();
@@ -264,6 +297,16 @@ impl Faults {
         }
         self.latest_end = time;
         affected
+    }
+
+    /// Notes the end of the log. The line of a fault can come after the one that
+    /// tells that the session stops for it.
+    pub(crate) fn finish(&mut self) {
+        for acquisition in self.acquisitions.values_mut() {
+            if let Some(at) = acquisition.stopped.filter(|_| !acquisition.has_fault) {
+                acquisition.everywhere.get_or_insert(hidden(at));
+            }
+        }
     }
 
     /// Notes that the counters can begin again. The frame numbers of a fault need
@@ -399,16 +442,15 @@ impl Faults {
             // The same facts again can only be the same fault.
             return false;
         }
-        let hidden = format!("{at} tells of a fault that has no line of its own");
         if place == Place::Session {
-            self.doubt_everything(hidden);
+            self.doubt_everything(hidden(at));
             return true;
         }
         let Some(acquisition) = self.acquisition(index) else {
             return true;
         };
         if place == Place::Acquisition {
-            acquisition.everywhere.get_or_insert(hidden);
+            acquisition.everywhere.get_or_insert_with(|| hidden(at));
         }
         match &fault.evidence {
             // They are found in the frames that they are about.
@@ -569,6 +611,10 @@ impl Acquisition {
         let taken = self.ended.drain(from..);
         taken.map(move |(recording, _)| (recording, doubt))
     }
+}
+
+fn hidden(at: Position) -> String {
+    format!("{at} tells of a fault that has no line of its own")
 }
 
 /// Not known of a frame is not above.

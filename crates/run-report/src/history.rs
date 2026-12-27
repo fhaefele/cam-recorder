@@ -215,6 +215,7 @@ impl History {
                 problem => problems.error(damaged(entry.line, &problem)),
             }
         }
+        history.faults.finish();
         history.end = reader.session_end();
         for (path, result) in reader.recordings() {
             let id = EventId::new(path).ok();
@@ -366,13 +367,8 @@ impl History {
     }
 
     fn faults(&mut self, at: Position, record: &Record, body: &EventBody, problems: &mut Problems) {
-        if matches!(
-            body,
-            EventBody::IntegrityFault(_) | EventBody::FrameLoss(FrameLoss::Observed(_))
-        ) {
-            let affected = self.faults.happened(at, record);
-            self.doubt(affected);
-        }
+        let affected = self.faults.happened(at, record, body);
+        self.doubt(affected);
         match body {
             EventBody::FrameLoss(FrameLoss::Observed(loss)) => {
                 let camera = std::slice::from_ref(&loss.camera_id);
