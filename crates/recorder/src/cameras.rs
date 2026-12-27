@@ -1,10 +1,14 @@
 //! The boundary between the commands and the work with cameras.
 
-use crate::{HardwareFindings, Inventory, hardware::UNKNOWN_OUTPUTS};
+use crate::{HardwareFindings, Inventory, hardware::unknown_outputs};
 use cam_recorder_config::LoadedSession;
-use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus, error_text};
+use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus, error_text, write_text};
 use cam_recorder_requests::{Input, StopSignals};
-use std::{io, sync::mpsc::Receiver};
+use std::{
+    io,
+    sync::mpsc::{self, Receiver},
+    thread,
+};
 
 /// What the commands need from the cameras.
 ///
@@ -119,27 +123,59 @@ impl<T> Searched<T> {
         search: impl FnOnce() -> Self,
     ) -> Result<(T, Option<String>), Failure> {
         let (signals, inputs) = StopSignals::install().map_err(|error| no_signals(&error))?;
-        let Self { mut found, outputs } = search();
-        if signals.is_stopping() {
-            found = Err(match inputs.try_recv() {
+        let (sender, stop) = mpsc::channel();
+        let notice = thread::Builder::new()
+            .name("search-stop".into())
+            .spawn(move || announce_stop(inputs, sender))
+            .map_err(|error| no_signals(&error))?;
+
+        let Self { found, outputs } = search();
+        let stopping = signals.is_stopping();
+        let (error, search_error) = if stopping {
+            let stop = match stop.recv() {
                 Ok(Input::Failed(error)) => DiscoveryError::Failed(error_text(&error)),
                 _ => DiscoveryError::Interrupted,
-            });
-        }
-        match found {
-            Ok(found) => Ok((found, outputs)),
-            Err(error) => {
-                let mut failure = error.into_failure(interrupted);
-                let reasons = failure.reason.into_iter().chain(outputs);
-                let reasons: Vec<_> = reasons.collect();
-                failure.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
-                // Another Ctrl+C must not cut off what is said now.
-                if failure.outcome == Outcome::Interrupted {
-                    signals.keep_until_exit(failure.outcome.exit_code());
-                }
-                Err(failure)
+            };
+            let reason = match found {
+                Err(DiscoveryError::Failed(reason)) => Some(reason),
+                _ => None,
+            };
+            (stop, reason)
+        } else {
+            match found {
+                Ok(found) => return Ok((found, outputs)),
+                Err(error) => (error, None),
             }
+        };
+        let mut failure = error.into_failure(interrupted);
+        let reasons = failure
+            .reason
+            .into_iter()
+            .chain(search_error)
+            .chain(outputs);
+        let reasons: Vec<_> = reasons.collect();
+        failure.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        // Another Ctrl+C must not cut off what is said now.
+        if failure.outcome == Outcome::Interrupted {
+            signals.keep_until_exit(failure.outcome.exit_code());
         }
+        if stopping {
+            let _ = notice.join();
+        }
+        Err(failure)
+    }
+}
+
+/// The search must finish even when the operator interrupts it. Forward the
+/// input before writing anything so a stalled stderr cannot delay the exit timer.
+fn announce_stop(inputs: Receiver<Input>, stop: mpsc::Sender<Input>) {
+    let Ok(input) = inputs.recv() else {
+        return;
+    };
+    let interrupted = matches!(input, Input::Stop(_));
+    if stop.send(input).is_ok() && interrupted {
+        let line = b"Ending the hardware search. Waiting for the frame grabber to be released.\n";
+        let _ = write_text(&mut io::stderr(), line);
     }
 }
 
@@ -151,8 +187,9 @@ pub(crate) fn unsafe_outputs(outputs: String) -> Failure {
 
 fn no_signals(error: &io::Error) -> Failure {
     let reason = format!(
-        "could not receive signals: {}; {UNKNOWN_OUTPUTS}",
-        error_text(error)
+        "could not receive signals: {}; {}",
+        error_text(error),
+        unknown_outputs()
     );
     DiscoveryError::Failed(reason).into_failure("")
 }
@@ -268,6 +305,57 @@ fn without_reason(outcome: Outcome, label: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_reports_progress_and_keeps_the_search_failure() {
+        use std::{
+            env,
+            io::{BufRead, BufReader, Read, Write},
+            process::{Command, Stdio},
+        };
+
+        // Keep the signal handlers in their own process. The search cannot end
+        // until the parent has seen the notice on stderr.
+        const CHILD: &str = "TEST_SEARCH_INTERRUPTION";
+        if env::var_os(CHILD).is_some() {
+            let failure = Searched::<()>::wait_for("Search interrupted", || {
+                // SAFETY: The signal handler is installed for the search.
+                unsafe { libc::raise(libc::SIGINT) };
+                io::stdin().read_exact(&mut [0]).unwrap();
+                Searched {
+                    found: Err(DiscoveryError::Failed("camera did not answer".into())),
+                    outputs: Some("pulses may still be on".into()),
+                }
+            })
+            .unwrap_err();
+            assert_eq!(failure.outcome, Outcome::Interrupted);
+            let reason = failure.reason.unwrap();
+            assert!(reason.contains("camera did not answer"), "{reason}");
+            assert!(reason.contains("pulses may still be on"), "{reason}");
+            return;
+        }
+
+        let mut child = Command::new("timeout")
+            .args(["--signal=KILL", "15"])
+            .arg(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cameras::tests::interruption_reports_progress_and_keeps_the_search_failure",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut notice = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut notice)
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"!");
+        let status = child.wait().unwrap();
+        assert!(notice.contains("Ending the hardware search"), "{notice}");
+        assert!(status.success(), "{status}");
+    }
 
     #[test]
     fn every_failure_has_its_documented_outcome_and_text() {
