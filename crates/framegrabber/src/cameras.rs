@@ -100,7 +100,7 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
     }
 
     fn stop_triggers(&self) -> Result<(), CameraError> {
-        self.named(stop_generators(&self.grabber))
+        self.named(stop_generators(&self.grabber, Some(self.generator)))
     }
 
     fn wait_image(
