@@ -39,6 +39,9 @@ pub enum RestartRefused {
     SegmentPending,
     /// Late data of the running acquisition would count for the next one.
     SameCapture,
+    /// A recovery needs the window from before. Segments with another one may still hold
+    /// their images, and only camera tuning waits for these.
+    OtherWindow,
     Start(StartRefused),
 }
 
@@ -50,6 +53,7 @@ impl fmt::Display for RestartRefused {
             Self::RequestPending => REQUEST_PENDING,
             Self::SegmentPending => "an accepted segment was not handed over yet",
             Self::SameCapture => "the next acquisition has the number of the running one",
+            Self::OtherWindow => "a recovery cannot change the recording window",
             Self::Start(refused) => return refused.fmt(f),
         })
     }

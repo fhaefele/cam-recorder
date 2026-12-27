@@ -782,7 +782,7 @@ impl<H> Selector<H> {
     }
 
     /// The pulses start again, for a recovery or with settings from camera
-    /// tuning. Groups are counted from 0, and nothing of the previous
+    /// tuning. Only tuning can change the window. Groups are counted from 0, and nothing of the previous
     /// acquisition is used, including its rejected requests.
     ///
     /// End the acquisition and hand over every captured segment before. The
@@ -810,6 +810,10 @@ impl<H> Selector<H> {
         if start.capture == self.acquisition.evidence.pairing.capture() {
             return Err(RestartRefused::SameCapture);
         }
+        let is_recovery = matches!(self.phase, Phase::Recovering { .. });
+        if is_recovery && start.window != self.acquisition.window {
+            return Err(RestartRefused::OtherWindow);
+        }
         let next = Acquisition::new(self.camera_ids.len(), start)?;
         for segment in &mut self.handed_over {
             if let Standing::Current(claim) = &segment.standing {
@@ -817,7 +821,7 @@ impl<H> Selector<H> {
                 segment.standing = Standing::Settled(outcome);
             }
         }
-        if let Phase::Recovering { .. } = self.phase {
+        if is_recovery {
             // Startup proved again that the output is low.
             self.output = Output::Ready;
         }

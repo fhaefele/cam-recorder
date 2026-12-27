@@ -412,6 +412,38 @@ fn an_acquisition_starts_only_with_its_own_number_and_counts() {
     rig.restart(window(1, 1)).unwrap();
 }
 
+/// The images of the last recording are still in use, and the pool has no room for a longer
+/// history next to them.
+#[test]
+fn a_recovery_keeps_the_window() {
+    let mut rig = Rig::new(2, 0, 20, 2);
+    rig.trigger();
+    rig.groups(20);
+    let being_written = rig.hand_over().unwrap();
+    rig.fault("cable", rig.next_group, AfterFault::Recover);
+    assert!(!rig.end());
+    let restarted = rig.restart(window(14, 1));
+    assert_eq!(restarted, Err(RestartRefused::OtherWindow));
+    rig.restart(window(0, 20)).unwrap();
+    drop(being_written);
+
+    // Tuning has waited for the images. If it is interrupted, it can go on with another
+    // window.
+    let mut rig = Rig::new(2, 0, 20, 2);
+    rig.selector.begin_tuning().unwrap();
+    rig.fault("cable", rig.next_group, AfterFault::Recover);
+    assert!(!rig.end());
+    let restarted = rig.restart(window(14, 1));
+    assert_eq!(restarted, Err(RestartRefused::OtherWindow));
+    rig.restart(window(0, 20)).unwrap();
+    rig.settle();
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    assert_eq!(rig.selector.state(), State::Tuning);
+    assert!(!rig.end());
+    rig.restart(window(14, 1)).unwrap();
+}
+
 /// Nothing that is read later could prove a recording.
 #[test]
 fn an_acquisition_does_not_start_with_a_count_that_the_counter_cannot_show() {

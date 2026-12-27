@@ -1080,16 +1080,21 @@ impl Session {
         settle: bool,
         last: LastData,
     ) {
-        let window = match self.rig.selector.state() {
-            State::Tuning => window(pre, post),
-            State::Recovering => self.window,
-            _ => return,
-        };
+        if !matches!(self.rig.selector.state(), State::Tuning | State::Recovering) {
+            return;
+        }
         self.end_acquisition(counts, last);
         if self.stopped {
             // The last groups have shown a fault.
             assert_eq!(self.rig.selector.state(), State::Stopping);
             return;
+        }
+        let mut window = window(pre, post);
+        // The end can have interrupted the tuning.
+        if self.rig.selector.state() == State::Recovering && window != self.window {
+            let refused = self.rig.restart(window);
+            assert_eq!(refused, Err(RestartRefused::OtherWindow));
+            window = self.window;
         }
         self.rig.restart(window).unwrap();
         self.rig.reads = reads;
