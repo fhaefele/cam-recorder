@@ -38,7 +38,7 @@ use crate::{
 /// without which the terminal would not come back after one.
 ///
 /// `SIGHUP` stays ignored if it was ignored when the program started, as `nohup`
-/// does.
+/// does. Closing the terminal then ends only the keyboard.
 #[derive(Debug)]
 pub struct StopSignals {
     pub(crate) shared: Arc<Handling>,
@@ -47,6 +47,7 @@ pub struct StopSignals {
 #[derive(Debug)]
 pub(crate) struct Handling {
     pub inputs: Sender<Input>,
+    pub stop_on_hangup: bool,
     thread: Option<JoinHandle<()>>,
     pipe: &'static Pipe,
     /// Those of a crash are here and not in the keyboard, so that they are there until the
@@ -73,7 +74,8 @@ impl StopSignals {
     pub fn install() -> io::Result<(Self, Receiver<Input>)> {
         let claim = claim()?;
         let mut signals = vec![libc::SIGINT, libc::SIGTERM];
-        if !is_ignored(libc::SIGHUP)? {
+        let stop_on_hangup = !is_ignored(libc::SIGHUP)?;
+        if stop_on_hangup {
             signals.push(libc::SIGHUP);
         }
         let stdin = io::stdin().as_fd().try_clone_to_owned()?;
@@ -82,6 +84,7 @@ impl StopSignals {
         let (pipe, stop) = forward_to_pipe(&signals)?;
         let mut handling = Handling {
             inputs: inputs.clone(),
+            stop_on_hangup,
             thread: None,
             pipe,
             _handlers: [
