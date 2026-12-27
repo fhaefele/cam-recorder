@@ -19,6 +19,9 @@ pub(crate) const CHUNK_ROWS: usize = 256;
 /// Compressed chunks that may wait for the disk, for each thread.
 const CHUNKS_PER_THREAD: usize = 2;
 /// After so many chunks the images so far can be found in the file.
+///
+/// The library writes the index in several parts, each node before new ones
+/// below it. If the process is killed between them, the index is damaged.
 const CHUNKS_PER_FLUSH: u64 = 128;
 
 pub(super) fn chunk_rows(camera: &CameraContent) -> usize {
