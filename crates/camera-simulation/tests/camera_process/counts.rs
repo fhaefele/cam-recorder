@@ -291,6 +291,38 @@ fn images_that_are_still_on_their_way_are_not_lost() {
     }
 }
 
+/// The first stop has read its counts already when the call fails, so no fault is sent.
+#[test]
+fn a_failed_image_without_a_number_is_uncertain_also_after_a_stop() {
+    let bench = Bench::new();
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 1,
+    };
+    let long = Fault::Slow(Duration::from_millis(1500));
+    let faults = [long, Fault::Fail("no buffer".to_owned())];
+    let mut recorder = Recorder::start(Script {
+        faults: faults.map(|fault| PlannedFault::new(step, fault)).into(),
+        ..bench.script()
+    });
+    let pool = recorder.default_capture(&request(2));
+    bench.wait_for_board("the call", |board| board.has_begun(step));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let given_up = loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => break end.unwrap(),
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(given_up.acquisition_stopped.is_err());
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, end) = stop(&mut recorder, &pool);
+    assert_eq!(end.acquisition_stopped, Ok(()));
+    assert!(!end.boundaries.is_complete, "{end:?}");
+}
+
 /// The counter has made a whole turn then, so missing images can look like none.
 #[test]
 fn equal_numbers_are_no_reason_to_stop_early_once_the_counter_can_have_wrapped() {

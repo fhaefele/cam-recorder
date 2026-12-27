@@ -537,9 +537,9 @@ impl<C: Cameras> Context<C> {
         // The last counts have an image of the fault only if the fault is not sent, so
         // no reading may come in between.
         let mut sent = self.sent();
+        sent.is_uncertain |= fault.images().any(|(_, image)| image.number.is_none());
         if !sent.is_final {
-            for (camera, image) in fault.images() {
-                sent.is_uncertain |= image.number.is_none();
+            for (camera, _) in fault.images() {
                 let images = sent.images.entry(camera).or_default();
                 images.in_hand = 0;
                 images.reported += 1;
