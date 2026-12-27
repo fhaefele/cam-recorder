@@ -242,9 +242,9 @@ pub struct StopCapture {
     ///
     /// The last pair of readings can begin at its end, and afterwards the threads of the
     /// capture have one more second to end, also if one of them hangs that only reads
-    /// something. So the answer can take this limit, one
-    /// [quiet time](StartCapture::quiet) and a second, and the time to switch the pulses
-    /// off and to read the counts.
+    /// something. A reading can wait one [quiet time](StartCapture::quiet) for an image that
+    /// is being taken. So the answer can take this limit, two quiet times and a second, and
+    /// the time to switch the pulses off and to read the counts.
     pub limit: Duration,
 }
 

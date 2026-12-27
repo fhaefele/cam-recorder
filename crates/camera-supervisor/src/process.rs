@@ -559,11 +559,12 @@ impl<'a> CameraProcess<'a> {
 
     /// How long a stop may take that has this limit itself.
     fn stop_limit(&self, own: Duration) -> Duration {
-        // The last pair of readings can begin at the end of the limit.
+        // The last pair of readings can begin at the end of the limit, and the second one can
+        // wait as long as the pause between them for an image that is being taken.
         // The answer to a start can still be on its way.
         let requested = self.requested.unwrap_or_default();
         let quiet = self.running.quiet.max(requested.quiet);
-        let own = own.saturating_add(quiet);
+        let own = own.saturating_add(quiet.saturating_mul(2));
         self.supervisor.limits.stop.saturating_add(own)
     }
 
