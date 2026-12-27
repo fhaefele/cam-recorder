@@ -11,6 +11,10 @@ use std::{
 const LONGEST_DELAY: Duration = Duration::from_secs(5);
 /// A browser that reads more slowly on the whole is given up.
 const SLOWEST_BYTES_PER_SECOND: u64 = 1 << 20;
+/// The most that is written at once. On macOS, the time limit of a write starts
+/// again whenever the browser takes a part of it, so a browser that reads a little
+/// now and then could hold a large one for minutes.
+const LARGEST_WRITE: usize = 64 << 10;
 
 /// Pages run no script and show no image from elsewhere, and no other page can
 /// embed them or read what the server sends.
@@ -94,7 +98,7 @@ impl Response {
                     return Err(ErrorKind::TimedOut.into());
                 }
                 stream.set_write_timeout(Some(remaining))?;
-                match stream.write(piece) {
+                match stream.write(&piece[..piece.len().min(LARGEST_WRITE)]) {
                     Ok(0) => return Err(ErrorKind::WriteZero.into()),
                     Ok(count) => {
                         sent += count as u64;
