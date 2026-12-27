@@ -109,7 +109,7 @@ impl Installation {
             };
         let (build, reason) = match self.find(github, wanted, &settings, before)? {
             Found::Other { build, note } => {
-                build.check_available()?;
+                build.check_available(&self.computer)?;
                 return Ok(Decision::Install {
                     build,
                     problem: None,
@@ -133,7 +133,7 @@ impl Installation {
                         self.build_of(github, &version, channel)?
                     }
                 };
-                build.check_available()?;
+                build.check_available(&self.computer)?;
                 Ok(Decision::Install {
                     note: Some(format!(
                         "{} was installed again, because {problem}",

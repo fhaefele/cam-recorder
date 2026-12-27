@@ -937,10 +937,15 @@ fn a_damaged_main_build_without_gh_can_be_replaced_by_a_named_release() {
         .unwrap();
     fs::remove_file(scene.active().join("cam-recorder")).unwrap();
     offer_main(&scene, &commit(NEW));
+    let release = scene.release(OLD);
+    let stable = from(Channel::Stable);
+    let plan = installation.plan_install(&Source::Loaded(release.clone()), &stable);
     let error = installation
-        .install_loaded(&scene.release(OLD), &from(Channel::Stable))
+        .install_loaded(&release, &stable)
         .unwrap_err()
         .to_string();
+    assert_eq!(plan.unwrap_err().to_string(), error);
+    assert_eq!(installation.plan_repair().unwrap_err().to_string(), error);
     assert!(
         error.contains("gh") && error.contains("--version"),
         "{error}"

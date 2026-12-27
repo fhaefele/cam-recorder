@@ -930,7 +930,7 @@ impl Installation {
         let build = self
             .build_of(&self.github(PATIENCE), name, settings.channel)
             .map_err(|error| self.repair_error(error, settings))?;
-        build.check_available()?;
+        build.check_available(&self.computer)?;
         let mut options = Options::default();
         if let Some(program) = self.kept_camera_program(Some(name), &build, &options)? {
             options.cameras = Cameras::Ready(program);
