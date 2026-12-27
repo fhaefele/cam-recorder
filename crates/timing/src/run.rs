@@ -203,7 +203,7 @@ pub struct RunEnd {
 ///
 /// The comparison covers a segment if every camera has shown this in the last group of the
 /// segment or a later one. If a frame ended before its own pulse could have caused it, or
-/// a reading finds fewer pulses than groups received before it, that is a
+/// a reading does not count a pulse whose frames had ended long enough before, that is a
 /// [contradiction](Self::contradiction).
 ///
 /// This needs the following, and nothing about delays or jitter:

@@ -939,6 +939,19 @@ fn a_group_without_a_pulse_of_its_own_is_a_contradiction() {
     }
 }
 
+/// Exposure and readout are over sooner than the counter may show the pulse. So there are
+/// readings that find fewer pulses than groups received before.
+#[test]
+fn a_frame_that_comes_before_the_counter_shows_its_pulse_is_no_contradiction() {
+    let mut camera = Camera::steady(40);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let mut rig = Rig::at(200.0, vec![camera; 2]);
+    rig.early_ns = 150_000;
+    let (run, _, fault) = play(&rig);
+    assert_eq!((fault, run.contradiction()), (None, None));
+    assert_eq!(judge(START..40, &run), SegmentProof::Proven);
+}
+
 #[test]
 fn frames_that_were_lost_or_not_observed_do_not_refute_the_run() {
     let segment = START..START + 10;

@@ -148,8 +148,11 @@ impl RunningComparison {
         // All transfers of the group had ended when the program had its frames.
         let since_ns = signed_ns(began, latest.received);
         let read_ns = i128::from(ended_ns) + at_least(since_ns);
-        if since_ns >= 0 && pulses <= latest.group {
-            // Each of these groups needed a pulse of its own.
+        // Each of these groups needed a pulse of its own.
+        let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
+        let pulse_ns = cameras.map(|(&ended, &frame_end)| latest_pulse_ns(ended, frame_end));
+        let is_counted = pulse_ns.min().is_some_and(|pulse_ns| pulse_ns <= read_ns);
+        if is_counted && pulses <= latest.group {
             let group = latest.group;
             let fewer = Contradiction::FewerPulsesThanGroups { group, pulses };
             self.contradiction.get_or_insert(fewer);
@@ -209,7 +212,7 @@ impl RunningComparison {
         let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
         let cameras = self.shown.iter_mut().zip(cameras).enumerate();
         for (camera, (shown, (&ended_ns, &frame_end_ns))) in cameras {
-            let latest_pulse_ns = i128::from(ended_ns) - i128::from(frame_end_ns) + EARLIEST_END_NS;
+            let latest_pulse_ns = latest_pulse_ns(ended_ns, frame_end_ns);
             if latest_pulse_ns < own_ns {
                 let early = Contradiction::FrameBeforePulse {
                     camera,
@@ -222,6 +225,11 @@ impl RunningComparison {
             }
         }
     }
+}
+
+/// The latest time at which the counter showed the pulse of a frame that ended then.
+fn latest_pulse_ns(ended_ns: u64, frame_end_ns: i64) -> i128 {
+    i128::from(ended_ns) - i128::from(frame_end_ns) + EARLIEST_END_NS
 }
 
 /// The least time on the clock of the transfers if the host measured this one. Both
