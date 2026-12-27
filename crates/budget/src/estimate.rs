@@ -58,6 +58,23 @@ pub struct Budget {
     slots: u128,
 }
 
+/// Hardware IDs of the cameras whose number of buffers is unknown. This is also known
+/// about a session that is too large for a [`Budget`].
+pub fn unknown_buffer_counts(
+    settings: &Settings,
+    buffer_counts: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let ids = settings.cameras.values().map(|camera| &camera.hardware_id);
+    ids.filter(|id| known_buffer_count(buffer_counts, id).is_none())
+        .cloned()
+        .collect()
+}
+
+fn known_buffer_count(buffer_counts: &BTreeMap<String, u64>, hardware_id: &str) -> Option<u64> {
+    let count = buffer_counts.get(hardware_id).copied();
+    count.filter(|&count| count > 0)
+}
+
 impl Budget {
     /// `buffer_counts` holds the SDK buffers of each camera by hardware ID.
     pub fn new(
@@ -85,7 +102,6 @@ impl Budget {
         let mut group = 0_u128;
         let mut chunked_group = 0_u128;
         let mut buffers = 0_u128;
-        let mut unknown_buffer_counts = Vec::new();
         for camera in settings.cameras.values() {
             let region = camera.settings.readout_region;
             let height = u128::from(region.height());
@@ -95,12 +111,8 @@ impl Budget {
             let stored_rows = height.next_multiple_of(CHUNK_ROWS.min(height));
             group = group.checked_add(image)?;
             chunked_group = chunked_group.checked_add(row.checked_mul(stored_rows)?)?;
-            match buffer_counts.get(&camera.hardware_id) {
-                None | Some(0) => unknown_buffer_counts.push(camera.hardware_id.clone()),
-                Some(&count) => {
-                    buffers = buffers.checked_add(image.checked_mul(u128::from(count))?)?;
-                }
-            }
+            let count = known_buffer_count(buffer_counts, &camera.hardware_id).unwrap_or(0);
+            buffers = buffers.checked_add(image.checked_mul(u128::from(count))?)?;
         }
 
         let segment = group.checked_mul(frames)?;
@@ -145,7 +157,7 @@ impl Budget {
             recording_file_bytes: file,
             disk_total_bytes: file.checked_mul(capacity)?,
             shared_memory_bytes: shared,
-            unknown_buffer_counts,
+            unknown_buffer_counts: unknown_buffer_counts(settings, buffer_counts),
             slots,
         })
     }
