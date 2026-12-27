@@ -45,6 +45,7 @@ mod observed;
 mod recording;
 pub mod report;
 mod session_file;
+pub mod stored_text;
 mod timeline;
 mod value;
 
@@ -53,6 +54,7 @@ pub use contents::{
     Camera, CompletionState, Compression, Configuration, Contents, Counts, Observations, Omitted,
     Rejections, StoredImages, StoredJson, Trigger, Window,
 };
+pub use file::open_regular;
 pub use file_state::FileState;
 pub use findings::{Finding, Findings, Impact};
 pub use images::{FrameError, Samples};

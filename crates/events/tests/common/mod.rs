@@ -3,9 +3,39 @@
 mod recorder;
 mod verdict;
 
-use cam_recorder_events::{Event, LogReader, Record};
+use cam_recorder_events::{Event, LogReader, Record, StatusStream};
+use std::{
+    fs::File,
+    io::{self, PipeReader, Read},
+    thread::{self, JoinHandle},
+};
+
 pub use recorder::{Accepted, RUN, Recorder, log_with, text};
 pub use verdict::{judge, judge_log, read};
+
+/// A stream, and what its reader gets.
+pub fn pipe() -> (PipeReader, StatusStream) {
+    let (reader, writer) = io::pipe().unwrap();
+    #[cfg(unix)]
+    let writer = std::os::fd::OwnedFd::from(writer);
+    #[cfg(windows)]
+    let writer = std::os::windows::io::OwnedHandle::from(writer);
+    (reader, StatusStream::new(File::from(writer)))
+}
+
+/// A stream that is read at once, and all of its text when it has ended.
+///
+/// A stream only waits a moment for its end. A file on a slow disk could still
+/// be written then, while the test already reads it.
+pub fn read_stream() -> (JoinHandle<String>, StatusStream) {
+    let (mut reader, stream) = pipe();
+    let text = thread::spawn(move || {
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        text
+    });
+    (text, stream)
+}
 
 /// A session with every kind of event. It was not written by this crate.
 pub const SESSION: &str = include_str!("../session.jsonl");

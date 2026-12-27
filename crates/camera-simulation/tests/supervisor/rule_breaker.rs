@@ -10,9 +10,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraError, CaptureEnd, CaptureStart, CompletedGroup, Frame, FrameFacts,
-    FromCameras, Hello, MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries,
-    ReleaseReport, ToCameras, encode, send_all,
+    BoardFacts, BoundaryReading, CameraError, CaptureEnd, CaptureStart, CompletedGroup, Frame,
+    FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos, OpenRequest, Opened,
+    QuietBoundaries, ReleaseReport, ToCameras, encode, send_all,
 };
 use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
@@ -111,7 +111,14 @@ fn is_started_as_a_camera_process() {
 }
 
 fn opened() -> Opened {
+    let synthetic = || "synthetic".to_owned();
     Opened {
+        board: BoardFacts {
+            serial: synthetic(),
+            model: synthetic(),
+            applet: synthetic(),
+            sdk_version: synthetic(),
+        },
         applied: Readback {
             frame_rate_hz: 200.0,
             pulse_width_us: 20.0,

@@ -1,10 +1,11 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     num::NonZeroU64,
     ops::Deref,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -16,10 +17,14 @@ use crate::{
     error::ConfigError,
     filename::StemValues,
     number::Number,
-    parse, render,
+    parse,
+    render::{self, Tables},
     settings::{CameraSettings, Settings},
     table::FloatLimits,
 };
+
+/// How far a frame rate can be off by the noise of a calculation, as a share of it.
+const FRAME_RATE_NOISE: f64 = 1e-9;
 
 /// A complete session file whose recording directory is still as written.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,7 +61,8 @@ impl DeclaredSession {
     /// which becomes part of the canonical JSON and its hash.
     ///
     /// One directory must not give several hashes, so a path with `.`, `..` or
-    /// a superfluous slash is refused. Links are for the caller to resolve.
+    /// a superfluous slash is refused. Links are for the caller to resolve. The
+    /// path has the form of Unix on every system.
     pub fn with_directory(self, directory: &Path) -> Result<RequestedSession, ConfigError> {
         Session::new(self.settings, directory).map(RequestedSession)
     }
@@ -122,8 +128,7 @@ impl RequestedSession {
             formats.insert(camera.hardware_id.clone(), reported.pixel_format);
         }
         settings.pixel_format = common_format(formats)?;
-        check_filename(&settings)?;
-        Ok(AppliedSession(Session::new(settings, &self.0.directory)?))
+        Ok(AppliedSession(self.0.with_settings(settings)?.0))
     }
 }
 
@@ -221,21 +226,19 @@ pub struct Session {
 impl Session {
     fn new(settings: Settings, directory: &Path) -> Result<Self, ConfigError> {
         let refuse = |problem| ConfigError::new("recording.directory", problem);
-        if !directory.is_absolute() {
-            return Err(refuse("must resolve to an absolute path"));
-        }
-        let climbs = directory
-            .components()
-            .any(|part| part == Component::ParentDir);
-        let normal: PathBuf = directory.components().collect();
-        if climbs || normal.as_os_str() != directory.as_os_str() {
+        let text = directory
+            .to_str()
+            .ok_or_else(|| refuse("must resolve to a UTF-8 path"))?;
+        // It is a path of the computer that records, whatever system reads it.
+        let inner = text
+            .strip_prefix('/')
+            .ok_or_else(|| refuse("must resolve to an absolute path"))?;
+        let mut names = inner.split('/').filter(|_| !inner.is_empty());
+        if names.any(|name| matches!(name, "" | "." | "..")) {
             return Err(refuse(
                 "must resolve to a path without ., .. or extra slashes",
             ));
         }
-        let text = directory
-            .to_str()
-            .ok_or_else(|| refuse("must resolve to a UTF-8 path"))?;
         if text.contains('\0') {
             return Err(refuse("must not contain a NUL character"));
         }
@@ -270,8 +273,71 @@ impl Session {
         })
     }
 
+    /// The same session with other settings.
+    pub(crate) fn with_settings(
+        &self,
+        settings: Settings,
+    ) -> Result<RequestedSession, ConfigError> {
+        check_filename(&settings)?;
+        Self::new(settings, &self.directory).map(RequestedSession)
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Whether a session file with these settings needs no change to give the `other`
+    /// ones, and the other way round.
+    ///
+    /// This is equality, but for a frame rate that [`Self::has_frame_rate`].
+    pub fn has_same_settings(&self, other: &Self) -> bool {
+        if self.canonical_json == other.canonical_json {
+            return true;
+        }
+        if !other.has_frame_rate(self.settings.hardware.frame_rate_hz) {
+            return false;
+        }
+        let mut settings = self.settings.clone();
+        settings.hardware.frame_rate_hz = other.settings.hardware.frame_rate_hz;
+        render::canonical_json(&settings, &self.directory_text()) == other.canonical_json
+    }
+
+    /// Whether these settings are the same ones with the frame rate `rate`.
+    ///
+    /// It must differ only by the noise of a calculation: a board that was set to
+    /// 59.94 Hz reports 59.939999999999976 Hz. And each timing limit must be met by both
+    /// rates or by none, because only one of them could start a recording otherwise.
+    ///
+    /// This is the one rule for a change of the rate, for a session file as well as for
+    /// a draft. It makes no difference which of the two rates these settings have.
+    pub fn has_frame_rate(&self, rate: f64) -> bool {
+        let own = self.settings.hardware.frame_rate_hz;
+        if (own - rate).abs() > own.abs().max(rate.abs()) * FRAME_RATE_NOISE {
+            return false;
+        }
+        let mut other = self.settings.clone();
+        other.hardware.frame_rate_hz = rate;
+        let limits = self.settings.timing_limits().into_iter();
+        limits
+            .zip(other.timing_limits())
+            .all(|(now, then)| then.is_met() == now.is_met())
+    }
+
+    /// Every key of a session file with the value that it has here, all defaults
+    /// included and repeated for each camera.
+    pub fn tables(&self) -> Tables {
+        render::tables(&self.settings, &self.directory_text())
+    }
+
+    /// The same values as in [`Self::tables`], but one that more than half of the
+    /// cameras share is only in the table `camera`.
+    pub fn compact_tables(&self) -> Tables {
+        render::compact_tables(&self.settings, &self.directory_text())
+    }
+
+    fn directory_text(&self) -> Cow<'_, str> {
+        // The path was checked to be UTF-8.
+        self.directory.to_string_lossy()
     }
 
     /// The absolute recording directory. It need not exist.

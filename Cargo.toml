@@ -34,7 +34,9 @@ cam-recorder-output = { path = "crates/output" }
 cam-recorder-playback = { path = "crates/playback" }
 cam-recorder-recording = { path = "crates/recording" }
 cam-recorder-requests = { path = "crates/requests" }
+cam-recorder-run-report = { path = "crates/run-report" }
 cam-recorder-segments = { path = "crates/segments" }
+cam-recorder-session-file = { path = "crates/session-file" }
 cam-recorder-timing = { path = "crates/timing" }
 cam-recorder-web = { path = "crates/web" }
 clap = { version = "4.6", features = ["derive", "string", "wrap_help"] }
@@ -61,6 +63,7 @@ sha2 = "0.11"
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }
+toml_parser = "1.1"
 
 # Tests have to use the C library as it is released. Its debug build ends the
 # process when a disk is full.

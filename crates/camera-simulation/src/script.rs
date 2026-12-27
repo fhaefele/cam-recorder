@@ -89,6 +89,9 @@ pub enum Incident {
     CorruptImage { camera: CameraName, pulse: u64 },
     /// The counter of the pulses cannot be read while they come.
     NoPulseCount,
+    /// The camera counts this many errors of its connection for each pulse, and loses
+    /// nothing.
+    LinkErrors { camera: CameraName, per_pulse: u64 },
     /// Reading the counter of the pulses takes so long while they come.
     SlowPulseCount { by: Duration },
 }
@@ -124,6 +127,10 @@ pub enum Step {
     LowerAcknowledgement,
     ReadFrontInput,
     ReadCounters,
+    ReadLinkErrors {
+        camera: CameraName,
+    },
+    GroundTriggerOutput,
     Close,
     CleanUp,
 }
@@ -134,6 +141,8 @@ pub struct PlannedFault {
     pub step: Step,
     pub fault: Fault,
     pub moment: Moment,
+    /// How many such calls go well before the first one that does not.
+    pub after: u32,
     /// How many times it happens. `None` is always.
     pub times: Option<u32>,
 }
@@ -153,6 +162,7 @@ impl PlannedFault {
             step,
             fault,
             moment: Moment::BeforeEffect,
+            after: 0,
             times: None,
         }
     }
@@ -160,6 +170,13 @@ impl PlannedFault {
     pub fn after_effect(self) -> Self {
         Self {
             moment: Moment::AfterEffect,
+            ..self
+        }
+    }
+
+    pub fn after(self, calls: u32) -> Self {
+        Self {
+            after: calls,
             ..self
         }
     }
@@ -227,7 +244,8 @@ wire_enum!(Incident {
     9 => ShortImage { camera, pulse },
     10 => CorruptImage { camera, pulse },
     11 => NoPulseCount,
-    12 => SlowPulseCount { by },
+    12 => LinkErrors { camera, per_pulse },
+    13 => SlowPulseCount { by },
 });
 wire_enum!(Step {
     1 => Open,
@@ -246,11 +264,14 @@ wire_enum!(Step {
     14 => ReleaseImage { camera, pulse },
     15 => ReadLostImages { camera },
     16 => ReadPulseCount,
+    17 => ReadLinkErrors { camera },
+    18 => GroundTriggerOutput,
 });
 wire_struct!(PlannedFault {
     step,
     fault,
     moment,
+    after,
     times,
 });
 wire_enum!(Moment { 1 => BeforeEffect, 2 => AfterEffect });

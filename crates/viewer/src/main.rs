@@ -33,6 +33,7 @@ Examples:
   cam-recorder-viewer recording.h5
   cam-recorder-viewer --directory recordings/ --watch
   cam-recorder-viewer inspect recording.h5
+  cam-recorder-viewer inspect session-directory/
 
 Write ./ before the name of a file that is also the name of a command, as in ./inspect.";
 

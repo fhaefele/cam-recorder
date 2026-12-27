@@ -76,12 +76,13 @@ impl Bench {
     }
 }
 
-/// The next event that is not a reading of counters, which come at any time.
+/// The next event that is not a reading of counters. They come at any time, and those of the
+/// connections after each stop.
 pub fn next(process: &mut CameraProcess<'_>) -> Result<Event, Failure> {
     let give_up = Instant::now() + PATIENCE;
     loop {
         match process.next(give_up)? {
-            Some(Event::Counters(_) | Event::Pulses(_)) => {}
+            Some(Event::Counters(_) | Event::Pulses(_) | Event::LinkErrors(_)) => {}
             Some(event) => return Ok(event),
             None => panic!("nothing arrived"),
         }
@@ -112,6 +113,17 @@ pub fn capture(
 pub fn capture_into(process: &mut CameraProcess<'_>, pool: ImagePool, start: StartCapture) {
     process.hand_over(pool).unwrap();
     process.start_capture(start).unwrap();
+}
+
+/// Waits for the answer to the start. After a refusal nothing would come that a test waits for.
+pub fn started(process: &mut CameraProcess<'_>) -> Result<(), Failure> {
+    loop {
+        match next(process)? {
+            Event::Started(Ok(_)) => return Ok(()),
+            Event::Group(_) | Event::Input(_) | Event::InputPaused { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }
 
 /// The next group. Skips the answer to the start.

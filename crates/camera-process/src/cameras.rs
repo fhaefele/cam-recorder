@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, FailedImage, FrameFacts, MonotonicNanos, OpenRequest, Opened,
@@ -6,18 +6,24 @@ use cam_recorder_camera_protocol::{
 };
 use cam_recorder_model::CameraName;
 
+use crate::link_errors::LinkErrorCounts;
+
 /// Access to a frame grabber that was not opened yet.
 ///
 /// Both methods use it up, because a process can open the board only once.
 pub trait CameraDriver: Send + 'static {
     type Cameras: Cameras;
 
+    /// How long [`open`](Self::open) can take if it still comes to an end, also when parts
+    /// of it have to be repeated. After this time it counts as hanging.
+    const LONGEST_OPENING: Duration;
+
     /// Finds the board and the cameras and applies all settings.
     ///
     /// Stopping the pulses and lowering the acknowledgement comes first, before it
     /// looks for the cameras, because an earlier process may have left both on. If the
     /// recorder ends in the meantime, the process waits for this call up to
-    /// [`OPENING_LIMIT`](crate::OPENING_LIMIT).
+    /// [`LONGEST_OPENING`](Self::LONGEST_OPENING).
     ///
     /// On success the pulses are stopped, the acknowledgement is low, and every
     /// setting was read back and accepted. A value that is not close enough to the
@@ -115,6 +121,13 @@ pub trait Cameras: Send + Sync + Sized + 'static {
 
     fn counters(&self, camera: CameraName) -> CameraCounters;
 
+    /// Reads the counters for errors of the connection that the camera has itself.
+    ///
+    /// This is only called while no pulses come and no image is on its way, and pulses start
+    /// only after it has returned. It sends commands over the connection that also
+    /// carries the triggers. An error means that nothing is known, and is no fault.
+    fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError>;
+
     /// The level of the front input for recording requests.
     fn front_input(&self) -> Result<bool, CameraError>;
 
@@ -122,8 +135,13 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     /// time and on any thread, also while another call hangs.
     fn set_acknowledgement(&self, high: bool) -> Result<(), CameraError>;
 
-    /// Gives cameras and board back. Pulses, acquisition and acknowledgement were
-    /// stopped before, but that may have failed.
+    /// Puts the output to ground that passes the pulses on to other devices, and reads it back.
+    /// It can be called at any time and on any thread, also while another call hangs. The
+    /// output stays there until the cameras are closed.
+    fn ground_trigger_output(&self) -> Result<(), CameraError>;
+
+    /// Gives cameras and board back. Pulses, acquisition and both outputs were
+    /// switched off before, but that may have failed.
     fn close(self) -> Result<(), CameraError>;
 }
 

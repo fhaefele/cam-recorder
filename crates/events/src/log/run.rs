@@ -1,7 +1,7 @@
 //! What a session can do in which state, and what its events have to say there.
 
 use super::{
-    recording::{Recording, is_recording_name, split},
+    recording::{Recording, recording_name, split},
     session::{Conflict, Facts, agree},
     trouble::Troubles,
 };
@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry as Slot},
     num::NonZeroU64,
     path::Path,
+    sync::Arc,
 };
 
 /// The state of a session after the lines so far. It is not larger than they are.
@@ -97,6 +98,7 @@ pub(super) struct Run {
     /// The directory of the recordings, exactly as the first one spells it.
     recordings_directory: Option<String>,
     pub accepted: HashMap<EventId, Recording>,
+    held_text_bytes: usize,
     pub troubles: Troubles,
     /// From `shutdown-complete`, if it agrees with the lines before it.
     pub summary: Option<RecordingSummary>,
@@ -128,7 +130,7 @@ enum Recovery {
 struct Settings {
     pre_trigger_frames: u64,
     /// The length of the window for every camera.
-    frames: PerCamera<u64>,
+    frames: Arc<PerCamera<u64>>,
 }
 
 impl Settings {
@@ -148,7 +150,7 @@ impl Settings {
         // Two sections for one camera contradict each other.
         (!frames.is_empty() && frames.len() == cameras.len()).then_some(Self {
             pre_trigger_frames: window.pre_trigger_frames().into(),
-            frames,
+            frames: Arc::new(frames),
         })
     }
 
@@ -194,6 +196,7 @@ impl Run {
             rejected: 0,
             recordings_directory: None,
             accepted: HashMap::new(),
+            held_text_bytes: 0,
             troubles: Troubles::default(),
             summary: None,
         }
@@ -590,8 +593,13 @@ impl Run {
                 slot.into_mut()
             }
             Slot::Vacant(slot) => {
-                let settings = self.settings.as_ref();
-                let expected = settings.map(|settings| settings.frames.clone());
+                let expected = self.settings.as_ref().map(|settings| &settings.frames);
+                // All recordings with these settings share them.
+                let new = expected.filter(|frames| Arc::strong_count(frames) == 1);
+                let new = new.into_iter().flat_map(|frames| frames.keys());
+                let new = new.map(|camera| camera.len() + 2 * size_of::<(String, u64)>());
+                self.held_text_bytes += 2 * segment.event_id.as_str().len() + new.sum::<usize>();
+                let expected = expected.cloned();
                 slot.insert(Recording::new(number, segment, expected))
             }
         };
@@ -608,12 +616,13 @@ impl Run {
         self.contains(segment.event_id.as_str())?;
         // The same directory in the same words and a name of its own mean a file
         // of its own. An incomplete recording has a name that no other can have.
-        let (directory, name) = split(segment.event_id.as_str());
+        let (directory, _) = split(segment.event_id.as_str());
         let first = self
             .recordings_directory
             .get_or_insert_with(|| directory.to_owned());
         agree(first == directory, Conflict::RunDirectory)?;
-        agree(is_recording_name(name), Conflict::RecordingPath)?;
+        let has_name = recording_name(&segment.event_id).is_some();
+        agree(has_name, Conflict::RecordingPath)?;
         agree(
             segment.capture_acquisition_index == self.acquisition,
             Conflict::Acquisition,
@@ -641,15 +650,23 @@ impl Run {
                 let is_same = recording.segment == *segment;
                 (recording, agree(is_same, Conflict::Acceptance))
             }
-            Slot::Vacant(slot) => (
-                slot.insert(Recording::new(number, segment, None)),
-                Err(Conflict::NeverAccepted),
-            ),
+            Slot::Vacant(slot) => {
+                self.held_text_bytes += 2 * segment.event_id.as_str().len();
+                let recording = slot.insert(Recording::new(number, segment, None));
+                (recording, Err(Conflict::NeverAccepted))
+            }
         };
         if known.is_err() {
             recording.dispute();
         }
         known.and(recording.observe(body))
+    }
+
+    /// About how much memory it takes to follow the session. The path of a recording
+    /// is also its key.
+    pub fn held_bytes(&self) -> usize {
+        let steps = self.revisions.len() + self.disputed.len();
+        self.held_text_bytes + self.accepted.len() * size_of::<(EventId, Recording)>() + 32 * steps
     }
 
     fn confirm(&self, summary: &RecordingSummary) -> Result<(), Conflict> {

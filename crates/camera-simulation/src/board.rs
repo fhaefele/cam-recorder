@@ -13,6 +13,8 @@ use std::{
 pub struct Board {
     pub pulses_running: bool,
     pub acknowledgement_high: bool,
+    /// Whether an output passes the pulses on to other devices.
+    pub passes_pulses_on: bool,
     /// Whether the last process that opened the board has given it back.
     pub closed: bool,
     /// All changes and calls, oldest first. Of the frequent calls, which read
@@ -25,6 +27,8 @@ pub(crate) const PULSES_OFF: &str = "pulses off";
 pub(crate) const ACKNOWLEDGEMENT_HIGH: &str = "acknowledgement high";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const ACKNOWLEDGEMENT_LOW: &str = "acknowledgement low";
+pub(crate) const PASSES_PULSES_ON: &str = "trigger output follows the pulses";
+pub(crate) const TRIGGER_OUTPUT_LOW: &str = "trigger output low";
 
 impl Board {
     /// Reads the file that a script names.
@@ -36,6 +40,8 @@ impl Board {
                 PULSES_OFF => board.pulses_running = false,
                 ACKNOWLEDGEMENT_HIGH => board.acknowledgement_high = true,
                 ACKNOWLEDGEMENT_LOW => board.acknowledgement_high = false,
+                PASSES_PULSES_ON => board.passes_pulses_on = true,
+                TRIGGER_OUTPUT_LOW => board.passes_pulses_on = false,
                 CLOSED => board.closed = true,
                 _ => {}
             }
@@ -47,9 +53,9 @@ impl Board {
         Ok(board)
     }
 
-    /// Whether pulses and acknowledgement are off.
+    /// Whether the pulses are off and both outputs are at ground.
     pub fn is_safe(&self) -> bool {
-        !self.pulses_running && !self.acknowledgement_high
+        !self.pulses_running && !self.acknowledgement_high && !self.passes_pulses_on
     }
 
     /// Whether this step was begun, by its name in [`Step`].
