@@ -315,7 +315,7 @@ fn the_main_branch_is_followed_only_forwards() {
     online.build(&["2.0.0"]);
     for status in ["diverged", "unknown"] {
         online.set_order("1.2.0", "2.0.0", status);
-        assert_says(update(&online), "is not part of the main branch");
+        assert_says(update(&online), "cannot compare");
     }
     online.scene.assert_runs("1.2.0");
 }
@@ -688,4 +688,155 @@ fn missing_commands_of_the_newest_version() {
     assert!(notes[0].contains("already installed"), "{notes:?}");
     assert!(notes[1].contains("had no command"), "{notes:?}");
     online.scene.assert_runs(OLD);
+}
+
+/// A release with the same version number from another commit.
+fn other_commit(scene: &Scene) -> PathBuf {
+    let path = scene.release(OLD);
+    let mut manifest = Manifest::from_bytes(&fs::read(path.join(MANIFEST)).unwrap()).unwrap();
+    manifest.commit = commit(NEW);
+    for (name, record) in &mut manifest.files {
+        let program = path.join(name);
+        write_program(
+            &program,
+            version_script(name, OLD).replace(&commit(OLD), &manifest.commit),
+        );
+        *record = FileRecord::of(&program).unwrap();
+    }
+    fs::write(path.join(MANIFEST), manifest.to_bytes()).unwrap();
+    path
+}
+
+#[test]
+fn an_unknown_comparison_keeps_the_installed_version() {
+    for reply in [
+        "404",
+        "422",
+        r#"{"status":"unknown"}
+200"#,
+    ] {
+        let scene = Scene::with_old();
+        scene.tool("curl", &format!("#!/bin/sh\nprintf '%s' '{reply}'\n"));
+        let installation = scene.installation();
+        let other = other_commit(&scene);
+        let stable = from(Channel::Stable);
+        let before = scene.active();
+        for result in [
+            installation
+                .plan_install(&Source::Loaded(other.clone()), &stable)
+                .map(drop),
+            installation.install_loaded(&other, &stable).map(drop),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("--version"), "{error}");
+        }
+        assert_eq!(scene.active(), before);
+        scene.assert_runs(OLD);
+    }
+}
+
+#[test]
+fn a_higher_release_number_needs_no_comparison() {
+    let scene = Scene::with_old();
+    scene.tool("curl", "#!/bin/sh\nexit 6\n");
+    let installation = scene.installation();
+    installation
+        .install_loaded(&scene.release(NEW), &from(Channel::Stable))
+        .unwrap();
+    scene.assert_runs(NEW);
+}
+
+#[test]
+fn a_missing_current_link_does_not_allow_a_downgrade() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let stable = from(Channel::Stable);
+    installation.install(&scene.release(NEW), &stable).unwrap();
+    fs::remove_file(scene.root().join("current")).unwrap();
+    let old = scene.release(OLD);
+    let plan = installation
+        .plan_install(&Source::Loaded(old.clone()), &stable)
+        .unwrap();
+    assert!(
+        plan.iter().any(|line| line.contains("active again")),
+        "{plan:?}"
+    );
+    let change = installation.install_loaded(&old, &stable).unwrap();
+    assert!(change.notes[0].contains("older"), "{change:?}");
+    scene.assert_runs(NEW);
+}
+
+#[test]
+fn replacing_a_commit_of_the_same_version_is_announced() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let other = other_commit(&scene);
+    let plan = installation
+        .plan_install(&Source::File(other.clone()), &Options::default())
+        .unwrap();
+    let change = installation.install(&other, &Options::default()).unwrap();
+    for notes in [plan, change.notes] {
+        assert!(
+            notes
+                .iter()
+                .any(|text| text.contains("older") && text.contains(&commit(NEW)[..12])),
+            "{notes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_preview_refuses_foreign_commands_for_loaded_archives_and_repairs() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let command = scene.path("bin/cam-recorder");
+    fs::remove_file(&command).unwrap();
+    fs::write(&command, "mine").unwrap();
+    let stable = from(Channel::Stable);
+    let release = scene.release(NEW);
+    for result in [
+        installation.plan_repair().map(drop),
+        installation.repair().map(drop),
+        installation
+            .plan_install(&Source::Loaded(release.clone()), &stable)
+            .map(drop),
+        installation.install_loaded(&release, &stable).map(drop),
+    ] {
+        assert!(
+            matches!(result, Err(Error::ForeignCommand { .. })),
+            "{result:?}"
+        );
+    }
+    assert_eq!(fs::read(command).unwrap(), b"mine");
+}
+
+/// The last build can still be active although GitHub discarded its archive.
+#[test]
+fn an_expired_build_cannot_repair_a_damaged_installation() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let run = json!({"id":1, "head_sha": commit(OLD), "head_branch":"main", "event":"push", "conclusion":"success"});
+    let runs = json!({"workflow_runs":[run]});
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in
+    */runs\?*) echo '{runs}' ;;
+    */artifacts\?*) echo '{{"artifacts":[]}}' ;;
+    *) exit 6 ;;
+esac
+printf 200
+"#
+    );
+    scene.tool("curl", &script);
+    fs::remove_file(scene.active().join("cam-recorder")).unwrap();
+    let main = from(Channel::Main);
+    for result in [
+        installation
+            .plan_install(&Source::Channel(None), &main)
+            .map(drop),
+        installation.update(None, &main).map(drop),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("does not store"), "{error}");
+    }
 }

@@ -100,7 +100,7 @@ impl Commands<'_> {
     }
 
     /// Whether this installation has the name. Refuses the name of somebody else.
-    fn is_own(&self, name: &str) -> Result<bool, Error> {
+    pub fn is_own(&self, name: &str) -> Result<bool, Error> {
         match self.owner(OsStr::new(name))? {
             Owner::Nobody => Ok(false),
             Owner::ThisInstallation => Ok(true),

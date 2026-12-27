@@ -80,6 +80,23 @@ impl Build {
         }
     }
 
+    fn remote(&self) -> Result<&Remote, Error> {
+        let Some(file) = &self.file else {
+            return Err(online(format!(
+                "GitHub does not store {} any more. Update to a newer one instead",
+                self.name()
+            )));
+        };
+        if file.size > LARGEST_FILE {
+            return Err(online(format!("the file of {} is too large", self.name())));
+        }
+        Ok(file)
+    }
+
+    pub fn check_available(&self) -> Result<(), Error> {
+        self.remote().map(drop)
+    }
+
     /// How people call it.
     pub fn name(&self) -> String {
         let commit = &self.commit[..12];
@@ -279,15 +296,7 @@ impl GitHub<'_> {
 
     /// Loads the archive of a build and compares it with its checksum.
     pub fn load(&self, build: &Build, path: &Path) -> Result<(), Error> {
-        let Some(file) = &build.file else {
-            return Err(online(format!(
-                "GitHub does not store {} any more. Update to a newer one instead",
-                build.name()
-            )));
-        };
-        if file.size > LARGEST_FILE {
-            return Err(online(format!("the file of {} is too large", build.name())));
-        }
+        let file = build.remote()?;
         match &file.place {
             Place::Address(address) => self.load_address(address, path)?,
             Place::Artifact(id) => self.load_artifact(*id, path)?,

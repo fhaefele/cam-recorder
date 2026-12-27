@@ -402,7 +402,7 @@ impl Installation {
         let release = Release::open(release)?;
         self.change_first(|before| {
             let mut change = self.install_from(&release, options, before)?;
-            let new = &release.manifest().version;
+            let new = release.manifest();
             change
                 .notes
                 .extend(before.and_then(|before| older_note(new, before)));
@@ -544,12 +544,20 @@ impl Installation {
                 change.notes.extend(note);
                 Ok(change)
             }
-            Decision::Stay { version, reason } => self.complete(&version, reason, options),
+            Decision::Stay { version, reason } => {
+                self.complete(&version, before.is_none(), reason, options)
+            }
         }
     }
 
     /// Does what was asked for although no version has to be installed for that.
-    fn complete(&self, name: &str, reason: String, options: &Options) -> Result<Change, Error> {
+    fn complete(
+        &self,
+        name: &str,
+        activate: bool,
+        reason: String,
+        options: &Options,
+    ) -> Result<Change, Error> {
         let saved = self.saved()?;
         let mut settings = self.chosen_settings(options)?;
         let mut notes = vec![reason];
@@ -559,7 +567,10 @@ impl Installation {
         if saved.as_ref() != Some(&settings) {
             settings.write(&self.disk, &self.root.join(SETTINGS))?;
         }
-        let created = self.switch(name, false, &manifest, &settings)?;
+        let created = self.switch(name, activate, &manifest, &settings)?;
+        if activate {
+            notes.push("this version is active again".to_owned());
+        }
         notes.extend(created.iter().map(|path| is_back(path)));
         notes.extend(new_channel(saved.as_ref(), &settings));
         let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);

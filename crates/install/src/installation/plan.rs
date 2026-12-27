@@ -7,7 +7,7 @@ use super::{
     decision::{Decision, Wanted, older_note},
 };
 use crate::{
-    BlockState, Error, Owner, commands::Commands, manifest::Manifest, release::Release,
+    BlockState, Error, commands::Commands, manifest::Manifest, release::Release,
     settings::Settings, shell::Block, versions::read_manifest,
 };
 
@@ -43,23 +43,33 @@ impl Installation {
                 }
                 let is_kept = self.kept_camera_program(before, &build, options)?.is_some();
                 plan.extend(self.plan_version(&settings, options, before, is_kept));
-                // Which commands the new version has is only known when it is loaded.
-                match before.map(|name| read_manifest(&self.versions().path(name))) {
-                    Some(Ok(manifest)) => {
-                        plan.extend(plan_commands(&self.commands(&settings), &manifest)?);
+                // Until the build is loaded we only know the commands it must keep.
+                let commands = self.commands(&settings);
+                if let Some(path) = build.local_path() {
+                    let release = Release::open(path)?;
+                    let manifest = release.manifest();
+                    for name in self.installed(before)? {
+                        self.check_nothing_is_lost(&name, manifest)?;
                     }
-                    Some(Err(_)) => {}
-                    None => plan.push(format!(
+                    plan.extend(plan_commands(&commands, manifest)?);
+                } else if let Some(name) = before {
+                    if let Ok(manifest) = read_manifest(&self.versions().path(name)) {
+                        plan.extend(plan_commands(&commands, &manifest)?);
+                    }
+                } else {
+                    plan.push(format!(
                         "create the commands in {}",
                         settings.commands.display()
-                    )),
+                    ));
                 }
                 plan.extend(self.plan_settings(saved.as_ref(), &settings, options));
             }
             Decision::Stay { version, reason } => {
                 let manifest = read_manifest(&self.versions().path(&version))?;
                 let commands = self.commands(&settings);
-                commands.check(manifest.commands())?;
+                if before.is_none() {
+                    plan.push(format!("make version {version} active again"));
+                }
                 plan.extend(plan_commands(&commands, &manifest)?);
                 plan.extend(self.plan_settings(saved.as_ref(), &settings, options));
                 plan.push(if plan.is_empty() {
@@ -85,14 +95,13 @@ impl Installation {
         plan.extend(note.map(|note| format!("say that {note}")));
         let release = Release::open(path)?;
         let manifest = release.manifest();
-        let older = before.and_then(|before| older_note(&manifest.version, before));
+        let older = before.and_then(|before| older_note(manifest, before));
         plan.extend(older.map(|note| format!("go on, although {note}")));
         for name in self.installed(before)? {
             let note = self.check_nothing_is_lost(&name, manifest)?;
             plan.extend(note.map(|note| format!("go on, although {note}")));
         }
         let commands = self.commands(&settings);
-        commands.check(manifest.commands())?;
         plan.push(format!(
             "install version {} from commit {}",
             manifest.version,
@@ -239,7 +248,7 @@ impl Installation {
 fn plan_commands(commands: &Commands<'_>, manifest: &Manifest) -> Result<Vec<String>, Error> {
     let mut plan = Vec::new();
     for name in manifest.commands() {
-        if commands.owner(name.as_ref())? == Owner::Nobody {
+        if !commands.is_own(name)? {
             plan.push(format!("create {}", commands.path(name).display()));
         }
     }
