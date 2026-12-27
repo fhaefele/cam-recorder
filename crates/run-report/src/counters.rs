@@ -303,3 +303,114 @@ pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, Cou
             .map(move |counter| (camera.as_str(), counter))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OVERFLOWS: &str = "overflow_count";
+    const VIOLATIONS: &str = "period_limit_violations";
+
+    fn between(reading: u64, time: u64) -> Moment {
+        let time = Some(HostNanos(time));
+        Moment {
+            time,
+            reading: Some(HostNanos(reading)),
+            latest: time,
+        }
+    }
+
+    fn level() -> Level {
+        Level {
+            read: Some(HostNanos(1000)),
+            ..Level::default()
+        }
+    }
+
+    /// What is wrong with the last of these values, each with the times between
+    /// which the recorder read it.
+    fn last(name: &str, values: &[(u64, u64, u64)]) -> Option<(u64, Option<HostNanos>)> {
+        let mut level = level();
+        let counter = Counter::named(name).unwrap();
+        let take = |&(value, reading, time)| level.take(counter, value, between(reading, time));
+        values.iter().map(take).last().unwrap()
+    }
+
+    #[test]
+    fn a_value_is_compared_with_the_last_known_one() {
+        let since = |value, reading| Some((value, Some(HostNanos(reading))));
+        for (name, values, expected) in [
+            (OVERFLOWS, &[(4, 5, 6), (4, 20, 21)][..], None),
+            (OVERFLOWS, &[(4, 5, 6), (7, 20, 21)], since(4, 5)),
+            // It was still the same at the later reading.
+            (
+                OVERFLOWS,
+                &[(4, 5, 6), (4, 20, 21), (7, 30, 31)],
+                since(4, 20),
+            ),
+            (OVERFLOWS, &[(4, 5, 6), (3, 20, 21)], since(4, 5)),
+            (VIOLATIONS, &[(4, 5, 6), (3, 20, 21)], None),
+            (VIOLATIONS, &[(4, 5, 6), (7, 20, 21)], since(4, 5)),
+            // These lines come late.
+            (OVERFLOWS, &[(4, 20, 21), (7, 5, 6)], since(4, 5)),
+            (OVERFLOWS, &[(4, 20, 21), (3, 5, 6)], since(4, 5)),
+            (VIOLATIONS, &[(4, 20, 21), (7, 5, 6)], None),
+            (VIOLATIONS, &[(4, 20, 21), (3, 5, 6)], since(4, 5)),
+            // Nothing tells whether the value is the older one.
+            (VIOLATIONS, &[(4, 5, 6), (3, 7, 8), (4, 7, 9)], since(3, 7)),
+            (OVERFLOWS, &[(4, 5, 6), (7, 20, 21), (4, 19, 22)], None),
+        ] {
+            assert_eq!(last(name, values), expected, "{name} {values:?}");
+        }
+    }
+
+    #[test]
+    fn a_reading_without_the_counter_proves_no_value() {
+        let mut level = Level {
+            read: Some(HostNanos(3)),
+            ..Level::default()
+        };
+        let counter = Counter::named(OVERFLOWS).unwrap();
+        assert_eq!(level.take(counter, 4, between(20, 21)), None);
+        let found = level.take(counter, 7, between(30, 31));
+        assert_eq!(found, Some((4, Some(HostNanos(3)))));
+    }
+
+    /// A line can come so late that the counters have begun again.
+    #[test]
+    fn a_value_from_before_a_new_start_is_compared_with_the_ones_before_it() {
+        let counter = Counter::named(OVERFLOWS).unwrap();
+        for [first, second] in [[4, 0], [0, 4]] {
+            let mut level = level();
+            for (value, time) in [(first, 5), (second, 15), (9, 25)] {
+                assert_eq!(level.take(counter, value, between(time, time + 1)), None);
+                level.restart(HostNanos(time + 5));
+            }
+            assert_eq!(level.take(counter, 1, between(35, 36)), None);
+            assert_eq!(level.take(counter, first, between(5, 7)), None);
+            assert!(level.take(counter, 10, between(6, 8)).is_some());
+            // The new values are not concerned.
+            assert_eq!(level.take(counter, 1, between(36, 37)), None);
+        }
+    }
+
+    /// The recorder calculates with 16 bits.
+    #[test]
+    fn an_increment_can_go_beyond_the_highest_value() {
+        for (before, after, told, is_right) in [
+            (65_535, 3, 4, true),
+            (65_535, 3, 5, false),
+            (2, 70_000, 69_998, true),
+            (2, 5, 4, false),
+        ] {
+            let counters = |value: u64| {
+                serde_json::json!({"overflow_count": value, "unavailable_reasons": {},
+                    "raw_diagnostics": {}})
+            };
+            let fault = serde_json::json!({"camera_id": "SYN-A", "before": counters(before),
+                "after": counters(after), "increments": {"overflow_count": told}});
+            let found = wrong_increment(&serde_json::from_value(fault).unwrap());
+            assert_eq!(found.is_none(), is_right, "{before} {after} {told}");
+        }
+    }
+}

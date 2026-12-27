@@ -773,3 +773,33 @@ fn the_order_of_the_lines_does_not_spare_a_recording() {
     run.stop();
     assert_eq!(states(&run.report())[0], ("one", Doubtful));
 }
+
+/// The lines about the ends can come after that of the next reading.
+#[test]
+fn a_later_reading_does_not_hide_which_recording_ended_first() {
+    for (violations, state) in [([4, 4], Valid), ([4, 5], Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.record("two", End::Valid);
+        run.read_counters();
+        let reading = run.events.pop().unwrap();
+        let is_end = |event: &Value| event["event"] == "capture-complete";
+        let first = run.events.iter().position(is_end).unwrap();
+        run.events.insert(first, reading);
+        for (name, violations) in ["one", "two"].iter().zip(violations) {
+            let mut facts = doubts::handed_over(&json!(0), &json!(0));
+            facts["transport_counters_before"]["SYN-C"]["period_limit_violations"] =
+                json!(violations);
+            facts["transport_counters_after"] = Value::Null;
+            run.about(name, "publication-continuity", facts);
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report)[1],
+            ("two", state),
+            "{:?}",
+            report.warnings()
+        );
+    }
+}
