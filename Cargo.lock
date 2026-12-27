@@ -147,6 +147,7 @@ dependencies = [
  "cam-recorder-install",
  "cam-recorder-model",
  "cam-recorder-output",
+ "cam-recorder-playback",
  "cam-recorder-preview",
  "cam-recorder-requests",
  "cam-recorder-session",

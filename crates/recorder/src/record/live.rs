@@ -4,11 +4,12 @@ use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
-    Capacity, Decision, EventBody, LifecycleState, PreviewFailure, RecordStatus, StopReason,
-    Validity,
+    Capacity, Decision, Event, EventBody, LifecycleState, PreviewFailure, RecordStatus, SegmentRef,
+    StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
-use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
+use cam_recorder_playback::{Player, Publications, page as player_page};
+use cam_recorder_preview::{Ending, Outcome, Preview, Services, Started, Status};
 use cam_recorder_requests::Step;
 use std::{
     num::NonZeroU64,
@@ -28,6 +29,7 @@ enum Phase {
 
 pub(super) struct Live {
     started: Option<Started>,
+    publications: Option<Publications>,
     status: Status,
     changed: bool,
     last: Option<Instant>,
@@ -40,6 +42,7 @@ impl Live {
     pub fn new() -> Self {
         Self {
             started: None,
+            publications: None,
             status: Status {
                 state: "arming",
                 capacity: Capacity {
@@ -64,6 +67,7 @@ impl Live {
         settings: Settings,
         directory: &Path,
         warning: Option<String>,
+        player_enabled: bool,
         events: &mut Vec<EventBody>,
     ) {
         if !settings.preview.enabled {
@@ -73,8 +77,19 @@ impl Live {
             return events.push(EventBody::PreviewFailure(PreviewFailure { message }));
         }
         let directory = directory.to_owned();
-        let start = move || Preview::start(&settings, &directory);
-        let started = match bounded("start preview", start) {
+        let start = move || {
+            let (services, publications) = if player_enabled {
+                let (player, feed) = Player::embedded();
+                let services =
+                    Services::default().player(player_page, move |request| player.answer(request));
+                (services, Some(feed))
+            } else {
+                (Services::default(), None)
+            };
+            let started = Preview::start_with(&settings, &directory, services)?;
+            Ok((started, publications))
+        };
+        let (started, publications) = match bounded("start preview", start) {
             Ok(started) => started,
             Err(failure) => return events.push(EventBody::PreviewFailure(failure)),
         };
@@ -92,6 +107,7 @@ impl Live {
         }
         self.changed = false;
         self.started = Some(started);
+        self.publications = publications;
         events.push(EventBody::PreviewReady(ready));
     }
 
@@ -100,6 +116,9 @@ impl Live {
     fn guard(&mut self, work: impl FnOnce(&mut Self)) {
         if !self.failed && catch_unwind(AssertUnwindSafe(|| work(self))).is_err() {
             self.failed = true;
+            if let Some(feed) = &self.publications {
+                feed.pause(true);
+            }
             if let Some(started) = &self.started {
                 started.reporter.fail();
             }
@@ -119,12 +138,30 @@ impl Live {
         });
     }
 
-    pub fn observe(&mut self, event: &EventBody) {
+    pub fn observe(&mut self, event: &Event) {
         // The camera and pool warnings precede startup.
-        if self.started.is_none() && !matches!(event, EventBody::Notice(_)) {
+        if self.started.is_none() && !matches!(event.body, EventBody::Notice(_)) {
             return;
         }
-        self.guard(|live| live.apply(event));
+        self.guard(|live| {
+            live.apply(&event.body);
+            if let Some(feed) = &mut live.publications {
+                feed.pause(
+                    live.status.capacity.outstanding_segments > 0
+                        || live.status.publishing > 0
+                        || !matches!(live.phase, Phase::Recording),
+                );
+                feed.observe(event);
+            }
+        });
+    }
+
+    pub fn published(&mut self, path: &Path, metadata: &std::fs::Metadata, segment: &SegmentRef) {
+        self.guard(|live| {
+            if let Some(feed) = &mut live.publications {
+                feed.published(path, metadata, segment);
+            }
+        });
     }
 
     fn apply(&mut self, event: &EventBody) {
@@ -342,7 +379,7 @@ mod tests {
         settings.preview.enabled = true;
         let mut events = Vec::new();
         let directory = tempfile::tempdir().unwrap();
-        live.start(settings, directory.path(), None, &mut events);
+        live.start(settings, directory.path(), None, false, &mut events);
         let [EventBody::PreviewReady(ready)] = events.as_slice() else {
             panic!("preview unavailable: {events:?}")
         };

@@ -88,6 +88,14 @@ fn a_player_shortage_still_allows_live_and_recording() {
     )
     .unwrap();
     let child = rig.with_stall(start("", &rig.session), "small memory");
+    let port = port(&rig);
+    let home = page::get(port, "/");
+    assert!(
+        !String::from_utf8(home.body)
+            .unwrap()
+            .contains("href=\"/player\"")
+    );
+    assert_eq!(page::get(port, "/api/collection").status, 404);
     wait_for(&rig.session, "request");
     signal(&child, Signal::INT);
     verified(&rig, child);
@@ -104,6 +112,75 @@ fn a_player_shortage_still_allows_live_and_recording() {
     }));
     ordered(&log, "preview-ready");
     assert!(!log.iter().any(|e| e["event"] == "preview-failure"));
+}
+
+#[test]
+fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
+    drop(TcpListener::bind("127.0.0.1:0").unwrap());
+    let rig = configured("port = 0");
+    let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
+    let port = port(&rig);
+    // A later line of the active log may still be in progress.
+    let logged = |name: &str| {
+        fs::read_to_string(rig.session.run_directory().join("runtime.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["event"] == name)
+            .unwrap()
+    };
+    let enabled = logged("resource-preflight")["player_bytes"] != 0;
+    let collection = || page::get(port, "/api/collection");
+    if enabled {
+        assert!(
+            String::from_utf8(page::get(port, "/").body)
+                .unwrap()
+                .contains("href=\"/player\"")
+        );
+        assert_eq!(page::get(port, "/player").status, 200);
+        assert_eq!(collection().json()["entries"], serde_json::json!([]));
+    } else {
+        assert_eq!(collection().status, 404);
+    }
+    press(&mut screen);
+    wait_for(&rig.session, "writer-start");
+    if enabled {
+        assert_eq!(collection().json()["entries"], serde_json::json!([]));
+        assert_eq!(page::post(port, "/api/selection?id=1").status, 503);
+    }
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    wait_for(&rig.session, "writer-complete");
+    wait_for(&rig.session, "capacity-released");
+    if enabled {
+        let start = Instant::now();
+        let list = loop {
+            let list = collection().json();
+            if list["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                break list;
+            }
+            assert!(start.elapsed() < page::PATIENCE, "{list}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(list["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            list["entries"][0]["path"],
+            logged("writer-complete")["path"]
+        );
+        let id = list["collection_id"].as_str().unwrap();
+        let selection = page::post(port, &format!("/api/selection?id=1&collection_id={id}")).json();
+        assert_eq!(selection["valid"], true, "{selection}");
+        let url =
+            format!("/api/frame?collection_id={id}&recording_id=1&position=0&alignment=recorded");
+        let (header, files) = page::get(port, &url).packet();
+        assert_eq!(header["recording_id"], "1");
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
+    }
+    signal(&child, Signal::INT);
+    verified(&rig, child);
 }
 
 #[test]

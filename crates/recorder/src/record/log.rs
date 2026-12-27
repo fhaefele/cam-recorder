@@ -9,17 +9,18 @@ use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
-    HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SessionFailure, SessionLog,
-    ShutdownComplete,
+    HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SegmentRef, SessionFailure,
+    SessionLog, ShutdownComplete,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
 use cam_recorder_session::EventSink;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io,
     num::NonZeroU64,
+    path::Path,
     sync::mpsc::{self, Receiver, Sender},
     time::Duration,
 };
@@ -98,7 +99,7 @@ impl<'a> Log<'a> {
     }
 
     fn write(&mut self, event: &Event) {
-        self.live.observe(&event.body);
+        self.live.observe(event);
         match &event.body {
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
@@ -216,6 +217,10 @@ impl<'a> Log<'a> {
 }
 
 impl EventSink for &mut Log<'_> {
+    fn published(&mut self, path: &Path, metadata: &Metadata, segment: &SegmentRef) {
+        self.live.published(path, metadata, segment);
+    }
+
     fn offer(&mut self, images: &cam_recorder_images::ImageLease, finished: MonotonicNanos) {
         self.live.offer(images, finished);
     }

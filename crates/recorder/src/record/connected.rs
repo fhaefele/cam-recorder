@@ -306,6 +306,7 @@ fn capture(
         .open(OpenRequest::from(loaded.session.settings()))
         .map_err(hardware)?;
     *outputs = Outputs::Unknown;
+    let player_enabled = space.player_enabled();
     let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
@@ -343,10 +344,13 @@ fn capture(
     // Give the recording workers first claim on the available threads.
     let directory = run.path().to_owned();
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
-    session
-        .sink_mut()
-        .live
-        .start(settings, &directory, preview_warning, &mut events);
+    session.sink_mut().live.start(
+        settings,
+        &directory,
+        preview_warning,
+        player_enabled,
+        &mut events,
+    );
     for event in events {
         session.announce(event);
     }
