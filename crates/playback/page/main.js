@@ -1,6 +1,6 @@
 // The Player: one recording at a time, shown in one order.
 
-import {getFrame, getJson, release} from './api.js';
+import {about, getFrame, getJson, release} from './api.js';
 import {Collection} from './collection.js';
 import {Latest} from './latest.js';
 import {Playhead} from './playhead.js';
@@ -147,12 +147,12 @@ async function loadNext() {
  * session can have been copied since.
  */
 async function tryAgain() {
-  const {collection_id, recording_id} = history.state.recording;
+  const {recording: bound} = history.state;
   const signal = attempts.start();
   const buttons = [$('try-again'), $('align-again')];
   for (const button of buttons) button.disabled = true;
   try {
-    const again = await getJson('/api/recording', {collection_id, recording_id}, {signal});
+    const again = about(bound, await getJson('/api/recording', bound, {signal}));
     if (signal.aborted) return;
     if (playhead.source === null) {
       openRecording(again);
@@ -373,15 +373,15 @@ showPanel(wish.get('panel') in PANELS ? wish.get('panel') : null);
 for (const control of document.querySelectorAll('.transport button, #timeline, #align')) control.disabled = true;
 say('Waiting for completed recordings');
 // A reload stays with its recording, a new tab takes the one selected last.
-const {collection_id, recording_id} = history.state?.recording ?? {};
-const isBound = recording_id !== undefined;
+const bound = history.state?.recording;
 let isNoneSelected = false;
 try {
-  const first = await getJson('/api/recording', isBound ? {collection_id, recording_id} : {});
+  const first = await getJson('/api/recording', bound);
+  if (bound) about(bound, first);
   isNoneSelected = first === null;
   if (first) openRecording(first);
 } catch (problem) {
-  if (isBound) showMissing(problem);
+  if (bound) showMissing(problem);
   else complain(`Cannot display recording: ${problem.message}`);
 }
 await collection.start(recording, {opensFirst: isNoneSelected});

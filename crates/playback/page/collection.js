@@ -1,6 +1,6 @@
 // The list of recordings.
 
-import {getJson} from './api.js';
+import {about, getJson} from './api.js';
 import {Latest} from './latest.js';
 
 const POLL_MS = 1000;
@@ -64,7 +64,9 @@ export class Collection {
     this.lists.end();
     this.arrange();
     try {
-      const recording = await getJson('/api/selection', {id, collection_id: this.id}, {method: 'POST'});
+      const {id: collection_id} = this;
+      const answer = await getJson('/api/selection', {id, collection_id}, {method: 'POST'});
+      const recording = about({collection_id, recording_id: id}, answer);
       this.selected = recording.recording_id;
       this.error.textContent = '';
       this.open(recording);

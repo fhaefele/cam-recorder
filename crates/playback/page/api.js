@@ -10,6 +10,12 @@ export async function getJson(path, fields = {}, {method, signal} = {}) {
   return response.json();
 }
 
+/** What the viewer says about one recording. Fails if that is another one. */
+export function about({collection_id, recording_id}, answer) {
+  if (answer?.collection_id === collection_id && answer.recording_id === recording_id) return answer;
+  throw Error('the answer is about another recording');
+}
+
 /**
  * All images of one position, decoded, and which ones could not be read.
  * `expected` says what has to come: the `cameras` with their names and sizes, the

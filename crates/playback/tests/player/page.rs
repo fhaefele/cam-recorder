@@ -1306,6 +1306,57 @@ fn an_open_tab_can_choose_again_after_the_viewer_was_restarted() {
     assert_eq!(browser.run(error), "");
 }
 
+/// Both have the same cameras, so nothing else tells them apart.
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_answer_about_another_recording_is_not_used() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let directory = tempfile::tempdir().unwrap();
+    let sources = write(directory.path(), &recordings);
+    let log = sources.files[0].with_file_name("runtime.jsonl");
+    std::fs::remove_file(&log).unwrap();
+    let mut browser = Chromium::start();
+    let change = "async (url, load) => {
+        const other = sessionStorage.getItem('other');
+        return other && /^.api.(recording[?]|selection)/.test(url) ? new Response(other) : load();
+      }";
+    with_answers(&mut browser, change);
+    browser.open(&serve(sources));
+    // The one that can be aligned comes first.
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    let exchange = "fetch('/api/recording?recording_id=2').then(answer => answer.text())
+       .then(text => sessionStorage.setItem('other', text))";
+    browser.run(&format!("{exchange}.then(() => 0)"));
+    let error = "document.querySelector('#collection-error').textContent";
+    choose(&mut browser, "clip-0.h5");
+    browser.wait_for(&format!("{error}.includes('is about another recording')"));
+    assert_eq!(browser.run("document.title"), "clip-1.h5 · Player");
+
+    browser.run("sessionStorage.removeItem('other')");
+    browser.wait_for("!document.querySelector('#recordings').disabled");
+    choose(&mut browser, "clip-0.h5");
+    status(&mut browser, "Nothing is shown");
+    browser.click("#show-recorded");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.run(&format!("{exchange}.then(() => {{ window.asked = []; }})"));
+    browser.click("#about");
+    browser.click("#align-again");
+    browser.wait_for(
+        "document.querySelector('#status').textContent.includes('is about another recording')",
+    );
+    thread::sleep(std::time::Duration::from_millis(300));
+    let expected = json!([0, 1].map(|camera| image(&recordings[0].cameras[camera], 0, 0)));
+    assert_eq!(browser.run(SHOWN), expected);
+    let others = "window.asked.filter(url => url.startsWith('/api/frame')
+        && url.includes('recording_id=2')).length";
+    assert_eq!(browser.run(others), 0);
+
+    browser.reload();
+    let notice = "document.querySelector('#notice-text').textContent";
+    browser.wait_for(&format!("{notice}.includes('is about another recording')"));
+    assert_eq!(browser.run(SHOWN), json!([]));
+}
+
 /// Playback has gone on in the meantime, but nothing follows a failure.
 #[test]
 #[ignore = "needs a Chromium"]
