@@ -54,17 +54,29 @@ pub fn assert_images(
     let images = &recording.contents().cameras[index];
     let images = images.stored_images.as_ref().unwrap();
     assert_eq!(images.count, groups.len() as u64);
-    let (height, width) = (images.height as usize, images.width as usize);
+    let shape = (images.width as usize, images.height as usize);
     for (position, &group) in (0..).zip(groups) {
-        let expected = (0..height).flat_map(|row| {
-            (0..width).map(move |column| sample(group, camera, row, column, format))
-        });
-        match recording.read_image(index, position).unwrap() {
-            Samples::Eight(samples) => {
-                assert!(samples.into_iter().map(u16::from).eq(expected));
-            }
-            Samples::Sixteen(samples) => assert!(samples.into_iter().eq(expected)),
+        let samples = recording.read_image(index, position).unwrap();
+        assert_samples(&samples, group, camera, shape, format);
+    }
+}
+
+/// The image has the width and height of `shape`.
+#[track_caller]
+pub fn assert_samples(
+    samples: &Samples,
+    group: u64,
+    camera: CameraName,
+    (width, height): (usize, usize),
+    format: PixelFormat,
+) {
+    let expected = (0..height)
+        .flat_map(|row| (0..width).map(move |column| sample(group, camera, row, column, format)));
+    match samples {
+        Samples::Eight(samples) => {
+            assert!(samples.iter().copied().map(u16::from).eq(expected));
         }
+        Samples::Sixteen(samples) => assert!(samples.iter().copied().eq(expected)),
     }
 }
 

@@ -23,8 +23,9 @@ pub(crate) fn write(
 ) -> Result<(), Failure> {
     let file = File::create(path)?;
     let datasets = metadata::write_metadata(&file, content)?;
+    file.flush()?;
     probe.reached(Step::MetadataWritten)?;
-    images::write_images(content, &datasets, threads, probe)?;
+    images::write_images(content, &file, &datasets, threads, probe)?;
     for images in datasets {
         images.close()?;
     }

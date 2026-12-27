@@ -49,8 +49,8 @@ fn write_recording(file: &File, content: &Content) -> Result<(), Failure> {
 /// Writes what the outcome of the segment says. This is the only part of a
 /// recording that can change after the capture.
 fn write_outcome(recording: &Group, content: &Content) -> Result<(), Failure> {
-    let state = CompletionState::Incomplete;
-    recording.set("completion_state", Value::Text(state.as_str()))?;
+    let state = CompletionState::Incomplete.as_str();
+    recording.set("completion_state", Value::Text(state))?;
     recording.set("valid", Value::Boolean(content.outcome.is_valid()))?;
     recording.set("capture_complete", Value::Boolean(content.is_complete()))?;
     recording.set("failure_cause", Value::Text(&content.failure_cause))?;

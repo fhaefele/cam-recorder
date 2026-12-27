@@ -18,6 +18,8 @@ use crate::{
 const CHUNK_ROWS: usize = 256;
 /// Compressed chunks that may wait for the disk, for each thread.
 const CHUNKS_PER_THREAD: usize = 2;
+/// After so many chunks the images so far can be found in the file.
+const CHUNKS_PER_FLUSH: u64 = 128;
 
 pub(super) fn chunk_rows(camera: &CameraContent) -> usize {
     CHUNK_ROWS.min(camera.shape.height())
@@ -60,6 +62,7 @@ fn chunks<'a>(cameras: &'a [CameraContent<'a>]) -> impl Iterator<Item = Chunk<'a
 /// that has to be written next always has a buffer already.
 pub(super) fn write_images(
     content: &Content,
+    file: &hdf5::File,
     datasets: &[hdf5::Images],
     threads: NonZeroUsize,
     probe: &dyn Probe,
@@ -129,6 +132,9 @@ pub(super) fn write_images(
                 next += 1;
                 if let Some(place) = probe.place(place) {
                     datasets[place.camera].write_chunk(place.image, place.row as u64, &stored)?;
+                }
+                if next % CHUNKS_PER_FLUSH == 0 {
+                    file.flush()?;
                 }
                 probe.reached(Step::ChunkWritten)?;
                 // Fails if all threads have found that nothing is left to do.

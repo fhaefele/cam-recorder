@@ -21,8 +21,8 @@ use hdf5_metno_sys::{
     h5d::{H5Dclose, H5Dcreate2, H5Dwrite, H5Dwrite_chunk},
     h5e::{H5E_DEFAULT, H5E_WALK_UPWARD, H5E_error2_t, H5Eset_auto2, H5Ewalk2},
     h5f::{
-        H5F_ACC_RDWR, H5F_ACC_TRUNC, H5F_LIBVER_EARLIEST, H5F_LIBVER_LATEST, H5Fclose, H5Fcreate,
-        H5Fopen,
+        H5F_ACC_RDWR, H5F_ACC_TRUNC, H5F_LIBVER_EARLIEST, H5F_LIBVER_LATEST, H5F_SCOPE_LOCAL,
+        H5Fclose, H5Fcreate, H5Fflush, H5Fopen,
     },
     h5g::{H5Gclose, H5Gcreate2, H5Gopen2},
     h5i::hid_t,
@@ -359,6 +359,14 @@ impl File {
                 Ok(H5Dget_offset(dataset.id))
             }
         })
+    }
+
+    /// Writes everything that the library still holds, so that the file can be
+    /// read as it is now if the program ends or the disk is full later.
+    pub fn flush(&self) -> Result<()> {
+        // SAFETY: the file is open.
+        let status = || unsafe { H5Fflush(self.0.id, H5F_SCOPE_LOCAL) };
+        locked(|| check(status(), "write the structure of the file"))
     }
 
     /// Writes everything that the library still holds and closes the file.

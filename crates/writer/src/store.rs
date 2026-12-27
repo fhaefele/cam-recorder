@@ -3,7 +3,6 @@ use std::{
     fmt,
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -65,9 +64,10 @@ impl From<Publication> for EventBody {
 /// `outcome` is the one that the segment was handed over with. This takes long
 /// and waits for the disk, so call it on a thread of its own. It does not panic.
 ///
-/// After a failure the file keeps its temporary name and says
-/// `verification_failed` if that can still be written. The images are released
-/// then, so the slot of the segment can be abandoned.
+/// After a failure the file keeps its temporary name. It has what was written
+/// until then and says `incomplete`, or `verification_failed` if everything was
+/// written. The images are released, so the slot of the segment can be
+/// abandoned.
 pub fn write_segment(
     reservation: SegmentReservation,
     segment: Segment<CapturedImage>,
@@ -90,10 +90,17 @@ pub(crate) fn write_segment_with(
         let path = reservation.path();
         let file_name = path.file_name().unwrap_or_default().to_string_lossy();
         let content = Content::new(&segment, &outcome, &session, &file_name)?;
-        let file = fill(reservation.create()?, &content, &*probe, |path| {
+        let file = reservation.create()?;
+        let written = contained(|| {
             probe.reached(Step::Created)?;
-            write::write(path, &content, THREADS, &*probe)
-        })?;
+            write::write(file.library_path(), &content, THREADS, &*probe)
+        });
+        let file = match written {
+            Ok(()) => check(file, &content, &*probe)?,
+            // The file says that it is incomplete. Another change could need
+            // space that a full disk does not have, and make it unreadable.
+            Err(error) => return Err(keep(file, &error)),
+        };
         let report = report(&content);
         Ok(Written {
             file_name: file_name.into_owned(),
@@ -141,9 +148,12 @@ impl Written {
         let identity = self.segment.identity.clone();
         let change = move || {
             let content = Content::new(&self.segment, &outcome, &self.session, &self.file_name)?;
-            let file = fill(self.file.into_file(), &content, &*self.probe, |path| {
-                write::replace_outcome(path, &content)
-            })?;
+            let file = self.file.into_file();
+            let replaced = contained(|| write::replace_outcome(file.library_path(), &content));
+            let file = match replaced {
+                Ok(()) => check(file, &content, &*self.probe)?,
+                Err(error) => return Err(mark_failed(file, &error)),
+            };
             let report = report(&content);
             Ok(Self {
                 file,
@@ -208,7 +218,7 @@ impl Published {
             LastStep::Keep(file) => file.into_file().keep_incomplete().map_err(Failure::from),
             LastStep::Refuse(file) => {
                 let problem = "the permission to publish was for something else";
-                Err(keep_failed(file.into_file(), &problem.into()))
+                Err(mark_failed(file.into_file(), &problem.into()))
             }
         };
         let stored_path = match stored {
@@ -278,17 +288,14 @@ fn report(content: &Content) -> Publication {
     }
 }
 
-/// Lets `write` change the file, compares it with the segment and makes it ready
-/// for its last name.
-fn fill(
+/// Compares a file with the segment and makes it ready for its last name.
+fn check(
     file: SegmentFile,
     content: &Content,
     probe: &dyn Probe,
-    write: impl FnOnce(&Path) -> Result<(), Failure>,
 ) -> Result<SyncedSegment, Failure> {
     let path = file.library_path();
-    let prepared = contained(|| {
-        write(path)?;
+    let checked = contained(|| {
         verify(path, content, CompletionState::Incomplete, THREADS)?;
         probe.reached(Step::Verified)?;
         if content.is_complete() {
@@ -298,24 +305,29 @@ fn fill(
         }
         Ok(probe.reached(Step::ReadyToSync)?)
     });
-    if let Err(error) = prepared {
-        return Err(keep_failed(file, &error));
+    if let Err(error) = checked {
+        return Err(mark_failed(file, &error));
     }
     file.sync().map_err(|error| {
         let problem = Failure::from(format!("cannot sync it: {}", error.source));
         match error.into_unpublished() {
-            Some(file) => keep_failed(file, &problem),
+            Some(file) => mark_failed(file, &problem),
             None => problem,
         }
     })
 }
 
-/// Keeps what was written under its temporary name.
-fn keep_failed(file: SegmentFile, error: &Failure) -> Failure {
-    let path = file.path();
+/// Makes a completely written file say that it is not good, and keeps it.
+fn mark_failed(file: SegmentFile, error: &Failure) -> Failure {
     // The file may be too damaged for that, and its name says enough.
     let state = write::CompletionState::VerificationFailed;
     let _ = contained(|| write::mark(file.library_path(), state));
+    keep(file, error)
+}
+
+/// Keeps what was written under its temporary name.
+fn keep(file: SegmentFile, error: &Failure) -> Failure {
+    let path = file.path();
     let rest = match file.keep_incomplete() {
         Ok(path) => format!("What was written is in {}", path.display()),
         Err(error) => error.to_string(),

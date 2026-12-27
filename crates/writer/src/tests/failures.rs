@@ -11,10 +11,14 @@ use std::{
     },
 };
 
+use cam_recorder_model::PixelFormat;
 use cam_recorder_recording::{CompletionState, Playback, Recording};
 use rustix::process::{Resource, Rlimit, Signal, getpid, getrlimit, kill_process, setrlimit};
 
-use super::rig::{Rig, Setup, names};
+use super::{
+    contents::{ONE, THREE, assert_samples},
+    rig::{Rig, Setup, names},
+};
 use crate::{
     Publication,
     probe::{Place, Probe, Production, Step},
@@ -74,8 +78,14 @@ fn assert_only_one_is_lost(mut rig: Rig, step: Step) {
     assert_eq!(rig.files().into_iter().collect::<Vec<_>>(), [INCOMPLETE]);
     match Recording::open(&rig.path(INCOMPLETE)) {
         Ok(kept) => {
+            let expected = match step {
+                Step::MetadataWritten | Step::ChunkWritten | Step::Written => {
+                    CompletionState::Incomplete
+                }
+                _ => CompletionState::VerificationFailed,
+            };
             let state = kept.contents().completion_state();
-            assert_eq!(state, Some(CompletionState::VerificationFailed), "{step:?}");
+            assert_eq!(state, Some(expected), "{step:?}");
             assert!(matches!(kept.playback(), Playback::Unpublished(_)));
         }
         Err(_) => assert_eq!(step, Step::Created),
@@ -223,6 +233,53 @@ fn a_killed_process_leaves_no_file_that_looks_finished() {
     }
 }
 
+/// The images that can be read, by camera. Each must be the right one.
+fn recovered(recording: &Recording) -> Vec<usize> {
+    let cameras = recording.contents().cameras.iter().zip([ONE, THREE]);
+    let read = cameras.enumerate().map(|(index, (camera, name))| {
+        let count = camera.stored_images.as_ref().unwrap().count;
+        let is_readable = |&image: &u64| match recording.read_image(index, image) {
+            Ok(samples) => {
+                assert_samples(&samples, image, name, (24, 260), PixelFormat::Mono8);
+                true
+            }
+            Err(_) => false,
+        };
+        (0..count).filter(is_readable).count()
+    });
+    read.collect()
+}
+
+/// The structure of the file is on the disk before all images are.
+#[test]
+fn a_killed_process_leaves_the_images_so_far() {
+    let test = "a_killed_process_leaves_the_images_so_far";
+    let mut setup = Setup::small();
+    setup.post = 40;
+    if env::var(CHILD).is_ok() {
+        let killed = At {
+            step: Step::ChunkWritten,
+            count: AtomicU32::new(150),
+            act: || {
+                kill_process(getpid(), Signal::KILL)?;
+                unreachable!()
+            },
+        };
+        Rig::new(setup).store_with(Arc::new(killed));
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let output = child(test, "", directory.path());
+    assert_eq!(output.status.signal(), Some(9), "{output:?}");
+    let path = run_of(directory.path()).join(INCOMPLETE);
+    let recording = Recording::open(&path).unwrap();
+    let state = recording.contents().completion_state();
+    assert_eq!(state, Some(CompletionState::Incomplete));
+    // Of 150 chunks, 128 were there when the structure was written last. An
+    // image has two.
+    assert_eq!(recovered(&recording), [42, 22]);
+}
+
 #[test]
 fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
     let test = "a_full_disk_costs_only_the_recordings_that_do_not_fit";
@@ -260,6 +317,12 @@ fn a_full_disk_costs_only_the_recordings_that_do_not_fit() {
         assert!(error.contains("File too large"), "{bytes}: {error}");
         assert!(!path.exists(), "{bytes}");
         failed += 1;
+        let kept = path.with_extension("incomplete.h5");
+        if let Ok(kept) = Recording::open(&kept) {
+            let state = kept.contents().completion_state();
+            assert_ne!(state, Some(CompletionState::Complete), "{bytes}");
+            recovered(&kept);
+        }
     }
     assert!(failed > 10);
     assert_eq!(rig.files().len(), 1 + failed);
