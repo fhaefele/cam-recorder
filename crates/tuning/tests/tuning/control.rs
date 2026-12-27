@@ -355,6 +355,19 @@ fn settings_that_are_too_fast_are_taken_back_and_a_suggestion_helps() {
 }
 
 #[test]
+fn a_conflict_is_forgotten_when_the_same_settings_work() {
+    let mut rig = rig_with_change();
+    let configure = rig.begin(Request::Apply);
+    let restore = rig.configure(configure, |trial| {
+        report(trial, Camera2).speed.link_hz = 50.0;
+    });
+    assert_restored(&mut rig, restore.unwrap());
+    assert!(rig.tuning.status().conflict.is_some());
+    assert_eq!(rig.apply(), 1);
+    assert_eq!(rig.tuning.status().conflict, None);
+}
+
+#[test]
 fn settings_that_cannot_be_stored_are_taken_back() {
     // The same number again would give one revision two meanings.
     for stored in [Err("disk full".to_owned()), Ok(0)] {
