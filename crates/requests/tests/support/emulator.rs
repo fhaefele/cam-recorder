@@ -106,6 +106,7 @@ impl Emulator {
                 // A script that runs the tests in the background turns these off.
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 setsid()?;
                 if has_terminal {
                     ioctl_tiocsctty(std::io::stdin().as_fd())?;
@@ -148,6 +149,29 @@ impl Emulator {
     pub fn close(&mut self) {
         self.program_side = None;
         self.screen = None;
+    }
+
+    /// Wait until the reader has noticed the hangup before sending a stop.
+    pub fn close_and_wait_for_keyboard(&mut self) {
+        let tasks = format!("/proc/{}/task", self.child.id());
+        let start = Instant::now();
+        let keyboard = loop {
+            let mut threads = std::fs::read_dir(&tasks)
+                .unwrap()
+                .map(|task| task.unwrap().path());
+            if let Some(path) = threads.find(|path| {
+                std::fs::read_to_string(path.join("comm")).is_ok_and(|name| name == "keyboard\n")
+            }) {
+                break path;
+            }
+            assert!(start.elapsed() < PATIENCE, "no keyboard thread");
+            self.exchange();
+        };
+        self.close();
+        while keyboard.exists() {
+            assert!(start.elapsed() < PATIENCE, "keyboard still running");
+            self.exchange();
+        }
     }
 
     pub fn signal_job(&mut self, signal: Signal) {

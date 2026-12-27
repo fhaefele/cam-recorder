@@ -269,3 +269,22 @@ fn positions_outside_of_the_recording_and_unknown_requests_are_refused() {
         assert_eq!(browser.send(wrong, path, &[]).status(), 405);
     }
 }
+
+#[test]
+fn opening_an_unfinished_file_shows_the_other_camera_and_names_the_missing_images() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.incomplete.h5");
+    let mut bytes = include_bytes!("../../../recording/tests/data/valid.h5").to_vec();
+    let node = bytes.windows(5).rposition(|b| b == b"TREE\x01").unwrap();
+    bytes[node] = 0;
+    std::fs::write(&path, bytes).unwrap();
+    let browser = Browser::of_files(&[&path]);
+    let details = browser.recording();
+    let problems = details["problems"].to_string();
+    assert!(problems.contains("unfinished"), "{problems}");
+    assert!(problems.contains("stored images 0-4"), "{problems}");
+    let id = details["recording_id"].as_str().unwrap();
+    let shown = browser.frame(id, 4, "recorded").unwrap();
+    assert_eq!(shown.picture(0).unwrap().samples[0], (616 + 4 * 131) % 256);
+    assert_eq!(shown.picture(1).unwrap_err(), "unreadable");
+}

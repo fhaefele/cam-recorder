@@ -31,7 +31,7 @@ const stage = new PlayerStage($('stage'), () => {
   // Images that are on their way can have the details already. If they fail, only
   // what is on the screen counts.
   const given = playhead.isLoading || change !== null ? requested : stage.shownReductions;
-  if (given && stage.reductions().some((needed, camera) => needed < given[camera])) refresh();
+  if (needsDetail(given)) refresh();
 });
 const playhead = new Playhead({
   draw: (frame, {order}) => stage.draw(frame, order),
@@ -69,6 +69,10 @@ function showLabel(label) {
   $('file').textContent = label ?? 'unknown';
 }
 
+function needsDetail(given) {
+  return given && stage.reductions().some((needed, camera) => needed < given[camera]);
+}
+
 /** Shows the same position with other adjustments or in another size. */
 function refresh() {
   if (change === null) {
@@ -87,6 +91,7 @@ function source(order) {
     order,
     count: positions.position_count,
     first,
+    needsDetail: () => needsDetail(stage.shownReductions),
     load(position, signal) {
       const reductions = requested = stage.reductions();
       const settings = JSON.stringify(adjustments());
@@ -138,7 +143,13 @@ async function loadNext() {
   showRecording();
   if (!problem) return;
   if (isOldOutdated) playhead.refresh();
-  complain(`Cannot change playback alignment: ${problem.message}`);
+  alignmentFailed(`Cannot change playback alignment: ${problem.message}`);
+}
+
+/** Playback updates the status with every frame. Keep the reason beside the control. */
+function alignmentFailed(reason) {
+  $('alignment-error').textContent = reason;
+  complain(reason);
 }
 
 /**
@@ -160,13 +171,13 @@ async function tryAgain() {
       // The recorded positions stay as they are until there is something better.
       recording = again;
       showRecording();
-      if (again.timestamps.error) complain(`Timestamp alignment unavailable: ${again.timestamps.error}`);
+      if (again.timestamps.error) alignmentFailed(`Timestamp alignment unavailable: ${again.timestamps.error}`);
       else changeOrder('timestamps');
     }
   } catch (problem) {
     if (signal.aborted) return;
     if (recording === null) showMissing(problem);
-    else complain(`Cannot open recording: ${problem.message}`);
+    else alignmentFailed(`Cannot open recording: ${problem.message}`);
     collection.refresh();
   } finally {
     for (const button of buttons) button.disabled = false;
@@ -205,6 +216,7 @@ function showRecording() {
   $('align').disabled = order === null || change !== null || Boolean(timestamps.error ?? recorded.error);
   $('align-label').title = timestamps.error ?? recorded.error ?? '';
   $('align-again').hidden = !(isDiagnostic && timestamps.error);
+  $('alignment-error').textContent = '';
   $('alignment-text').textContent = order === null ? $('notice-text').textContent
     : EXPLANATIONS[order] + (isDiagnostic ? DIFFERENT_PULSES : '');
   $('validity').textContent = {true: '', false: 'Recording marked invalid.'}[recording.valid]
@@ -235,6 +247,8 @@ function showList(list, texts) {
 
 function showPosition() {
   const {source, shown, problem, failure, isPlaying} = playhead;
+  // A step and the start of playback can fall between two rate readings.
+  if (!isPlaying) stage.showRates(playhead.rate, false);
   $('play').ariaLabel = isPlaying ? 'Pause' : 'Play';
   // Nobody wants to hear thirty numbers per second.
   $('status').ariaLive = isPlaying ? 'off' : 'polite';
@@ -250,11 +264,12 @@ function showPosition() {
     return;
   }
   const progress = shown === null || playhead.isCurrent ? '' : ' · updating the images…';
+  const unfinished = recording.unfinished ? ' · Unfinished recording' : '';
   const validity = {true: '', false: ' · Invalid recording'}[recording.valid] ?? ' · Validity unknown';
   (problem ? complain : say)((source === null ? 'Nothing is shown'
     : shown === null ? 'Opening recording…'
     : `${isPlaying ? 'Playing' : 'Paused'} · position ${shown + 1} · trigger-relative ${source.first === null ? 'unknown' : source.first + shown}`)
-    + (problem && ` · ${problem}`) + progress + validity);
+    + (problem && ` · ${problem}`) + progress + unfinished + validity);
 }
 
 function say(text) {

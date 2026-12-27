@@ -289,17 +289,11 @@ impl Stalled {
     fn start(&self, what: &str, ignored: &str, stdout: File, stderr: File) -> Child {
         let waiting = self.session.directory.path().join("waiting");
         let _ = fs::remove_file(&waiting);
-        // The shell and `env` keep the process, and answer themselves.
-        let script = r#"trap "" $1; shift; exec env LD_PRELOAD="$0" "$@""#;
-        let script = if ignored.is_empty() {
-            script.replace(r#"trap "" $1; "#, "")
-        } else {
-            script.into()
-        };
-        let child = Command::new("sh")
-            .args(["-c", &script])
-            .arg(&self.library)
-            .args([ignored, PROGRAM, "record", "--json", "--config"])
+        let mut preload = std::ffi::OsString::from("LD_PRELOAD=");
+        preload.push(&self.library);
+        let child = with_signals(ignored)
+            .arg(preload)
+            .args([PROGRAM, "record", "--json", "--config"])
             .arg(&self.session.config)
             .env("STALLED", what)
             .env("WAITING", &waiting)

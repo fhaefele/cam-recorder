@@ -1,6 +1,6 @@
 use crate::edit::{CAMERA_1, CAMERA_3, CONFIGURATION, Copy, Edit, Images, RECORDING, TRIGGER};
 use cam_recorder_model::Orientation;
-use cam_recorder_recording::{Impact, Playback, StoredJson};
+use cam_recorder_recording::{Impact, Playback, StoredJson, report::Report};
 use rust_hdf5::{H5Group, types::HBool};
 
 /// Changes a valid recording and returns its problems with their impact.
@@ -422,8 +422,8 @@ fn a_valid_recording_has_no_jump_in_its_frame_numbers() {
     let with_ids = |ids: [u64; 5], source: &str| {
         Copy::of("valid.h5").edit(|root| {
             let camera = root.at(CAMERA_1);
-            camera.at("observations").column("frame_id", &ids);
-            camera.column("frame_id", &ids);
+            camera.at("observations").frame_ids(&ids, source);
+            camera.frame_ids(&ids, source);
             let evidence_source = match source {
                 "gentl-delivery-counter" => "cxp_framegrabber",
                 "cxp-source-tag" => "deterministic_cxp_fixture",
@@ -433,15 +433,6 @@ fn a_valid_recording_has_no_jump_in_its_frame_numbers() {
             camera.at("accounting").text("source", evidence_source);
             let observations = camera.at("observations");
             observations.dictionary("source", &[0; 5], &[evidence_source]);
-            let datatype = rust_hdf5::DatatypeMessage::FixedString {
-                size: source.len() as u32,
-                padding: 1,
-                charset: 1,
-            };
-            let column = camera.dataset_writer("frame_id").unwrap();
-            column
-                .set_attr_typed("source", datatype, source.into())
-                .unwrap();
         })
     };
     let jump = "frame identifier sequence contradicts ordinal positions";
@@ -581,6 +572,129 @@ fn a_loss_has_its_position_between_the_frames_around_it() {
     assert_eq!(
         errors,
         ["a jump in the frame numbers has no evidence of a loss"]
+    );
+}
+
+#[test]
+fn failed_observations_must_be_in_the_evidence_unless_it_was_shortened() {
+    for shortened in [false, true] {
+        let copy = Copy::of("dropped-frame.h5").edit(|root| {
+            let recording = root.at(RECORDING);
+            recording.texts("evidence", &[]);
+            if shortened {
+                recording.texts("losses", &["1 more losses do not fit into the recording"]);
+            }
+        });
+        let report = Report::new(&copy.path);
+        assert_eq!(report.has_errors(), !shortened, "{}", report.text());
+        let missing = "an observation without an image is missing from the evidence";
+        assert_eq!(report.text().contains(missing), !shortened);
+        assert!(matches!(
+            copy.open().playback(),
+            Playback::PositionsUnknown(_)
+        ));
+    }
+}
+
+#[test]
+fn the_number_of_a_lost_frame_must_fit_the_counter() {
+    // All columns and the evidence agree. Even the steps are right modulo 65536.
+    let with_tag = |tag: u64| {
+        Copy::of("dropped-frame.h5").edit(|root| {
+            let camera = root.at(CAMERA_3);
+            let source = "deterministic_cxp_fixture";
+            camera.at("accounting").text("source", source);
+            camera.frame_ids(&[2000, 2001, 2002, 2004], "cxp-source-tag");
+            let observations = camera.at("observations");
+            observations.frame_ids(&[2000, 2001, 2002, tag, 2004], "cxp-source-tag");
+            observations.dictionary("source", &[0; 5], &[source]);
+            let recording = root.at(RECORDING);
+            let entry = format!(
+                r#"{{"camera_id":"SYN-C","expected_position":3,"frame_id":{tag},
+                    "kind":"dropped_frame","source":"{source}"}}"#
+            );
+            let loss = format!(
+                "kind=dropped_frame; source={source}; camera=SYN-C; expected_position=3; frame_id={tag}"
+            );
+            recording.texts("evidence", &[&entry]);
+            recording.texts("losses", &[&loss]);
+        })
+    };
+    let sound = with_tag(2003);
+    assert!(sound.problems().is_empty(), "{:?}", sound.problems());
+    let copy = with_tag(65536 + 2003);
+    let report = Report::new(&copy.path);
+    assert!(report.has_errors(), "{}", report.text());
+    assert!(
+        report
+            .text()
+            .contains("Error: Camera_3: CXP source tag outside 16-bit range")
+    );
+}
+
+#[test]
+fn an_unavailable_number_is_not_a_jump_to_zero() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let observations = root.at(CAMERA_3).at("observations");
+        observations.frame_ids(&[2000, 2001, 2002, 0, 2004], "sdk-dma-number");
+        let available = [true, true, true, false, true].map(HBool::from);
+        observations.column("frame_id_available", &available);
+        let recording = root.at(RECORDING);
+        let entry = r#"{"camera_id":"SYN-C","expected_position":3,
+            "kind":"dropped_frame","source":"framegrabber_sdk"}"#;
+        recording.texts("evidence", &[entry]);
+        recording.texts(
+            "losses",
+            &["kind=dropped_frame; source=framegrabber_sdk; camera=SYN-C; expected_position=3"],
+        );
+    });
+    let recording = copy.open();
+    assert_eq!(recording.findings().errors().next(), None);
+    assert!(matches!(
+        recording.playback(),
+        Playback::PositionsUnknown(_)
+    ));
+}
+
+#[test]
+fn observations_numbered_like_the_images_must_identify_the_counter() {
+    let without_source = |name| {
+        Copy::of(name).edit(|root| {
+            let observations = root.at(CAMERA_3).at("observations");
+            observations.column("frame_id", &[2000_u64, 2001, 2002, 2003, 2004]);
+        })
+    };
+    let copy = without_source("valid.h5");
+    assert!(Report::new(&copy.path).has_errors());
+    let error = "/Video/Camera_3/observations/frame_id: missing required attribute source";
+    assert_eq!(copy.problems(), [error]);
+
+    // Both recorders omit the attribute when a lost frame requires a
+    // separate column. The image column still identifies the counter.
+    let dropped = without_source("dropped-frame.h5");
+    assert!(dropped.problems().is_empty(), "{:?}", dropped.problems());
+}
+
+#[test]
+fn a_damaged_source_name_is_not_an_omitted_attribute() {
+    let copy = Copy::of("dropped-frame.h5").patch(|bytes| {
+        // First the shared column, then the observations, then the images.
+        let source = b"sdk-dma-number";
+        let mut counters = bytes
+            .windows(source.len())
+            .enumerate()
+            .filter(|(_, b)| *b == source);
+        let (at, _) = counters.nth(1).unwrap();
+        let name = bytes[..at]
+            .windows(6)
+            .rposition(|b| b == b"source")
+            .unwrap();
+        bytes[name + 5] ^= 3;
+    });
+    assert!(Report::new(&copy.path).has_errors());
+    assert_eq!(
+        copy.problems(),
+        ["/Video/Camera_3/observations/frame_id: unexpected attribute sourcf"]
     );
 }
 
