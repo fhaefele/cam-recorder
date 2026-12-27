@@ -166,6 +166,17 @@ impl RecordStatus {
     pub fn event(&mut self, event: &Event) {
         self.events += 1;
         self.session.observe_event(self.events, event);
+        // A writer may keep the final failure waiting. The operator needs to
+        // know about the outputs now, even when nobody reads stdout.
+        if let EventBody::CleanupFailure(failure) = &event.body
+            && failure.stage == crate::CleanupStage::HardwareClose
+            && failure.error_type == crate::ErrorType::Hardware
+        {
+            self.errors.send_text(
+                self.error_style
+                    .paint(Role::Warning, &bounded_line(&failure.message)),
+            );
+        }
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {

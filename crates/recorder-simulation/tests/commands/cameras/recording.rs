@@ -221,14 +221,18 @@ fn a_failed_capture_is_logged_before_shutdown() {
 }
 
 impl Rig {
-    fn with_stall(&self, mut command: Command, what: &str) -> Child {
+    fn with_stall(&self, command: Command, what: &str) -> Child {
+        self.spawn(self.stalled_command(command, what))
+    }
+
+    fn stalled_command(&self, mut command: Command, what: &str) -> Command {
         self.configure(&mut command);
         let waiting = self.session.directory.path().join("waiting");
         command
             .env("LD_PRELOAD", record::stalled_library(&self.session))
             .env("STALLED", what)
             .env("WAITING", &waiting);
-        self.spawn(command)
+        command
     }
 
     fn stall(&self, command: Command, what: &str) -> Child {
@@ -274,7 +278,10 @@ fn a_stalled_status_pipe_does_not_delay_images_or_the_stop() {
 impl Rig {
     fn wait_for_message(&self, message: &str, child: &mut Child) {
         let start = Instant::now();
-        while !self.output("stdout").contains(message) {
+        while !fs::read_to_string(self.session.run_directory().join("runtime.jsonl"))
+            .unwrap()
+            .contains(message)
+        {
             if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(8) {
                 let _ = child.kill();
                 child.wait().unwrap();
@@ -676,12 +683,23 @@ fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
         PlannedFault::new(Step::Close, Fault::Crash),
         PlannedFault::new(Step::CleanUp, Fault::Fail("cleanup failed".into())),
     ];
-    let child = rig.stall(start("", &rig.session), "publish");
+    let (_reader, stdout) = full_pipe();
+    let child = rig
+        .stalled_command(start("", &rig.session), "publish")
+        .stdout(stdout)
+        .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "writer-start");
     signal(&child, Signal::INT);
     wait_for(&rig.session, "publication-monitor");
     let before = rig.log();
-    let last = rig.finish(rig.give_up(child), 3);
-    assert!(last["message"].as_str().unwrap().contains("clip-0001"));
+    let early = rig.output("stderr");
+    assert_eq!(end_of(rig.give_up(child)).code(), Some(3));
+    let errors = rig.output("stderr");
+    assert!(errors.contains("clip-0001"));
+    assert!(early.contains("may still be on"), "{early}");
+    assert!(errors[early.len()..].contains("outputs"), "{errors}");
     assert!(
         before
             .iter()

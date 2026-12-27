@@ -13,8 +13,7 @@ use cam_recorder_camera_protocol::{OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
 use cam_recorder_config::{KeyboardBinding, LoadedSession};
 use cam_recorder_events::{
-    CleanupFailure, CleanupStage, ErrorType, EventBody, Notice, RecordStatus, SessionStart,
-    error_text,
+    CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
@@ -183,11 +182,7 @@ pub(crate) fn record(
             if outputs == Outputs::Unknown {
                 let message = warning.unwrap_or_else(|| UNKNOWN_OUTPUTS.into());
                 error.reason = format!("{message}. {}", error.reason);
-                log.emit(EventBody::CleanupFailure(CleanupFailure {
-                    stage: CleanupStage::HardwareClose,
-                    error_type: ErrorType::Hardware,
-                    message,
-                }));
+                log.emit(unsafe_outputs(message));
             }
             log.failed(&error);
             (None, Err(error))
@@ -210,6 +205,14 @@ pub(crate) fn record(
         },
     }
     finished
+}
+
+fn unsafe_outputs(message: String) -> EventBody {
+    EventBody::CleanupFailure(CleanupFailure {
+        stage: CleanupStage::HardwareClose,
+        error_type: ErrorType::Hardware,
+        message,
+    })
 }
 
 fn outcome(
@@ -325,7 +328,7 @@ fn capture(
     let cleanup = supervisor.settle();
     // The operator may need to switch something off even while writers are stuck.
     if let Some(message) = cleanup.and_then(problem) {
-        session.announce(EventBody::Notice(Notice { message }));
+        session.announce(unsafe_outputs(message));
     }
     let mut wait = Saving::default();
     let report = session.finish_until(&ended, cleanup, |log, count| {
