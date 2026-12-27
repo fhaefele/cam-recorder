@@ -49,6 +49,8 @@ pub struct State {
     pub calls: Vec<String>,
     /// The number of a call, and what goes wrong with it.
     pub trouble: Option<(usize, Trouble)>,
+    /// The description of each camera.
+    pub xml: BTreeMap<u32, Vec<u8>>,
     /// Every call for these fails.
     pub unreadable: Vec<(u32, &'static str)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
@@ -170,6 +172,7 @@ impl Fake {
             open_error: None,
             calls: Vec::new(),
             trouble: None,
+            xml: BTreeMap::new(),
             unreadable: Vec::new(),
             values: BTreeMap::new(),
             ranges: BTreeMap::new(),
@@ -461,6 +464,15 @@ impl FrameGrabber for Fake {
                 fault: fault("not readable"),
             }),
         }
+    }
+
+    fn camera_xml(&self, channel: u32) -> Result<Vec<u8>> {
+        self.try_call(channel, "describe")?;
+        let xml = self.state().xml.get(&channel).cloned();
+        xml.ok_or_else(|| Error::Driver {
+            channel: Some(channel),
+            fault: fault("no description"),
+        })
     }
 
     fn clock_hz(&self, channel: u32) -> Result<u64> {

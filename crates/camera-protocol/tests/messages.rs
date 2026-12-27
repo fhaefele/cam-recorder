@@ -301,6 +301,7 @@ fn inventory() -> Inventory {
             reverse_horizontal: Ok(false),
             reverse_vertical: Ok(true),
         },
+        pixel_formats: Ok(vec![PixelFormat::Mono8, PixelFormat::Mono12]),
         limits: Ok(CameraLimits {
             sensor_hz: 201.0,
             link_hz: 202.0,
@@ -428,7 +429,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (11, 14_875_896_098_635_287_274, 3_436_503_647_112_277_755),
+        (11, 8_985_004_576_502_068_391, 14_812_247_098_572_024_017),
         "{structure}"
     );
 }

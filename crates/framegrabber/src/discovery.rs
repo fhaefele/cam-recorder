@@ -9,6 +9,9 @@ use cam_recorder_camera_protocol::{
     SettingRange, SettingRanges, TriggerRouting,
 };
 
+use cam_recorder_model::PixelFormat;
+use roxmltree::{Document, Node};
+
 use crate::{
     driver, error,
     grabber::{FrameGrabber, Readable},
@@ -73,6 +76,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
         let sensor_height = self.read(p::SENSOR_HEIGHT);
         Ok(CameraState {
             settings,
+            pixel_formats: self.pixel_formats(),
             limits,
             ranges: SettingRanges {
                 offset_x: self.pixel_range(p::OFFSET_X, &sensor_width, 1),
@@ -92,6 +96,17 @@ impl<G: FrameGrabber> Reader<'_, G> {
                 trigger_state: self.name(p::TRIGGER_STATE),
                 pulse_width_us: self.read(p::PULSE_GENERATOR_WIDTH),
             },
+        })
+    }
+
+    fn pixel_formats(&self) -> Fact<Vec<PixelFormat>> {
+        let xml = self.grabber.camera_xml(self.camera.dma);
+        let xml = xml.map_err(|error| self.error(error))?;
+        described_formats(&xml).map_err(|error| {
+            let serial = &self.camera.serial;
+            CameraError::failed(format_args!(
+                "cannot use the description of camera {serial}: {error}"
+            ))
         })
     }
 
@@ -146,4 +161,20 @@ impl<G: FrameGrabber> Reader<'_, G> {
             step: limits.increment.map(number),
         })
     }
+}
+
+/// The formats of a description that a recording can have.
+fn described_formats(xml: &[u8]) -> Result<Vec<PixelFormat>, Box<dyn std::error::Error>> {
+    let document = Document::parse(std::str::from_utf8(xml)?)?;
+    let is_format = |node: &Node<'_, '_>| {
+        node.has_tag_name("Enumeration") && node.attribute("Name") == Some("PixelFormat")
+    };
+    let setting = document.descendants().find(is_format);
+    let setting = setting.ok_or("it has no pixel format")?;
+    let is_offered = |format: &PixelFormat| {
+        setting.children().any(|entry| {
+            entry.has_tag_name("EnumEntry") && entry.attribute("Name") == Some(format.name())
+        })
+    };
+    Ok(PixelFormat::ALL.into_iter().filter(is_offered).collect())
 }

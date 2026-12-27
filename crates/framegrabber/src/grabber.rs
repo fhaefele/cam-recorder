@@ -53,6 +53,8 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
         channel: u32,
         parameter: Parameter<T>,
     ) -> Result<Limits<T>>;
+    /// The description of its settings that the camera brings along, an XML document.
+    fn camera_xml(&self, channel: u32) -> Result<Vec<u8>>;
     fn clock_hz(&self, channel: u32) -> Result<u64>;
     fn counter(&self, channel: u32, counter: Counter) -> Result<Count>;
     /// The counters of a camera by name. [`Board::link_errors`] refuses this while a
@@ -129,6 +131,10 @@ impl FrameGrabber for Board {
         parameter: Parameter<T>,
     ) -> Result<Limits<T>> {
         self.limits(channel, parameter)
+    }
+
+    fn camera_xml(&self, channel: u32) -> Result<Vec<u8>> {
+        self.camera_xml(channel)
     }
 
     fn clock_hz(&self, channel: u32) -> Result<u64> {

@@ -614,6 +614,49 @@ fn a_search_shows_what_it_can() {
     assert!(discovery.found.is_err() && discovery.released.is_none());
 }
 
+/// The description of a camera with these pixel formats.
+fn description(formats: &[&str]) -> Vec<u8> {
+    let entry = |name| format!("<EnumEntry Name=\"{name}\"><Value>1</Value></EnumEntry>");
+    let entries: String = formats.iter().map(entry).collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <RegisterDescription xmlns=\"urn:synthetic\"><Group>\
+         <Enumeration Name=\"TestFormat\"><EnumEntry Name=\"Mono10\"/></Enumeration>\
+         <!-- <EnumEntry Name=\"Mono10\"/> -->\
+         <Enumeration Name=\"PixelFormat\"><ToolTip>Mono10</ToolTip>{entries}</Enumeration>\
+         </Group></RegisterDescription>"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_search_shows_the_supported_ones_of_the_described_pixel_formats() {
+    let formats = |xml: Vec<u8>| {
+        let fake = installed();
+        fake.state().xml.insert(2, xml);
+        let found = Driver::new(fake).discover().found.unwrap();
+        let state = found.cameras.into_iter().next().unwrap().state.unwrap();
+        // Whatever the description is like.
+        assert_eq!(state.settings.width, Ok(1024));
+        state.pixel_formats
+    };
+    let described = description(&["Mono12", "BayerRG8", "Mono8"]);
+    assert_eq!(
+        formats(described),
+        Ok(vec![PixelFormat::Mono8, PixelFormat::Mono12])
+    );
+    assert_eq!(formats(description(&["BayerRG8"])), Ok(vec![]));
+    for xml in [&b"<a><b></a>"[..], b"<a/>", b"\xff"] {
+        let error = formats(xml.to_owned()).unwrap_err().to_string();
+        let expected = "cannot use the description of camera 32: ";
+        assert!(error.starts_with(expected), "{error}");
+    }
+    let found = Driver::new(installed()).discover().found.unwrap();
+    let state = found.cameras[0].state.as_ref().unwrap();
+    let error = state.pixel_formats.as_ref().unwrap_err().to_string();
+    assert!(error.starts_with("camera 32 (DMA channel 2): "), "{error}");
+}
+
 /// Another program or another model can leave a camera like this.
 #[test]
 fn a_fact_that_cannot_be_read_hides_no_other() {

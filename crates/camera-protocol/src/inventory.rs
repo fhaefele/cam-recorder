@@ -1,5 +1,7 @@
 //! What is installed, for a command that looks at it and records nothing.
 
+use cam_recorder_model::PixelFormat;
+
 use crate::{
     BoardConnection, BoardFacts, CameraError, CameraLimits, PciLink, ReleaseReport, wire_struct,
 };
@@ -52,6 +54,9 @@ pub type Fact<T> = Result<T, CameraError>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraState {
     pub settings: CurrentSettings,
+    /// The supported formats that the description of the camera names. A camera can still
+    /// refuse one of them, for example together with another setting.
+    pub pixel_formats: Fact<Vec<PixelFormat>>,
     /// For exactly these settings.
     pub limits: Fact<CameraLimits>,
     pub ranges: SettingRanges,
@@ -130,6 +135,7 @@ wire_struct!(FoundCamera {
 });
 wire_struct!(CameraState {
     settings,
+    pixel_formats,
     limits,
     ranges,
     trigger,

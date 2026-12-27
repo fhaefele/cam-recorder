@@ -62,6 +62,7 @@ fn camera(connector: u8) -> FoundCamera {
                 reverse_horizontal: Ok(false),
                 reverse_vertical: Ok(false),
             },
+            pixel_formats: Ok(PixelFormat::ALL.into()),
             limits: Ok(CameraLimits {
                 sensor_hz: 1e6 / readout_us,
                 link_hz: 1.25e6 / readout_us,
