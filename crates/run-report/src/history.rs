@@ -12,6 +12,7 @@ use crate::{
     incidents::Described,
     logged_settings::LoggedSettings,
     problems::{Problems, shortened},
+    timing::Totals,
 };
 use cam_recorder_events::{
     AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId, FaultEvidence, FrameLoss,
@@ -382,6 +383,19 @@ impl History {
             EventBody::AcquisitionStopped(stopped) => {
                 self.named.add(stopped.observed_counts.keys());
             }
+            EventBody::CameraTiming(event) => {
+                let cameras = event.cameras.iter();
+                let totals = cameras.map(|(camera, timing)| (camera, Totals::of(timing)));
+                self.go_on(at.line, record.acquisition_index, totals, problems);
+            }
+            // The recording can be written while the cameras go on.
+            EventBody::CaptureComplete(event) => {
+                let acquisition = event.segment.capture_acquisition_index;
+                for (camera, images) in &event.frame_counts {
+                    let images = Totals::of_frames(*images);
+                    self.faults.go_on(acquisition, camera, images);
+                }
+            }
             _ => {}
         }
         // Values about a recording can wait in a queue behind newer ones.
@@ -441,13 +455,32 @@ impl History {
             let what = "gives two different numbers of observed frames";
             self.contradicts(line, &what, problems);
         }
-        let mut gaps = timings
-            .iter()
-            .filter(|(_, timing)| timing.frame_id_gaps > 0);
-        let is_untold = stopped.observation_losses > 0 && !self.faults.has_loss(acquisition, None)
-            || gaps.any(|(camera, _)| !self.faults.has_loss(acquisition, Some(camera)));
-        if is_untold {
+        let counts = stopped.observed_counts.iter();
+        let counts = counts.map(|(camera, count)| (camera, Totals::of_frames(*count)));
+        let timings = timings.iter();
+        let timings = timings.map(|(camera, timing)| (camera, Totals::of(timing)));
+        self.go_on(line, acquisition, counts.chain(timings), problems);
+        let losses = stopped.observation_losses;
+        if !self.faults.tell_losses(acquisition, losses) {
             let what = "counts lost frames of a camera, but no line tells of them";
+            self.contradicts(line, &what, problems);
+        }
+    }
+
+    /// Takes what a line counts of each camera since its start.
+    fn go_on<'a>(
+        &mut self,
+        line: u64,
+        acquisition: NonZeroU64,
+        totals: impl Iterator<Item = (&'a String, Totals)>,
+        problems: &mut Problems,
+    ) {
+        let mut all_rose = true;
+        for (camera, now) in totals {
+            all_rose &= self.faults.go_on(acquisition, camera, now);
+        }
+        if !all_rose {
+            let what = "counts less of a camera than a line before it";
             self.contradicts(line, &what, problems);
         }
     }

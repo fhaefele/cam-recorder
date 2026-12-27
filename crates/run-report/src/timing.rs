@@ -1,7 +1,60 @@
-//! Irregular frames of one camera.
+//! What the recorder counts about the frames of one camera.
 
 use crate::problems::plural;
 use cam_recorder_events::FrameTiming;
+
+/// The numbers of a camera that only rise until it is started again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    frames: u64,
+    /// Those of an [`Irregularity`], if a line tells them.
+    irregular: Option<[u64; 3]>,
+}
+
+impl Totals {
+    pub(crate) fn of(timing: &FrameTiming) -> Self {
+        Self {
+            frames: timing.observed_frames,
+            irregular: Some(irregular_counts(timing)),
+        }
+    }
+
+    pub(crate) fn of_frames(frames: u64) -> Self {
+        Self {
+            frames,
+            irregular: None,
+        }
+    }
+
+    pub(crate) fn has_gap(&self) -> bool {
+        self.irregular.is_some_and(|[gaps, ..]| gaps > 0)
+    }
+
+    /// Takes later numbers. Returns whether none of them is lower than before.
+    pub(crate) fn go_on(&mut self, now: Self) -> bool {
+        let mut all_rose = now.frames >= self.frames;
+        self.frames = self.frames.max(now.frames);
+        for (known, now) in self
+            .irregular
+            .iter_mut()
+            .flatten()
+            .zip(now.irregular.iter().flatten())
+        {
+            all_rose &= *now >= *known;
+            *known = *now.max(known);
+        }
+        self.irregular = self.irregular.or(now.irregular);
+        all_rose
+    }
+}
+
+fn irregular_counts(timing: &FrameTiming) -> [u64; 3] {
+    [
+        timing.frame_id_gaps,
+        timing.nonmonotonic_timestamps,
+        timing.stall_count,
+    ]
+}
 
 /// What does not happen with a sound camera. The recorder counts from the start
 /// of the acquisition, so each number runs on in every later line.
@@ -20,11 +73,7 @@ const NAMES: [(&str, &str); 3] = [
 impl Irregularity {
     pub(crate) fn of(timing: &FrameTiming) -> Option<Self> {
         let found = Self {
-            counts: [
-                timing.frame_id_gaps,
-                timing.nonmonotonic_timestamps,
-                timing.stall_count,
-            ],
+            counts: irregular_counts(timing),
             drifts: timing.sustained_drift,
         };
         (found.drifts || found.counts != [0; 3]).then_some(found)

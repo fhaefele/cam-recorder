@@ -157,10 +157,6 @@ fn every_event_that_is_not_known_to_be_harmless_counts() {
         ("front-gpio-startup", gpio),
         (
             "camera-timing",
-            json!({"cameras": timing(&json!({"frame_id_gaps": 1}))}),
-        ),
-        (
-            "camera-timing",
             json!({"cameras": timing(&json!({"nonmonotonic_timestamps": 1}))}),
         ),
         (

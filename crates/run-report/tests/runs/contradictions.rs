@@ -710,3 +710,89 @@ fn the_period_of_a_fault_is_that_of_the_applied_rate() {
         }
     }
 }
+
+/// The recorder counts from the start of the cameras.
+#[test]
+fn what_was_counted_does_not_disappear() {
+    for (first, last, is_possible) in [
+        (json!({"frame_id_gaps": 1}), json!({}), false),
+        (json!({"nonmonotonic_timestamps": 2}), json!({}), false),
+        (json!({"stall_count": 2}), json!({"stall_count": 1}), false),
+        (json!({"observed_frames": 901}), json!({}), false),
+        (json!({"observed_frames": 900}), json!({}), true),
+        (json!({"stall_count": 2}), json!({"stall_count": 2}), true),
+        // These are about the last moments only.
+        (json!({"sustained_drift": true}), json!({}), true),
+        (json!({"longest_interval_ns": 90_000_000}), json!({}), true),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("camera-timing", json!({"cameras": timing(&first)}));
+        let mut last = last;
+        last["observed_frames"] = json!(900);
+        run.stop_acquisition()["camera_timing"] = timing(&last);
+        run.shut_down();
+        let report = run.report();
+        if is_possible {
+            assert_eq!(states(&report), [("one", Valid)], "{first}");
+            assert!(!report.has_errors(), "{first}");
+        } else {
+            assert_contradicts(&report, Doubtful, &first);
+        }
+    }
+}
+
+/// The end of the acquisition can leave out the times of a camera.
+#[test]
+fn a_gap_that_only_an_earlier_line_counts_needs_a_line_of_its_own_too() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let cameras = timing(&json!({"frame_id_gaps": 1}));
+    run.event("camera-timing", json!({"cameras": cameras}));
+    run.stop();
+    assert_contradicts(&run.report(), Doubtful, &"gap");
+}
+
+/// The cameras count from zero after they were started again.
+#[test]
+fn counts_begin_again_with_a_new_start() {
+    for is_recovery in [false, true] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let cameras = timing(&json!({"stall_count": 3, "observed_frames": 5000}));
+        run.event("camera-timing", json!({"cameras": cameras}));
+        if !is_recovery {
+            run.tune();
+        } else {
+            run.recover();
+            // The end of the first acquisition counts more, too.
+            let mut events = run.events.iter_mut();
+            let stopped = events.find(|one| one["event"] == "acquisition-stopped");
+            stopped.unwrap()["observed_counts"] = json!({"SYN-A": 5000, "SYN-C": 5000});
+        }
+        let cameras = timing(&json!({"observed_frames": 3}));
+        run.event("camera-timing", json!({"cameras": cameras}));
+        let stopped = run.stop_acquisition();
+        stopped["camera_timing"] = timing(&json!({"observed_frames": 4}));
+        stopped["observed_counts"] = json!({"SYN-A": 4, "SYN-C": 4});
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Valid)], "{}", report.text());
+        assert!(!report.has_errors(), "{}", report.text());
+    }
+}
+
+#[test]
+fn an_acquisition_has_at_least_the_images_of_each_recording() {
+    for (count, is_possible) in [(4, false), (5, true)] {
+        let mut run = recorded();
+        event(&mut run, "acquisition-stopped")["observed_counts"] =
+            json!({"SYN-A": count, "SYN-C": count});
+        let report = run.report();
+        if is_possible {
+            assert_eq!(report.outcome(), Outcome::Complete);
+        } else {
+            assert_contradicts(&report, Doubtful, &count);
+        }
+    }
+}

@@ -8,6 +8,7 @@ use crate::{
     counters::{self, Counter, Level, Moment, Told},
     history::MAX_ID_BYTES,
     problems::{plural, shortened},
+    timing::Totals,
 };
 use cam_recorder_events::{
     CorrespondenceFault, DeviceNanos, EventBody, Fault, FaultEvidence, FrameLoss, HostNanos,
@@ -125,6 +126,10 @@ struct Acquisition {
     has_loss: bool,
     /// The cameras that such lines name.
     lossy: BTreeSet<Camera>,
+    /// The cameras whose frame numbers had a gap.
+    gappy: BTreeSet<Camera>,
+    /// At least so much was counted since the cameras were started.
+    totals: BTreeMap<Camera, Totals>,
 }
 
 /// Where a camera skipped Frame Triggers, up to a line of the log.
@@ -309,11 +314,12 @@ impl Faults {
         }
     }
 
-    /// Notes that the counters can begin again. The frame numbers of a fault need
+    /// Notes that the counters and the counts can begin again. The frame numbers of a fault need
     /// no such note, because the recorder does not start the cameras again after
     /// a fault without a new acquisition.
     pub(crate) fn restarted(&mut self, record: &Record) {
         if let Some(acquisition) = self.acquisitions.get_mut(&record.acquisition_index) {
+            acquisition.totals.clear();
             let levels = acquisition.levels.values_mut();
             levels.for_each(|level| level.restart(record.monotonic_ns));
         }
@@ -398,6 +404,21 @@ impl Faults {
         (unexplained, affected)
     }
 
+    /// Takes what was counted of a camera since its start. Returns whether nothing
+    /// disappeared that a line before it counted.
+    pub(crate) fn go_on(&mut self, acquisition: NonZeroU64, camera: &str, now: Totals) -> bool {
+        let Some(camera) = self.camera(camera) else {
+            return true;
+        };
+        let Some(acquisition) = self.acquisition(acquisition) else {
+            return true;
+        };
+        if now.has_gap() {
+            acquisition.gappy.insert(camera);
+        }
+        acquisition.totals.entry(camera).or_default().go_on(now)
+    }
+
     /// Notes a frame of these cameras that did not arrive intact.
     pub(crate) fn lost_frame<'a>(
         &mut self,
@@ -414,17 +435,12 @@ impl Faults {
         }
     }
 
-    /// Whether a line tells of a lost frame in an acquisition, and if a camera is
-    /// given, of one of this camera.
-    pub(crate) fn has_loss(&mut self, acquisition: NonZeroU64, camera: Option<&str>) -> bool {
-        let camera = camera.map(|name| self.camera(name));
-        let Some(acquisition) = self.acquisition(acquisition) else {
-            return true;
-        };
-        match camera {
-            None => acquisition.has_loss,
-            Some(camera) => camera.is_none_or(|camera| acquisition.lossy.contains(&camera)),
-        }
+    /// Whether a line tells of a lost frame in an acquisition if there was one, and
+    /// of one of each camera whose frame numbers have a gap.
+    pub(crate) fn tell_losses(&mut self, acquisition: NonZeroU64, losses: u64) -> bool {
+        self.acquisition(acquisition).is_none_or(|acquisition| {
+            (losses == 0 || acquisition.has_loss) && acquisition.gappy.is_subset(&acquisition.lossy)
+        })
     }
 
     /// Takes a fault. Returns whether it is new. The recordings before a rise of a
