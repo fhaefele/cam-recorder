@@ -143,6 +143,7 @@ pub enum Trouble {
     ImageUncounted,
     /// Nobody can read at the end how many images the driver has lost.
     LossesUnknown,
+    RefuseSecondStart,
     /// The counts before the first pulse are not final, for so many starts.
     UnsettledStart {
         starts: u64,
@@ -162,6 +163,7 @@ impl Trouble {
             | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
             Self::Late { .. }
             | Self::LinkErrors { .. }
+            | Self::RefuseSecondStart
             | Self::UnsettledStart { .. }
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
@@ -416,6 +418,13 @@ impl Cameras {
         self.origin = Some(first_pulse);
         self.first_group = self.groups.len();
         self.starts += 1;
+        if self.starts == 2 && self.troubles.contains(&Trouble::RefuseSecondStart) {
+            self.send(
+                first_pulse,
+                CameraEvent::Started(Err(CameraError::failed("refused restart"))),
+            );
+            return;
+        }
         self.send_report(now + MS, None);
         if self.troubles.iter().any(|trouble| {
             matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)

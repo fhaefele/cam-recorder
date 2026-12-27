@@ -417,6 +417,8 @@ impl Core {
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {
+            // After the final link readings, check pending stops once more.
+            self.restart_lock();
             self.start_if_waiting();
             self.reopen();
             self.decide_pending();
@@ -658,6 +660,7 @@ impl Core {
     }
 
     fn close_gate(&mut self) {
+        self.cancel_lock();
         self.disposition = Disposition::Stopping;
         self.ready_since = None;
         if let Some(selector) = &mut self.selector {
@@ -740,6 +743,9 @@ impl Core {
     }
 
     fn state(&self) -> Option<LifecycleState> {
+        if self.awaiting_lock_start() {
+            return None;
+        }
         if self.filling() {
             return Some(if self.waiting_for_slot() {
                 LifecycleState::WriterBusy

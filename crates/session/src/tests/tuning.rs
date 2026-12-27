@@ -433,3 +433,40 @@ fn missing_final_counts_require_recovery_without_refuting_a_verified_file() {
         }
     }
 }
+
+#[test]
+fn refused_lock_has_no_new_startup_even_when_readings_arrived() {
+    let done = play(&Story {
+        tuning: vec![(300, Unlock), (500, Lock)],
+        troubles: vec![Trouble::RefuseSecondStart],
+        ..Story::default()
+    });
+    assert!(done.outcome.problem.is_some());
+    assert_eq!(done.starts, 2);
+    assert_eq!(done.count("startup"), 1);
+    assert_eq!(done.count("tuning-locked"), 0);
+    order(
+        &done,
+        &[
+            "tuning-restarting",
+            "tuning-operation-failed",
+            "shutdown-complete",
+        ],
+    );
+    no_open_gate_after_unlock(&done);
+}
+
+#[test]
+fn a_stop_while_the_inbox_is_busy_prevents_the_next_lock_start() {
+    let done = play(&Story {
+        tuning: vec![(300, Unlock), (510, Lock)],
+        busy_ms: 100,
+        stop_ms: 580,
+        ..Story::default()
+    });
+    assert_eq!(done.starts, 1, "{}", done.log());
+    assert_eq!(done.count("tuning-restarting"), 0);
+    assert_eq!(done.count("startup"), 1);
+    assert_eq!(done.count("tuning-locked"), 0);
+    no_open_gate_after_unlock(&done);
+}

@@ -4,7 +4,7 @@
 use cam_recorder_camera_protocol::LINK_ERRORS_LIMIT;
 use cam_recorder_events::{
     AcknowledgementOutput, ErrorType, EventBody, HardwareConfiguration, HostNanos, RejectionReason,
-    Startup, TuningLocked, TuningRestarting, TuningUnlocked,
+    Startup, TuningLocked, TuningOperationFailed, TuningRestarting, TuningUnlocked,
 };
 use cam_recorder_segments::State;
 
@@ -53,7 +53,19 @@ pub(super) struct Controller {
     /// with the new acquisition number, even after several Locks.
     startup: Option<Box<Startup>>,
     hardware: Option<HardwareConfiguration>,
-    waiting_for_links: Option<HostNanos>,
+    lock: Option<Lock>,
+}
+
+struct Lock {
+    operation: String,
+    phase: LockPhase,
+}
+
+enum LockPhase {
+    Stopping,
+    WaitingForLinks(HostNanos),
+    ReadyToStart,
+    Starting,
 }
 
 impl Controller {
@@ -84,7 +96,7 @@ impl Core {
             admission: Box::new(admission),
             startup: None,
             hardware: None,
-            waiting_for_links: None,
+            lock: None,
         }));
         Ok(())
     }
@@ -191,7 +203,12 @@ impl Core {
         self.gate = Gate::Open;
     }
 
-    pub fn retire_for_tuning(&mut self, purpose: RestartPurpose, now: HostNanos) -> bool {
+    pub fn retire_for_tuning(
+        &mut self,
+        purpose: RestartPurpose,
+        operation: String,
+        now: HostNanos,
+    ) -> bool {
         self.advance(now);
         let Some(tuning) = &self.tuning else {
             return false;
@@ -201,6 +218,10 @@ impl Core {
         }
         if purpose == RestartPurpose::Lock {
             self.gate = Gate::Locking;
+            self.tuning.as_mut().unwrap().lock = Some(Lock {
+                operation,
+                phase: LockPhase::Stopping,
+            });
         }
         self.disposition = Disposition::Replacing(purpose);
         self.stop_pulses();
@@ -211,16 +232,25 @@ impl Core {
     /// Stopped precedes the final camera-side counters. Keep those counters
     /// with their acquisition, even if the next one uses the same process.
     pub(super) fn wait_for_links(&mut self) {
-        if self.disposition == Disposition::Replacing(RestartPurpose::Lock)
-            && let Some(tuning) = &mut self.tuning
+        if let Some(lock) = self.tuning.as_mut().and_then(|one| one.lock.as_mut())
+            && matches!(lock.phase, LockPhase::Stopping)
         {
-            tuning.waiting_for_links = Some(self.now);
+            lock.phase = LockPhase::WaitingForLinks(self.now);
+        }
+    }
+
+    pub(super) fn links_received(&mut self) {
+        if let Some(lock) = self.tuning.as_mut().and_then(|one| one.lock.as_mut())
+            && matches!(lock.phase, LockPhase::WaitingForLinks(_))
+        {
+            lock.phase = LockPhase::ReadyToStart;
         }
     }
 
     pub(super) fn check_links(&mut self) {
         if self.disposition == Disposition::Replacing(RestartPurpose::Lock)
-            && let Some(start) = self.tuning.as_ref().and_then(|one| one.waiting_for_links)
+            && let Some(lock) = self.tuning.as_ref().and_then(|one| one.lock.as_ref())
+            && let LockPhase::WaitingForLinks(start) = lock.phase
             && since(start, self.now) > LINK_ERRORS_LIMIT + self.plan.limits.final_counts
         {
             self.fail(
@@ -234,15 +264,13 @@ impl Core {
         if self.disposition != Disposition::Replacing(RestartPurpose::Lock) {
             return;
         }
-        let Some(tuning) = &mut self.tuning else {
+        let Some(lock) = self.tuning.as_mut().and_then(|one| one.lock.as_mut()) else {
             return;
         };
-        if tuning.waiting_for_links.take().is_none() {
+        if !matches!(lock.phase, LockPhase::ReadyToStart) {
             return;
         }
-        let mut startup = tuning.startup.clone().expect("Lock requires startup");
-        let hardware = tuning.hardware.clone().expect("Lock requires hardware");
-        startup.capacity = self.capacity();
+        lock.phase = LockPhase::Starting;
         // The successful Stop read back the generator. ACK was proved low
         // before Stop and no trigger has been possible in between.
         let closed = Closed {
@@ -254,10 +282,45 @@ impl Core {
         self.tuning_replacing();
         self.reset_capture();
         self.disposition = Disposition::Recording;
+    }
+
+    pub(super) fn awaiting_lock_start(&self) -> bool {
+        self.tuning
+            .as_ref()
+            .and_then(|one| one.lock.as_ref())
+            .is_some_and(|lock| matches!(lock.phase, LockPhase::Starting))
+    }
+
+    /// The new baseline is usable. Replay the facts of this open before
+    /// logging readings that the helper sent ahead of the start reply.
+    pub(super) fn confirm_lock_start(&mut self) {
+        if !self.awaiting_lock_start() {
+            return;
+        }
+        let tuning = self.tuning.as_mut().unwrap();
+        tuning.lock = None;
+        let mut startup = tuning.startup.clone().expect("Lock requires startup");
+        let hardware = tuning.hardware.clone().expect("Lock requires hardware");
+        startup.capacity = self.capacity();
+        self.log(EventBody::FrontGpioStartup(
+            self.plan.route.details.gpio.clone(),
+        ));
         self.log(EventBody::Startup(startup));
         self.log(EventBody::HardwareConfiguration(hardware));
         self.log(EventBody::AcknowledgementStartup(self.plan.route.clone()));
-        // Start waits for the next caught-up turn and its stop check.
+    }
+
+    pub(super) fn cancel_lock(&mut self) {
+        if let Some(lock) = self.tuning.as_mut().and_then(|one| one.lock.take())
+            && matches!(lock.phase, LockPhase::Starting)
+        {
+            self.log(EventBody::TuningOperationFailed(TuningOperationFailed {
+                operation: lock.operation,
+                action: "lock".into(),
+                message: "Lock ended before the new acquisition was confirmed.".into(),
+                diagnostic: None,
+            }));
+        }
     }
 
     pub(super) fn tuning_replacing(&mut self) {

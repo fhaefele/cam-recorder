@@ -190,13 +190,13 @@ impl<S: EventSink> Session<S> {
 
     /// Queue Stop in the active capture loop. Lock restarts the same process,
     /// while hardware changes return it to the caller for retirement.
-    pub fn retire_for_tuning(&mut self, purpose: RestartPurpose) -> bool {
+    pub fn retire_for_tuning(&mut self, purpose: RestartPurpose, operation: String) -> bool {
         // An abandoned write or ticket may still occupy the sole worker
         // that next has to reserve a recording. Restoration stays possible.
         if purpose != RestartPurpose::Restore && self.directory_busy() {
             return false;
         }
-        self.core.retire_for_tuning(purpose, now())
+        self.core.retire_for_tuning(purpose, operation, now())
     }
 
     pub fn disposition(&self) -> Disposition {

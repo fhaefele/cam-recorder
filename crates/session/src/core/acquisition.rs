@@ -412,19 +412,30 @@ impl Core {
             CameraEvent::AcknowledgementLowered(result) => self.lowered(result),
             CameraEvent::LinkErrors(errors) => {
                 self.link_errors(&errors);
-                self.restart_lock();
+                self.links_received();
             }
             CameraEvent::BoundaryFound { request } => self.boundary_found(request),
+            CameraEvent::InputFailed(error) => self.fail(
+                ErrorType::Hardware,
+                format!("Front GPI polling failed: {error}"),
+            ),
+            event if is_early && self.awaiting_lock_start() => {
+                // A faulty helper must not grow the pre-start queue indefinitely.
+                if self.capture.early.len() >= 256 {
+                    self.start_failed(
+                        ErrorType::Hardware,
+                        "Too many readings before the camera start reply.".into(),
+                    );
+                } else {
+                    self.capture.early.push(event);
+                }
+            }
             CameraEvent::Input(samples) => self.front_samples(&samples),
             CameraEvent::InputPaused { from, to } => {
                 let length = since(HostNanos(from.0), HostNanos(to.0));
                 self.input_pauses.count += 1;
                 self.input_pauses.longest = self.input_pauses.longest.max(length);
             }
-            CameraEvent::InputFailed(error) => self.fail(
-                ErrorType::Hardware,
-                format!("Front GPI polling failed: {error}"),
-            ),
             // They belong to before and after the capture.
             CameraEvent::Opened(_) | CameraEvent::PoolReturned(_) => {}
             // The first one is from before the pulses and needs nothing else.
@@ -502,6 +513,7 @@ impl Core {
         if self.capture.phase == Phase::Starting {
             self.capture.phase = Phase::Running;
         }
+        self.confirm_lock_start();
         for event in mem::take(&mut self.capture.early) {
             self.capture_event(event);
         }

@@ -27,6 +27,7 @@ impl Recovery {
 
 impl Core {
     pub(super) fn start_recovery(&mut self, fault: Fault) {
+        self.cancel_lock();
         // A fault during an operator Lock requires a new Lock after recovery.
         if self.gate == Gate::Locking {
             self.gate = Gate::Unlocked;

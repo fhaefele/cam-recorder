@@ -469,10 +469,18 @@ impl Bench {
                 match command {
                     Command::Unlock => self.core.begin_tuning(now),
                     Command::Lock => {
-                        assert!(self.core.retire_for_tuning(RestartPurpose::Lock, now))
+                        assert!(self.core.retire_for_tuning(
+                            RestartPurpose::Lock,
+                            "test-lock".into(),
+                            now
+                        ))
                     }
                     Command::Apply => {
-                        assert!(self.core.retire_for_tuning(RestartPurpose::Apply, now))
+                        assert!(self.core.retire_for_tuning(
+                            RestartPurpose::Apply,
+                            "test-apply".into(),
+                            now
+                        ))
                     }
                     Command::RefuseCommit => {
                         assert!(self.core.is_deciding());
