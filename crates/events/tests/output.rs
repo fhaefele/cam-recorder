@@ -608,7 +608,7 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
             "did not recover",
         ),
         (
-            &[cancelled_by(StopReason::WriterFailure), fault.clone()],
+            &[cancelled_by(StopReason::IntegrityFault), fault.clone()],
             "no frame",
         ),
         (&[cancelled.clone(), started.clone()], "did not recover"),
@@ -659,7 +659,7 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     };
     // The code is that of a session that ends with such an error.
     for (trouble, outcome) in [
-        (fault, Outcome::AcquisitionFailed),
+        (fault.clone(), Outcome::AcquisitionFailed),
         (body("recovery-failed"), Outcome::AcquisitionFailed),
         (stop(StopReason::WriterFailure), Outcome::PublicationFailed),
         (stop(StopReason::LogFailure), Outcome::RecordingFailed),
@@ -673,6 +673,25 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
         ),
     ] {
         assert_eq!(is_told(with(&[trouble]), ""), outcome);
+    }
+    // What could not be written is why it ended, whatever the cameras did.
+    for (reason, part, outcome) in [
+        (
+            StopReason::WriterFailure,
+            "a recording could not",
+            Outcome::PublicationFailed,
+        ),
+        (
+            StopReason::LogFailure,
+            "its log could not",
+            Outcome::RecordingFailed,
+        ),
+    ] {
+        for ending in [cancelled_by(reason.clone()), stop(reason)] {
+            for troubles in [[fault.clone(), ending.clone()], [ending, fault.clone()]] {
+                assert_eq!(is_told(with(&troubles), part), outcome);
+            }
+        }
     }
 
     let ended = |results: &[&str], output, triggers, outstanding| {
