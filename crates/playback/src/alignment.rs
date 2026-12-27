@@ -56,9 +56,9 @@
 //!    0.3 after it. Then the pulses of all frames in between are known as well,
 //!    late or lost ones included.
 //! 4. Back from an anchor, the frames are counted until one is missing or comes
-//!    more than 0.2 before its pulse. Without the latter, a pulse skipped among
-//!    them would have come right after a frame that is late by more than half a
-//!    period, which the third limit excludes.
+//!    more than 0.2 before the counted pulse. If a pulse was skipped after a frame
+//!    that does not come so early, this frame was late by more than half a period,
+//!    which the third limit excludes.
 //! 5. Two anchors that are as many pulses apart as they are frames apart had no
 //!    skipped pulse between them.
 //!
