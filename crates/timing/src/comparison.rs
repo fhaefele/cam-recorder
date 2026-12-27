@@ -50,6 +50,8 @@ pub(crate) struct RunningComparison {
     has_ended: bool,
     /// After a fault only contradictions are looked for.
     has_fault: bool,
+    /// The readings say nothing about later groups any more, neither for nor against them.
+    is_over: bool,
     /// The first one. Nothing that is shown after it can be trusted.
     contradiction: Option<Contradiction>,
 }
@@ -188,6 +190,7 @@ impl RunningComparison {
             shown: None,
             has_ended: false,
             has_fault: false,
+            is_over: false,
             contradiction: None,
         }
     }
@@ -221,9 +224,18 @@ impl RunningComparison {
         self.has_fault = true;
     }
 
+    /// The counter is lost. The generator may have started again with it, and then the pulses do
+    /// not follow those that were counted.
+    pub const fn end(&mut self) {
+        self.is_over = true;
+    }
+
     /// Adds the next group, also after a fault. Frames that say nothing about their pulse are
     /// left out.
     pub fn observe(&mut self, group: u64, deliveries: &[Option<Delivery>], received: HostNanos) {
+        if self.is_over {
+            return;
+        }
         let cameras = self.cameras.iter_mut().zip(deliveries);
         let ended_ns: Vec<_> = cameras
             .map(|(camera, &delivery)| camera.end_ns(delivery))

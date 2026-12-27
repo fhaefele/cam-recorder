@@ -69,6 +69,9 @@ proptest! {
                 assert_eq!(contradiction, None);
                 pulses
             });
+            // A value that cannot be true does not show a wrap yet.
+            let is_unnoticed = is_wrong && !run.is_counter_lost();
+            prop_assert!(run.is_counter_lost() != is_known || is_unnoticed);
             prop_assert_eq!(counted, (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;

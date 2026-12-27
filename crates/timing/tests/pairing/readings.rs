@@ -206,7 +206,8 @@ fn check(story: &Story) -> Wrong {
     let truth = readings.iter().filter(|reading| reading.told.is_none());
     rig.host.readings = Some(truth.copied().collect());
     let mut wrong = Wrong {
-        overlooks: overlooked.filter(|_| !run.has_contradiction()),
+        // After a loss of the counter nothing is compared any more.
+        overlooks: overlooked.filter(|_| !run.has_contradiction() && !run.is_counter_lost()),
         contradicts_truth: play(&rig).0.has_contradiction(),
         ..Wrong::default()
     };

@@ -399,6 +399,11 @@ impl PulseAudit {
         self.pulses.advance(pulse_count, began, ended)
     }
 
+    /// Whether no later value can tell how many pulses there were.
+    pub const fn is_counter_lost(&self) -> bool {
+        self.pulses.uncertain.is_some()
+    }
+
     /// Decides at the stop. `read` is a time after the end boundary was read, which has
     /// as many cameras as the baseline.
     pub fn finish(

@@ -78,6 +78,8 @@ pub struct Rig {
     pub slow_ppm: f64,
     /// A pulse from which on this is different.
     pub later_ppm: Option<(usize, f64)>,
+    /// A pulse from which on all come this many ns sooner.
+    pub moved_ns: Option<(usize, i64)>,
     /// How long after each pulse the counter shows it.
     pub counter_ns: Vec<i64>,
     pub cameras: Vec<Camera>,
@@ -451,6 +453,7 @@ impl Rig {
             rate_hz,
             slow_ppm: 0.0,
             later_ppm: None,
+            moved_ns: None,
             counter_ns: Vec::new(),
             cameras,
             early_ns: Vec::new(),
@@ -513,7 +516,8 @@ impl Rig {
         let (change, later_ppm) = self.later_ppm.unwrap_or((usize::MAX, 0.0));
         let before = pulse.min(change) as i128 * period_fs(self.slow_ppm);
         let after = pulse.saturating_sub(change) as i128 * period_fs(later_ppm);
-        (before + after) / 1_000_000
+        let moved_ns = self.moved_ns.filter(|&(first, _)| pulse >= first);
+        (before + after) / 1_000_000 - i128::from(moved_ns.map_or(0, |(_, ns)| ns))
     }
 
     /// When the counter shows each pulse. It counts one after the other.

@@ -1598,6 +1598,132 @@ fn the_first_frame_does_not_need_the_later_end_bound() {
 }
 
 #[test]
+fn a_lost_counter_ends_new_proofs_and_keeps_the_others() {
+    let (mut run, next) = settled(18);
+    run.try_to_read(&Reading::at(94 * MS), 1000).unwrap_err();
+    assert!(!run.is_counter_lost());
+    run.try_to_read(&Reading::at(95 * MS), 1001).unwrap_err();
+    assert!(run.is_counter_lost());
+    run.observe(&next.map(Some)).unwrap();
+    assert_eq!(confirmed(&run), START..19);
+    assert_eq!(judge(START..18, &run), SegmentProof::Proven);
+    assert_eq!(judge(START..19, &run), SegmentProof::Open);
+    // Neither a right value nor the counts at the stop change that.
+    run.try_to_read(&Reading::at(99 * MS), 20).unwrap_err();
+    run.stop_counted(19, &[19, 19], false);
+    assert_eq!(judge(START..18, &run), SegmentProof::Proven);
+    assert_eq!(judge(START..19, &run), SegmentProof::Open);
+}
+
+/// Camera 1 is 2.6 ms late in group 20. The pulse counter shows at once that it has skipped
+/// nothing, but the timestamps only one group later.
+#[test]
+fn a_group_that_the_timestamps_confirm_after_the_loss_is_not_proven() {
+    let late = Camera::steady(30).deviating(20, 2_600_000);
+    let rig = Rig::at(200.0, vec![Camera::steady(30), late]);
+    for is_lost in [false, true] {
+        let mut run = rig.begin();
+        let groups = rig.groups();
+        for group in &groups[..=20] {
+            run.observe(group).unwrap();
+        }
+        assert_eq!((run.compared_groups(), confirmed(&run)), (21, START..20));
+        if is_lost {
+            for ms in [112, 113] {
+                run.try_to_read(&Reading::at(ms * MS), 1000).unwrap_err();
+            }
+        }
+        run.observe(&groups[21]).unwrap();
+        assert_eq!(confirmed(&run), START..22);
+        let expected = [SegmentProof::Proven, SegmentProof::Open][usize::from(is_lost)];
+        assert_eq!(judge(START..21, &run), expected);
+    }
+}
+
+/// The pulses come 2 ms sooner after the counter and the generator have started again. Against
+/// the readings before, that would be a contradiction.
+#[test]
+fn frames_after_the_loss_of_the_counter_refute_nothing() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(40); 2]);
+    rig.moved_ns = Some((30, 2 * MS));
+    let truths = (1..30).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    let restarted = [149, 151].map(|ms| Reading {
+        told: Some(7),
+        ..Reading::at(ms * MS)
+    });
+    rig.host.readings = Some(truths.chain(restarted).collect());
+    let (run, _, fault) = play(&rig);
+    assert_eq!((fault, run.contradiction()), (None, None));
+    assert_eq!(judge(START..28, &run), SegmentProof::Proven);
+}
+
+#[test]
+fn a_single_value_that_cannot_be_true_does_no_harm() {
+    let (mut run, next) = settled(18);
+    run.try_to_read(&Reading::at(94 * MS), 1000).unwrap_err();
+    run.observe(&next.map(Some)).unwrap();
+    assert_eq!(judge(START..19, &run), SegmentProof::Proven);
+    run.read(&Reading::at(99 * MS), 20);
+    assert!(!run.is_counter_lost());
+    // A generator that stops is not lost either.
+    run.read(&Reading::at(130 * MS), 20);
+    assert!(!run.is_counter_lost());
+}
+
+/// The counter is also lost if its baseline is no value of it, and if a wrap may have gone
+/// unnoticed until the stop.
+#[test]
+fn a_loss_is_known_at_the_baseline_and_at_the_stop() {
+    let rate = FrameRate::from_hz(200.0).unwrap();
+    let capture = CaptureId(7);
+    let reading = BoundaryReading {
+        capture,
+        pulse_count: 1 << 16,
+        cameras: vec![CameraDeliveries {
+            received: 0,
+            queued: 0,
+        }],
+    };
+    let baseline = QuietBoundary::settled(&reading, reading.clone()).unwrap();
+    let timing = [Camera::steady(1).timing()];
+    let run = PulseRun::begin(capture, rate, &timing, baseline, HostNanos(0)).unwrap();
+    assert!(run.is_counter_lost());
+
+    let (mut run, next) = settled(18);
+    run.stop_counted(19, &[19, 19], true);
+    assert!(run.is_counter_lost());
+    // This group was received before and is passed on late.
+    run.observe(&next.map(Some)).unwrap();
+    assert_eq!(judge(START..18, &run), SegmentProof::Proven);
+    assert_eq!(judge(START..19, &run), SegmentProof::Open);
+}
+
+/// The generator starts again at pulse 30 and counts from 0. Its pulses come 2.6 ms sooner than
+/// before. Camera 0 skips that pulse and camera 1 the next one, so group 30 shows two pulses.
+/// Camera 1 is late just then, so the timestamps show nothing.
+#[test]
+fn a_generator_that_starts_again_with_its_counter_proves_nothing() {
+    let camera = || Camera::steady(40);
+    let late = camera().skipping(&[31]).deviating(30, 2_600_000);
+    let mut rig = Rig::at(200.0, vec![camera().skipping(&[30]), late]);
+    rig.moved_ns = Some((30, 2_600_000));
+    let truths = (1..30).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    // A counter that starts again shows a value that is 65530 below the first one.
+    let restarted = [(148, 1), (151, 1)].map(|(ms, pulses)| Reading {
+        told: Some(pulses + 6),
+        ..Reading::at(ms * MS)
+    });
+    rig.host.readings = Some(truths.chain(restarted).collect());
+    let (run, _, fault) = play(&rig);
+    assert_eq!(fault, None);
+    assert!(rig.is_torn(30) && confirmed(&run).contains(&30));
+    assert!(run.is_counter_lost());
+    assert_eq!(run.contradiction(), None);
+    assert_eq!(judge(START..28, &run), SegmentProof::Proven);
+    assert_eq!(judge(30..31, &run), SegmentProof::Open);
+}
+
+#[test]
 fn a_reading_after_the_last_pulse_refutes_no_right_group() {
     for stops_first in [false, true] {
         let mut rig = Rig::at(200.0, vec![Camera::steady(40); 2]);
