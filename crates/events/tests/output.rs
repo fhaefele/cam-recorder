@@ -148,22 +148,37 @@ fn clip(number: usize) -> String {
     format!("{RUN}/clip-{number:06}.h5")
 }
 
+/// The first event of the example session with that name about that clip, or about
+/// none if it is empty.
+fn example(name: &str, clip: &str) -> Value {
+    let name = format!("{{\"event\":\"{name}\"");
+    // A refused request can name a clip too.
+    let is_refused = |line: &str| name.contains("request") && !line.contains("\"accepted\"");
+    let line = SESSION
+        .lines()
+        .find(|line| line.starts_with(&name) && line.contains(clip) && !is_refused(line));
+    serde_json::from_str(line.unwrap()).unwrap()
+}
+
+/// The same event about another clip in the first acquisition.
+fn adapted(event: &Value, from: &str, number: usize) -> Value {
+    let text = event.to_string();
+    let to = format!("clip-{number:06}");
+    let mut event: Value = serde_json::from_str(&text.replace(from, &to)).unwrap();
+    event["acquisition_index"] = json!(1);
+    event["configuration_revision"] = json!(0);
+    if event.get("capture_acquisition_index").is_some() {
+        event["capture_acquisition_index"] = json!(1);
+    }
+    event
+}
+
 /// A whole session with one recording for every result, which is "valid",
 /// "invalid", "incomplete", "not stored" or something else if nothing is known.
 /// All events agree with each other.
 fn log_with(results: &[&str]) -> String {
-    let example: Vec<_> = SESSION.lines().collect();
-    let line = |name: &str, clip: &str| {
-        let name = format!("{{\"event\":\"{name}\"");
-        let mut lines = example.iter();
-        // A refused request can name a clip too.
-        let is_refused = |line: &str| name.contains("request") && !line.contains("\"accepted\"");
-        let line =
-            lines.find(|line| line.starts_with(&name) && line.contains(clip) && !is_refused(line));
-        serde_json::from_str::<Value>(line.unwrap()).unwrap()
-    };
-    let mut lines: Vec<Value> = example[..12]
-        .iter()
+    let first = SESSION.lines().take(12);
+    let mut lines: Vec<Value> = first
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let mut summary = json!({"saved_valid": 0, "saved_invalid": 0, "incomplete": 0,
@@ -185,26 +200,17 @@ fn log_with(results: &[&str]) -> String {
             _ => ("clip-000001", &[], "publication_failures"),
         };
         for name in [&["request"], names].concat() {
-            let text = line(name, template).to_string();
-            let text = text.replace(template, &format!("clip-{number:06}"));
-            lines.push(serde_json::from_str(&text).unwrap());
+            lines.push(adapted(&example(name, template), template, number));
         }
         summary[count] = json!(summary[count].as_u64().unwrap() + 1);
     }
     summary["accepted"] = json!(results.len());
-    let mut stopped = line("shutdown-complete", "");
+    let mut stopped = example("shutdown-complete", "");
     stopped["summary"] = summary;
+    stopped["acquisition_index"] = json!(1);
+    stopped["configuration_revision"] = json!(0);
     lines.push(stopped);
-    let mut log = String::new();
-    for mut line in lines {
-        line["acquisition_index"] = json!(1);
-        line["configuration_revision"] = json!(0);
-        if line.get("capture_acquisition_index").is_some() {
-            line["capture_acquisition_index"] = json!(1);
-        }
-        log += &format!("{line}\n");
-    }
-    log
+    lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
 fn session_with(results: &[&str]) -> Vec<Event> {
@@ -511,16 +517,18 @@ fn a_running_session_is_judged_like_its_log() {
     assert!(errors.contains(&reason.to_string()), "{errors}");
 }
 
+/// The totals and stderr of a session that contradicts itself.
+fn totals(events: &[Event]) -> (Value, String) {
+    let (output, errors) = show(RecordStatus::json, |status| {
+        show_all(status, events);
+        assert_eq!(status.finished(Some(RUN), &[]), Outcome::RecordingFailed);
+    });
+    let last = json_lines(&output).pop().unwrap();
+    (last["summary"].clone(), errors)
+}
+
 #[test]
 fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
-    let totals = |events: &[Event]| {
-        let (output, errors) = show(RecordStatus::json, |status| {
-            show_all(status, events);
-            assert_eq!(status.finished(Some(RUN), &[]), Outcome::RecordingFailed);
-        });
-        let last = json_lines(&output).pop().unwrap();
-        (last["summary"].clone(), errors)
-    };
     // Nothing more is known about the first one than that it was accepted.
     let session = session_with(&["?", "valid", "invalid", "incomplete", "not stored"]);
     let counts = |accepted, failures| {
@@ -549,16 +557,6 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
             "{errors}"
         );
     }
-    // The files are not where they should be.
-    let mut events = session.clone();
-    for event in &mut events {
-        match &mut event.body {
-            EventBody::WriterComplete(facts) => facts.path.push('x'),
-            EventBody::SegmentIncomplete(facts) => facts.path.push('x'),
-            _ => {}
-        }
-    }
-    assert_eq!(totals(&events).0, expected);
     // The capture was not valid, whatever the writer says.
     let mut events = session;
     for event in &mut events {
@@ -567,6 +565,67 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
         }
     }
     assert_eq!(totals(&events).0, expected);
+}
+
+/// It does not matter whether the evidence comes before or after the file is stored.
+/// Only a failure before that says nothing, because the recorder can try again.
+#[test]
+fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
+    let session = session_with(&["valid", "valid"]);
+    let about = |name: &str, template: &str| adapted(&example(name, template), template, 2);
+    let changed = |mut event: Value, key: &str, value: Value| {
+        event[key] = value;
+        event
+    };
+    let summary = about("frame-loss", "clip-000001");
+    let complete = about("writer-complete", "clip-000001");
+    let failed = about("acknowledgement", "clip-000001");
+    let other_path = changed(complete, "path", json!(clip(1)));
+    // Without the summary, only the acknowledgement speaks against the recording.
+    let is_summary = |event: &Event| event.body.name() == "frame-loss";
+    let without_summary: Vec<_> = session
+        .iter()
+        .filter(|event| !is_summary(event))
+        .cloned()
+        .collect();
+    let after = session.len() - 1;
+    let both = [after - 1, after];
+    let cases: [(&Vec<Event>, Value, &[usize]); 8] = [
+        (
+            &session,
+            changed(failed.clone(), "failure", json!("stayed high")),
+            &both,
+        ),
+        (
+            &without_summary,
+            changed(failed, "phase", json!("low-failed")),
+            &[after - 3, after - 2],
+        ),
+        (&session, about("frame-loss", "clip-000002"), &both),
+        (
+            &session,
+            changed(summary, "losses", json!(["one frame"])),
+            &both,
+        ),
+        (&session, about("writer-complete", "clip-000002"), &both),
+        (&session, other_path, &both),
+        (&session, about("writer-failure", "clip-000004"), &[after]),
+        (
+            &session,
+            about("segment-incomplete", "clip-000003"),
+            &[after],
+        ),
+    ];
+    for (session, evidence, places) in cases {
+        for &place in places {
+            let mut events = session.clone();
+            events.splice(place..place, common::events(&format!("{evidence}\n")));
+            let (summary, errors) = totals(&events);
+            let counts = (&summary["saved_valid"], &summary["saved_invalid"]);
+            assert_eq!(counts, (&json!(1), &json!(1)), "{place} {evidence}");
+            assert!(errors.contains("\n  clip-000002.h5: invalid\n"), "{errors}");
+        }
+    }
 }
 
 /// "Interrupted" says that nothing was recorded.

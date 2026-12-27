@@ -320,6 +320,8 @@ struct Recording {
     number: usize,
     segment: SegmentRef,
     acknowledgement_failed: bool,
+    /// Some event spoke against it. Then it is never called valid.
+    is_doubtful: bool,
     /// Whether the capture was valid, as soon as that was decided.
     capture_valid: Option<bool>,
     /// The recorder can try again after a failure, so the last one counts.
@@ -565,6 +567,7 @@ impl Recording {
             number,
             segment: segment.clone(),
             acknowledgement_failed: false,
+            is_doubtful: false,
             capture_valid: None,
             result: None,
         }
@@ -578,16 +581,19 @@ impl Recording {
         };
         match body {
             EventBody::Acknowledgement(acknowledgement) => {
-                self.acknowledgement_failed |= acknowledgement.failure.is_some()
+                let failed = acknowledgement.failure.is_some()
                     || acknowledgement.repeated_failure
                     || acknowledgement.phase == AcknowledgementPhase::LowFailed;
+                self.acknowledgement_failed |= failed;
+                self.doubt_if(failed);
                 self.verdict_is_possible()?;
             }
             EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) => {
+                let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
                 self.acknowledgement_failed |= summary.repeated_failure;
+                self.doubt_if(!summary.valid || !without_loss || summary.repeated_failure);
                 let verdict = self.capture_valid.get_or_insert(summary.valid);
                 agree(*verdict == summary.valid, Conflict::Verdict)?;
-                let without_loss = summary.losses.is_empty() && summary.losses_omitted == 0;
                 agree(without_loss || !summary.valid, Conflict::Verdict)?;
                 self.verdict_is_possible()?;
             }
@@ -597,12 +603,12 @@ impl Recording {
             EventBody::WriterComplete(complete) => {
                 let has_path = complete.path == reserved;
                 let valid = complete.validity == Validity::Valid;
-                // If anything speaks against it, the recording is not called valid.
-                let is_doubtful = self.capture_valid == Some(false) || self.acknowledgement_failed;
-                let settled = self.settle(if valid && !is_doubtful {
-                    RecordingResult::Valid
-                } else {
+                // With another path, nothing proves that this one was stored.
+                self.doubt_if(!valid || !has_path);
+                let settled = self.settle(if self.is_doubtful {
                     RecordingResult::Invalid
+                } else {
+                    RecordingResult::Valid
                 });
                 agree(has_path, Conflict::RecordingPath)?;
                 agree(self.capture_valid == Some(valid), Conflict::Verdict)?;
@@ -628,11 +634,23 @@ impl Recording {
         agree(!impossible, Conflict::Verdict)
     }
 
+    /// Notes evidence against the recording. A missing event is none.
+    fn doubt_if(&mut self, evidence: bool) {
+        self.is_doubtful |= evidence;
+        if self.is_doubtful && self.result == Some(RecordingResult::Valid) {
+            self.result = Some(RecordingResult::Invalid);
+        }
+    }
+
     fn settle(&mut self, result: RecordingResult) -> Result<(), Conflict> {
         let may_change = matches!(self.result, None | Some(RecordingResult::Failed));
-        agree(may_change || self.result == Some(result), Conflict::Result)?;
-        self.result = Some(result);
-        Ok(())
+        if may_change || self.result == Some(result) {
+            self.result = Some(result);
+            Ok(())
+        } else {
+            self.doubt_if(true);
+            Err(Conflict::Result)
+        }
     }
 }
 
