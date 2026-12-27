@@ -63,6 +63,8 @@ impl SimulatedDriver {
 impl CameraDriver for SimulatedDriver {
     type Cameras = SimulatedCameras;
 
+    const LONGEST_OPENING: Duration = Duration::from_secs(10);
+
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let untouched = |error| OpenFailure {
             error,
@@ -484,7 +486,8 @@ impl SimulatedCameras {
                     | Incident::ShortImage { .. }
                     | Incident::CorruptImage { .. }
                     | Incident::NoPulseCount
-                    | Incident::LinkErrors { .. } => {}
+                    | Incident::LinkErrors { .. }
+                    | Incident::SlowPulseCount { .. } => {}
                 }
             }
             let after_start = (pulse - generator.base) as f64 * self.period_ns;
@@ -739,7 +742,16 @@ impl Cameras for SimulatedCameras {
             if state.generator.running && self.has(&Incident::NoPulseCount) {
                 return Err(CameraError::failed("the counter cannot be read now"));
             }
-            Ok((FIRST_PULSE_COUNT + state.generator.sent) % (1 << 16))
+            let (is_running, sent) = (state.generator.running, state.generator.sent);
+            drop(state);
+            for incident in &self.hardware.script.incidents {
+                if let Incident::SlowPulseCount { by } = *incident
+                    && is_running
+                {
+                    thread::sleep(by);
+                }
+            }
+            Ok((FIRST_PULSE_COUNT + sent) % (1 << 16))
         })
     }
 

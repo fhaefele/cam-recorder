@@ -1,5 +1,7 @@
 //! Opening the board, setting everything up, and giving it back.
 
+use std::time::Duration;
+
 use basler_framegrabber::{
     Camera, Error, OpenFailure as NotOpened, OutputState,
     parameter::{
@@ -23,10 +25,12 @@ use crate::{
     configuration::{self, Connected},
     discovery,
     error::Channels,
-    gpio_bank::GpioBank,
+    gpio_bank::{self, GpioBank},
     grabber::{FRONT_CONNECTOR, FrameGrabber, Installation},
 };
 
+/// The part of an opening that the library does. With two cameras it takes about 2 s.
+const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
 const CAMERA_MODEL: &str = "a2A2448-210cm";
 /// With this clock a tick is a nanosecond.
 const CLOCK_HZ: u64 = 1_000_000_000;
@@ -45,6 +49,8 @@ impl<I> Driver<I> {
 
 impl<I: Installation> CameraDriver for Driver<I> {
     type Cameras = RealCameras<I::Grabber>;
+
+    const LONGEST_OPENING: Duration = BOARD_AND_CAMERAS.saturating_add(gpio_bank::LONGEST_READ);
 
     fn open(self, request: &OpenRequest) -> Result<(Self::Cameras, Opened), OpenFailure> {
         let board = board_serial(&request.hardware.board_serial);

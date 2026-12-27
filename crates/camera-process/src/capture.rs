@@ -586,20 +586,16 @@ impl<C: Cameras> Context<C> {
                 thread::sleep(rest.min(CHECK_INTERVAL));
                 continue;
             }
-            // Every wait takes a little too long. If that added up, the readings could stay
-            // at a few parts of a period, which the interval is chosen to avoid.
-            let next = due.unwrap_or(now).checked_add(interval);
-            due = match next.filter(|&next| next > now) {
-                None => now.checked_add(interval),
-                next => next,
-            };
-            let began = MonotonicNanos::now();
-            let count = self.cameras.pulse_count();
-            self.send(FromCameras::Pulses(PulseReading {
-                began,
-                ended: MonotonicNanos::now(),
-                count,
-            }));
+            due = next_reading(due.unwrap_or(now), now, interval);
+            if !self.shared.out.is_crowded() {
+                let began = MonotonicNanos::now();
+                let count = self.cameras.pulse_count();
+                self.send(FromCameras::Pulses(PulseReading {
+                    began,
+                    ended: MonotonicNanos::now(),
+                    count,
+                }));
+            }
             if due.is_none() {
                 // The interval is longer than any recording.
                 return;
@@ -626,6 +622,20 @@ impl<C: Cameras> Context<C> {
         let cameras = cameras.map(|(camera, _)| (camera, self.cameras.counters(camera)));
         let cameras = cameras.collect();
         self.send(FromCameras::Counters(CounterReport { at, cameras }));
+    }
+}
+
+/// When to begin the reading after the one that was `due` and begins now, or `None` if that
+/// is later than any recording.
+///
+/// Every wait takes a little too long. If that added up, the readings could stay at a few
+/// parts of a period, which the interval is chosen to avoid.
+fn next_reading(due: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let next = due.checked_add(interval)?;
+    if next > now {
+        Some(next)
+    } else {
+        now.checked_add(interval)
     }
 }
 
@@ -669,4 +679,29 @@ impl Failures {
 
 fn boxed(error: CameraError) -> Box<CaptureFault> {
     Box::new(error.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_micros(3090);
+
+    #[test]
+    fn readings_that_are_a_little_late_keep_their_average_interval() {
+        let begin = Instant::now();
+        let late = Duration::from_micros(100);
+        let last = (0..1000).fold(begin, |due, _| {
+            next_reading(due, due + late, INTERVAL).unwrap()
+        });
+        assert_eq!(last - begin, 1000 * INTERVAL);
+    }
+
+    #[test]
+    fn missed_readings_are_not_made_up_for() {
+        let due = Instant::now();
+        let now = due + 7 * INTERVAL / 2;
+        assert_eq!(next_reading(due, now, INTERVAL), Some(now + INTERVAL));
+        assert_eq!(next_reading(due, now, Duration::MAX), None);
+    }
 }

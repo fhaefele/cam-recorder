@@ -40,6 +40,8 @@ const LIMITS: Limits = Limits {
     pause_after_crash: Duration::from_millis(100),
     pause: Duration::from_secs(1),
 };
+/// How long [`read`] can take.
+pub const LONGEST_READ: Duration = LIMITS.all;
 
 /// How the inputs and outputs of the front connector work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,9 +367,10 @@ impl Once {
 mod tests {
     use std::fs;
 
-    use cam_recorder_camera_process::OPENING_LIMIT;
+    use cam_recorder_camera_process::{CameraDriver, ENDING_LIMIT};
 
     use super::*;
+    use crate::{driver::Driver, grabber::InstalledBoard};
 
     const QUICK: Limits = Limits {
         run: Duration::from_secs(20),
@@ -530,16 +533,24 @@ mod tests {
         assert!(error.len() < 200, "{error}");
     }
 
-    /// The recorder must not give up a board while the tool still has attempts. Without
-    /// the tool a board with two cameras opens in about 2 s.
+    /// Neither the recorder nor the camera process after the recorder's end may give up a
+    /// board while the tool still has attempts. Without the tool a board with two cameras
+    /// opens in about 2 s.
     #[test]
     fn the_attempts_fit_the_time_for_opening_the_board() {
-        let recorder = cam_recorder_camera_supervisor::Limits::default().open;
-        assert!(LIMITS.all + OPENING_LIMIT < recorder);
         let crashes =
             MOST_ATTEMPTS as u32 * (Duration::from_millis(1100) + LIMITS.pause_after_crash);
-        assert!(crashes + Duration::from_secs(2) < OPENING_LIMIT);
-        assert!(2 * LIMITS.run + LIMITS.pause < LIMITS.all);
+        let hanging = MOST_OTHER_FAILURES as u32 * LIMITS.run + LIMITS.pause;
+        let longest = <Driver<InstalledBoard> as CameraDriver>::LONGEST_OPENING;
+        for attempts in [crashes, hanging] {
+            assert!(attempts < LIMITS.all, "{attempts:?}");
+            assert!(
+                2 * Duration::from_secs(2) + attempts < longest,
+                "{attempts:?}"
+            );
+        }
+        let recorder = cam_recorder_camera_supervisor::Limits::default().open;
+        assert!(longest + ENDING_LIMIT < recorder);
     }
 
     #[test]

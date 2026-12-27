@@ -9,13 +9,15 @@ use std::{
 };
 
 use cam_recorder_camera_process::{
-    ENDING_LIMIT, HELLO_LIMIT, OPENING_LIMIT, READING_LIMIT, SHORT_RUN_LIMIT,
+    CameraDriver, ENDING_LIMIT, HELLO_LIMIT, READING_LIMIT, SHORT_RUN_LIMIT,
 };
 use cam_recorder_camera_protocol::{
     ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
     send_all,
 };
-use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{
+    Fault, Incident, PlannedFault, Script, SimulatedDriver, Step,
+};
 use cam_recorder_model::CameraName::Camera2;
 use rustix::{
     io::ioctl_fionread,
@@ -29,6 +31,7 @@ use crate::{
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
+const OPENING_LIMIT: Duration = SimulatedDriver::LONGEST_OPENING;
 const TAKE_IMAGE: Step = Step::TakeImage {
     camera: Camera2,
     pulse: 3,
@@ -129,6 +132,13 @@ fn a_recorder_that_lives_and_does_not_read_ends_the_process() {
     assert_eq!(recorder.reason(), Some(ExitReason::RecorderNotReading));
     assert!(begin.elapsed() + Duration::from_secs(1) >= READING_LIMIT);
     assert!(bench.board().is_safe() && bench.board().closed);
+    // Hundreds of readings of the pulses left enough room for the last message.
+    let unread = recorder.until_end();
+    let last = unread.last();
+    assert!(
+        matches!(last, Some(FromCameras::Closed(Some(_)))),
+        "{last:?}"
+    );
 }
 
 /// The socket always has room for the next message soon, but the messages get older
@@ -405,6 +415,7 @@ fn a_recorder_that_dies_during_the_opening_leaves_the_board_safe() {
             assert_eq!(recorder.reason(), Some(reason));
             assert!(begin.elapsed() < OPENING_LIMIT + ENDING_LIMIT + PATIENCE);
             let is_open = reason == ExitReason::RecorderGone;
+            assert!(is_open || begin.elapsed() >= OPENING_LIMIT);
             assert_eq!(bench.board().is_safe(), is_open);
             assert_eq!(bench.board().closed, is_open);
         },

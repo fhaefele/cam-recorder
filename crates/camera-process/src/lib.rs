@@ -28,8 +28,9 @@
 //! output cannot be switched off, or if a thread panics. The guards then stop the
 //! pulses and lower the acknowledgement at once, and the main thread gives the
 //! board back. After [`ENDING_LIMIT`] the process ends in any case, also if every
-//! call hangs. While the board is being opened this takes up to [`OPENING_LIMIT`]
-//! longer. If an output may still be on, the exit reason says so.
+//! call hangs. While the board is being opened this takes up to
+//! [`CameraDriver::LONGEST_OPENING`] longer. If an output may still be on, the exit
+//! reason says so.
 
 mod acknowledgement;
 mod alarm;
@@ -70,7 +71,7 @@ use crate::{
     slots::Slots,
 };
 
-pub use alarm::{ENDING_LIMIT, OPENING_LIMIT};
+pub use alarm::ENDING_LIMIT;
 pub use cameras::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
 pub use link_errors::LinkErrorCounts;
 pub use outbox::READING_LIMIT;
@@ -122,7 +123,7 @@ pub fn run(driver: impl CameraDriver) -> ! {
 }
 
 /// Returns only if the process has too few resources to begin.
-fn serve(driver: impl CameraDriver, socket: UnixStream, signals: OwnedFd) -> io::Error {
+fn serve<D: CameraDriver>(driver: D, socket: UnixStream, signals: OwnedFd) -> io::Error {
     let recorder = match greet(&socket) {
         Ok(hello) => hello.process_id,
         Err(error) => return error,
@@ -166,7 +167,13 @@ fn serve(driver: impl CameraDriver, socket: UnixStream, signals: OwnedFd) -> io:
             };
             let (shared, work) = (Arc::clone(&shared), work.clone());
             spawn("watch", move || {
-                alarm::watch(&sources, &shared.alarm, &shared.out, &shared.outputs, &work);
+                let Shared {
+                    alarm,
+                    out,
+                    outputs,
+                    ..
+                } = &*shared;
+                alarm::watch(&sources, alarm, out, outputs, &work, D::LONGEST_OPENING);
             })?;
         }
         let print = panic::take_hook();

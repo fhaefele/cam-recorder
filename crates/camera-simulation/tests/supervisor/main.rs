@@ -393,12 +393,7 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
     let mut process = supervisor.start().unwrap();
-    let start = StartCapture {
-        // Few enough messages that the last one still fits into the socket.
-        pulse_reading_interval: Duration::from_secs(1),
-        ..START
-    };
-    capture(&mut process, &request(2), 4, start).unwrap();
+    capture(&mut process, &request(2), 4, START).unwrap();
     let first = group(&mut process).unwrap();
     process.pulse_acknowledgement(FOREVER).unwrap();
     bench.wait_for_board("a high output", |board| board.acknowledgement_high);

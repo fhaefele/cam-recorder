@@ -145,6 +145,80 @@ fn the_pulses_are_read_at_their_own_interval_while_they_come() {
     assert!(late < 50, "{late}");
 }
 
+/// How many readings arrive until the process answers this request.
+fn readings_until(
+    recorder: &mut Recorder,
+    request: ToCameras,
+    is_answer: fn(&FromCameras) -> bool,
+) -> usize {
+    recorder.send(request);
+    let messages = std::iter::from_fn(|| recorder.receive());
+    let before = messages.take_while(|message| !is_answer(message));
+    before
+        .filter(|message| matches!(message, FromCameras::Pulses(_)))
+        .count()
+}
+
+/// The pulses stop at a fault, and the recorder may take long until it asks for the end.
+#[test]
+fn the_pulses_are_not_read_after_a_fault() {
+    let bad = Incident::CorruptImage {
+        camera: Camera2,
+        pulse: 15,
+    };
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![bad],
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 7, START);
+    let mut has_started = false;
+    loop {
+        match recorder.next() {
+            FromCameras::Fault(_) => break,
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(result) => has_started = result.is_ok(),
+            other => panic!("unexpected {other:?}"),
+        }
+        if has_started {
+            recorder.grant(&pool);
+        }
+    }
+    std::thread::sleep(15 * START.pulse_reading_interval);
+    let readings = readings_until(&mut recorder, ToCameras::ReturnPool, |message| {
+        matches!(message, FromCameras::PoolReturned(_))
+    });
+    // One can have been under way.
+    assert!(readings <= 1, "{readings}");
+}
+
+/// It would look as if it belonged to the next capture.
+#[test]
+fn a_reading_that_ends_after_its_capture_was_given_up_is_dropped() {
+    let by = Duration::from_secs(3);
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::SlowPulseCount { by }],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    recorder.group(&pool);
+    // The first reading begins within some milliseconds.
+    std::thread::sleep(Duration::from_millis(200));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    loop {
+        match recorder.receive().unwrap() {
+            FromCameras::Stopped(end) => break assert!(end.unwrap().acquisition_stopped.is_err()),
+            FromCameras::Pulses(_) => panic!("the reading was not slow enough"),
+            _ => {}
+        }
+    }
+    std::thread::sleep(by);
+    let stop = ToCameras::Stop(SHORT_STOP);
+    let readings = readings_until(&mut recorder, stop, |message| {
+        matches!(message, FromCameras::Stopped(Ok(_)))
+    });
+    assert_eq!(readings, 0);
+}
+
 /// The images go on while a reading takes long, and the reading says how long.
 #[test]
 fn no_image_waits_for_a_reading_of_the_pulses() {
@@ -713,6 +787,24 @@ fn an_image_that_waits_for_a_slot_was_received_before() {
     for frame in group.frames.values() {
         assert!(group.finished.since(facts(frame).received) >= wait / 2);
     }
+}
+
+/// The time of the last image would hide how long the others have waited.
+#[test]
+fn each_image_has_its_own_time_of_receipt() {
+    let late = Duration::from_millis(200);
+    let step = Step::TakeImage {
+        camera: Camera2,
+        pulse: 3,
+    };
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(step, Fault::Slow(late))],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    let third = (1..=3).map(|_| recorder.group(&pool).0).last().unwrap();
+    let received = |camera| facts(&third.frames[&camera]).received;
+    assert!(received(Camera2).since(received(Camera1)) >= late);
 }
 
 #[test]

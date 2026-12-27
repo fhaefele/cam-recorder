@@ -442,6 +442,9 @@ pub struct FrameFacts {
     pub transferred_ns: u64,
     /// When the camera process had taken the image from the driver, before it copied any
     /// image of the group.
+    ///
+    /// This can be long after the transfer. If the group before had to wait for a slot, it is
+    /// later by that time. So a late image alone does not show an unanswered pulse.
     pub received: MonotonicNanos,
     /// Images between the previous frame and this one that were not delivered.
     pub missing_before: u64,
@@ -456,8 +459,13 @@ pub struct FrameFacts {
 /// see the same part of a period, and with some exposures it could then never show that
 /// every pulse before it was answered.
 ///
-/// The first reading begins after the generator was started, and none begins after the
-/// process has begun to stop it. Those that were missed are not made up for.
+/// The first reading begins after the generator was started, and the last one at the latest
+/// just after the process has begun to stop it. Those that were missed are not made up for.
+/// None is taken while the recorder is behind with reading its messages, because they would
+/// take the room of images and of the last report.
+///
+/// If the driver hangs in a reading, no more of them come, and no message says so. The
+/// recorder has to notice that itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PulseReading {
     /// Every pulse that began before this is counted.
