@@ -9,7 +9,7 @@ use cam_recorder_camera_protocol::{
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
-use cam_recorder_model::CameraName;
+use cam_recorder_model::{CameraName, PixelFormat};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -241,25 +241,26 @@ impl OneCamera<'_> {
             Err(error) => fact.refused(error),
         }];
         for (setting, range) in ranges(state) {
-            let (value, step) = match setting {
-                "offset_x" => (json!(x), None),
-                "offset_y" => (json!(y), None),
-                "width" => (json!(width), None),
-                "height" => (json!(height), None),
-                "exposure_us" => (json!(wanted.exposure_time_us), Some(EXPOSURE_STEP_US)),
-                "gain" => (json!(wanted.gain_db), None),
-                "black_level" => (json!(wanted.black_level), Some(BLACK_LEVEL_STEP)),
-                "gamma" => (json!(wanted.gamma), None),
-                "frame_rate_hz" => (json!(hardware.frame_rate_hz), None),
-                "pulse_width_us" => (json!(hardware.pulse_width_us), None),
+            let check = |value| in_range(name(setting), value, range, None);
+            comparisons.push(match setting {
+                "offset_x" => check(json!(x)),
+                "offset_y" => check(json!(y)),
+                "width" => check(json!(width)),
+                "height" => check(json!(height)),
+                "exposure_us" => in_range(
+                    name(setting),
+                    json!(wanted.exposure_time_us),
+                    range,
+                    Some(EXPOSURE_STEP_US),
+                ),
+                "gain" => check(json!(wanted.gain_db)),
+                "black_level" => black_level(name(setting), wanted.black_level, state, format),
+                "gamma" => check(json!(wanted.gamma)),
+                "frame_rate_hz" => check(json!(hardware.frame_rate_hz)),
+                "pulse_width_us" => check_pulse(check(json!(hardware.pulse_width_us)), hardware),
                 // Nobody has compared it then, so the session is not ready.
                 _ => continue,
-            };
-            let mut comparison = in_range(name(setting), value, range, step);
-            if setting == "pulse_width_us" && comparison.passed {
-                comparison = check_pulse(comparison, hardware);
-            }
-            comparisons.push(comparison);
+            });
         }
         for (setting, current) in [
             ("reverse_x", &state.settings.reverse_horizontal),
@@ -370,13 +371,32 @@ impl OneCamera<'_> {
     }
 }
 
+/// A recording sets the pixel format before the black level. Only these two
+/// formats have measured maxima for a change of format.
+fn black_level(name: String, level: f64, state: &CameraState, format: PixelFormat) -> Comparison {
+    let check = |range| in_range(name, json!(level), range, Some(BLACK_LEVEL_STEP));
+    let range = &state.ranges.black_level;
+    if state.settings.pixel_format.as_deref() == Ok(format.name()) {
+        return check(range);
+    }
+    let highest = match format {
+        PixelFormat::Mono8 => 1023.75,
+        PixelFormat::Mono12 => 4095.0,
+        PixelFormat::Mono10 => return check(range),
+    };
+    match range {
+        Ok(range) => check(&Ok(SettingRange { highest, ..*range })).estimated(),
+        Err(_) => check(range),
+    }
+}
+
 /// The board counts ticks of 3.2 ns even when it reports no increment.
 fn check_pulse(width: Comparison, hardware: &Hardware) -> Comparison {
     const TICK_US: f64 = 0.0032;
     let applied = (hardware.pulse_width_us / TICK_US).round() * TICK_US;
     let period = 1e6 / hardware.frame_rate_hz;
     // The timing checks already explain a pulse that was too long before rounding.
-    if hardware.pulse_width_us >= period || applied < period {
+    if !width.passed || hardware.pulse_width_us >= period || applied < period {
         return width;
     }
     width.refused(format!(

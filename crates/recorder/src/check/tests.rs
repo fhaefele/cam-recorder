@@ -166,3 +166,25 @@ fn the_readout_limits_the_rate_even_with_other_settings() {
         assert_eq!(rate.passed, fits, "{rate:?}");
     }
 }
+
+#[test]
+fn the_black_level_range_follows_the_requested_pixel_format() {
+    let mut settings = session();
+    let mut found = inventory();
+    let state = found.cameras[1].state.as_mut().unwrap();
+    state.settings.pixel_format = Ok("Mono12".into());
+    state.ranges.black_level.as_mut().unwrap().highest = 4095.0;
+    for (format, maximum) in [(PixelFormat::Mono8, 1023.75), (PixelFormat::Mono12, 4095.0)] {
+        settings.pixel_format = format;
+        for (level, fits) in [(maximum, true), (maximum + 0.0625, false), (1.03, false)] {
+            for camera in settings.cameras.values_mut() {
+                camera.settings.black_level = level;
+            }
+            for name in ["camera1.black_level", "camera2.black_level"] {
+                let check = comparison(&settings, &found, name);
+                assert_eq!(check.passed, fits, "{format} {check:?}");
+                assert_eq!(check.actual["maximum"], maximum, "{format} {check:?}");
+            }
+        }
+    }
+}
