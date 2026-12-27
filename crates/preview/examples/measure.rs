@@ -207,18 +207,19 @@ fn read_images(
     is_over: &AtomicBool,
 ) {
     let mut seen = String::from("0");
+    let mut session = String::new();
     while !is_over.load(Ordering::Relaxed) {
         let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
             return;
         };
         let request = format!(
-            "GET /api/live?client=c{number}&seen={seen}&version=1 HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+            "GET /api/live?client=c{number}&session={session}&seen={seen}&version=1 HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
         );
         let mut answer = Vec::new();
         if stream.write_all(request.as_bytes()).is_err() {
             return;
         }
-        if browsers == Browsers::Stalled {
+        if browsers == Browsers::Stalled && seen != "0" {
             while !is_over.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -228,6 +229,9 @@ fn read_images(
             return;
         }
         let text = String::from_utf8_lossy(&answer[..answer.len().min(2000)]).into_owned();
+        if let Some(rest) = text.split("\"session\":\"").nth(1) {
+            session = rest.split('"').next().unwrap().to_owned();
+        }
         if let Some(rest) = text.split("\"number\":").nth(1)
             && !rest.starts_with("null")
         {
