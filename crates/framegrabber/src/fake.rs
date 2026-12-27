@@ -175,7 +175,7 @@ impl Fake {
             opening_takes: Duration::ZERO,
             connection: Some(BoardConnection {
                 current: PCIE_3_X8,
-                highest: PCIE_3_X8,
+                highest: Some(PCIE_3_X8),
             }),
             open_error: None,
             calls: Vec::new(),

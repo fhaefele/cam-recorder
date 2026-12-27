@@ -1,0 +1,32 @@
+[package]
+name = "cam-recorder-session"
+description = "Owns a recording session from the start of the pulses to its last recording"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cam-recorder-camera-protocol.workspace = true
+cam-recorder-camera-supervisor.workspace = true
+cam-recorder-config.workspace = true
+cam-recorder-events.workspace = true
+cam-recorder-images.workspace = true
+cam-recorder-model.workspace = true
+cam-recorder-output.workspace = true
+cam-recorder-requests.workspace = true
+cam-recorder-segments.workspace = true
+cam-recorder-timing.workspace = true
+cam-recorder-writer.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+cam-recorder-recording.workspace = true
+cam-recorder-run-report.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

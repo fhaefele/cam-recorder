@@ -39,6 +39,80 @@ fn an_audit_refutes_a_segment_that_is_being_written() {
     assert_eq!(rig.selector.capacity().outstanding_segments, 0);
 }
 
+#[test]
+fn a_segment_that_is_released_is_still_judged_until_the_next_acquisition() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let (slot, outcome) = written(&mut rig);
+    let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+    let id = clearance.handoff_id().clone();
+    rig.selector.release(clearance).unwrap();
+    assert_eq!(rig.selector.capacity().outstanding_segments, 0);
+    assert_eq!(rig.selector.outcome_of(&id), Some(SegmentOutcome::Valid));
+
+    // The driver has delivered fewer frames than the program has got.
+    rig.silent[1] = 1;
+    assert!(rig.end());
+    let outcome = rig.selector.outcome_of(&id).unwrap();
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
+#[test]
+fn a_late_fault_changes_only_the_affected_released_recordings() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let mut ids = Vec::new();
+    for _ in 0..4096 {
+        let (slot, outcome) = written(&mut rig);
+        let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+        ids.push(clearance.handoff_id().clone());
+        rig.selector.release(clearance).unwrap();
+    }
+    let affected = rig.selector.received_groups() - 1;
+    rig.fault("last image", affected, AfterFault::Stop);
+    let last = ids.pop().unwrap();
+    assert!(matches!(
+        rig.selector.outcome_of(&last),
+        Some(SegmentOutcome::Invalid { .. })
+    ));
+    for id in ids {
+        assert_eq!(rig.selector.outcome_of(&id), Some(SegmentOutcome::Valid));
+    }
+}
+
+/// A log has to say that a window was complete before it says that something failed.
+#[test]
+fn a_complete_segment_stays_so_after_a_fault_that_comes_later() {
+    let mut rig = Rig::new(2, 1, 1, 3);
+    let (slot, _) = written(&mut rig);
+    let id = rig
+        .selector
+        .clear_for_publication(slot, &SegmentOutcome::Valid);
+    let id = id.unwrap().handoff_id().clone();
+    rig.groups(1);
+    rig.trigger();
+    rig.groups(1);
+    let waits = |rig: &Rig| {
+        let segments = rig.selector.captured();
+        let facts = segments.map(|one| (one.recording_number, one.is_full, one.is_refuted));
+        facts.collect::<Vec<_>>()
+    };
+    assert_eq!(waits(&rig), [(2, true, false)]);
+    assert_eq!(rig.selector.captured().next().unwrap().images, [2, 2]);
+
+    // It concerns only what comes now, so a third one is cut off.
+    rig.groups(1);
+    rig.trigger();
+    let groups = rig.selector.received_groups();
+    rig.fault("synthetic", groups, AfterFault::Stop);
+    assert_eq!(waits(&rig), [(2, true, false), (3, false, true)]);
+    assert_eq!(rig.selector.outcome_of(&id), Some(SegmentOutcome::Valid));
+
+    // This one can concern all of them.
+    rig.fault("another", 0, AfterFault::Stop);
+    assert_eq!(waits(&rig), [(2, true, true), (3, false, true)]);
+    let outcome = rig.selector.outcome_of(&id).unwrap();
+    assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+}
+
 /// The recordings of every session are counted from 1.
 #[test]
 fn a_clearance_counts_for_one_segment_and_not_for_its_number() {
@@ -217,7 +291,7 @@ fn unproven() -> Rig {
 }
 
 const NEVER_PROVEN: &str = "Frame Trigger correspondence could not be confirmed: \
-                            nothing proved it within 0.200 s after the last frame";
+                            nothing proved it in time after the last frame";
 
 /// It would block the only slot for as long as the pulses run.
 #[test]
@@ -227,8 +301,8 @@ fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
         if tuning {
             rig.selector.begin_tuning().unwrap();
         }
-        // The limit is ten periods, and only more than that is too long.
-        rig.groups(10);
+        // The limit is ten periods and five seconds, and only more than that is too long.
+        rig.groups(260);
         assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
         assert!(!rig.selector.is_eligible());
         rig.groups(1);
@@ -269,6 +343,25 @@ fn a_group_that_comes_late_still_proves_a_segment() {
     rig.reads = false;
     assert_eq!(rig.observe_group(group).faults, []);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// The first call for the counter took a second. The readings after it prove the segment.
+#[test]
+fn a_pause_in_the_readings_does_not_count_as_waiting() {
+    let mut rig = unproven();
+    rig.groups(50);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    rig.reads = true;
+    let mut groups = 0;
+    let handoff = loop {
+        rig.groups(1);
+        groups += 1;
+        assert!(groups < 40, "no proof after the pause");
+        if let Ok(handoff) = rig.hand_over() {
+            break handoff;
+        }
+    };
+    assert_eq!(handoff.provisional_outcome, SegmentOutcome::Valid);
 }
 
 /// The timestamps show no fault up to the gap, but they are no proof.

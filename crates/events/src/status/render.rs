@@ -11,7 +11,7 @@ use std::{collections::HashSet, path::Path};
 /// escaped. The text can change between versions. Programs read the JSON.
 pub struct EventRenderer {
     style: Style,
-    verbose: bool,
+    pub(super) verbose: bool,
     capacity: u64,
     /// Segments whose slot is in use, as far as they were announced.
     in_flight: HashSet<String>,
@@ -75,6 +75,7 @@ impl EventRenderer {
                 }
                 text
             }
+            EventBody::Notice(notice) => self.detail(Warning, "Notice", &notice.message),
             EventBody::PreviewFailure(failure) => {
                 self.detail(Warning, "Preview warning", &failure.message)
             }

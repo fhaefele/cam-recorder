@@ -25,7 +25,7 @@ mod tolerances;
 mod transport;
 
 pub use applied::{CameraTiming, FrameRate, InvalidTiming, capture_deadline};
-pub use cadence::{CadenceStatistics, CameraCadence};
+pub use cadence::{CadenceStatistics, CameraCadence, TRANSFER_CLOCK};
 pub use capture::{CaptureGroups, CaptureId, OtherCapture, Refused};
 pub use contradiction::Contradiction;
 pub use pairing::{

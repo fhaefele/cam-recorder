@@ -1,5 +1,12 @@
 //! `record`: a recording session and its display.
 
+mod connected;
+mod live;
+mod log;
+mod startup;
+
+pub(crate) use connected::record as connected;
+
 use crate::{
     Cameras, Controls, FinishedSession, RecordError, RecordProblem,
     session::{broken_timing, invalid, load_session},
@@ -24,7 +31,13 @@ use std::{
 /// Record segments with the cameras and settings of a session TOML
 ///
 /// The terminal says when a Recording Trigger can be accepted. Press Ctrl+C to
-/// finish the recordings that were accepted and stop.
+/// finish accepted recordings and stop. Once the cameras close, the recorder
+/// says how many recordings it is saving. Ctrl+C during that wait asks for
+/// confirmation. To give up, wait at least one second after the last press and
+/// press Ctrl+C again after the prompt. The command then fails and names the
+/// unfinished recordings. SIGTERM and a closed terminal never give them up.
+///
+/// An acquisition fault ends the session even with auto_recovery enabled.
 ///
 /// Showing the status never delays the recording. If nobody reads the output,
 /// the recording goes on and its exit code stays the same. At the end, stderr
@@ -53,7 +66,7 @@ Output with --json:
   An event that is too long for a pipe is shortened and has the key `details_omitted`.
   If stderr did not take every message of the recorder itself, such as an internal error, the
   last one has the key `stderr_incomplete`. Lines of the camera library do not count for that.
-  `run_directory` is null if nothing was requested, because the directory is then removed.";
+  `run_directory` is null if the recorder removed an unused run after a routine stop.";
 
 /// How long a stop waits to learn where the final event can go.
 const GRACE: Duration = Duration::from_millis(250);
@@ -134,15 +147,15 @@ fn failed(reason: String) -> Failure {
 
 /// Turns a panic into a failure. Nothing that it left half done is used again,
 /// except the status, which still has to say how the session ended.
-fn contained<T>(work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
-    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panicked(&*panic)))
+fn contained<T, E: From<RecordError>>(work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| Err(panicked(&*panic).into()))
 }
 
-fn panicked(panic: &(dyn Any + Send)) -> Failure {
+fn panicked(panic: &(dyn Any + Send)) -> RecordError {
     let text = panic.downcast_ref::<&str>().copied();
     let message = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
     let message = message.unwrap_or("no message");
-    failed(format!("internal error: {message}"))
+    RecordError::new(RecordProblem::Other, format!("internal error: {message}"))
 }
 
 fn prepare_unless_stopped(

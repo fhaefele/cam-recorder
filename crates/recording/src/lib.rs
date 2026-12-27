@@ -57,7 +57,7 @@ pub use contents::{
 pub use file::open_regular;
 pub use file_state::FileState;
 pub use findings::{Finding, Findings, Impact};
-pub use images::{FrameError, Samples};
+pub use images::{FrameError, ImageBuffer, Samples};
 pub use json::Object;
 pub use observed::ObservedFrame;
 pub use recording::{FoundLayout, OpenError, OpenProblem, Playback, Recording, SCHEMA_VERSION};

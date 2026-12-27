@@ -207,7 +207,7 @@ fn a_client_gets_the_documented_events_and_one_final_verdict() {
         format!(
             "Not every recording is valid: 3 of 4 in {RUN}\n  \
              clip-000002.h5: invalid\n  clip-000003.h5: incomplete\n  \
-             clip-000004.h5: not stored\n"
+             clip-000004.h5: publication failed\n"
         )
     );
     let lines = json_lines(&output);
@@ -275,7 +275,7 @@ fn an_error_ends_both_streams_with_the_totals_if_there_are_any() {
     };
     let account = format!(
         "Recording failed: disk full\nNot every recording is valid: 2 of 3 in {RUN}\n  \
-         clip-000002.h5: not stored\n  clip-000003.h5: without a known result\n"
+         clip-000002.h5: publication failed\n  clip-000003.h5: without a known result\n"
     );
     let (output, errors) = show(RecordStatus::json, session);
     assert_eq!(errors, account);
@@ -652,6 +652,34 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     ] {
         assert_eq!(is_told(with(&[trouble]), ""), outcome);
     }
+    // An episode failure has no error type. Prefer a specific session failure,
+    // and let a writer failure take precedence over a failure of the log.
+    for (first, last, expected) in [
+        (
+            body("recovery-failed"),
+            failure(ErrorType::Io),
+            Outcome::RecordingFailed,
+        ),
+        (
+            body("recovery-failed"),
+            failure(ErrorType::Publication),
+            Outcome::PublicationFailed,
+        ),
+        (
+            failure(ErrorType::Io),
+            failure(ErrorType::Publication),
+            Outcome::PublicationFailed,
+        ),
+        (
+            stop(StopReason::LogFailure),
+            stop(StopReason::WriterFailure),
+            Outcome::PublicationFailed,
+        ),
+    ] {
+        for pair in [[first.clone(), last.clone()], [last, first]] {
+            assert_eq!(is_told(with(&pair), ""), expected);
+        }
+    }
     // What could not be written is why it ended, whatever the cameras did.
     for (reason, part, outcome) in [
         (
@@ -877,7 +905,10 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
     ] {
         let (summary, errors) = totals(&events);
         assert_eq!(summary, *expected, "{errors}");
-        assert!(errors.contains("clip-000005.h5: not stored"), "{errors}");
+        assert!(
+            errors.contains("clip-000005.h5: publication failed"),
+            "{errors}"
+        );
         let is_named = errors.contains("clip-000002.h5: not proven valid");
         assert_eq!(is_named, expected == &unproven, "{errors}");
         assert!(!errors.contains(" in \n"), "{errors}");
@@ -1311,7 +1342,7 @@ fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
     let printed = "NOTICE\tboard 0\n{\"event\":\"finished\"}\n";
     for status in [RecordStatus::json, text_status] {
         let (output, errors) = show(status, |status| {
-            status.camera_output(printed);
+            status.camera_output(printed, true);
             show_all(status, &session_with(&[]));
             status.finished(Some(RUN), &[]);
         });
@@ -1320,10 +1351,7 @@ fn what_the_camera_program_prints_stays_out_of_the_event_stream() {
             usize::from(output.starts_with('{'))
         );
         assert!(!output.contains("NOTICE"));
-        assert_eq!(
-            errors,
-            "Camera program: NOTICE\\tboard 0\nCamera program: {\"event\":\"finished\"}\n"
-        );
+        assert_eq!(errors, "Camera program: {\"event\":\"finished\"}\n");
     }
 }
 
@@ -1358,7 +1386,7 @@ fn wrong_arguments_of_a_recording_are_a_final_event() {
 fn fail_after(status: &mut RecordStatus, lines: usize) {
     for number in 1..=lines {
         // Together they do not fit into a pipe.
-        status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+        status.camera_output(&format!("line {number} {}", "x".repeat(100)), true);
     }
     let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
     status.failed(&failure);
@@ -1456,7 +1484,7 @@ fn camera_lines_leave_room_for_the_events_in_a_common_pipe() {
             .map(|end| StatusStream::new(File::from(std::os::fd::OwnedFd::from(end))));
         let mut status = RecordStatus::json(output, errors);
         for number in 0..5000 {
-            status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+            status.camera_output(&format!("line {number} {}", "x".repeat(100)), true);
         }
         // Longer than the first line without room waits.
         std::thread::sleep(Duration::from_millis(300));
@@ -1484,7 +1512,7 @@ fn a_line_of_any_length_neither_delays_the_recording_nor_hides_the_failure() {
     let long = "\u{1b}".repeat(40_000_000);
     let (_, errors) = show(text_status, |status| {
         let started = std::time::Instant::now();
-        status.camera_output(&long);
+        status.camera_output(&long, true);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let failure = Failure::new(Outcome::AcquisitionFailed, "Recording failed", "no cameras");
         status.failed(&failure);
@@ -1654,7 +1682,7 @@ fn the_last_event_says_that_stderr_was_lost() {
         // Only lines of the camera library are missing.
         let (text, output) = read_stream();
         let mut status = RecordStatus::json(output, StatusStream::new(full()));
-        status.camera_output("board 0 opened\n");
+        status.camera_output("board 0 opened\n", true);
         show_all(&mut status, &session_with(&["valid"]));
         status.finished(Some(RUN), &[clip(1)]);
         status.close();

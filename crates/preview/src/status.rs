@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex, PoisonError,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// A page has room for a few warnings. The session log has all of them.
@@ -28,6 +28,7 @@ pub struct Status {
     pub last_decline: Option<String>,
     /// In the order of their occurrence.
     pub warnings: Vec<Warning>,
+    pub omitted_warnings: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +51,7 @@ pub struct Outcome {
 #[derive(Clone, Debug)]
 pub enum Ending {
     StoppedByOperator,
+    TerminalClosed,
     Stopped,
     HardwareFailure(String),
     RecoveryFailed(String),
@@ -59,12 +61,27 @@ pub enum Ending {
 }
 
 impl Status {
+    /// Keep a bounded history even during a long session. The page uses
+    /// consecutive identifiers to keep the surviving rows in place.
+    pub fn warn(&mut self, message: &str, context: &str) {
+        if self.warnings.len() == MAX_WARNINGS {
+            self.warnings.remove(0);
+            self.omitted_warnings += 1;
+        }
+        let summary = shortened(message);
+        self.warnings.push(Warning {
+            details: json!({"event": context, "message": summary}),
+            summary,
+            context: Some(context.into()),
+        });
+    }
+
     pub(crate) fn document(&self) -> Value {
         // The newest ones that fit, in their order.
         let mut bytes = 0;
         let newest = self.warnings.iter().enumerate().rev().take(MAX_WARNINGS);
         let mut warnings: Vec<_> = newest
-            .map(|(index, warning)| warning.document(index))
+            .map(|(index, warning)| warning.document(self.omitted_warnings + index))
             .take_while(|warning| {
                 bytes += warning.to_string().len();
                 bytes <= MAX_WARNINGS_BYTES
@@ -77,7 +94,7 @@ impl Status {
             "in_flight": self.capacity.outstanding_segments,
             "capacity": self.capacity.recording_capacity,
             "last_decline": self.last_decline.as_deref().map(shortened),
-            "omitted_warnings": self.warnings.len() - warnings.len(),
+            "omitted_warnings": self.omitted_warnings + self.warnings.len() - warnings.len(),
             "warnings": warnings,
         })
     }
@@ -144,6 +161,7 @@ impl Outcome {
             _ if incomplete > 0 => ("Incomplete recording", None),
             _ if saved_invalid > 0 => ("Saved invalid segment", None),
             Ending::StoppedByOperator => ("Stopped by operator", None),
+            Ending::TerminalClosed => ("Terminal closed", None),
             Ending::Stopped => ("Session stopped", None),
         }
     }
@@ -166,6 +184,7 @@ pub(crate) struct Reports {
 }
 
 struct Places {
+    failed: AtomicBool,
     /// The number of the third place, with [`IS_NEW`] if the preview has not
     /// taken what is in it.
     third: AtomicUsize,
@@ -177,6 +196,7 @@ const IS_NEW: usize = 4;
 
 pub(crate) fn channel() -> (Reporter, Reports) {
     let places = Arc::new(Places {
+        failed: AtomicBool::new(false),
         third: AtomicUsize::new(2),
         places: Default::default(),
     });
@@ -196,6 +216,11 @@ impl Places {
 }
 
 impl Reporter {
+    /// Tell pages to discard stale status after a panic. Does not wait for a browser.
+    pub fn fail(&self) {
+        self.places.failed.store(true, Ordering::Release);
+    }
+
     /// Replaces the state that the page shows. It does not wait.
     pub fn report(&mut self, status: Status) {
         self.places.replace(self.own, Some(status));
@@ -205,6 +230,10 @@ impl Reporter {
 }
 
 impl Reports {
+    pub(crate) fn failed(&self) -> bool {
+        self.places.failed.load(Ordering::Acquire)
+    }
+
     /// The newest state, if it was not read yet.
     pub(crate) fn read(&mut self) -> Option<Status> {
         if self.places.third.load(Ordering::Relaxed) & IS_NEW == 0 {
@@ -230,6 +259,7 @@ pub(crate) mod tests {
             },
             last_decline: None,
             warnings: Vec::new(),
+            omitted_warnings: 0,
         }
     }
 
@@ -286,6 +316,19 @@ pub(crate) mod tests {
             document["warnings"].as_array().unwrap().last().unwrap()["id"],
             39
         );
+    }
+
+    #[test]
+    fn discarded_warnings_keep_their_numbers() {
+        let mut status = status(0);
+        for i in 0..50 {
+            status.warn(&format!("warning {i}"), "notice");
+        }
+        assert_eq!(status.warnings.len(), 16);
+        let document = status.document();
+        assert_eq!(document["omitted_warnings"], 34);
+        assert_eq!(document["warnings"][0]["id"], 34);
+        assert_eq!(document["warnings"][0]["summary"], "warning 34");
     }
 
     #[test]

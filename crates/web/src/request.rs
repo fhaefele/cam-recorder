@@ -168,10 +168,13 @@ fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
     // a terminal of the browser comes from another site too, but opens a page of ours.
     let is =
         |value: Option<&str>, name| value.is_some_and(|value| value.eq_ignore_ascii_case(name));
-    let opens_page = is(header("sec-fetch-dest")?, "document")
+    let opens_page = parsed.method == Some("GET")
+        && is(header("sec-fetch-dest")?, "document")
         && !parsed.path.unwrap_or_default().starts_with("/api/");
-    let cross_site = is(header("sec-fetch-site")?, "cross-site");
-    if (cross_site && !opens_page) || !access::is_allowed(host, header("origin")?) {
+    // Another port on this machine is same-site, but a different origin.
+    let site = header("sec-fetch-site")?;
+    let foreign = is(site, "cross-site") || is(site, "same-site");
+    if (foreign && !opens_page) || !access::is_allowed(host, header("origin")?) {
         return Err(Refusal::Status(
             403,
             "only pages from this machine may use the viewer",
@@ -268,13 +271,13 @@ mod tests {
     #[test]
     fn cross_site_requests_are_refused_even_without_an_origin() {
         let path = "/api/live?client=a";
-        for site in ["cross-site", "Cross-Site"] {
+        for site in ["cross-site", "Cross-Site", "same-site"] {
             let header = format!("sec-fetch-site: {site}\r\n");
             assert_eq!(status(get(path, &header)), 403);
         }
         let repeated = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n";
         assert_eq!(status(get(path, repeated)), 400);
-        for site in ["same-origin", "same-site", "none"] {
+        for site in ["same-origin", "none"] {
             let header = format!("Sec-Fetch-Site: {site}\r\n");
             assert!(get(path, &header).unwrap().is_some());
         }

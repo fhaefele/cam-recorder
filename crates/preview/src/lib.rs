@@ -24,6 +24,7 @@
 //! connection is cut.
 
 mod board;
+mod configuration;
 mod handover;
 mod image_thread;
 mod limits;
@@ -31,12 +32,15 @@ mod page;
 mod picture;
 mod preview;
 mod routes;
+mod services;
 mod status;
 
 #[cfg(test)]
 #[path = "../examples/simulation/mod.rs"]
 mod simulation;
 
+pub use configuration::Generation;
 pub use handover::Feed;
 pub use preview::{Preview, Started};
+pub use services::Services;
 pub use status::{Ending, Outcome, Reporter, Status, Warning};

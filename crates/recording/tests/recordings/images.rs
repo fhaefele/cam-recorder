@@ -8,7 +8,7 @@ use cam_recorder_recording::{Playback, Samples, report::Report};
 
 /// An entry of a chunk index has the stored size, the skipped filters, four
 /// offsets in the dataset and the address of the chunk.
-const ENTRY_BYTES: usize = 48;
+pub const ENTRY_BYTES: usize = 48;
 
 /// Where the entries of a camera start.
 fn index_entries(bytes: &[u8], lines: u64) -> Vec<usize> {
@@ -31,7 +31,6 @@ pub fn first_camera_entries(bytes: &[u8]) -> Vec<usize> {
 }
 
 /// Where a chunk of the first camera is, which has one for every image.
-#[cfg(unix)]
 pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> {
     let entry = first_camera_entries(bytes)[image];
     let stored = u32::from_le_bytes(bytes[entry..][..4].try_into().unwrap()) as usize;
@@ -40,7 +39,7 @@ pub fn first_camera_chunk(bytes: &[u8], image: usize) -> std::ops::Range<usize> 
 }
 
 /// Its images have two chunks of 256 and 44 lines.
-fn second_camera_entries(bytes: &[u8]) -> Vec<usize> {
+pub fn second_camera_entries(bytes: &[u8]) -> Vec<usize> {
     index_entries(bytes, 256)
 }
 
@@ -138,7 +137,7 @@ fn no_flipped_bit_in_an_index_changes_an_image_unnoticed() {
 const NEVER_WRITTEN: &str = "counted from 0, or a part of it was never written";
 
 /// Takes the entry of one chunk out of the index.
-fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
+pub fn without_chunk(bytes: &mut [u8], entries: &[usize], removed: usize) {
     let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
         panic!("no entries");
     };
@@ -336,7 +335,7 @@ fn an_index_does_not_become_an_image() {
     }
 }
 
-fn first_camera_samples() -> Vec<u8> {
+pub fn first_camera_samples() -> Vec<u8> {
     let samples = (0..5 * 5 * 7).map(|i| sample(0, i / 35, i % 35 / 7, i % 7, 8) as u8);
     samples.collect()
 }

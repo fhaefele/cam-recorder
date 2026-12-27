@@ -86,9 +86,14 @@ impl TransportCounter {
     const fn meaning(self) -> Meaning {
         match self {
             Self::TriggerInput | Self::CameraTriggerOutput => Meaning::Information,
-            Self::MissingCameraResponse => Meaning::Suspicion,
+            Self::TriggerAckMissing | Self::MissingCameraResponse => Meaning::Suspicion,
             _ => Meaning::Fault,
         }
+    }
+
+    /// Whether an increase alone proves a loss.
+    pub const fn is_fault(self) -> bool {
+        matches!(self.meaning(), Meaning::Fault)
     }
 
     /// These two watch the generator of the same channel. A camera that follows
@@ -394,7 +399,6 @@ mod tests {
             PacketBufferOverflow,
             CameraFrameLost,
             CameraFrameCorrupt,
-            TriggerAckMissing,
             FrameTriggerMissed,
         ] {
             assert_eq!(
@@ -402,9 +406,21 @@ mod tests {
                 [None, None, Some(AtLeast(2)), None]
             );
         }
-        for counter in [TriggerInput, CameraTriggerOutput] {
+        for counter in [TriggerInput, CameraTriggerOutput, TriggerAckMissing] {
             assert_eq!(faults(counter, &readings), [None; 4]);
         }
+    }
+
+    /// The image can have arrived nevertheless.
+    #[test]
+    fn a_missing_trigger_acknowledgement_is_only_a_suspicion() {
+        let mut monitor = running(&[PulseRole::Follower]);
+        let sample = |count| clean().with(TriggerAckMissing, Value(count));
+        assert_eq!(monitor.observe(0, &sample(7)).suspicions, []);
+        let report = monitor.observe(0, &sample(9));
+        assert_eq!(report.fault, None);
+        let counters = report.suspicions.iter().map(|rise| rise.counter);
+        assert_eq!(counters.collect::<Vec<_>>(), [TriggerAckMissing]);
     }
 
     #[test]
@@ -419,7 +435,7 @@ mod tests {
         );
         // The first reading is already unknown, so nothing can be concluded.
         assert_eq!(
-            faults(TriggerAckMissing, &[Overflowed, Overflowed, Value(1)]),
+            faults(CameraFrameCorrupt, &[Overflowed, Overflowed, Value(1)]),
             [None, None, None]
         );
     }

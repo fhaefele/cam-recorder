@@ -553,7 +553,7 @@ impl Rig {
                 Ok(recording) => recording,
                 Err(failure) => {
                     self.selector.abandon(slot).unwrap();
-                    return Publication::Failed(failure);
+                    return Publication::Failed(failure, cam_recorder_output::Published::No);
                 }
             };
             match self

@@ -7,6 +7,9 @@ use proptest::{prelude::*, sample::Index};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// The recorder does not report a fault if only one of these counters rises.
+const HINTS: [&str; 2] = ["trigger_ack_missing_count", "missing_camera_response_count"];
+
 /// Facts that no other line and no file repeats, or only at another time. Damage
 /// of them can go unnoticed, and none of them says whether a recording is valid.
 const TOLD_ONCE: [&str; 23] = [
@@ -224,6 +227,7 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
             let says_something = !matches!(new, Value::Null) && new != json!({});
             let is_other = new != *old && (new.as_f64().is_none() || new.as_f64() != old.as_f64());
             let change = format!("{place} from {old} to {new}");
+            let is_rise = new.as_f64() > old.as_f64();
             *old = new;
             let key = place.rsplit('/').next().unwrap();
             // Only recordings have them too.
@@ -234,6 +238,11 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
             let is_of_rejected = event["event"] == "request"
                 && event["decision"] != "accepted"
                 && ["detected_ns", "configured_input", "decision_timestamp_ns"].contains(&key);
+            // A rise of these alone is no fault, whatever a later line tells.
+            let is_hint = is_rise
+                && HINTS.contains(&key)
+                && (place.starts_with("/transport_counters_after/")
+                    || place.starts_with("/transport_counters/"));
             // The output was not switched back yet.
             let is_early = event["phase"] == "command-issued" && key.starts_with("low_");
             let is_told_once = TOLD_ONCE.contains(&key)
@@ -241,6 +250,7 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
                 || is_early
                 || !has_recording && place.starts_with("/details/")
                 || can_fall
+                || is_hint
                 || is_alone && place.starts_with("/transport_counters/");
             let is_told_twice = says_something && is_other && !is_requested && !is_told_once;
             is_told_twice.then(|| format!("{change} in {event}"))

@@ -65,6 +65,10 @@ pub struct ResourcePreflight {
     pub overlap_bytes: u64,
     pub acquisition_buffer_bytes: u64,
     pub writer_overhead_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_worker_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_worker_cpu_percent: Option<u8>,
     pub safety_margin_bytes: u64,
     pub peak_memory_bytes: u64,
     pub disk_artifact_bytes: u64,
@@ -114,6 +118,12 @@ pub struct PreviewReady {
     pub run_directory: String,
     /// The command that makes the preview available on another machine.
     pub ssh_forwarding: Option<String>,
+}
+
+/// Something the operator should know that does not change the verdict on a recording.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub message: String,
 }
 
 /// Recording continues without a preview.

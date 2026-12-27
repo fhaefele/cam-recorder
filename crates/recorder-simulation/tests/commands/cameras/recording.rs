@@ -1,0 +1,1131 @@
+//! The record command with a separate camera process and real recording files.
+
+#[path = "live.rs"]
+mod live;
+
+use super::*;
+use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
+use cam_recorder_model::CameraName;
+use cam_recorder_recording::{Recording, Samples};
+
+impl Rig {
+    fn recording() -> Self {
+        let mut rig = Self::new();
+        rig.script.pace = Pace::RealTime;
+        rig.session.change("800, 600", "80, 60");
+        rig.session.change("frames = 40", "frames = 4");
+        rig.session.change("frames = 85", "frames = 32");
+        rig
+    }
+
+    fn trigger(&mut self) {
+        self.script.front_input = vec![(Duration::from_millis(500), true)];
+    }
+
+    fn start(&self) -> Child {
+        let mut command = start("", &self.session);
+        self.configure(&mut command);
+        self.spawn(command)
+    }
+
+    fn spawn(&self, mut command: Command) -> Child {
+        let file = |name| File::create(self.session.directory.path().join(name)).unwrap();
+        command
+            .stdout(file("stdout"))
+            .stderr(file("stderr"))
+            .spawn()
+            .unwrap()
+    }
+
+    fn output(&self, name: &str) -> String {
+        fs::read_to_string(self.session.directory.path().join(name)).unwrap()
+    }
+
+    fn finish(&self, child: Child, code: i32) -> Value {
+        let status = end_of(child);
+        assert_eq!(
+            status.code(),
+            Some(code),
+            "{}\n{}",
+            self.output("stderr"),
+            self.output("stdout")
+        );
+        assert!(self.board().is_safe(), "{:?}", self.board());
+        let shown = lines(self.output("stdout").as_bytes());
+        let last = shown.last().unwrap();
+        assert_eq!(last["exit_code"], code);
+        last.clone()
+    }
+
+    fn log(&self) -> Vec<Value> {
+        lines(&fs::read(self.session.run_directory().join("runtime.jsonl")).unwrap())
+    }
+
+    fn inspect(&self) -> Value {
+        self.inspect_with_code(0)
+    }
+
+    fn inspect_with_code(&self, expected: i32) -> Value {
+        let directory = self.session.run_directory();
+        let (code, shown, error) = self.run(&["inspect", directory.to_str().unwrap(), "--json"]);
+        assert_eq!(code, expected, "{shown}\n{error}");
+        serde_json::from_str(&shown).unwrap()
+    }
+}
+
+fn one<'a>(log: &'a [Value], name: &str) -> &'a Value {
+    log.iter()
+        .find(|line| line["event"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {log:?}"))
+}
+
+/// The first bytes carry the pulse number. Compare both cameras with the same
+/// consecutive pulses, including the rest of every row.
+fn check_images(path: &str) {
+    let file = Recording::open(path.as_ref()).unwrap();
+    assert!(file.is_published());
+    assert_eq!(file.contents().valid(), Some(true));
+    let cameras = &file.contents().cameras;
+    assert_eq!(cameras.len(), 2);
+    let mut first = None;
+    for (index, camera) in cameras.iter().enumerate() {
+        let name: CameraName = camera.name.parse().unwrap();
+        let images = camera.stored_images.as_ref().unwrap();
+        assert_eq!(images.count, 36);
+        for at in 0..images.count {
+            let Samples::Eight(data) = file.read_image(index, at).unwrap() else {
+                panic!("expected Mono8")
+            };
+            let pulse = *first
+                .get_or_insert_with(|| u32::from_le_bytes(data[1..5].try_into().unwrap()) as u64)
+                + at;
+            let format = camera.pixel_format().unwrap();
+            assert_eq!(data.len(), 80 * 60);
+            for (i, &byte) in data.iter().enumerate() {
+                assert_eq!(u16::from(byte), sample(name, pulse, i % 80, i / 80, format));
+            }
+        }
+    }
+}
+
+#[test]
+fn record_uses_readback_and_inspect_confirms_every_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.different_settings.push(DifferentSetting {
+        camera: CameraName::ALL[0],
+        setting: Setting::Gain,
+        value: 0.0005,
+    });
+    let child = rig.start();
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["event"], "finished");
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    check_images(last["artifact_paths"][0].as_str().unwrap());
+    let log = rig.log();
+    assert_eq!(log[0]["event"], "session-start");
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+    let startup = one(&log, "startup");
+    assert_ne!(
+        startup["configuration_sha256"],
+        startup["requested_configuration_sha256"]
+    );
+    let cameras = &one(&log, "hardware-configuration")["cameras"];
+    assert_eq!(cameras["synthetic-1"]["camera"]["gain"], 0.0005);
+    for id in ["synthetic-1", "synthetic-2"] {
+        assert!(
+            cameras[id]["camera"]["maximum_acquisition_rate_hz"]
+                .as_f64()
+                .unwrap()
+                > 125.
+        );
+    }
+    let report = rig.inspect();
+    assert_eq!(report["outcome"], "complete", "{report}");
+}
+
+#[test]
+fn record_logs_link_errors_without_spoiling_images() {
+    let mut rig = Rig::recording();
+    rig.script.incidents.push(Incident::LinkErrors {
+        camera: CameraName::ALL[0],
+        per_pulse: 1,
+    });
+    rig.trigger();
+    let child = rig.start();
+    wait_for(&rig.session, "writer-complete");
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    assert!(
+        rig.log()
+            .iter()
+            .any(|entry| entry["event"] == "notice" && entry.to_string().contains("connection"))
+    );
+    let report = rig.inspect();
+    assert!(report.to_string().contains("connection"), "{report}");
+}
+
+#[test]
+fn neither_input_can_request_a_recording_when_both_are_disabled() {
+    let mut rig = Rig::recording();
+    rig.session
+        .change("front_gpio_enabled = true", "front_gpio_enabled = false");
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::ReadFrontInput, Fault::Crash));
+    rig.trigger();
+    let child = rig.start();
+    wait_for_all(&rig.session, "camera-timing", 2);
+    signal(&child, Signal::TERM);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["accepted"], 0);
+    assert_eq!(last["summary"]["rejected"], 0);
+    assert!(last["run_directory"].is_null(), "{last}");
+    let runs = rig.session.directory.path().join("recordings");
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
+    assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
+}
+
+fn failed_capture(fault: Fault) {
+    let is_panic = fault == Fault::Panic;
+    let mut rig = Rig::recording();
+    rig.script.faults.push(PlannedFault::new(
+        Step::TakeImage {
+            camera: CameraName::ALL[0],
+            pulse: 30,
+        },
+        fault,
+    ));
+    let last = rig.finish(rig.start(), 1);
+    assert_eq!(last["code"], "acquisition_failed", "{last}");
+    assert!(
+        rig.output("stderr")
+            .contains(". Automatic recovery is not available")
+    );
+    let log = rig.log();
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+    assert_eq!(one(&log, "failure")["error_type"], "acquisition");
+    assert!(one(&log, "integrity-fault")["reason"].is_string());
+    if is_panic {
+        assert!(
+            log.iter()
+                .any(|entry| entry.to_string().contains("panicked")),
+            "{log:?}"
+        );
+    }
+}
+
+#[test]
+fn a_camera_thread_panic_is_logged_before_shutdown() {
+    failed_capture(Fault::Panic);
+}
+
+#[test]
+fn a_failed_capture_is_logged_before_shutdown() {
+    failed_capture(Fault::Fail("image unavailable".into()));
+}
+
+/// Nobody should look for a problem with closing the cameras.
+#[test]
+fn a_failed_start_is_not_called_a_failed_shutdown() {
+    let mut rig = Rig::recording();
+    let fault = Fault::Fail("synthetic".into());
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, fault));
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    let errors = rig.output("stderr");
+    let told = "Hardware initialization failed: The cameras cannot be started";
+    assert!(errors.contains(told), "{errors}");
+}
+
+impl Rig {
+    fn with_stall(&self, command: Command, what: &str) -> Child {
+        self.spawn(self.stalled_command(command, what))
+    }
+
+    fn stalled_command(&self, mut command: Command, what: &str) -> Command {
+        self.configure(&mut command);
+        let waiting = self.session.directory.path().join("waiting");
+        command
+            .env("LD_PRELOAD", record::stalled_library(&self.session))
+            .env("STALLED", what)
+            .env("WAITING", &waiting);
+        command
+    }
+
+    fn stall(&self, command: Command, what: &str) -> Child {
+        let waiting = self.session.directory.path().join("waiting");
+        let mut child = self.with_stall(command, what);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !waiting.exists() {
+            if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!(
+                    "no stall at {what}: {} {}",
+                    self.output("stderr"),
+                    self.output("stdout")
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+}
+
+#[test]
+fn a_stalled_status_pipe_does_not_delay_images_or_the_stop() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let (_reader, stdout) = full_pipe();
+    let mut command = start("", &rig.session);
+    rig.configure(&mut command);
+    let child = command
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    assert!(end_of(child).success());
+    assert!(rig.board().is_safe());
+    check_images(one(&rig.log(), "writer-complete")["path"].as_str().unwrap());
+    assert_eq!(rig.inspect()["outcome"], "complete");
+}
+
+impl Rig {
+    fn wait_for_message(&self, message: &str, child: &mut Child) {
+        let start = Instant::now();
+        while !fs::read_to_string(self.session.run_directory().join("runtime.jsonl"))
+            .unwrap()
+            .contains(message)
+        {
+            if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(8) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("missing {message}: {}", self.output("stderr"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn give_up(&self, mut child: Child) -> Child {
+        signal(&child, Signal::INT);
+        self.wait_for_message("Ctrl+C again", &mut child);
+        thread::sleep(Duration::from_secs(1));
+        signal(&child, Signal::INT);
+        child
+    }
+}
+
+#[test]
+fn a_double_press_during_close_and_one_press_during_saving_keep_the_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Slow(Duration::from_millis(500)),
+    ));
+    let mut child = rig.with_stall(start("", &rig.session), "wait for release");
+    wait_for(&rig.session, "writer-start");
+    signal(&child, Signal::INT);
+    rig.wait_on_board(|b| b.has_begun(Step::Close));
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Saving 1 recording", &mut child);
+    thread::sleep(Duration::from_secs(1));
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    signal(&child, Signal::TERM);
+    signal(&child, Signal::HUP);
+    wait_for_all(&rig.session, "publication-monitor", 4);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    let last = rig.finish(child, 0);
+    check_images(last["artifact_paths"][0].as_str().unwrap());
+}
+
+#[test]
+fn ctrl_c_after_a_fault_keeps_the_accepted_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults.push(PlannedFault::new(
+        Step::TakeImage {
+            camera: CameraName::ALL[0],
+            pulse: 200,
+        },
+        Fault::Fail("camera failed after the recording".into()),
+    ));
+    let mut child = rig.with_stall(start("", &rig.session), "wait for release");
+    wait_for(&rig.session, "publication-monitor");
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    let last = rig.finish(child, 1);
+    assert_eq!(last["summary"]["saved_valid"], 1, "{last}");
+}
+
+#[test]
+fn ctrl_c_cannot_confirm_a_prompt_stuck_in_the_status_pipe() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let (_reader, stdout) = full_pipe();
+    let child = rig
+        .stalled_command(start("", &rig.session), "wait for release")
+        .stdout(stdout)
+        .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "writer-start");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    let child = rig.give_up(child);
+
+    // One monitor can precede processing the second press. Wait for another
+    // before allowing the writer to finish, with stdout still blocked.
+    let log = rig.session.run_directory().join("runtime.jsonl");
+    let monitors = fs::read_to_string(log)
+        .unwrap()
+        .matches("publication-monitor")
+        .count();
+    wait_for_all(&rig.session, "publication-monitor", monitors + 2);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    assert!(end_of(child).success(), "{}", rig.output("stderr"));
+    check_images(one(&rig.log(), "writer-complete")["path"].as_str().unwrap());
+}
+
+#[test]
+fn confirmed_ctrl_c_ends_a_blocked_publication_and_names_the_recording() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.stall(start("", &rig.session), "publish");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    assert!(rig.board().is_safe());
+    let last = rig.finish(rig.give_up(child), 1);
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("operator ended the wait")
+    );
+    assert_eq!(last["code"], "publication_failed");
+    assert_eq!(last["summary"]["publication_failures"], 1);
+    let name = "clip-0001.incomplete.h5";
+    assert!(last["message"].as_str().unwrap().contains(name), "{last}");
+    assert!(rig.output("stderr").contains(name));
+    let log = rig.log();
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+    assert_eq!(log.last().unwrap()["outstanding_segments"], 1);
+    assert!(one(&log, "failure").to_string().contains(name));
+    assert_ne!(rig.inspect_with_code(1)["outcome"], "complete");
+}
+
+#[test]
+fn ctrl_c_ends_a_blocked_reservation_without_an_acknowledgement() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.stall(start("", &rig.session), "run-directory");
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    rig.finish(child, 1);
+    assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
+    assert_ne!(one(&rig.log(), "request")["decision"], "accepted");
+}
+
+#[test]
+fn ctrl_c_ends_a_blocked_disk_or_allocation_during_startup() {
+    for step in ["check-output", "create run", "image-pool", "save settings"] {
+        let rig = Rig::recording();
+        let child = rig.stall(start("", &rig.session), step);
+        signal(&child, Signal::INT);
+        rig.finish(child, 130);
+        assert!(!rig.board().has_begun(Step::StartTriggers));
+    }
+}
+
+impl Rig {
+    fn keyboard(&self, terminal: &File) -> Command {
+        self.session
+            .change("keyboard_enabled = false", "keyboard_enabled = true");
+        let mut command = Command::new("setsid");
+        command
+            .args([
+                "--ctty",
+                PROGRAM,
+                "record",
+                "--json",
+                "--config",
+                &self.session.config,
+            ])
+            .stdin(terminal.try_clone().unwrap());
+        self.configure(&mut command);
+        command
+    }
+}
+
+#[test]
+fn ctrl_c_ends_a_blocked_keyboard_open_after_the_cameras_opened() {
+    let rig = Rig::recording();
+    let (_screen, terminal) = terminal::terminal(80);
+    let child = rig.stall(rig.keyboard(&terminal), "open-keyboard");
+    signal(&child, Signal::INT);
+    rig.finish(child, 130);
+    assert!(rig.board().has_begun(Step::Open));
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+}
+
+fn press(screen: &mut File) {
+    // Press and release Ctrl+R.
+    screen.write_all(b"\x1b[114;5u\x1b[114;1:3u").unwrap();
+}
+
+impl Rig {
+    fn armed_keyboard(&self, stall: Option<&str>) -> (File, File, Child, String) {
+        let (mut screen, terminal) = terminal::terminal(80);
+        let before = format!("{:?}", tcgetattr(&terminal).unwrap());
+        let command = self.keyboard(&terminal);
+        let child = match stall {
+            Some(what) => self.with_stall(command, what),
+            None => self.spawn(command),
+        };
+        // The parent terminal already requested the extended keyboard protocol.
+        let mut shown = b"\x1b[=7u".to_vec();
+        let mut buffer = [0; 4096];
+        for _ in 0..2 {
+            loop {
+                let read = screen.read(&mut buffer).unwrap();
+                assert_ne!(read, 0);
+                shown.extend(&buffer[..read]);
+                if terminal::answer(&mut screen, &shown) {
+                    break;
+                }
+            }
+        }
+        wait_for(&self.session, "trigger-eligibility");
+        assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
+        (screen, terminal, child, before)
+    }
+}
+
+#[test]
+fn keyboard_ctrl_c_works_until_the_writer_wait_ends() {
+    let rig = Rig::recording();
+    let (mut screen, terminal, mut child, before) = rig.armed_keyboard(Some("publish"));
+    let ctrl_c = |screen: &mut File| screen.write_all(b"\x1b[99;5u\x1b[99;1:3u").unwrap();
+    press(&mut screen);
+    wait_for(&rig.session, "writer-start");
+    ctrl_c(&mut screen);
+    wait_for(&rig.session, "publication-monitor");
+    ctrl_c(&mut screen);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    thread::sleep(Duration::from_secs(1));
+    ctrl_c(&mut screen);
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "publication_failed");
+    assert!(rig.output("stderr").contains("clip-0001.incomplete.h5"));
+    assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
+}
+
+#[test]
+fn signals_and_terminal_close_finish_the_last_recording_with_their_own_reason() {
+    for (stop, reason) in [
+        (Some(Signal::INT), "ctrl-c"),
+        (Some(Signal::TERM), "sigterm"),
+        (Some(Signal::HUP), "sighup"),
+        (None, "terminal-closed"),
+    ] {
+        let rig = live::configured("port = 0");
+        let (mut screen, terminal, child, before) = rig.armed_keyboard(None);
+        let mut page = live::watch(&rig);
+        press(&mut screen);
+        wait_for(&rig.session, "request");
+        match stop {
+            Some(stop) => signal(&child, stop),
+            None => drop(screen),
+        }
+        while page.state["is_over"] != true {
+            page.ask();
+        }
+        let title = match stop {
+            Some(Signal::INT) => "Stopped by operator",
+            None => "Terminal closed",
+            _ => "Session stopped",
+        };
+        assert_eq!(page.state["outcome"]["title"], title);
+        let last = rig.finish(child, 0);
+        if stop.is_some() {
+            assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
+        }
+        check_images(last["artifact_paths"][0].as_str().unwrap());
+        let log = rig.log();
+        assert_eq!(one(&log, "shutdown-requested")["reason"], reason);
+        let position = |name| log.iter().position(|event| event["event"] == name).unwrap();
+        assert!(position("shutdown-requested") < position("capture-complete"));
+        assert!(rig.board().closed);
+    }
+}
+
+#[test]
+fn capacity_refuses_until_release_and_only_committed_requests_raise_the_output() {
+    let rig = Rig::recording();
+    let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
+    press(&mut screen);
+    wait_for(&rig.session, "writer-start");
+    press(&mut screen);
+    wait_for_all(&rig.session, "request", 2);
+    fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    wait_for(&rig.session, "capacity-released");
+    press(&mut screen);
+    wait_for_all(&rig.session, "request", 3);
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    let log = rig.log();
+    let entries = |name: &'static str| log.iter().filter(move |event| event["event"] == name);
+    let requests: Vec<_> = entries("request").collect();
+    let decisions: Vec<_> = requests
+        .iter()
+        .map(|request| &request["decision"])
+        .collect();
+    assert_eq!(decisions, ["accepted", "writer_busy", "accepted"]);
+    assert!(requests[1]["boundary_committed_ns"].is_null());
+    let pulses: Vec<_> = entries("acknowledgement")
+        .filter(|event| event["phase"] == "command-issued")
+        .collect();
+    assert_eq!(pulses.len(), 2);
+    for (pulse, request) in pulses.iter().zip([requests[0], requests[2]]) {
+        assert_eq!(pulse["event_id"], request["event_id"]);
+        assert!(
+            pulse["high_started_ns"].as_u64().unwrap()
+                >= request["boundary_committed_ns"].as_u64().unwrap()
+        );
+        check_images(request["event_id"].as_str().unwrap());
+    }
+    let board = rig.board();
+    let raised = board
+        .log
+        .iter()
+        .filter(|line| *line == "begin RaiseAcknowledgement");
+    assert_eq!(raised.count(), 2, "{board:?}");
+    assert_eq!(last["summary"]["saved_valid"], 2);
+    assert_eq!(last["summary"]["rejected"], 1);
+}
+
+#[test]
+fn a_writer_failure_only_costs_its_recording_and_changes_the_exit_code() {
+    let rig = Rig::recording();
+    let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("second recording"));
+    press(&mut screen);
+    wait_for(&rig.session, "capacity-released");
+    press(&mut screen);
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "publication_failed");
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(last["summary"]["publication_failures"], 1);
+    let log = rig.log();
+    check_images(one(&log, "writer-complete")["path"].as_str().unwrap());
+    assert!(
+        one(&log, "writer-failure")["event_id"]
+            .as_str()
+            .unwrap()
+            .ends_with("clip-0002.h5")
+    );
+    assert_eq!(log.last().unwrap()["summary"], last["summary"]);
+}
+
+impl Rig {
+    fn wait_on_board(&self, condition: impl Fn(&Board) -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let board = self.board();
+            if condition(&board) {
+                return;
+            }
+            assert!(
+                Instant::now() < until,
+                "{board:?} {}",
+                self.output("stderr")
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn ctrl_c_during_search_open_start_and_history_stops_before_admission() {
+    for step in [
+        Step::Discover,
+        Step::Open,
+        Step::StartAcquisition,
+        Step::StartTriggers,
+        Step::TakeImage {
+            camera: CameraName::ALL[0],
+            pulse: 3,
+        },
+    ] {
+        let mut rig = Rig::recording();
+        rig.session.change("frames = 4\n", "frames = 100\n");
+        let slow = Fault::Slow(Duration::from_millis(
+            if matches!(step, Step::TakeImage { .. }) {
+                10
+            } else {
+                500
+            },
+        ));
+        rig.script.faults.push(PlannedFault::new(step, slow));
+        let child = rig.start();
+        rig.wait_on_board(|board| board.has_begun(step));
+        signal(&child, Signal::INT);
+        let last = rig.finish(child, 130);
+        assert_eq!(last["code"], "interrupted", "{step:?}");
+        if matches!(step, Step::Discover | Step::Open | Step::StartAcquisition) {
+            assert!(!rig.board().has_begun(Step::StartTriggers), "{step:?}");
+        }
+        assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
+    }
+}
+
+#[test]
+fn replacing_the_log_or_settings_fails_the_run_and_preserves_the_recording() {
+    for name in ["runtime.jsonl", "effective-session.toml"] {
+        let mut rig = live::configured("port = 0");
+        rig.trigger();
+        let child = rig.start();
+        let mut page = live::watch(&rig);
+        wait_for(&rig.session, "writer-complete");
+        let run = rig.session.run_directory();
+        let original = run.join("rotated");
+        fs::rename(run.join(name), &original).unwrap();
+        fs::write(run.join(name), "another program").unwrap();
+        signal(&child, Signal::INT);
+        while page.state["is_over"] != true {
+            page.ask();
+        }
+        let outcome = &page.state["outcome"];
+        assert_eq!(outcome["is_failure"], true, "{outcome}");
+        assert_eq!(outcome["saved_valid"], 1);
+        assert!(
+            outcome["cause"].as_str().unwrap().contains(name),
+            "{outcome}"
+        );
+        let last = rig.finish(child, 1);
+        assert_eq!(last["event"], "error");
+        assert_eq!(last["summary"]["saved_valid"], 1);
+        assert!(last["message"].as_str().unwrap().contains(name), "{last}");
+        assert!(rig.output("stderr").contains(name));
+        assert_eq!(fs::read(run.join(name)).unwrap(), b"another program");
+        if name == "runtime.jsonl" {
+            let rotated = lines(&fs::read(original).unwrap());
+            assert_eq!(rotated.last().unwrap()["event"], "shutdown-complete");
+        } else {
+            assert!(original.is_file());
+        }
+        check_images(run.join("clip-0001.h5").to_str().unwrap());
+    }
+}
+
+#[test]
+fn a_moved_run_fails_and_reports_the_new_location() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.start();
+    wait_for(&rig.session, "writer-complete");
+    let moved = rig.session.directory.path().join("moved");
+    fs::rename(rig.session.run_directory(), &moved).unwrap();
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 1);
+    let path = moved.to_str().unwrap();
+    assert!(last["message"].as_str().unwrap().contains(path), "{last}");
+    assert!(rig.output("stderr").contains(path));
+    check_images(moved.join("clip-0001.h5").to_str().unwrap());
+}
+
+#[test]
+fn killing_the_recorder_stops_both_outputs_and_leaves_no_false_success() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let mut child = rig.start();
+    wait_for(&rig.session, "writer-complete");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    rig.wait_on_board(|board| board.closed && board.is_safe());
+    let log = rig.log();
+    assert!(
+        !log.iter()
+            .any(|entry| entry["event"] == "shutdown-complete")
+    );
+    check_images(one(&log, "writer-complete")["path"].as_str().unwrap());
+    assert_eq!(rig.inspect()["outcome"], "unknown");
+}
+
+#[test]
+fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    let child = rig.start();
+    wait_for(&rig.session, "request");
+    let id = child.id();
+    let children = fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
+    let camera = Pid::from_raw(children.trim().parse().unwrap()).unwrap();
+    kill_process(camera, Signal::KILL).unwrap();
+    let last = rig.finish(child, 1);
+    assert_eq!(last["code"], "acquisition_failed");
+    assert_eq!(last["summary"]["saved_valid"], 0);
+    assert!(rig.board().has_begun(Step::CleanUp));
+    let log = rig.log();
+    assert_eq!(one(&log, "failure")["error_type"], "acquisition");
+    assert_eq!(log.last().unwrap()["acknowledgement_output"], "low");
+}
+
+#[test]
+fn unsafe_outputs_are_reported_before_waiting_for_a_stalled_writer() {
+    let mut rig = Rig::recording();
+    rig.trigger();
+    rig.script.faults = vec![
+        PlannedFault::new(Step::Close, Fault::Crash),
+        PlannedFault::new(Step::CleanUp, Fault::Fail("cleanup failed".into())),
+    ];
+    let (reader, stdout) = full_pipe();
+    let mut child = rig
+        .stalled_command(start("", &rig.session), "publish")
+        .stdout(stdout)
+        .stderr(File::create(rig.session.directory.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&rig.session, "writer-start");
+    signal(&child, Signal::INT);
+    wait_for(&rig.session, "publication-monitor");
+    let before = rig.log();
+    let early = rig.output("stderr");
+    signal(&child, Signal::INT);
+    rig.wait_for_message("Ctrl+C again", &mut child);
+    // The warning had to reach stderr even while stdout was blocked. Now
+    // let the confirmation prompt through before pressing Ctrl+C again.
+    let (shown, prompt) = std::sync::mpsc::channel();
+    let drain = thread::spawn(move || {
+        use io::BufRead;
+        for line in io::BufReader::new(reader).lines() {
+            if line.unwrap().contains("Ctrl+C again") {
+                shown.send(()).unwrap();
+            }
+        }
+    });
+    prompt.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    signal(&child, Signal::INT);
+    assert_eq!(end_of(child).code(), Some(3));
+    drain.join().unwrap();
+    let errors = rig.output("stderr");
+    assert!(errors.contains("clip-0001"));
+    assert!(errors.contains(". Unfinished recording:"), "{errors}");
+    assert!(early.contains("may still be on"), "{early}");
+    assert!(errors[early.len()..].contains("outputs"), "{errors}");
+    assert!(
+        before
+            .iter()
+            .any(|entry| entry.to_string().contains("may still be on"))
+    );
+}
+
+#[test]
+fn a_failed_final_cleanup_names_the_outputs_that_may_be_on() {
+    let mut rig = Rig::recording();
+    rig.script.faults = vec![
+        PlannedFault::new(Step::Close, Fault::Crash),
+        PlannedFault::new(Step::CleanUp, Fault::Fail("cleanup failed".into())),
+    ];
+    let child = rig.start();
+    wait_for(&rig.session, "trigger-eligibility");
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 3);
+    assert!(
+        last["message"].as_str().unwrap().contains("outputs"),
+        "{last}"
+    );
+    assert!(rig.output("stderr").contains("outputs"));
+    assert!(!rig.output("stderr").contains("initialization failed"));
+    assert_eq!(
+        rig.log().last().unwrap()["acknowledgement_output"],
+        "unknown"
+    );
+}
+
+#[test]
+fn text_reports_arming_the_saved_path_and_totals() {
+    let mut rig = live::configured("port = 0");
+    rig.trigger();
+    let mut command = Command::new(PROGRAM);
+    command.args(["record", "--config", &rig.session.config, "--color=never"]);
+    rig.configure(&mut command);
+    let child = rig.spawn(command);
+    wait_for(&rig.session, "request");
+    signal(&child, Signal::INT);
+    assert!(end_of(child).success(), "{}", rig.output("stderr"));
+    let shown = rig.output("stdout");
+    let log = rig.log();
+    let ready = one(&log, "preview-ready");
+    for field in ["url", "ssh_forwarding"] {
+        assert_eq!(shown.matches(ready[field].as_str().unwrap()).count(), 1);
+    }
+    for expected in [
+        "Recording session",
+        "Ready for a Recording Trigger",
+        "clip-0001.h5",
+        "Session stopped  1 accepted",
+    ] {
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+#[test]
+fn a_failed_camera_close_is_reported_even_with_both_outputs_low() {
+    let mut rig = Rig::recording();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Fail("cannot release camera".into()),
+    ));
+    let child = rig.start();
+    wait_for(&rig.session, "trigger-eligibility");
+    signal(&child, Signal::INT);
+    rig.finish(child, 1);
+    let log = rig.log();
+    let failure = one(&log, "cleanup-failure");
+    assert_eq!(failure["stage"], "recording-hardware-close");
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot release camera")
+    );
+    assert!(rig.output("stderr").contains("cannot release camera"));
+}
+
+#[test]
+fn a_rejected_readback_closes_the_cameras_and_keeps_the_reason() {
+    let mut rig = Rig::recording();
+    rig.script.different_settings.push(DifferentSetting {
+        camera: CameraName::ALL[0],
+        setting: Setting::Gain,
+        value: 4.0,
+    });
+    let last = rig.finish(rig.start(), 3);
+    assert!(last["message"].as_str().unwrap().contains("Gain"), "{last}");
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+    let log = rig.log();
+    assert!(
+        one(&log, "failure")["message"]
+            .as_str()
+            .unwrap()
+            .contains("Gain")
+    );
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+    assert!(
+        !rig.board().has_begun(Step::CleanUp),
+        "the process can close normally"
+    );
+}
+
+#[test]
+fn an_unresponsive_keyboard_fails_before_pulses_and_closes_the_cameras() {
+    let rig = Rig::recording();
+    let (_screen, terminal) = terminal::terminal(80);
+    let before = format!("{:?}", tcgetattr(&terminal).unwrap());
+    let last = rig.finish(rig.spawn(rig.keyboard(&terminal)), 2);
+    assert_eq!(last["code"], "invalid_configuration");
+    assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
+    let log = rig.log();
+    assert_eq!(one(&log, "failure")["error_type"], "configuration");
+    assert_eq!(
+        one(&log, "acquisition-stopped")["frame_triggers_stopped"],
+        true
+    );
+    assert!(rig.board().closed && !rig.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
+fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
+    for fail in [true, false] {
+        let mut rig = Rig::recording();
+        rig.script
+            .faults
+            .push(PlannedFault::new(Step::Open, Fault::Hang));
+        if fail {
+            rig.script.faults.push(PlannedFault::new(
+                Step::CleanUp,
+                Fault::Fail("cleanup failed".into()),
+            ));
+        }
+        let child = rig.start();
+        rig.wait_on_board(|board| board.has_begun(Step::Open));
+        signal(&child, Signal::INT);
+        assert_eq!(end_of(child).code(), Some(130));
+        let log = rig.log();
+        let failure = one(&log, "failure");
+        assert_eq!(failure["error_type"], "interrupted");
+        let report = rig.inspect();
+        assert_eq!(report["outcome"], "explained", "{report}");
+        let warnings = report["warnings"].to_string();
+        assert!(
+            warnings.contains("interrupted before startup completed"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("never opened"), "{warnings}");
+        let end = one(&log, "shutdown-complete");
+        if fail {
+            assert_eq!(end["acknowledgement_output"], "unknown");
+            assert!(end["frame_triggers_stopped"].is_null());
+            assert!(
+                one(&log, "cleanup-failure")
+                    .to_string()
+                    .contains("cleanup failed")
+            );
+            assert!(warnings.contains("cleanup failed"), "{warnings}");
+        } else {
+            assert_eq!(end["acknowledgement_output"], "low");
+            assert_eq!(end["frame_triggers_stopped"], true);
+        }
+    }
+}
+
+#[test]
+fn a_crash_while_opening_logs_the_state_after_cleanup() {
+    let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::Open, Fault::Crash));
+    rig.finish(rig.start(), 3);
+    let log = rig.log();
+    assert_eq!(
+        one(&log, "shutdown-complete")["acknowledgement_output"],
+        "low"
+    );
+    assert_ne!(rig.inspect()["outcome"], "complete");
+}
+
+#[test]
+fn the_camera_program_only_explains_the_step_that_failed() {
+    for fail in [false, true] {
+        let mut rig = Rig::recording();
+        rig.script.faults = vec![
+            PlannedFault::new(Step::Discover, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+        ];
+        if fail {
+            rig.script
+                .faults
+                .push(PlannedFault::new(Step::Open, Fault::Crash));
+        }
+        let child = rig.start();
+        if !fail {
+            wait_for(&rig.session, "trigger-eligibility");
+            signal(&child, Signal::INT);
+        }
+        rig.finish(child, if fail { 3 } else { 0 });
+        let errors = rig.output("stderr");
+        // Each process writes a line on stdout and one on stderr.
+        assert_eq!(
+            errors.matches("Camera program: vvv").count(),
+            if fail { 2 } else { 0 },
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn the_exact_rate_after_opening_can_refuse_a_different_region() {
+    let mut rig = Rig::recording();
+    rig.session.change(
+        "16, 32, 80, 60]",
+        "0, 0, 80, 2048]\nexposure_time_us = 1500",
+    );
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 215");
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, Fault::Crash));
+    let last = rig.finish(rig.start(), 3);
+    assert!(rig.board().has_begun(Step::Open));
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+    assert!(
+        last["message"].as_str().unwrap().contains("212.61 Hz"),
+        "{last}"
+    );
+}
+
+#[test]
+fn memory_and_disk_shortages_both_refuse_the_session_before_opening() {
+    let rig = Rig::new();
+    rig.session
+        .change("recording_capacity = 1", "recording_capacity = 10000000");
+    let last = rig.finish(rig.start(), 1);
+    let reason = last["message"].as_str().unwrap();
+    assert!(reason.contains("exceeds available memory"), "{reason}");
+    assert!(reason.contains("exceeds free disk space"), "{reason}");
+    assert!(!rig.board().has_begun(Step::Open));
+    assert!(!rig.session.directory.path().join("recordings").exists());
+}
+
+impl Rig {
+    fn limited(&self, limit: &str) -> Child {
+        let mut command = Command::new("prlimit");
+        command.args([
+            limit,
+            "--",
+            PROGRAM,
+            "record",
+            "--json",
+            "--config",
+            &self.session.config,
+        ]);
+        self.configure(&mut command);
+        self.spawn(command)
+    }
+}
+
+#[test]
+fn the_file_size_limit_refuses_the_recording_before_opening() {
+    let rig = Rig::recording();
+    let last = rig.finish(rig.limited("--fsize=65536"), 1);
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit for the size of a file"),
+        "{last}"
+    );
+    assert!(!rig.board().has_begun(Step::Open));
+    assert!(!rig.session.directory.path().join("recordings").exists());
+}
+
+#[test]
+fn unlocked_memory_and_each_cameras_connector_channel_and_rate_reach_the_log() {
+    let mut rig = Rig::recording();
+    rig.session
+        .change("[camera2]", "[camera2]\nroi = [0, 0, 80, 120]");
+    rig.trigger();
+    let child = rig.limited("--memlock=0");
+    wait_for(&rig.session, "writer-complete");
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    let log = rig.log();
+    assert!(
+        log.iter()
+            .any(|e| e["event"] == "notice" && e.to_string().contains("ulimit -l"))
+    );
+    let hardware = one(&log, "hardware-configuration");
+    for (id, connector, height) in [("synthetic-1", 1, 60), ("synthetic-2", 2, 120)] {
+        let camera = &hardware["cameras"][id];
+        assert_eq!(hardware["ports"][id], connector);
+        assert_eq!(camera["channel"], connector - 1);
+        let rate = camera["camera"]["maximum_acquisition_rate_hz"]
+            .as_f64()
+            .unwrap();
+        let expected = 1e6 / cam_recorder_camera_simulation::readout_us(height);
+        assert!(
+            (rate - expected).abs() < 1e-9,
+            "{id}: {rate} instead of {expected}"
+        );
+    }
+}

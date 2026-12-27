@@ -581,7 +581,7 @@ fn a_segment_of_another_session_is_not_stored() {
     let (reservation, handoff) = rig.record();
     rig.session = Rig::new(Setup::with(PixelFormat::Mono12)).session;
     let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
-    assert!(matches!(publication, Publication::Failed(_)));
+    assert!(matches!(publication, Publication::Failed(..)));
     assert!(rig.files().is_empty());
     assert_eq!(rig.retained(), 0);
 }

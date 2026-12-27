@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, io, ops::Range, sync::Arc};
 #[derive(Clone)]
 pub(super) struct Allocated {
     file: Arc<PinnedFile>,
-    end: u64,
+    declared_end: u64,
 }
 
 impl Allocated {
@@ -17,32 +17,50 @@ impl Allocated {
     pub(super) fn whole(file: &Arc<PinnedFile>) -> Self {
         Self {
             file: file.clone(),
-            end: file.bytes(),
+            declared_end: file.bytes(),
         }
     }
 
-    pub(super) fn until(self, end: u64) -> Result<Self> {
-        if end > self.end {
-            return Err(Unreadable(format!(
-                "the file was cut off, it should have {end} bytes"
-            )));
+    pub(super) fn until(mut self, end: u64, recover: bool) -> Result<Self> {
+        self.declared_end = end;
+        if !recover && let Some(problem) = self.cut_off() {
+            return Err(Unreadable(problem));
         }
-        Ok(Self { end, ..self })
+        Ok(self)
+    }
+
+    pub(super) fn cut_off(&self) -> Option<String> {
+        let end = self.declared_end;
+        (end > self.file.bytes())
+            .then(|| format!("the file was cut off, it should have {end} bytes"))
     }
 
     pub(super) fn end(&self) -> u64 {
-        self.end
+        self.declared_end.min(self.file.bytes())
+    }
+
+    /// Inside the declared length, but missing some or all of its bytes.
+    pub(super) fn cut_short(&self, address: u64, bytes: u64) -> bool {
+        address
+            .checked_add(bytes)
+            .is_some_and(|end| end > self.file.bytes() && end <= self.declared_end)
     }
 
     /// A part of the file, if it is one.
     pub(super) fn part(&self, address: u64, bytes: u64) -> io::Result<Range<u64>> {
-        let end = address.checked_add(bytes).filter(|&end| end <= self.end);
+        let end = address.checked_add(bytes).filter(|&end| end <= self.end());
         Ok(address..end.ok_or(io::ErrorKind::UnexpectedEof)?)
     }
 
     pub(super) fn read(&self, address: u64, bytes: u64) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.read_into(address, bytes, &mut data)?;
+        Ok(data)
+    }
+
+    pub(super) fn read_into(&self, address: u64, bytes: u64, data: &mut Vec<u8>) -> io::Result<()> {
         self.part(address, bytes)?;
-        self.file.read(address, bytes)
+        self.file.read_into(address, bytes, data)
     }
 }
 
