@@ -182,30 +182,22 @@ pub enum UnsettledReason {
     NoCameras,
 }
 
-impl fmt::Display for UnsettledReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FramesQueued { camera } => {
-                write!(f, "frames of camera {} are still queued", camera + 1)
+impl Unsettled {
+    /// What was not quiet, in words. `names` holds one name per camera.
+    pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
+        match self.reason {
+            UnsettledReason::FramesQueued { camera } => {
+                let name = names[camera].as_ref();
+                format!("frames of camera {name} are still queued")
             }
-            Self::CountsChanged => f.write_str("pulse or frame counts still change"),
-            Self::DifferentCaptures { .. } => {
-                f.write_str("the counts belong to different captures")
+            UnsettledReason::CountsChanged => "pulse or frame counts still change".into(),
+            UnsettledReason::DifferentCaptures { .. } => {
+                "the counts belong to different captures".into()
             }
-            Self::NoCameras => f.write_str("no camera was read"),
+            UnsettledReason::NoCameras => "no camera was read".into(),
         }
     }
-}
 
-impl fmt::Display for Unsettled {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.reason.fmt(f)
-    }
-}
-
-impl std::error::Error for Unsettled {}
-
-impl Unsettled {
     /// Whether both readings belong to this capture.
     pub(crate) fn accepted_by(&self, capture: CaptureId) -> Result<(), OtherCapture> {
         if let UnsettledReason::DifferentCaptures { earlier } = self.reason {
@@ -274,16 +266,17 @@ pub enum Inconclusive {
     NothingToAudit,
 }
 
-impl fmt::Display for Inconclusive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Inconclusive {
+    /// The reason in words. `names` holds one name per camera.
+    pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self {
-            Self::PulseCount(error) => error.fmt(f),
+            Self::PulseCount(error) => error.to_string(),
             Self::FramesNotComparable => {
-                f.write_str("the frame counts do not continue those of the baseline")
+                "the frame counts do not continue those of the baseline".into()
             }
-            Self::Unsettled(reason) => reason.fmt(f),
+            Self::Unsettled(unsettled) => unsettled.summary(names),
             Self::NothingToAudit => {
-                f.write_str("no Frame Trigger was generated, so there is nothing to audit")
+                "no Frame Trigger was generated, so there is nothing to audit".into()
             }
         }
     }
@@ -330,6 +323,7 @@ impl AuditDecision {
                 )
             }
             Self::Inconclusive(reason) => {
+                let reason = reason.summary(names);
                 format!("Frame Triggers and frames could not be compared: {reason}")
             }
             Self::Contradicted(contradiction) => contradiction.reason(names),
@@ -824,7 +818,8 @@ mod tests {
 
     #[test]
     fn every_result_has_a_sentence_for_the_operator() {
-        let names = ["left", "right"];
+        // A name can be the position of another camera.
+        let names = ["2", "1"];
         let run = |end| {
             begin(200.0, quiet(0, &[0, 0]))
                 .finish(end, SECOND)
@@ -836,12 +831,12 @@ mod tests {
         );
         assert_eq!(
             run(Ok(quiet(200, &[199, 201]))),
-            "200 Frame Triggers were generated, but camera left delivered 199 frames \
-             and camera right delivered 201 frames"
+            "200 Frame Triggers were generated, but camera 2 delivered 199 frames \
+             and camera 1 delivered 201 frames"
         );
         assert_eq!(
             run(unsettled(UnsettledReason::FramesQueued { camera: 1 })),
-            "Frame Triggers and frames could not be compared: frames of camera 2 are still queued"
+            "Frame Triggers and frames could not be compared: frames of camera 1 are still queued"
         );
         assert_eq!(
             run(Ok(quiet(0, &[0, 0]))),
