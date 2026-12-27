@@ -17,6 +17,7 @@ export class Collection {
     this.selected = null;
     this.entries = [];
     this.isOpening = false;
+    this.opensFirst = false;
     /** They are not opened again without being asked for. */
     this.refused = new Set();
     this.timer = null;
@@ -27,13 +28,26 @@ export class Collection {
     next.addEventListener('click', () => this.select(this.neighbour(1).id));
   }
 
-  /** `opened` is the recording that is shown already, or `null`. */
-  async start(opened) {
-    this.selected = opened?.recording_id ?? null;
-    this.id = opened?.collection_id ?? null;
+  /**
+   * `recording` is the open one, or `null`. Then `opensFirst` says whether the
+   * first that is ready is opened, or somebody has to choose.
+   */
+  async start(recording, {opensFirst}) {
+    this.selected = recording?.recording_id ?? null;
+    this.id = recording?.collection_id ?? null;
+    this.opensFirst = opensFirst;
     // Not before the open recording is known, or another one would be opened.
     document.addEventListener('visibilitychange', () => this.refresh());
     await this.refresh();
+  }
+
+  /** A recording is on the screen that was not chosen from the list. */
+  opened({collection_id, recording_id}) {
+    this.id = collection_id;
+    this.selected = recording_id;
+    this.error.textContent = '';
+    this.arrange();
+    this.refresh();
   }
 
   /** The next one in a direction that is not known to be unusable. */
@@ -96,7 +110,7 @@ export class Collection {
     const open = entries.find(({id}) => id === this.selected);
     if (open) this.rename(open.label);
     const first = entries.find(({id, state}) => state === 'ready' && !this.refused.has(id));
-    if (this.selected === null && first) this.select(first.id);
+    if (this.opensFirst && this.selected === null && first) this.select(first.id);
   }
 
   arrange() {

@@ -1027,6 +1027,40 @@ fn a_log_that_arrives_later_can_be_used_without_a_reload() {
     assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
 }
 
+/// The images stay where they are until there is something better.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_log_that_arrives_later_can_be_used_in_the_recorded_order() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let mut browser = Chromium::start();
+    browser.open(&serve(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    }));
+    status(&mut browser, "Nothing is shown");
+    browser.click("#show-recorded");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    browser.click("#about");
+    browser.click("#align-again");
+    browser.wait_for(
+        "document.querySelector('#status').textContent.startsWith('Timestamp alignment unavailable')",
+    );
+    let expected = json!([0, 1].map(|camera| image(&recording.cameras[camera], 0, 1)));
+    assert_eq!(browser.run(SHOWN), expected);
+
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    browser.click("#align-again");
+    browser.wait_for("document.querySelector('#alignment').textContent === 'Timestamp estimate'");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    let is_hidden = "document.querySelector('#align-again').hidden";
+    assert_eq!(browser.run(is_hidden), true);
+}
+
 /// Somebody looks at the tab again before it knows its recording.
 #[test]
 #[ignore = "needs a Chromium"]
@@ -1115,6 +1149,78 @@ fn seek(browser: &mut Chromium, positions: &[usize]) {
            handle.dispatchEvent(new Event('input'));
          }}"
     ));
+}
+
+/// Nothing else is opened in its place, because it would look like the same one.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_tab_whose_recording_cannot_be_opened_opens_no_other() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let change = "async (url, load) => (
+        url.startsWith('/api/recording?') && url.includes('recording_id')
+          && sessionStorage.getItem('fails') ? failure('it is damaged') : load())";
+    let (_directory, mut browser) = start(
+        |browser| {
+            with_answers(browser, change);
+            browser.prepare(NOTE_EVERYTHING);
+        },
+        &recordings,
+    );
+    browser.click("#next-recording");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let kept = "JSON.stringify(history.state.recording)";
+    let before = browser.run(kept);
+    select_elsewhere(&mut browser, "clip-0.h5");
+
+    browser.run("sessionStorage.setItem('fails', 'yes')");
+    browser.reload();
+    // The list is complete, and it is asked for again.
+    browser.wait_for("document.querySelector('#recordings').options.length === 3");
+    thread::sleep(std::time::Duration::from_millis(500));
+    status(&mut browser, "Nothing is shown");
+    let reason = text(&mut browser, "notice-text");
+    assert!(reason.contains("it is damaged"), "{reason}");
+    browser.click("#try-again");
+    browser.wait_for("!document.querySelector('#try-again').disabled");
+    status(&mut browser, "Nothing is shown");
+    assert_eq!(browser.run("document.title"), "Player");
+    assert_eq!(browser.run(kept), before);
+    let is_shown = |(_, samples): &(String, Vec<Value>)| samples.iter().any(|s| !s.is_null());
+    assert!(!notes(&mut browser).iter().any(is_shown));
+
+    browser.run("sessionStorage.removeItem('fails')");
+    browser.click("#try-again");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let selected = "document.querySelector('#recordings').selectedOptions[0].text";
+    browser.wait_for(&format!("{selected} === 'clip-1.h5'"));
+
+    // Somebody can choose another one as well.
+    browser.run("sessionStorage.setItem('fails', 'yes')");
+    browser.reload();
+    status(&mut browser, "Nothing is shown");
+    browser.wait_for("document.querySelector('#recordings').options.length === 3");
+    browser.run(
+        "(() => { const list = document.querySelector('#recordings');
+           list.value = [...list.options].find(({text}) => text === 'clip-0.h5').value;
+           list.dispatchEvent(new Event('change')); })()",
+    );
+    browser.wait_for("document.title === 'clip-0.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+
+    // The numbers of an earlier start of the viewer mean nothing to this one.
+    browser.run("sessionStorage.removeItem('fails')");
+    browser.run(
+        "history.replaceState({recording: {...history.state.recording, collection_id: 'old'}}, '')",
+    );
+    browser.reload();
+    status(&mut browser, "Nothing is shown");
+    let reason = text(&mut browser, "notice-text");
+    assert!(reason.contains("was started again"), "{reason}");
+    browser.wait_for("document.querySelector('#recordings').options.length === 3");
+    let selected = "document.querySelector('#recordings').selectedOptions[0].text";
+    assert_eq!(browser.run(selected), "Choose recording");
 }
 
 /// The last position would end the playback.

@@ -143,19 +143,45 @@ async function loadNext() {
   complain(`Cannot change playback alignment: ${problem.message}`);
 }
 
-/** The log of the session can have been copied since. */
+/**
+ * Opens the recording of this tab once more. It can be back, or the log of its
+ * session can have been copied since.
+ */
 async function tryAgain() {
-  const {collection_id, recording_id} = recording;
+  const {collection_id, recording_id} = history.state.recording;
   const signal = attempts.start();
-  $('try-again').disabled = true;
+  const buttons = [$('try-again'), $('align-again')];
+  for (const button of buttons) button.disabled = true;
   try {
     const again = await getJson('/api/recording', {collection_id, recording_id}, {signal});
-    if (!signal.aborted) openRecording(again);
+    if (signal.aborted) return;
+    if (playhead.source === null) {
+      openRecording(again);
+      collection.opened(again);
+    } else {
+      // The recorded positions stay as they are until there is something better.
+      recording = again;
+      showRecording();
+      if (again.timestamps.error) complain(`Timestamp alignment unavailable: ${again.timestamps.error}`);
+      else changeOrder('timestamps');
+    }
   } catch (problem) {
-    if (!signal.aborted) complain(`Cannot open recording: ${problem.message}`);
+    if (signal.aborted) return;
+    if (recording === null) showMissing(problem);
+    else complain(`Cannot open recording: ${problem.message}`);
     collection.refresh();
+  } finally {
+    for (const button of buttons) button.disabled = false;
   }
-  $('try-again').disabled = false;
+}
+
+/** The recording of this tab cannot be opened, and no other one takes its place. */
+function showMissing(problem) {
+  $('notice').hidden = false;
+  $('notice-text').textContent = `Cannot open the recording of this tab: ${problem.message}. `
+    + 'Try again, or choose a recording from the list.';
+  $('show-recorded').hidden = $('notice-warning').hidden = true;
+  complain('Nothing is shown');
 }
 
 /** Everything about the recording but the position. */
@@ -180,6 +206,7 @@ function showRecording() {
   $('align').checked = order === 'timestamps';
   $('align').disabled = order === null || change !== null || Boolean(timestamps.error ?? recorded.error);
   $('align-label').title = timestamps.error ?? recorded.error ?? '';
+  $('align-again').hidden = !(isDiagnostic && timestamps.error);
   $('alignment-text').textContent = order === null ? $('notice-text').textContent
     : EXPLANATIONS[order] + (isDiagnostic ? DIFFERENT_PULSES : '');
   $('validity').textContent = {true: '', false: 'Recording marked invalid.'}[recording.valid]
@@ -261,7 +288,7 @@ $('fps').addEventListener('input', event => {
   const rate = event.target.valueAsNumber;
   if (event.target.validity.valid && rate) playhead.setRate(rate);
 });
-$('try-again').addEventListener('click', tryAgain);
+for (const name of ['try-again', 'align-again']) $(name).addEventListener('click', tryAgain);
 $('show-recorded').addEventListener('click', () => changeOrder('recorded'));
 $('align').addEventListener('change', event => changeOrder(event.target.checked ? 'timestamps' : 'recorded'));
 $('hdr-level').addEventListener('input', () => { $('hdr').checked = true; });
@@ -336,30 +363,21 @@ setInterval(() => stage.showRates(playhead.rate, playhead.isPlaying), 200);
 
 // ---- Start ----
 
-/** A reload stays with its recording, a new tab takes the one selected last. */
-async function firstRecording() {
-  const last = history.state?.recording;
-  if (last) {
-    try {
-      return await getJson('/api/recording', last);
-    } catch {
-      // The viewer was started again, or the file is gone.
-    }
-  }
-  return getJson('/api/recording');
-}
-
 const wish = new URL(location.href).searchParams;
 setLayout(wish.get('layout') in LAYOUTS ? wish.get('layout') : 'grid');
 setNative(false);
 showPanel(wish.get('panel') in PANELS ? wish.get('panel') : null);
 for (const control of document.querySelectorAll('.transport button, #timeline, #align')) control.disabled = true;
 say('Waiting for completed recordings');
+// A reload stays with its recording, a new tab takes the one selected last.
+const {collection_id, recording_id} = history.state?.recording ?? {};
+const isBound = recording_id !== undefined;
 try {
-  const first = await firstRecording();
+  const first = await getJson('/api/recording', isBound ? {collection_id, recording_id} : {});
   if (first) openRecording(first);
 } catch (problem) {
-  complain(`Cannot display recording: ${problem.message}`);
+  if (isBound) showMissing(problem);
+  else complain(`Cannot display recording: ${problem.message}`);
 }
-await collection.start(recording);
+await collection.start(recording, {opensFirst: !isBound});
 $('startup').remove();

@@ -203,7 +203,7 @@ impl Player {
     fn check_collection(&self, query: &Query) -> Result<()> {
         match query.get("collection_id") {
             Some(id) if id != self.collection.id() => {
-                Err("recording collection changed; reload the Player".into())
+                Err("the viewer was started again; reload this page and choose a recording".into())
             }
             _ => Ok(()),
         }
