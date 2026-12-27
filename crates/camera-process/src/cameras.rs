@@ -36,8 +36,9 @@ pub trait CameraDriver: Send + 'static {
     fn clean_up(self) -> ReleaseReport;
 
     /// Opens the board with all cameras that answer, reads how they are set and
-    /// gives the board back. Opening stops the pulses and lowers the outputs, and
-    /// nothing else is changed. A board without cameras is no error.
+    /// gives the board back. It writes no setting of a camera, but opening stops the
+    /// pulses, lowers the outputs and resets the trigger settings of the board. A board
+    /// without cameras is no error.
     fn discover(self) -> Discovery;
 }
 
