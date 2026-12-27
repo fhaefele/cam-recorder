@@ -1,6 +1,6 @@
 use super::{
     RecordingResult,
-    reader::{Decoded, Entry, Record},
+    reader::{Decoded, Entry, LineProblem, Record},
     run::Run,
     trouble::Trouble,
 };
@@ -44,8 +44,8 @@ pub enum SessionEnd {
 
 /// Why a log does not prove how its session ended.
 ///
-/// If the end of the log is cut off or was not read, that is the reason.
-/// Otherwise it is the first one in the log.
+/// If the log was not read to its end, that is the reason. Otherwise it is the
+/// first one in the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownEnd {
     /// The first line is intact but not a `session-start` event.
@@ -64,7 +64,7 @@ pub enum UnknownEnd {
     /// `shutdown-complete` is not the last line. It does not matter whether the
     /// lines after it can be read.
     LinesAfterShutdown,
-    /// The last line was cut off.
+    /// The last line was cut off, and nothing is wrong with the lines before it.
     Truncated,
     /// The log was not read to its end.
     NotRead,
@@ -170,15 +170,19 @@ pub(super) fn agree(same: bool, conflict: Conflict) -> Result<(), Conflict> {
 }
 
 impl<'a> Facts<'a> {
-    /// Nothing if the line is damaged.
-    fn of(entry: &'a Entry) -> Option<Self> {
-        let record = entry.content.as_ref().ok()?;
+    fn of(entry: &'a Entry) -> Result<Self, UnknownEnd> {
+        let damaged = UnknownEnd::Unreadable { line: entry.line };
+        let record = match &entry.content {
+            Ok(record) => record,
+            Err(LineProblem::Truncated) => return Err(UnknownEnd::Truncated),
+            Err(_) => return Err(damaged),
+        };
         let body = match &record.body {
             Decoded::Event(body) => Some(body),
             Decoded::Unknown => None,
-            Decoded::Invalid(_) => return None,
+            Decoded::Invalid(_) => return Err(damaged),
         };
-        Some(Self {
+        Ok(Self {
             monotonic_ns: record.monotonic_ns,
             acquisition_index: record.acquisition_index,
             configuration_revision: record.configuration_revision,
@@ -212,14 +216,11 @@ impl Session {
         self.observe(entry.line, Facts::of(entry));
     }
 
-    /// Takes the next event, or nothing for a damaged line. The session is also
+    /// Takes the next event, or what is wrong with its line. The session is also
     /// followed after a problem, as far as possible.
-    fn observe(&mut self, line: u64, facts: Option<Facts>) {
+    fn observe(&mut self, line: u64, facts: Result<Facts, UnknownEnd>) {
         let is_over = self.summary().is_some();
-        let taken = match facts {
-            Some(facts) => self.take(line, facts),
-            None => Err(UnknownEnd::Unreadable { line }),
-        };
+        let taken = facts.and_then(|facts| self.take(line, facts));
         self.conflict = match taken {
             Err(UnknownEnd::Contradiction { conflict, .. }) => Some(conflict),
             _ => None,
@@ -231,7 +232,7 @@ impl Session {
         };
         if let (Err(problem), None) = (judged, self.problem) {
             self.problem = Some(problem);
-            self.problem_event = facts.and_then(|facts| Some(facts.body?.name()));
+            self.problem_event = facts.ok().and_then(|facts| Some(facts.body?.name()));
         }
     }
 

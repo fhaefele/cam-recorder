@@ -48,8 +48,6 @@ pub struct LogReader<R> {
 enum Position {
     Reading,
     End,
-    /// The input ended inside a line.
-    Truncated,
     /// Reading was given up before the end of the input.
     Abandoned,
 }
@@ -201,7 +199,6 @@ impl<R: BufRead> LogReader<R> {
     pub fn session_end(&self) -> SessionEnd {
         match self.position {
             Position::Reading | Position::Abandoned => SessionEnd::Unknown(UnknownEnd::NotRead),
-            Position::Truncated => SessionEnd::Unknown(UnknownEnd::Truncated),
             Position::End if self.is_full => SessionEnd::Unknown(UnknownEnd::TooManyRecordings),
             Position::End => self.session.end(),
         }
@@ -388,7 +385,7 @@ impl<R: BufRead> Iterator for LogReader<R> {
             Ok(Some(line)) => self.parse(&line),
             Err(problem) => {
                 match problem {
-                    LineProblem::Truncated => self.position = Position::Truncated,
+                    LineProblem::Truncated => self.position = Position::End,
                     LineProblem::LogTooLong { .. } | LineProblem::Read(_) => {
                         self.position = Position::Abandoned;
                     }

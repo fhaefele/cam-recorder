@@ -491,10 +491,11 @@ impl Log {
             let is_open = history.shutdown.is_none();
             match history.end {
                 // The line has a sentence of its own.
-                SessionEnd::Unknown(UnknownEnd::NoShutdown | UnknownEnd::Unreadable { .. }) => {}
+                SessionEnd::Unknown(
+                    UnknownEnd::NoShutdown | UnknownEnd::Unreadable { .. } | UnknownEnd::Truncated,
+                ) => {}
                 SessionEnd::Unknown(UnknownEnd::Contradiction { line, .. })
                     if history.contradiction == Some(line) => {}
-                SessionEnd::Unknown(UnknownEnd::Truncated) if is_open => {}
                 SessionEnd::Unknown(reason) => {
                     problems.error(format!("How the session ended is unknown: {reason}"));
                 }

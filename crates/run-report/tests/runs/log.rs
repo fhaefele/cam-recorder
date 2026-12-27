@@ -468,3 +468,23 @@ fn an_acceptance_counts_although_another_event_comes_first() {
     assert_eq!(document["requests"][0]["accepted"], json!(true));
     assert_eq!(document["requests"][0]["source"], json!("keyboard"));
 }
+
+/// The end of a log that was cut off hides nothing of what comes before.
+#[test]
+fn a_cut_line_does_not_hide_earlier_damage() {
+    let mut run = Run::start();
+    run.events.insert(1, run.events[0].clone());
+    run.accept("one");
+    run.write("runtime.jsonl", (run.log() + "{").as_bytes());
+    let report = RunReport::new(run.path());
+    assert!(report.has_errors());
+    assert_eq!(unknown(&report), UnknownEnd::SeveralStarts);
+    assert_eq!(states(&report), [("one", Missing)]);
+
+    let mut run = Run::start();
+    run.accept("one");
+    run.write("runtime.jsonl", (run.log() + "{").as_bytes());
+    let report = RunReport::new(run.path());
+    assert!(!report.has_errors());
+    assert_eq!(states(&report), [("one", Pending)]);
+}

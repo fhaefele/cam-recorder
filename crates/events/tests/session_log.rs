@@ -507,9 +507,17 @@ fn only_a_final_shutdown_event_proves_the_outcome() {
         end_of([SESSION, "garbage\n"].concat()),
         unknown(UnknownEnd::LinesAfterShutdown)
     );
+    // The end of a cut log hides nothing that is wrong before it.
+    let cut = "{\"event\"";
     assert_eq!(
-        end_of([SESSION, "{\"event\""].concat()),
-        unknown(UnknownEnd::Truncated)
+        end_of([SESSION, cut].concat()),
+        unknown(UnknownEnd::LinesAfterShutdown)
+    );
+    assert_eq!(
+        end_of([without_last, "garbage\n", cut].concat()),
+        unknown(UnknownEnd::Unreadable {
+            line: without_last.lines().count() as u64 + 1
+        })
     );
     assert_eq!(
         LogReader::new(last.as_bytes()).session_end(),
