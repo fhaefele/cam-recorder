@@ -60,17 +60,17 @@ fn a_camera_that_is_one_frame_behind_is_paired_by_time_and_its_gap_stays_visible
 
 #[test]
 fn a_skipped_pulse_and_a_late_stretch_are_marked_and_not_filled() {
-    let mut late = Camera::new(2, (0..4).chain(5..19));
-    for (frame, late_ns) in [(6, 1_600_000), (7, 1_200_000), (8, 700_000)] {
+    let mut late = Camera::new(2, (0..8).chain(9..26));
+    for (frame, late_ns) in [(15, 1_600_000), (16, 1_200_000), (17, 700_000)] {
         late.frames[frame].late_ns = late_ns;
     }
-    let recording = Recording::new(vec![Camera::new(1, 0..18), late]);
+    let recording = Recording::new(vec![Camera::new(1, 0..25), late]);
     let (_directory, browser) = written(&recording);
     assert_eq!(
         shown(&browser, &recording, "timestamps"),
         [
-            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 -",
-            "0 1 2 3 - 4 5 ? ? ? 9 10 11 12 13 14 15 16 17"
+            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 -",
+            "0 1 2 3 4 5 6 7 - 8 9 10 11 12 13 14 ? ? ? 18 19 20 21 22 23 24"
         ]
     );
 }

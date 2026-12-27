@@ -6,46 +6,17 @@
 //! late by exactly one period looks like an image of the next pulse. Showing it
 //! there would be wrong and look right, so every image needs a proof.
 //!
-//! # Proof
+//! # What is assumed
 //!
 //! Pulses come at a constant rate, a pulse causes at most one frame, and frames
-//! of a camera arrive in order and never before their pulse. The *level* of a
-//! frame is its time minus one period for every frame of this camera before it.
-//! While a camera answers every pulse and nothing is late, its level is constant.
-//! A skipped pulse raises the level by one period for good. A delay raises it
-//! until the delay ends.
+//! of a camera arrive in order and never before their pulse. All times come from
+//! one clock. The *tolerance* is half a millisecond, or a sixth of a period if
+//! that is less. No wrong image is shown as certain as long as
 //!
-//! 1. An image is *late* if a later one of the same camera has a clearly lower
-//!    level. Skipped pulses cannot lower the level, so the first image was
-//!    delayed.
-//! 2. After the level has risen, an image is *undecided* until enough images
-//!    have stayed on the new level, all without a gap in the frame numbers.
-//!    Without them, a delay that lasts until the end of the recording looks the
-//!    same. It takes one image and three more for every 100 Hz, so 7 at 200 Hz.
-//! 3. The remaining images are *steady*. Together they show the phase of the
-//!    pulses, and a steady image that fits this phase is an *anchor*: its pulse
-//!    is known. A level that has not risen by whole periods does not fit.
-//! 4. If two anchors of a camera are as many pulses apart as they are frames
-//!    apart, nothing was skipped between them, and the pulse of every image in
-//!    between is known as well. Behind the last anchor, an image is known if the
-//!    count of frames and the time allow only one pulse.
-//!
-//! A known image is still shown only if it arrived at the expected time or
-//! together with an image of another camera. The *tolerance* for this is half a
-//! millisecond, or a sixth of a period if that is less. Everything else is
-//! [`Cell::Uncertain`]. [`Cell::Missing`] means that the camera has no image of
-//! this pulse.
-//!
-//! # Limits
-//!
-//! No wrong image is shown as certain as long as
-//!
-//! - the times of all frames that are not delayed deviate from their pulses by
-//!   less than half a period minus the tolerance, from the earliest to the
-//!   latest,
+//! - the times of all frames on time deviate from their pulses by less than half a
+//!   period minus the tolerance, from the earliest to the latest,
 //! - a delayed camera comes closer to its pulses by at least a hundredth of a
-//!   period with every frame until the delay is over, or by a twentieth in a
-//!   recording that has fewer frames than step 2 needs,
+//!   period with every frame until it is on time again,
 //! - it skips no pulse between the start of a delay of half a period or more and
 //!   the first frame with a time that is on time again, and
 //! - the pulse rate is within 200 ppm of the configured one.
@@ -55,6 +26,50 @@
 //! has the times of a camera that skipped a pulse earlier. For the same reason,
 //! two cameras that are always apart by about one period, because their exposure
 //! or readout time is wrong, look as if one of them had started a pulse later.
+//!
+//! # What is proven from it
+//!
+//! All distances below are in periods. An image at a wrong pulse is off by at
+//! least 1. Each step may be wrong about the time of an image by a fixed amount
+//! that is clearly less, however long the recording is, because no step builds on
+//! the result of the same step for another image. Frames on time are less than 0.5
+//! apart.
+//!
+//! 1. A frame is *on time* if the frames after it keep the distance of one period.
+//!    A delay would become shorter by 0.01 with each of them, so after n of them
+//!    the first one has to be closer than half of that, 0.005 n, to all of them.
+//!    The other half is 25 times what the clock can hide. At most 30 are compared,
+//!    so a frame on time can still be late by 0.15 more than usual. Those that
+//!    follow are not judged by this. There have to be enough for the usual jitter,
+//!    three for every 100 Hz, so 7 with the first one at 200 Hz, or all in a
+//!    shorter recording. A lost frame among them could have been the one that ended
+//!    a delay before a skipped pulse, so there may be none, at the start of a
+//!    recording as anywhere else.
+//! 2. The frames on time of all cameras together show when the pulses come. This
+//!    measures the clock again and again, so that its error counts only from one
+//!    such frame to the next: less than 0.05, as they may be 250 pulses apart at
+//!    most. A frame on time is off by less than 0.5 + 0.15 + 0.05 from there, so its
+//!    nearest pulse within the tolerance is its own. It is an *anchor*.
+//! 3. From an anchor on, every frame belongs at least as many pulses later as it is
+//!    frames later. If its time is within 0.2 of just that pulse, none was
+//!    skipped: a frame after a skipped pulse comes at least 1 - 0.5 - 0.15 - 0.05 =
+//!    0.3 later. Then the pulses of all frames in between are known as well, late
+//!    or lost ones included.
+//! 4. Back from an anchor, the frames are counted as long as each is within 0.2 of
+//!    its pulse and none is missing. A pulse skipped among them would have come
+//!    right after a frame that is late by more than half a period, which the third
+//!    limit excludes.
+//! 5. Two anchors that are as many pulses apart as they are frames apart had no
+//!    skipped pulse between them.
+//!
+//! Evidence that contradicts itself proves nothing. If a camera seems to have
+//! skipped fewer pulses at a later anchor than at an earlier one, the earlier one
+//! was late.
+//!
+//! An image with a known pulse is still shown only if it arrived within the
+//! tolerance of the expected time or together with an image of another camera.
+//! Everything else is [`Cell::Uncertain`]. [`Cell::Missing`] means that the camera
+//! has no image of this pulse.
 
 mod camera;
 mod grid;
@@ -144,7 +159,7 @@ pub enum AlignmentError {
     FrameNumbers,
     TimeWentBack,
     NoTriggerTime,
-    /// Too long without a steady frame to count the pulses.
+    /// Too long without a frame on time to count the pulses.
     Pause,
     TooLong,
     /// Fewer than two cameras follow the same pulses.
@@ -180,9 +195,6 @@ struct Limits {
     period_ns: f64,
     /// Images further apart are not shown together.
     tolerance_ns: f64,
-    /// Lies in the middle between the largest jitter and the smallest delay that
-    /// makes an image look like one of the next pulse.
-    late_ns: f64,
 }
 
 impl Limits {
@@ -195,7 +207,6 @@ impl Limits {
         Ok(Self {
             period_ns,
             tolerance_ns,
-            late_ns: period_ns / 2.0 - tolerance_ns,
         })
     }
 
@@ -224,11 +235,11 @@ pub fn align(rate_hz: f64, cameras: &[CameraFrames]) -> Result<Alignment, Alignm
     }
     let origin = cameras.iter().flat_map(|camera| camera.frames.first());
     let origin = origin.map(|frame| frame.time_ns).min().unwrap_or(0);
-    let steady: Vec<_> = cameras
+    let on_time: Vec<_> = cameras
         .iter()
-        .map(|camera| camera::steady(&camera.frames, origin, &limits))
+        .map(|camera| camera::on_time(&camera.frames, &limits))
         .collect();
-    let mut readings = grid::place(cameras, &steady, origin, &limits)?;
+    let mut readings = grid::place(cameras, &on_time, origin, &limits)?;
     let anchored = |readings: &[Vec<Reading>]| {
         let anchored = readings.iter().filter(|r| r.iter().any(|r| r.is_anchor));
         anchored.count()
@@ -342,8 +353,9 @@ fn shown_together<'a>(
         return together;
     }
     // Nothing arrived together, so an image can only stand for itself.
-    let anchors = known.clone().filter(|known| known.is_anchor).count();
-    known.map(|k| k.is_anchor && anchors == 1).collect()
+    let is_expected = |known: &Known| known.phase_ns.abs() <= limits.tolerance_ns;
+    let expected = known.clone().filter(|known| is_expected(known)).count();
+    known.map(|k| is_expected(k) && expected == 1).collect()
 }
 
 /// The largest group of values that lie within `spread`. If there are several,
