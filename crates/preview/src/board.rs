@@ -74,7 +74,6 @@ struct State {
     clients: Vec<Client>,
     reports: Reports,
     page: PageState,
-    is_stopping: bool,
     is_image_thread_running: bool,
 }
 
@@ -151,7 +150,6 @@ impl Board {
                     end: None,
                     settings: BTreeMap::new(),
                 },
-                is_stopping: false,
                 is_image_thread_running: false,
             }),
             changed: Condvar::new(),
@@ -168,21 +166,21 @@ impl Board {
     /// Waits until a page wants new images. `false` if the preview stops.
     pub(crate) fn wait_for_demand(&self) -> bool {
         let is_idle = |state: &mut State| {
-            !state.is_stopping && !state.clients.iter().any(Client::wants_images)
+            !state.is_stopping() && !state.clients.iter().any(Client::wants_images)
         };
         let state = self.changed.wait_while(self.lock(), is_idle);
-        !state.unwrap_or_else(PoisonError::into_inner).is_stopping
+        !state.unwrap_or_else(PoisonError::into_inner).is_stopping()
     }
 
     /// Waits, but not after the preview was stopped.
     pub(crate) fn pause(&self, time: Duration) {
         let _ = self
             .changed
-            .wait_timeout_while(self.lock(), time, |state| !state.is_stopping);
+            .wait_timeout_while(self.lock(), time, |state| !state.is_stopping());
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
-        self.lock().is_stopping
+        self.lock().is_stopping()
     }
 
     /// The parts of images that pages wait for, each once and the longest wait
@@ -306,9 +304,11 @@ impl Board {
 
     pub(crate) fn end(&self, end: End) {
         let mut state = self.lock();
+        if state.is_stopping() {
+            return;
+        }
         state.refresh();
         state.page.version += 1;
-        state.is_stopping |= matches!(end, End::Session(_));
         state.page.end = Some(end);
         drop(state);
         self.changed.notify_all();
@@ -334,6 +334,10 @@ impl Board {
 }
 
 impl State {
+    fn is_stopping(&self) -> bool {
+        matches!(self.page.end, Some(End::Session(_)))
+    }
+
     fn refresh(&mut self) {
         if let Some(status) = self.reports.read()
             && self.page.status.as_ref() != Some(&status)
@@ -376,8 +380,9 @@ impl Visit {
         let mut state = self.board.lock();
         loop {
             state.refresh();
-            let is_new =
-                state.number > wish.seen && state.published.elapsed() <= LONGEST_SHELF_LIFE;
+            let is_new = !state.is_stopping()
+                && state.number > wish.seen
+                && state.published.elapsed() <= LONGEST_SHELF_LIFE;
             let frame = state.frame.as_ref();
             let frame = frame
                 .filter(|frame| is_new && frame.has(wish.crop))
@@ -392,7 +397,8 @@ impl Visit {
                 client.crop = wish.crop.filter(|_| needs_images);
             }
             let waited = start.elapsed();
-            let is_answered = frame.is_some() || state.page.version != wish.version;
+            let is_answered =
+                state.is_stopping() || frame.is_some() || state.page.version != wish.version;
             if is_answered || waited >= limit {
                 let (number, version) = (state.number, state.page.version);
                 if let Some(client) = state.client(&self.id) {
@@ -546,6 +552,41 @@ mod tests {
         });
         // Every other answer has images.
         assert!(images >= 5, "{images} of 20");
+    }
+
+    #[test]
+    fn a_late_failure_cannot_replace_the_outcome() {
+        let (_reporter, reports) = status::channel();
+        let board = Board::new(reports);
+        board.end(End::Failed("first".into()));
+        board.end(End::Session(Some(Outcome {
+            ending: status::Ending::StoppedByOperator,
+            summary: Default::default(),
+        })));
+        let version = board.page(|page| page.version);
+        board.end(End::Failed("late".into()));
+        board.page(|page| {
+            assert!(matches!(page.end, Some(End::Session(Some(_)))));
+            assert_eq!(page.version, version);
+        });
+    }
+
+    #[test]
+    fn a_page_that_knows_the_outcome_does_not_wait_for_images() {
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        board.end(End::Session(None));
+        let visit = board.enter("late").unwrap();
+        let wish = Wish {
+            seen: 0,
+            version: board.page(|page| page.version),
+            crop: None,
+        };
+        let limit = Duration::from_secs(2);
+        let update = visit.wait(&wish, limit);
+        assert!(update.waited < limit);
+        board.publish(frame(Vec::new()));
+        assert!(visit.wait(&wish, Duration::ZERO).frame.is_none());
     }
 
     #[test]

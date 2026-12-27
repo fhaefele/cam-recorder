@@ -110,7 +110,12 @@ impl ImageThread {
             };
             let work = self.share.start();
             let since = group.since;
-            excerpts.copy(group.images(), &self.cameras, &self.board.wanted_crops())?;
+            excerpts.copy(
+                group.images(),
+                &self.cameras,
+                &self.board.wanted_crops(),
+                || self.board.is_stopping(),
+            )?;
             drop(group);
             let (display_version, settings) = self.board.settings();
             match self.pictures(&excerpts, &settings) {
@@ -120,6 +125,7 @@ impl ImageThread {
                     cameras,
                     crops,
                 }),
+                None if self.board.is_stopping() => return Ok(()),
                 None => {
                     self.handover.count_dropped();
                     self.board.pause(MEMORY_PAUSE);
@@ -129,7 +135,7 @@ impl ImageThread {
         }
     }
 
-    /// Nothing if browsers hold too many pictures.
+    /// Nothing on stop or if browsers hold too many pictures.
     fn pictures(
         &self,
         excerpts: &Excerpts,
@@ -138,7 +144,7 @@ impl ImageThread {
         let make = |camera: &CameraName, excerpt: &Excerpt| {
             let pixels = excerpt.pixels() as f64;
             let bytes = (pixels * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
-            if !self.memory.has_room(bytes) {
+            if self.board.is_stopping() || !self.memory.has_room(bytes) {
                 return None;
             }
             let settings = settings.get(camera).copied().unwrap_or_default();
@@ -190,10 +196,11 @@ impl Excerpts {
         images: &ImageLease,
         cameras: &BTreeMap<CameraName, Shown>,
         wanted: &[Crop],
+        is_stopping: impl Fn() -> bool,
     ) -> Result<(), String> {
         self.cameras
             .retain(|&camera, _| images.cameras().contains(&camera));
-        for (&name, camera) in cameras {
+        for (&name, camera) in cameras.iter().take_while(|_| !is_stopping()) {
             let Some(image) = images.image(name) else {
                 continue;
             };
@@ -204,7 +211,7 @@ impl Excerpts {
         }
         self.crops.clear();
         let mut pixels = 0;
-        for &crop in wanted {
+        for &crop in wanted.iter().take_while(|_| !is_stopping()) {
             let Some(image) = images.image(crop.camera) else {
                 continue;
             };
@@ -294,6 +301,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_skips_pictures_still_to_make() {
+        let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let cameras = Cameras::new(&settings, 1);
+        let group = cameras.group(|_, _, _| 7).unwrap();
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports));
+        let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
+        let mut excerpts = Excerpts::default();
+        let copied_one = std::cell::Cell::new(false);
+        excerpts
+            .copy(&group, &images.cameras, &[], || copied_one.replace(true))
+            .unwrap();
+        assert_eq!(excerpts.cameras.len(), 1);
+        images.board.end(End::Session(None));
+        assert!(images.pictures(&excerpts, &BTreeMap::new()).is_none());
+    }
+
+    #[test]
     fn an_absent_camera_costs_no_crop_pixels() {
         let settings = settings(&[(2, 16, 8, 0), (3, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         let cameras = Cameras::new(&settings, 1);
@@ -309,7 +334,9 @@ mod tests {
             },
         ];
         let mut excerpts = Excerpts::default();
-        excerpts.copy(&group, &BTreeMap::new(), &wanted).unwrap();
+        excerpts
+            .copy(&group, &BTreeMap::new(), &wanted, || false)
+            .unwrap();
         assert_eq!(excerpts.crops.len(), 1);
         assert_eq!(excerpts.crops[0].0, wanted[1]);
     }
