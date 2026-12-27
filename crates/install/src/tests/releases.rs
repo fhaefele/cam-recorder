@@ -377,3 +377,76 @@ fn a_camera_program_that_needs_files_beside_it_is_refused() {
     assert_refused(&scene, &release, &options, "it works there, but not from");
     assert_eq!(scene.versions().len(), 1);
 }
+
+/// Each of them would install the right files, but not only those were sent.
+#[test]
+fn an_archive_with_anything_more_is_refused() {
+    let scene = Scene::with_old();
+    let [manifest, recorder, viewer] = parts(&scene);
+    let with = |manifest: &[u8], recorder_name: &str| {
+        archive(
+            &scene,
+            &[
+                ("top/manifest.json", FILE, manifest),
+                (recorder_name, FILE, &recorder),
+                ("top/cam-recorder-viewer", FILE, &viewer),
+            ],
+        )
+    };
+    let refused = |path: &Path, problem| {
+        assert_refused(&scene, path, &Options::default(), problem);
+    };
+    refused(
+        &with(&manifest, "other/cam-recorder"),
+        "\"other/cam-recorder\", which is not a file of a release",
+    );
+
+    let mut long = manifest.clone();
+    long.resize(1 << 20, b' ');
+    let good = with(&long, "top/cam-recorder");
+    assert!(crate::release::Release::open(&good).is_ok());
+    long.push(b'!');
+    refused(
+        &with(&long, "top/cam-recorder"),
+        "manifest.json is too long",
+    );
+    let directory = scene.release(NEW);
+    fs::write(directory.join(MANIFEST), &long).unwrap();
+    refused(&directory, "manifest.json is too long");
+
+    let text = String::from_utf8(manifest.clone()).unwrap();
+    for (name, member) in [
+        (
+            "cam-recorder",
+            r#""files": {"cam-recorder": {"size": 1, "sha256": ""},"#,
+        ),
+        ("files", r#""files": {}, "files": {"#),
+    ] {
+        let twice = text.replacen(r#""files": {"#, member, 1);
+        assert_ne!(twice, text);
+        refused(&with(twice.as_bytes(), "top/cam-recorder"), name);
+    }
+
+    let path = with(&manifest, "top/cam-recorder");
+    let good = fs::read(&path).unwrap();
+    for rest in [&good[..], b"!", &[0; 512]] {
+        fs::write(&path, [&good, rest].concat()).unwrap();
+        refused(&path, "goes on after its last file");
+    }
+    let end = 1024;
+    for (rest, is_good) in [
+        (vec![0; 10 * end], true),
+        (vec![0; 2 << 20], false),
+        ([vec![0; end], b"!".to_vec()].concat(), false),
+    ] {
+        let mut output = GzEncoder::new(fs::File::create(&path).unwrap(), Compression::fast());
+        output.write_all(&unpacked(&good).unwrap()).unwrap();
+        output.write_all(&rest).unwrap();
+        output.finish().unwrap();
+        if is_good {
+            assert!(crate::release::Release::open(&path).is_ok());
+        } else {
+            refused(&path, "goes on after its last file");
+        }
+    }
+}

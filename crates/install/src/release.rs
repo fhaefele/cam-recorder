@@ -7,11 +7,11 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
 };
 
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 
 use crate::{
     Error,
@@ -21,7 +21,10 @@ use crate::{
 
 const LONGEST_MANIFEST: u64 = 1 << 20;
 
-/// A release whose manifest was read and is for this computer.
+/// How much of the zeros that fill an archive is read. `tar` writes 10 KiB.
+const LONGEST_END: u64 = 1 << 20;
+
+/// A release that was read completely and is for this computer.
 pub(crate) struct Release<'a> {
     path: &'a Path,
     is_archive: bool,
@@ -40,67 +43,86 @@ impl<'a> Release<'a> {
             let mut unpacked = source.unpack()?;
             let mut archive = tar::Archive::new(&mut unpacked);
             let mut entries = source.entries(&mut archive)?;
-            source.first_file(&mut entries)?
+            source.first_file(&mut entries, &mut None)?
         } else if kind.is_dir() {
             source.manifest(source.open(MANIFEST)?)?
         } else {
             return Err(source.refuse("neither an archive nor a directory"));
         };
-        Ok(Self {
+        let release = Self {
             path,
             is_archive,
             manifest,
-        })
+        };
+        release.each_file(|_, source| {
+            io::copy(source, &mut io::sink())
+                .map(drop)
+                .map_err(CopyError::Source)
+        })?;
+        Ok(release)
     }
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
 
-    /// Copies the files of the manifest into a new directory and checks them.
+    /// Copies the files of the manifest into a new directory and checks them again.
     pub fn copy(&self, disk: &Disk, directory: &Path) -> Result<(), Error> {
-        let source = Source(self.path);
-        if self.is_archive {
-            return self.unpack(&source, disk, directory);
-        }
-        self.manifest.files.iter().try_for_each(|(name, record)| {
-            source.copy(disk, name, record, source.open(name)?, directory)
+        self.each_file(|name, mut source| {
+            disk.write_new(&directory.join(name), &mut source, is_program(name))
         })
     }
 
-    fn unpack(&self, source: &Source<'_>, disk: &Disk, directory: &Path) -> Result<(), Error> {
+    /// Hands every file of the manifest to `take`, which reads it to its end, and
+    /// refuses a release that is not exactly what the manifest says.
+    fn each_file(
+        &self,
+        mut take: impl FnMut(&str, &mut dyn Read) -> Result<(), CopyError>,
+    ) -> Result<(), Error> {
+        let source = Source(self.path);
+        if self.is_archive {
+            return self.unpack(&source, &mut take);
+        }
+        self.manifest.files.iter().try_for_each(|(name, record)| {
+            source.check(name, record, source.open(name)?, &mut take)
+        })
+    }
+
+    fn unpack(
+        &self,
+        source: &Source<'_>,
+        take: &mut impl FnMut(&str, &mut dyn Read) -> Result<(), CopyError>,
+    ) -> Result<(), Error> {
         let mut unpacked = source.unpack()?;
         let mut archive = tar::Archive::new(&mut unpacked);
         let mut entries = source.entries(&mut archive)?;
-        if source.first_file(&mut entries)? != self.manifest {
+        let mut top = None;
+        if source.first_file(&mut entries, &mut top)? != self.manifest {
             return Err(source.refuse("changed while it was read"));
         }
-        let mut copied = BTreeSet::new();
+        let mut found = BTreeSet::new();
         for entry in entries {
             let entry = entry.map_err(|error| source.unreadable(&error))?;
-            let Some(name) = source.file_name(&entry)? else {
+            let Some(name) = source.file_name(&entry, &mut top)? else {
                 continue;
             };
             let record = self.manifest.files.get(&name).ok_or_else(|| {
                 source.refuse(format!("contains {name:?}, which has no checksum"))
             })?;
-            source.copy(disk, &name, record, entry, directory)?;
-            copied.insert(name);
+            if !found.insert(name.clone()) {
+                return Err(source.refuse(format!("contains {name} twice")));
+            }
+            source.check(&name, record, entry, take)?;
         }
-        // The checksum of the archive itself comes after its last file.
-        let rest = io::copy(&mut unpacked.take(LONGEST_MANIFEST), &mut io::sink());
-        if rest.map_err(|error| source.unreadable(&error))? == LONGEST_MANIFEST {
-            return Err(source.refuse("goes on after its last file"));
-        }
-        match self
+        if let Some(missing) = self
             .manifest
             .files
             .keys()
-            .find(|name| !copied.contains(*name))
+            .find(|name| !found.contains(*name))
         {
-            Some(missing) => Err(source.refuse(format!("{missing} is missing"))),
-            None => Ok(()),
+            return Err(source.refuse(format!("{missing} is missing")));
         }
+        source.check_end(unpacked)
     }
 }
 
@@ -151,11 +173,39 @@ impl Source<'_> {
         Ok(entries.raw(true))
     }
 
+    /// Refuses everything but zeros after the last file. Reading to the end also
+    /// compares the checksum of the archive itself.
+    fn check_end(&self, mut unpacked: Unpacked) -> Result<(), Error> {
+        let mut rest = Vec::new();
+        let is_unreadable = |error| self.unreadable(&error);
+        (&mut unpacked)
+            .take(LONGEST_END + 1)
+            .read_to_end(&mut rest)
+            .map_err(is_unreadable)?;
+        let is_end = rest.len() as u64 <= LONGEST_END && rest.iter().all(|byte| *byte == 0);
+        // Another archive can follow the compressed one.
+        if is_end
+            && unpacked
+                .into_inner()
+                .fill_buf()
+                .map_err(is_unreadable)?
+                .is_empty()
+        {
+            Ok(())
+        } else {
+            Err(self.refuse("goes on after its last file"))
+        }
+    }
+
     /// Reads the manifest, which has to come before the other files.
-    fn first_file<R: Read>(&self, entries: &mut tar::Entries<'_, R>) -> Result<Manifest, Error> {
+    fn first_file<R: Read>(
+        &self,
+        entries: &mut tar::Entries<'_, R>,
+        top: &mut Option<String>,
+    ) -> Result<Manifest, Error> {
         for entry in entries {
             let entry = entry.map_err(|error| self.unreadable(&error))?;
-            match self.file_name(&entry)?.as_deref() {
+            match self.file_name(&entry, top)?.as_deref() {
                 None => {}
                 Some(MANIFEST) => return self.manifest(entry),
                 Some(_) => return Err(self.refuse(format!("does not begin with {MANIFEST}"))),
@@ -165,15 +215,22 @@ impl Source<'_> {
     }
 
     /// The name of a file in the one directory of an archive, or `None` for the
-    /// directory itself. Refuses everything else.
-    fn file_name<R: Read>(&self, entry: &tar::Entry<'_, R>) -> Result<Option<String>, Error> {
+    /// directory itself. Refuses everything else. The first call sets `top`, the
+    /// name of the directory.
+    fn file_name<R: Read>(
+        &self,
+        entry: &tar::Entry<'_, R>,
+        top: &mut Option<String>,
+    ) -> Result<Option<String>, Error> {
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         let kind = entry.header().entry_type();
-        let is_plain = |name: &str| !matches!(name, "" | "." | "..");
+        let mut is_top = |name: &str| {
+            !matches!(name, "" | "." | "..") && *top.get_or_insert_with(|| name.to_owned()) == name
+        };
         let mut parts = path.split('/');
         match (parts.next(), parts.next(), parts.next()) {
-            (Some(top), None | Some(""), None) if kind.is_dir() && is_plain(top) => Ok(None),
-            (Some(top), Some(name), None) if kind.is_file() && is_plain(top) => {
+            (Some(top), None | Some(""), None) if kind.is_dir() && is_top(top) => Ok(None),
+            (Some(top), Some(name), None) if kind.is_file() && is_top(top) => {
                 Ok(Some(name.to_owned()))
             }
             _ => Err(self.refuse(format!(
@@ -185,9 +242,12 @@ impl Source<'_> {
     fn manifest(&self, source: impl Read) -> Result<Manifest, Error> {
         let mut bytes = Vec::new();
         source
-            .take(LONGEST_MANIFEST)
+            .take(LONGEST_MANIFEST + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| self.unreadable(&error))?;
+        if bytes.len() as u64 > LONGEST_MANIFEST {
+            return Err(self.refuse(format!("{MANIFEST} is too long")));
+        }
         let manifest =
             Manifest::from_bytes(&bytes).map_err(|error| self.refuse(error.to_string()))?;
         if !manifest.fits_this_computer() {
@@ -204,25 +264,20 @@ impl Source<'_> {
         Ok(manifest)
     }
 
-    fn copy(
+    /// Hands a file to `take` and compares it with its record.
+    fn check(
         &self,
-        disk: &Disk,
         name: &str,
         record: &FileRecord,
         source: impl Read,
-        directory: &Path,
+        take: &mut impl FnMut(&str, &mut dyn Read) -> Result<(), CopyError>,
     ) -> Result<(), Error> {
-        let path = directory.join(name);
-        if path.symlink_metadata().is_ok() {
-            return Err(self.refuse(format!("contains {name} twice")));
-        }
         // One byte more shows that a file is too long.
         let mut source = Measured::new(source.take(record.size.saturating_add(1)));
-        disk.write_new(&path, &mut source, is_program(name))
-            .map_err(|error| match error {
-                CopyError::Source(error) => self.unreadable(&error),
-                CopyError::Disk(error) => error,
-            })?;
+        take(name, &mut source).map_err(|error| match error {
+            CopyError::Source(error) => self.unreadable(&error),
+            CopyError::Disk(error) => error,
+        })?;
         if source.finish() == *record {
             Ok(())
         } else {
