@@ -28,9 +28,6 @@ pub enum SettingsState {
     Unexplained,
     /// It is damaged, or the system did not let it be read.
     Unreadable(String),
-    /// This system has other absolute paths than the one of the recorder, and
-    /// the path is part of the hash.
-    ForeignPath,
 }
 
 impl SettingsState {
@@ -42,7 +39,6 @@ impl SettingsState {
             Self::NeverUsed => "never-used",
             Self::Unexplained => "unexplained",
             Self::Unreadable(_) => "unreadable",
-            Self::ForeignPath => "unchecked",
         }
     }
 
@@ -59,9 +55,8 @@ impl SettingsState {
         let applied = history.settings.revision(revision);
         match (Saved::read(path, listed), applied) {
             (Err(problem), _) => Self::Unreadable(shortened(problem)),
-            (Ok(None), _) => Self::ForeignPath,
             (Ok(_), None) => Self::Unexplained,
-            (Ok(Some(saved)), Some(applied)) if saved.are(applied) => Self::AsApplied(revision),
+            (Ok(saved), Some(applied)) if saved.are(applied) => Self::AsApplied(revision),
             (Ok(_), Some(_)) => Self::Changed(revision),
         }
     }
@@ -88,11 +83,6 @@ impl SettingsState {
                 Severity::Warning,
                 format!("The log does not tell which settings {name} must hold"),
             ),
-            // The recordings are compared with the log all the same.
-            Self::ForeignPath => (
-                Severity::Note,
-                format!("{name} has a path of another system and was not compared with the log"),
-            ),
             Self::Unreadable(problem) => (
                 Severity::Error,
                 format!("{name} cannot be checked: {problem}"),
@@ -109,23 +99,19 @@ struct Saved {
 }
 
 impl Saved {
-    /// Nothing if the recording directory is a path of another system.
-    fn read(path: &Path, listed: &FileState) -> Result<Option<Self>, String> {
+    fn read(path: &Path, listed: &FileState) -> Result<Self, String> {
         let content = read(path, listed).map_err(|error| error.to_string())?;
         let declared = DeclaredSession::parse(&content).map_err(|error| error.to_string())?;
         // A saved file has the absolute path of the recordings. It only counts
         // as text here and need not exist.
         let directory = declared.directory().to_owned();
-        if directory.has_root() && !directory.is_absolute() {
-            return Ok(None);
-        }
         let session = declared
             .with_directory(&directory)
             .map_err(|error| error.to_string())?;
-        Ok(Some(Self {
+        Ok(Self {
             sha256: session.sha256().to_owned(),
             settings: SettingsHash::of_json(session.canonical_json()),
-        }))
+        })
     }
 
     /// The log has the settings themselves and their hash.
