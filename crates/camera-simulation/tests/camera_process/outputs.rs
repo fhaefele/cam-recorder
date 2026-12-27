@@ -408,3 +408,31 @@ fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
         assert!(recorder.process.try_wait().unwrap().is_none());
     }
 }
+
+/// The request to close overtakes a pulse that waits because lowering the one before is slow.
+#[test]
+fn a_pulse_that_waits_is_not_raised_after_the_request_to_close() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let lowering = PlannedFault::new(Step::LowerAcknowledgement, slow);
+    let mut recorder = with_faults(&bench, [lowering.after_effect()]);
+    recorder.open(&request(2));
+    recorder.raise_acknowledgement(FOREVER);
+    let raised = recorder.next();
+    assert!(matches!(raised, FromCameras::AcknowledgementRaised(Ok(_))));
+    recorder.send(ToCameras::LowerAcknowledgement);
+    bench.wait_for_board("a low output", |board| !board.acknowledgement_high);
+    recorder.raise_acknowledgement(FOREVER);
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    let refused = |message: &_| {
+        matches!(
+            message,
+            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_)))
+        )
+    };
+    assert!(messages.iter().any(refused), "{messages:?}");
+    let raised = bench.board().log;
+    let raised = raised.iter().filter(|line| *line == "acknowledgement high");
+    assert_eq!(raised.count(), 1);
+}

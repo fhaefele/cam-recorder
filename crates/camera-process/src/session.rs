@@ -120,6 +120,7 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
             Ok(Some(ToCameras::Close)) => {
                 // At once, whatever the main thread still has to do before.
+                shared.outputs.closing();
                 let _ = shared.acknowledgement.send(Command::End);
                 Work::Close
             }

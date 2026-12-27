@@ -54,6 +54,8 @@ struct State {
     board: Board,
     pulses: Line,
     acknowledgement: Line,
+    /// The recorder has asked to close, so the acknowledgement is not raised any more.
+    is_closing: bool,
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +211,12 @@ impl Outputs {
             || state.pulses.switch.is_off() && state.acknowledgement.switch.is_off()
     }
 
+    /// From now on the acknowledgement is not raised any more, also not for a request that
+    /// arrived before and still waits.
+    pub fn closing(&self) {
+        self.state().is_closing = true;
+    }
+
     pub fn turn_on(&self, output: Output) -> Result<Switched, NotOn> {
         let cameras = {
             let mut state = self.state();
@@ -219,6 +227,9 @@ impl Outputs {
             // alarm, so they see this attempt or it sees the alarm.
             if self.alarm.raised().is_some() {
                 return refused("the camera process is ending");
+            }
+            if state.is_closing && matches!(output, Output::Acknowledgement) {
+                return refused("the camera process is closing");
             }
             if !state.line(output).switch.begin_raising() {
                 return refused(match output {
