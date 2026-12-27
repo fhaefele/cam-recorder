@@ -838,3 +838,26 @@ fn an_image_that_is_lost_after_another_fault_is_told_as_well() {
         assert_eq!(done.outcome.summary.saved_valid, 1);
     }
 }
+
+/// One image that came at once is enough to know the pulse of all later ones, however late
+/// they come.
+#[test]
+fn images_that_all_come_later_from_some_time_on_do_not_cost_a_recording() {
+    for us in [4000, 6000, 9000, 16_000] {
+        let late = |camera| (10..=90).map(move |pulse| Trouble::Late { camera, pulse, us });
+        let story = Story {
+            requests_ms: vec![150],
+            stop_ms: 700,
+            troubles: (0..2).flat_map(late).collect(),
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        assert_eq!(
+            done.outcome.summary.saved_valid,
+            1,
+            "{us} us: {}",
+            done.log()
+        );
+    }
+}
