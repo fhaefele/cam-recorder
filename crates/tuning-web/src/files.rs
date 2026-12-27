@@ -3,16 +3,13 @@
 use std::{
     io,
     panic::catch_unwind,
-    sync::{
-        Arc, Weak,
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use cam_recorder_config::{AppliedSession, LoadedSession};
-use cam_recorder_session_file::{Export, SaveProblem, SessionFile};
+use cam_recorder_session_file::{SaveProblem, SessionFile};
 use cam_recorder_tuning::{FileContent, FileProblem, LastingActionId, Tuning};
 
 type FileResult<T> = Result<T, FileProblem>;
@@ -21,31 +18,34 @@ type Updated = FileResult<(SessionFile, Option<String>)>;
 pub(super) enum Work {
     Save(Box<AppliedSession>),
     Reload,
-    Export(Box<AppliedSession>, Arc<SyncSender<Export>>),
 }
 
 pub(crate) struct Files {
     orders: SyncSender<Work>,
     results: Receiver<FileResult<FileContent>>,
     pub(super) pending: Option<(LastingActionId, Option<Instant>)>,
-    exporting: Weak<SyncSender<Export>>,
 }
 
 impl Files {
+    pub(super) fn channels() -> (Self, Receiver<Work>, SyncSender<FileResult<FileContent>>) {
+        let (orders, work) = mpsc::sync_channel(1);
+        let (done, results) = mpsc::sync_channel(1);
+        let files = Self {
+            orders,
+            results,
+            pending: None,
+        };
+        (files, work, done)
+    }
+
     pub fn start(loaded: LoadedSession) -> io::Result<Self> {
         let mut file = SessionFile::from(loaded);
-        // One place for Save or Reload, one for Export, even if a browser leaves.
-        let (orders, work) = mpsc::sync_channel(2);
-        let (done, results) = mpsc::sync_channel(1);
+        let (files, work, done) = Self::channels();
         thread::Builder::new()
             .name("tuning files".into())
             .spawn(move || {
                 for order in work {
                     let result = match order {
-                        Work::Export(applied, reply) => {
-                            let _ = reply.try_send(Export::new(&applied));
-                            continue;
-                        }
                         Work::Reload => file.reload().map(|next| (next, None)).map_err(|e| {
                             // A diagnostic can quote part of a multi-megabyte file.
                             let mut reason = e.to_string();
@@ -66,21 +66,7 @@ impl Files {
                     }
                 }
             })?;
-        Ok(Self {
-            orders,
-            results,
-            pending: None,
-            exporting: Weak::new(),
-        })
-    }
-
-    pub fn export(&mut self, tuning: &Tuning, reply: SyncSender<Export>) {
-        if self.exporting.upgrade().is_none() {
-            let reply = Arc::new(reply);
-            self.exporting = Arc::downgrade(&reply);
-            let applied = Box::new(tuning.current().applied.clone());
-            let _ = self.orders.try_send(Work::Export(applied, reply));
-        }
+        Ok(files)
     }
 
     pub fn submit(&mut self, id: LastingActionId, work: Work, now: Instant) {
@@ -146,14 +132,7 @@ mod tests {
 
     #[test]
     fn a_late_reload_does_not_replace_a_new_edit() {
-        let (orders, work) = mpsc::sync_channel(2);
-        let (done, results) = mpsc::sync_channel(1);
-        let mut files = Files {
-            orders,
-            results,
-            pending: None,
-            exporting: Weak::new(),
-        };
+        let (mut files, work, done) = Files::channels();
         let mut rig = support::Rig::unlocked();
         let reload = rig.begin_lasting(Request::Reload);
         let start = Instant::now();

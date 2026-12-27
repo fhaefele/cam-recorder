@@ -24,20 +24,19 @@ use std::{
 use cam_recorder_config::LoadedSession;
 use cam_recorder_session_file::Export;
 use cam_recorder_tuning::{Accepted, Action, LastingTask, Operation, Refusal, Status, Tuning};
-use cam_recorder_web::{Method, Request, Response};
+use cam_recorder_web::{Method, Piece, Request, Response};
 use files::Work;
 
 const CAPACITY: usize = 8;
 const WAIT: Duration = Duration::from_millis(500);
 type Receipt = Result<Accepted, Refusal>;
 
-enum Message {
-    Command(protocol::Order, SyncSender<Receipt>),
-    Export(SyncSender<Export>),
-}
+struct Message(protocol::Order, SyncSender<Receipt>);
 
 struct Snapshot {
     status: Status,
+    // Downloads share the settings of this revision, even if the disk is stuck.
+    export: Arc<String>,
     // Preserve completion across intervening edits. Tuning itself answers retries.
     recent: VecDeque<Arc<Operation>>,
 }
@@ -64,6 +63,7 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
     let (sender, inbox) = mpsc::sync_channel(CAPACITY);
     let latest = Arc::new(Snapshot {
         status: tuning.status(),
+        export: Arc::new(Export::new(&tuning.current().applied).content),
         recent: VecDeque::new(),
     });
     let published = Arc::new(Mutex::new(latest.clone()));
@@ -104,17 +104,12 @@ impl Routes {
                 let Some(order) = protocol::parse(&request.body) else {
                     return Some(Response::error(400, "invalid tuning command"));
                 };
-                self.send(
-                    |reply| Message::Command(order, reply),
-                    |reply| Response::json(&protocol::receipt(reply)),
-                )
+                self.send(order)
             }
-            ("/api/tuning/tuned-session.toml", Method::Get) => self.send(Message::Export, |file| {
-                Response::new(
-                    "application/octet-stream",
-                    vec![file.content.into_bytes().into()],
-                )
-            }),
+            ("/api/tuning/tuned-session.toml", Method::Get) => {
+                let content = self.published.lock().ok()?.export.clone();
+                Response::new("application/octet-stream", vec![Piece::Shared(content)])
+            }
             ("/api/tuning" | "/api/tuning/tuned-session.toml", _) => {
                 Response::error(405, "method not allowed")
             }
@@ -123,17 +118,13 @@ impl Routes {
         Some(response)
     }
 
-    fn send<T>(
-        &self,
-        message: impl FnOnce(SyncSender<T>) -> Message,
-        answer: impl FnOnce(T) -> Response,
-    ) -> Response {
+    fn send(&self, order: protocol::Order) -> Response {
         let (reply, result) = mpsc::sync_channel(1);
-        if self.sender.try_send(message(reply)).is_err() {
+        if self.sender.try_send(Message(order, reply)).is_err() {
             return Response::error(503, "tuning request was not queued");
         }
         match result.recv_timeout(WAIT) {
-            Ok(value) => answer(value),
+            Ok(value) => Response::json(&protocol::receipt(value)),
             Err(_) => Response::error(
                 503,
                 "no answer yet, refresh and retry only the same request",
@@ -154,13 +145,7 @@ impl Owner {
     pub fn service(&mut self, tuning: &mut Tuning, now: Instant) -> Option<Action> {
         self.files.service(tuning, now);
         self.publish(tuning);
-        let (order, reply) = match self.inbox.try_recv().ok()? {
-            Message::Command(order, reply) => (order, reply),
-            Message::Export(reply) => {
-                self.files.export(tuning, reply);
-                return None;
-            }
-        };
+        let Message(order, reply) = self.inbox.try_recv().ok()?;
         let handled = tuning.command(&order.client, &order.id, order.command);
         self.publish(tuning);
         let _ = reply.try_send(handled.reply);
@@ -191,7 +176,16 @@ impl Owner {
                 recent.push_front(Arc::new(op.clone()));
                 recent.truncate(128);
             }
-            self.latest = Arc::new(Snapshot { status, recent });
+            let export = if status.revision == self.latest.status.revision {
+                self.latest.export.clone()
+            } else {
+                Arc::new(Export::new(&tuning.current().applied).content)
+            };
+            self.latest = Arc::new(Snapshot {
+                status,
+                export,
+                recent,
+            });
             self.changed = true;
         }
         // A reader only clones an Arc under this lock. Even if descheduled

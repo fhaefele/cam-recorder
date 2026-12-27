@@ -62,10 +62,7 @@ impl Recorder {
     fn queue(&self, body: &Value) -> Receiver<Receipt> {
         let order = protocol::parse(body.to_string().as_bytes()).unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
-        self.routes
-            .sender
-            .try_send(Message::Command(order, tx))
-            .unwrap();
+        self.routes.sender.try_send(Message(order, tx)).unwrap();
         rx
     }
 
@@ -237,6 +234,50 @@ fn a_save_requires_reload_after_an_external_edit_and_preserves_comments() {
     assert_eq!(r.file("write", "save")["outcome"]["state"], "complete");
     assert!(fs::read_to_string(&r.path).unwrap().contains("# lamp"));
     assert_eq!(r.file("again", "save")["file"]["state"], "Known");
+}
+
+#[test]
+fn export_tracks_the_applied_revision_while_a_save_is_stuck() {
+    let mut r = Recorder::new();
+    let (files, work, _done) = files::Files::channels();
+    r.owner.files = files;
+    let get = request(Method::Get, "/api/tuning/tuned-session.toml", vec![]);
+    let old = r.routes.answer(&get).unwrap();
+    let initial = r.owner.latest.export.clone();
+    r.accept("write", json!("save"));
+    assert!(matches!(work.try_recv(), Ok(Work::Save(_))));
+    r.now += Duration::from_secs(5);
+    r.turn();
+
+    let mut draft = r.status("")["draft"].take();
+    draft["frame_rate_hz"] = json!(80);
+    r.accept("edit", json!({"stage":draft}));
+    assert!(Arc::ptr_eq(&initial, &r.owner.latest.export));
+    r.accept("apply", json!("apply"));
+    r.configure(None);
+    assert_eq!(r.status("")["revision"], 7);
+    for command in ["save", "reload"] {
+        assert_eq!(
+            r.send(&r.command(command, json!(command)))["reason"],
+            "Busy"
+        );
+    }
+    assert!(r.owner.file_pending());
+
+    // Downloads need neither a turn of the recorder nor a file worker reply.
+    let content = r.owner.latest.export.clone();
+    let readers = Arc::strong_count(&content);
+    let first = r.routes.answer(&get).unwrap();
+    let second = r.routes.answer(&get).unwrap();
+    assert_eq!(Arc::strong_count(&content), readers + 2);
+    assert_eq!(first.status(), 200);
+    assert_eq!(
+        first.body(),
+        r.tuning.current().applied.effective_toml().as_bytes()
+    );
+    assert_eq!(second.body(), first.body());
+    assert_ne!(old.body(), first.body());
+    assert_eq!(old.body(), initial.as_bytes());
 }
 
 #[test]
