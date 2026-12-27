@@ -31,6 +31,18 @@ fn names(directory: &Path) -> Vec<String> {
     names
 }
 
+impl SessionFile {
+    /// Saves and runs `change` just before the last look at the old file.
+    fn save_then(
+        &self,
+        applied: &AppliedSession,
+        at: SystemTime,
+        change: impl FnOnce(),
+    ) -> Result<Saved, crate::SaveError> {
+        self.save_with(applied, at, change, |new, path| fs::rename(new, path))
+    }
+}
+
 struct Rig {
     _directory: tempfile::TempDir,
     root: PathBuf,
@@ -759,7 +771,7 @@ type Relink = fn(&Path);
 
 #[test]
 fn nothing_is_saved_or_reloaded_if_the_path_leads_elsewhere() {
-    let relinks: [(Relink, Option<&str>); 5] = [
+    let relinks: [(Relink, Option<&str>); 7] = [
         (
             |root| symlink("b/other.toml", root.join("current.toml")).unwrap(),
             Some("b/other.toml"),
@@ -769,6 +781,15 @@ fn nothing_is_saved_or_reloaded_if_the_path_leads_elsewhere() {
             None,
         ),
         (|_| (), None),
+        // A link that leads to itself, and one through a file.
+        (
+            |root| symlink("current.toml", root.join("current.toml")).unwrap(),
+            None,
+        ),
+        (
+            |root| symlink("b/other.toml/session.toml", root.join("current.toml")).unwrap(),
+            None,
+        ),
         // An editor that replaces the link by a file.
         (
             |root| fs::write(root.join("current.toml"), SESSION).unwrap(),
@@ -849,6 +870,89 @@ fn nothing_is_saved_or_reloaded_if_the_path_leads_elsewhere() {
         matches!(problem, SaveProblem::OtherFile(Some(_))),
         "{problem:?}"
     );
+    for target in ["session.toml", "missing"] {
+        let problem = refused(|rig| {
+            fs::remove_file(&rig.path).unwrap();
+            symlink(target, &rig.path).unwrap();
+        });
+        assert!(
+            matches!(problem, SaveProblem::OtherFile(None)),
+            "{problem:?}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_that_must_not_be_entered_is_a_problem_of_the_path() {
+    let rig = Rig::new("");
+    let private = rig.root.join("private");
+    fs::create_dir(&private).unwrap();
+    let path = private.join("session.toml");
+    fs::write(&path, SESSION).unwrap();
+    let file = SessionFile::read(&path).unwrap();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    fs::set_permissions(&private, Permissions::from_mode(0o000)).unwrap();
+    let result = file.save(&applied, at());
+    fs::set_permissions(&private, Permissions::from_mode(0o755)).unwrap();
+    // Root can enter every directory.
+    let Err(error) = result else { return };
+    assert!(matches!(error.problem, SaveProblem::Path(_)), "{error:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), SESSION);
+}
+
+/// Saves while `rename` takes the place of the last step.
+fn save_with_rename(
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> (Rig, Result<Saved, SaveProblem>) {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let result = file.save_with(&applied, at(), || (), rename);
+    assert_eq!(
+        names(&rig.root)
+            .iter()
+            .filter(|name| name.ends_with(".tmp"))
+            .count(),
+        0
+    );
+    (rig, result.map_err(|error| error.problem))
+}
+
+/// The server of a network file system can rename the file and lose the answer.
+#[test]
+fn a_file_that_is_replaced_despite_an_error_is_saved() {
+    let lost = || Err(std::io::ErrorKind::TimedOut.into());
+    let (rig, result) = save_with_rename(|new, path| {
+        fs::rename(new, path)?;
+        lost()
+    });
+    let saved = result.unwrap();
+    assert!(saved.not_synced.is_none());
+    assert!(rig.content().contains("gain_db = 4.5"));
+    assert_eq!(saved.file, rig.file());
+
+    let (rig, result) = save_with_rename(|_, _| lost());
+    let problem = result.unwrap_err();
+    assert!(matches!(problem, SaveProblem::Write(_)), "{problem:?}");
+    assert_eq!(rig.content(), SESSION);
+
+    // Neither the old nor the new content is there, or nothing can be read.
+    let changes: [fn(&Path); 3] = [
+        |path| fs::write(path, "other").unwrap(),
+        |path| fs::remove_file(path).unwrap(),
+        |path| {
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        },
+    ];
+    for change in changes {
+        let (_rig, result) = save_with_rename(|_, path| {
+            change(path);
+            lost()
+        });
+        let problem = result.unwrap_err();
+        assert!(matches!(problem, SaveProblem::Uncertain(_)), "{problem:?}");
+    }
 }
 
 #[test]
@@ -876,6 +980,16 @@ fn every_message_says_what_happened_and_what_to_do() {
             "this path does not lead to the file from the start of the session any more, but \
              nowhere. The recorder did not change the file. Put the file or the link back and \
              save again, or use Export",
+        ),
+        (
+            SaveProblem::Path(denied()),
+            "the path to the file cannot be followed: permission denied. The recorder did not \
+             change the file. Correct that and save again, or use Export",
+        ),
+        (
+            SaveProblem::Uncertain(denied()),
+            "the file could not be replaced: permission denied. It is not known whether the file \
+             changed. Look at the file and reload it, or use Export",
         ),
         (
             SaveProblem::Changed,
@@ -1055,7 +1169,8 @@ fn the_group_is_kept() {
 
 #[test]
 fn rights_are_kept_and_respected() {
-    for mode in [0o640, 0o664, 0o600] {
+    // Writing takes the last three away from everybody but root.
+    for mode in [0o640, 0o664, 0o600, 0o4750, 0o2750, 0o6755] {
         let rig = Rig::new(SESSION);
         fs::set_permissions(&rig.path, Permissions::from_mode(mode)).unwrap();
         let file = rig.file();

@@ -12,7 +12,10 @@ use cam_recorder_config::{
     AppliedSession, ConfigError, DeclaredSession, LoadedSession, MAX_DOCUMENT_BYTES, Session,
 };
 use cam_recorder_model::CameraName;
-use rustix::fs::{Access, OFlags, access};
+use rustix::{
+    fs::{Access, OFlags, access},
+    io::Errno,
+};
 
 use crate::{SessionFile, edit, rights::Rights};
 
@@ -44,7 +47,8 @@ impl fmt::Display for NotSynced {
     }
 }
 
-/// Nothing was saved, and the recorder did not change the file.
+/// The settings are not saved, and the recorder did not change the file. Only after
+/// [`SaveProblem::Uncertain`] this is not known.
 #[derive(Debug)]
 pub struct SaveError {
     /// As the operator gave it.
@@ -59,6 +63,8 @@ pub enum SaveProblem {
     Gone,
     /// The path of the operator leads to this file now, or nowhere.
     OtherFile(Option<PathBuf>),
+    /// The path of the operator cannot be followed.
+    Path(io::Error),
     /// Another program changed the file since it was read, or its rights just now.
     Changed,
     /// The file must not be written, although its directory would allow to replace it.
@@ -77,11 +83,18 @@ pub enum SaveProblem {
     Unreadable(ConfigError),
     /// The new file would not give the applied settings.
     Differs,
+    /// Replacing the file failed, and it has neither the old nor the new content or
+    /// cannot be read.
+    Uncertain(io::Error),
 }
 
 impl fmt::Display for SaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const FAULT: &str = "This is a fault of the recorder. Use Export";
+        let state = match self.problem {
+            SaveProblem::Uncertain(_) => "It is not known whether the file changed",
+            _ => "The recorder did not change the file",
+        };
         let (what, next) = match &self.problem {
             SaveProblem::Gone => (
                 "the file is gone".to_owned(),
@@ -90,6 +103,10 @@ impl fmt::Display for SaveError {
             SaveProblem::OtherFile(now) => (
                 other_file(now.as_deref()),
                 "Put the file or the link back and save again, or use Export",
+            ),
+            SaveProblem::Path(error) => (
+                format!("the path to the file cannot be followed: {error}"),
+                "Correct that and save again, or use Export",
             ),
             SaveProblem::Changed => (
                 "another program changed the file or its rights".to_owned(),
@@ -130,12 +147,12 @@ impl fmt::Display for SaveError {
                 "the new version would not give the applied settings".to_owned(),
                 FAULT,
             ),
+            SaveProblem::Uncertain(error) => (
+                format!("the file could not be replaced: {error}"),
+                "Look at the file and reload it, or use Export",
+            ),
         };
-        write!(
-            f,
-            "{}: {what}. The recorder did not change the file. {next}",
-            self.path.display()
-        )
+        write!(f, "{}: {what}. {state}. {next}", self.path.display())
     }
 }
 
@@ -158,17 +175,19 @@ impl SessionFile {
     /// `at` is the time for the comment about the last edit. A file that gives these
     /// settings already is not written.
     pub fn save(&self, applied: &AppliedSession, at: SystemTime) -> Result<Saved, SaveError> {
-        self.save_then(applied, at, || ())
+        self.save_with(applied, at, || (), |new, path| fs::rename(new, path))
     }
 
-    /// Saves and runs `before_replacing` just before the last look at the old file.
-    pub(crate) fn save_then(
+    /// Saves and runs `before_replacing` just before the last look at the old file, which
+    /// `rename` then replaces.
+    pub(crate) fn save_with(
         &self,
         applied: &AppliedSession,
         at: SystemTime,
         before_replacing: impl FnOnce(),
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<Saved, SaveError> {
-        self.replace(applied, at, before_replacing)
+        self.replace(applied, at, before_replacing, rename)
             .map_err(|problem| SaveError {
                 path: self.loaded.opened.clone(),
                 problem,
@@ -180,6 +199,7 @@ impl SessionFile {
         applied: &AppliedSession,
         at: SystemTime,
         before_replacing: impl FnOnce(),
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<Saved, SaveProblem> {
         let path = self.path();
         let old = self.unchanged()?;
@@ -215,10 +235,13 @@ impl SessionFile {
                 options.mode(0o600).open(path)
             })
             .map_err(SaveProblem::Write)?;
-        rights.give_to(new.as_file()).map_err(SaveProblem::Rights)?;
-        new.write_all(text.as_bytes())
-            .and_then(|()| new.as_file().sync_all())
+        // Only the file itself has errors without the temporary name.
+        new.as_file()
+            .write_all(text.as_bytes())
             .map_err(SaveProblem::Write)?;
+        // Writing takes some rights away, such as the bits that set the user or the group.
+        rights.give_to(new.as_file()).map_err(SaveProblem::Rights)?;
+        new.as_file().sync_all().map_err(SaveProblem::Write)?;
         let written = read_again(new.as_file_mut())?;
         // The session keeps the recording directory that it found at the start, also if
         // a link leads to another one now.
@@ -233,8 +256,14 @@ impl SessionFile {
         if self.writable(&self.unchanged()?)? != rights {
             return Err(SaveProblem::Changed);
         }
-        new.persist(path)
-            .map_err(|error| SaveProblem::Write(error.error))?;
+        match rename(new.path(), path) {
+            Ok(()) => new.disable_cleanup(true),
+            Err(error) => {
+                // Without its temporary name, the new file cannot take the place later.
+                drop(new);
+                self.check_replaced(&written, error)?;
+            }
+        }
         let synced = File::open(directory).and_then(|directory| directory.sync_all());
         let loaded = LoadedSession {
             path: path.to_owned(),
@@ -257,39 +286,54 @@ impl SessionFile {
         match fs::canonicalize(opened) {
             Ok(now) if now == self.path() => Ok(()),
             Ok(now) => Err(SaveProblem::OtherFile(Some(now))),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(SaveProblem::Read(error)),
-            Err(_) if opened != self.path() && fs::symlink_metadata(self.path()).is_ok() => {
+            Err(error) if !leads_nowhere(&error) => Err(SaveProblem::Path(error)),
+            // The file is still there, or a link took its place.
+            Err(_) if fs::symlink_metadata(self.path()).is_ok() => {
                 Err(SaveProblem::OtherFile(None))
             }
             Err(_) => Err(SaveProblem::Gone),
         }
     }
 
+    /// Whether the file is replaced although this failed with `error`. The server of a
+    /// network file system can rename a file and lose the answer.
+    fn check_replaced(&self, written: &[u8], error: io::Error) -> Result<(), SaveProblem> {
+        let has = |content| matches!(self.open_with(content), Ok(Some(_)));
+        if has(written) {
+            Ok(())
+        } else if has(&self.loaded.source) {
+            Err(SaveProblem::Write(error))
+        } else {
+            Err(SaveProblem::Uncertain(error))
+        }
+    }
+
     /// Opens the file if it still has the content that was read.
     fn unchanged(&self) -> Result<File, SaveProblem> {
-        let path = self.path();
         self.check_path()?;
+        self.open_with(&self.loaded.source)?
+            .ok_or(SaveProblem::Changed)
+    }
+
+    /// Opens the file if it has exactly this content.
+    fn open_with(&self, expected: &[u8]) -> Result<Option<File>, SaveProblem> {
         // Opening a pipe would wait for its writer.
         let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits();
         let file = File::options()
             .read(true)
             .custom_flags(flags as i32)
-            .open(path)
+            .open(self.path())
             .map_err(unreadable)?;
         let metadata = file.metadata().map_err(unreadable)?;
-        if !metadata.is_file() || metadata.len() != self.loaded.source.len() as u64 {
-            return Err(SaveProblem::Changed);
+        if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+            return Ok(None);
         }
-        let mut content = Vec::with_capacity(self.loaded.source.len());
+        let mut content = Vec::with_capacity(expected.len());
         (&file)
-            .take(self.loaded.source.len() as u64 + 1)
+            .take(expected.len() as u64 + 1)
             .read_to_end(&mut content)
             .map_err(unreadable)?;
-        if content == self.loaded.source {
-            Ok(file)
-        } else {
-            Err(SaveProblem::Changed)
-        }
+        Ok((content == expected).then_some(file))
     }
 
     /// The rights of the file if it may be written.
@@ -303,9 +347,20 @@ impl SessionFile {
     }
 }
 
+/// Whether a path ends at something that is missing, at a file in place of a directory
+/// or in a circle of links.
+fn leads_nowhere(error: &io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(error),
+        Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP)
+    )
+}
+
 fn unreadable(error: io::Error) -> SaveProblem {
-    match error.kind() {
-        io::ErrorKind::NotFound => SaveProblem::Gone,
+    match Errno::from_io_error(&error) {
+        Some(Errno::NOENT) => SaveProblem::Gone,
+        // A link took the place of the file just now.
+        Some(Errno::LOOP) => SaveProblem::Changed,
         _ => SaveProblem::Read(error),
     }
 }
