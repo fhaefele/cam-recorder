@@ -12,7 +12,9 @@ home=$(printf %s "$HOME" | sed 's/[].[*^$\\]/\\&/g')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export HOME="$work/home"
-unset XDG_DATA_HOME
+export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config" ZDOTDIR="$HOME"
+export XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state" XDG_RUNTIME_DIR="$HOME/run"
+export XDG_DATA_DIRS="$HOME/data" XDG_CONFIG_DIRS="$HOME/etc"
 mkdir "$HOME" "$work/old" "$work/new"
 
 fail() {
@@ -71,7 +73,7 @@ expect() {
     esac
     for command in "$release"/cam-recorder*; do
         command=$(basename "$command")
-        version=$("$command" --version) || fail "$command fails"
+        version=$("$HOME/.local/bin/$command" --version) || fail "$command fails"
         case $version in
         "$command "*) ;;
         *) fail "$command does not print its version" ;;
@@ -80,8 +82,8 @@ expect() {
 }
 
 export PATH="$HOME/.local/bin:$PATH"
-installer=cam-recorder-install
-"$release/$installer" install --non-interactive "$release"
+installer="$HOME/.local/bin/cam-recorder-install"
+"$release/cam-recorder-install" install --non-interactive "$release"
 expect "$old"
 "$installer" install --non-interactive "$new"
 expect "$new"
