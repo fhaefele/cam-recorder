@@ -81,6 +81,7 @@ dependencies = [
  "cam-recorder-cli",
  "cam-recorder-config",
  "cam-recorder-events",
+ "cam-recorder-install",
  "cam-recorder-model",
  "cam-recorder-output",
  "cam-recorder-requests",
@@ -108,6 +109,7 @@ name = "cam-recorder-cli"
 version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-events",
+ "cam-recorder-install",
  "cam-recorder-recording",
  "clap",
  "clap_complete",
@@ -238,6 +240,7 @@ dependencies = [
  "cam-recorder-cli",
  "cam-recorder-events",
  "clap",
+ "libc",
  "serde_json",
  "tempfile",
 ]

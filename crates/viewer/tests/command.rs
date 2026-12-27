@@ -35,10 +35,9 @@ fn refused(arguments: &[&str]) -> String {
 fn version_names_the_command_and_release() {
     let output = viewer(&["--version"]);
     assert!(output.status.success());
-    assert_eq!(
-        text(&output.stdout),
-        concat!("cam-recorder-viewer ", env!("CARGO_PKG_VERSION"), "\n")
-    );
+    let version = concat!("cam-recorder-viewer ", env!("CARGO_PKG_VERSION"));
+    let expected = format!("{version}\ncommit {}\n", "0".repeat(40));
+    assert_eq!(text(&output.stdout), expected);
 }
 
 #[test]
@@ -118,7 +117,6 @@ fn commands_without_their_work_fail_and_say_so() {
             &["b.h5", "--port", "0", "a.h5", "--no-browser"],
             "this version cannot play",
         ),
-        (&["self", "update"], "there is no release source yet"),
         // The last one of a repeated option counts.
         (
             &[
@@ -131,7 +129,6 @@ fn commands_without_their_work_fail_and_say_so() {
             ],
             "this version cannot play",
         ),
-        (&["update"], "there is no release source yet"),
     ] {
         let output = viewer(arguments);
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
@@ -139,6 +136,34 @@ fn commands_without_their_work_fail_and_say_so() {
         let errors = text(&output.stderr);
         assert!(errors.starts_with("cam-recorder-viewer"), "{errors}");
         assert!(errors.contains(reason), "{errors}");
+    }
+}
+
+#[test]
+fn an_update_needs_an_installation() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = if cfg!(target_os = "linux") {
+        "no version is installed in "
+    } else {
+        "Replace its file with the one of the new release"
+    };
+    for arguments in [
+        &["self", "update"][..],
+        &["update", "--check"],
+        &["self", "repair"],
+    ] {
+        let mut command = command(arguments);
+        command.env("HOME", home.path()).env_remove("XDG_DATA_HOME");
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        let errors = text(&output.stderr);
+        assert!(
+            errors.starts_with("cam-recorder-viewer self: error: "),
+            "{errors}"
+        );
+        assert!(errors.contains(expected), "{errors}");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
     }
 }
 

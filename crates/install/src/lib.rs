@@ -52,6 +52,8 @@
 //!   before it begins.
 //! - A release is read completely and compared with its manifest before anything
 //!   is changed.
+//! - All programs of a version print the commit that they were built from. A version
+//!   becomes active only if that is the same for all, also for the camera program.
 //! - The camera program is built before anything changes, from the source of the
 //!   commit that the new version comes from. Without it, the installed version
 //!   stays on a computer with cameras.
@@ -67,9 +69,9 @@
 //!
 //! # What is not protected
 //!
-//! - Linux hides what a program with special rights runs. Only the installer calls
-//!   [`keep_version_in_use`] so far, so an update can delete the version of another
-//!   program that runs with such rights.
+//! - Linux hides what a program with special rights runs. The camera program does not
+//!   hold its version itself. The recorder that starts it does, so only a camera
+//!   program with such rights that outlives its recorder can lose its version.
 //! - A program that Linux hides waits for the lock of its version while an installer
 //!   looks at that. If the installer then deletes the version before the program has
 //!   the lock, the program loses its files.

@@ -24,6 +24,7 @@ cam-recorder-cli = { path = "crates/cli" }
 cam-recorder-config = { path = "crates/config" }
 cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
+cam-recorder-install = { path = "crates/install" }
 cam-recorder-model = { path = "crates/model" }
 cam-recorder-output = { path = "crates/output" }
 cam-recorder-recording = { path = "crates/recording" }
