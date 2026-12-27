@@ -37,6 +37,7 @@ pub const PROGRAM: &str = env!("CARGO_BIN_EXE_cam-recorder-camera-simulation");
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a test can choose about its session.
+#[derive(Clone)]
 pub struct Setup {
     pub incidents: Vec<Incident>,
     pub faults: Vec<PlannedFault>,
@@ -46,6 +47,7 @@ pub struct Setup {
     pub pre: u32,
     pub post: u32,
     pub capacity: u32,
+    pub auto_recovery: bool,
     pub keyboard: bool,
     pub front: bool,
     pub limits: Limits,
@@ -68,6 +70,7 @@ impl Default for Setup {
             pre: 5,
             post: 10,
             capacity: 2,
+            auto_recovery: false,
             keyboard: true,
             front: false,
             limits: Limits::default(),
@@ -186,7 +189,7 @@ impl Setup {
              [recording]\ndirectory = \"{}\"\npre_trigger_frames = {}\n\
              post_trigger_frames = {}\nrecording_capacity = {}\nfilename = \"take\"\n\
              keyboard_enabled = {}\nfront_gpio_enabled = {}\nfront_gpio_debounce_ms = 2\n\
-             acknowledgement_pulse_ms = {}\nauto_recovery = false\n",
+             acknowledgement_pulse_ms = {}\nauto_recovery = {}\n",
             self.rate_hz,
             takes.display(),
             self.pre,
@@ -195,6 +198,7 @@ impl Setup {
             self.keyboard,
             self.front,
             self.pulse_ms,
+            self.auto_recovery,
         );
         for (index, camera) in CameraName::ALL.into_iter().take(self.cameras).enumerate() {
             text += &format!(
