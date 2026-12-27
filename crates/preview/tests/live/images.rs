@@ -215,7 +215,7 @@ fn live_focus_follows_the_native_region_independently_of_display_and_crop() {
     );
     assert_eq!(post(recorder.port, &display).status, 200);
     // Neither the reduced whole image nor this native crop contains the edge.
-    tab.wish = "&crop=camera1:0,0,8,8".into();
+    tab.wish = "&crop=camera1:0,0,8,8&histogram=camera1".into();
     let end = std::time::Instant::now() + crate::recorder::PATIENCE;
     loop {
         assert!(std::time::Instant::now() < end, "no focus reading");
@@ -226,6 +226,10 @@ fn live_focus_follows_the_native_region_independently_of_display_and_crop() {
             continue;
         };
         assert_eq!(camera["region"]["width"], 8);
+        // Contrast sees a uniform 16 × 8 thumbnail, but the unreduced
+        // focus region sees the single bright column at x = 31.
+        assert_eq!(camera["histogram"][64], 16 * 8);
+        assert!(camera.get("auto_clahe").is_none());
         assert!(camera["age_ms"].as_f64().unwrap() >= 0.0);
         assert_eq!(reading["quality"], "reliable");
         assert_eq!(reading["revision"], "1");

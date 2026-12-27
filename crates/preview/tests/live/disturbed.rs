@@ -93,17 +93,23 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
 #[ignore = "needs a Chromium"]
 fn the_viewing_rate_starts_over_after_a_stale_image() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
-    let mut browser = start(&recorder, "");
+    let mut browser = start(&recorder, "?panel=adjustments");
+    let automatic = "[...document.querySelectorAll('#auto-hdr, #auto-clahe')]";
     browser.run(
         "window.viewing = () => [...document.querySelectorAll('.card .rate')]
            .map(rate => Number(rate.textContent.match(/Viewing ([0-9.]+) fps/)[1])); 0",
     );
     let live = "viewing().length === 2 && viewing().every(rate => rate > 0)";
     browser.wait_for(live);
+    browser.wait_for(&format!("{automatic}.every(button => !button.disabled)"));
 
     // Keep delivering distinct groups, but the first camera's image is already old.
     browser.run("window.answer = withHeader(header => header.cameras[0].age_ms = 2000); 0");
     browser.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    assert_eq!(
+        browser.run(&format!("{automatic}.every(button => button.disabled)")),
+        true
+    );
     let rates = browser.run("viewing()");
     assert_eq!(rates[0].as_f64(), Some(0.0));
     assert!(rates[1].as_f64().unwrap() > 0.0);
@@ -121,6 +127,7 @@ fn the_viewing_rate_starts_over_after_a_stale_image() {
     browser.wait_for("window.firstRate !== undefined");
     assert_eq!(browser.run("window.firstRate").as_f64(), Some(0.0));
     browser.wait_for(live);
+    browser.wait_for(&format!("{automatic}.every(button => !button.disabled)"));
 
     browser.run("window.answer = () => Promise.reject(TypeError('disconnected')); 0");
     browser.wait_for(&link("lost"));
@@ -642,6 +649,14 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     // Keep the accepted reset reply in flight. A second viewer changes the camera.
     let mut second = start(&recorder, "?panel=focus");
     second.wait_for(peak);
+    second.run(
+        "window.answer = (url, next) => {
+           if (url.startsWith('/api/live')) {
+             window.seenVersion = Number(new URL(url, location.href).searchParams.get('version'));
+           }
+           return next();
+         }; 0",
+    );
     first.run(
         "window.answer = async (url, next) => {
            const response = await next();
@@ -655,6 +670,11 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     first.click("#focus-reset");
     first.wait_for("window.reset === 'true'");
     assert_eq!(first.run(empty), true);
+    // The second page needs the new revision to make a valid edit.
+    second.wait_for(&format!(
+        "window.seenVersion >= {}",
+        recorder.state()["version"]
+    ));
     second.click(".card:nth-child(2) .view");
     second.wait_for("document.querySelector('#focus-quality').textContent === 'Too dark'");
     assert_eq!(text(&mut second, "#focus-peak"), "—");

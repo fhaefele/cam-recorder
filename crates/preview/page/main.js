@@ -50,7 +50,7 @@ const connection = new Connection({
     if (!stage.draw(images)) return;
     focus.render();
     display.drawn(displayVersion);
-    display.source(images.find(({name}) => name === stage.selected));
+    display.source(stage.selectedCard?.isFresh ? images.find(({name}) => name === stage.selected) : null);
   },
 });
 
@@ -94,6 +94,7 @@ function showState() {
     : link === 'lost' ? 'disconnected'
     : state?.failure ? 'the preview has stopped' : null;
   stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
+  if (!stage.selectedCard?.isFresh) display.source(null);
   focus.select(reason);
 
   const {items, isProblem} = headline(link);

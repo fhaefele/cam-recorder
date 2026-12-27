@@ -100,6 +100,11 @@ class LiveCard extends Card {
     return this.times.at(-1) - this.times[0] >= LEAST_SPAN_MS ? rate : 0;
   }
 
+  /** Source measurements are usable only for a currently live image. */
+  get isFresh() {
+    return this.taken !== null && !this.isMissing && !this.element.hasAttribute('data-stale');
+  }
+
   /** Returns whether the image counts towards the live viewing rate. */
   showAge(target, reason, problem) {
     this.target = target;
