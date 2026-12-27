@@ -68,8 +68,8 @@ pub enum FromCameras {
     PoolReturned(Result<(), CameraError>),
     AcknowledgementRaised(Result<Switched, CameraError>),
     AcknowledgementLowered(Result<Switched, CameraError>),
-    /// `None` if this process did not touch the pulses or the outputs, so that
-    /// they are as before.
+    /// The last message. A request that has no answer until then gets none any more. `None`
+    /// if this process did not touch the pulses or the outputs, so that they are as before.
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
