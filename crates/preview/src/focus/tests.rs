@@ -3,7 +3,7 @@ use crate::simulation::{Cameras, settings};
 use cam_recorder_model::CameraName::{Camera1, Camera4};
 
 fn camera(format: PixelFormat, width: u64, height: u64) -> Cameras {
-    let settings = settings(&[(1, width, height, 90)], format, 100, "");
+    let settings = settings(&[(1, width, height, 90), (4, 16, 8, 0)], format, 100, "");
     Cameras::new(&settings, 1)
 }
 
