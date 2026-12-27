@@ -1,10 +1,26 @@
 //! What is installed, for a command that looks at it and records nothing.
 
+use std::fmt::Display;
+
 use cam_recorder_model::PixelFormat;
 
 use crate::{
     BoardConnection, BoardFacts, CameraError, CameraLimits, PciLink, ReleaseReport, wire_struct,
 };
+
+/// The only model that a recording accepts.
+pub const CAMERA_MODEL: &str = "a2A2448-210cm";
+
+/// Refuses a camera of another model than [`CAMERA_MODEL`]. `camera` is its name in the error.
+pub fn check_camera_model(camera: impl Display, model: &str) -> Result<(), CameraError> {
+    if model == CAMERA_MODEL {
+        return Ok(());
+    }
+    Err(CameraError::failed(format_args!(
+        "unsupported camera model {model} of {camera}, expected {CAMERA_MODEL}, connect such a \
+         camera instead"
+    )))
+}
 
 /// The only message of a process that looks for cameras.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +43,7 @@ pub struct Inventory {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoundCamera {
     pub serial: String,
+    /// See [`check_camera_model`]. A search shows cameras of every model.
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,

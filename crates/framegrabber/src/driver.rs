@@ -12,8 +12,8 @@ use basler_framegrabber::{
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened, ReleaseReport,
-    RequestedCamera, driver_buffers,
+    CAMERA_MODEL, CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened,
+    ReleaseReport, RequestedCamera, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
@@ -33,7 +33,6 @@ const BOARD_AND_CAMERAS: Duration = Duration::from_secs(10);
 /// What a search or a cleanup keeps of its time to give the board back and to report. Without
 /// that the process would end itself, and the cameras that it has found would be lost.
 const GIVING_BACK: Duration = Duration::from_secs(2);
-const CAMERA_MODEL: &str = "a2A2448-210cm";
 /// The board that the library opens, as the number for the vendor's tool. A cleanup and a
 /// discovery have no settings that could name it.
 const OPENED_BOARD: u64 = 0;
@@ -324,12 +323,7 @@ fn connected<'a>(
         let camera = camera.ok_or_else(|| CameraError::CamerasMissing {
             missing: vec![request.hardware_id.clone()],
         })?;
-        if camera.model != CAMERA_MODEL {
-            return Err(CameraError::failed(format_args!(
-                "unsupported camera model {} of {name}, expected {CAMERA_MODEL}",
-                camera.model
-            )));
-        }
+        check_camera_model(name, &camera.model)?;
         let channel = camera.dma;
         Ok((name, Connected { channel, request }))
     };

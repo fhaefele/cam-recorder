@@ -305,7 +305,7 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
     );
     check(
         &|fake| fake.state().cameras[1].model = "Another".to_owned(),
-        "unsupported camera model Another of camera2, expected a2A2448-210cm",
+        "unsupported camera model Another of camera2, expected a2A2448-210cm, connect such a camera",
     );
     check(
         &|fake| {
