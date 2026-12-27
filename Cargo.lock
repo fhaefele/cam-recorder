@@ -135,6 +135,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-recording"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-model",
+ "flate2",
+ "proptest",
+ "rust-hdf5",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "cam-recorder-requests"
 version = "1.0.0-dev"
 dependencies = [
@@ -148,7 +164,11 @@ dependencies = [
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-recording",
  "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -276,6 +296,15 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "zlib-rs",
+]
 
 [[package]]
 name = "getrandom"
@@ -460,6 +489,15 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rust-hdf5"
+version = "0.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "378fc293e308396c94f64223ed0dfc58f206f2e8a509e4d87d5263f196e5b40a"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rustix"
@@ -665,6 +703,12 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
