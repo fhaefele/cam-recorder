@@ -235,6 +235,8 @@ pub struct CameraProcess<'a> {
     expected: Expectations,
     failure: Option<Failure>,
     open_requested: bool,
+    /// From the answer to a start until the answer to its stop.
+    is_capturing: bool,
     /// The times of the capture that was started last.
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
@@ -293,6 +295,7 @@ impl<'a> CameraProcess<'a> {
             expected: Expectations::default(),
             failure: None,
             open_requested: false,
+            is_capturing: false,
             running: CaptureTimes::default(),
             requested: None,
             stopping: Duration::ZERO,
@@ -635,6 +638,7 @@ impl<'a> CameraProcess<'a> {
                 // An error can also mean that an earlier capture goes on.
                 if result.is_ok() {
                     self.has_used_board = true;
+                    self.is_capturing = true;
                     self.running = requested;
                     let is_ending = [Operation::Stop, Operation::Close]
                         .iter()
@@ -652,6 +656,7 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Stopped(result) => {
                 self.answered(Operation::Stop, arrived)?;
+                self.is_capturing = false;
                 Event::Stopped(result)
             }
             FromCameras::PoolReturned { handover, result } => {
@@ -697,6 +702,10 @@ impl<'a> CameraProcess<'a> {
                 return Ok(None);
             }
             FromCameras::Group(group) => {
+                // The first ones can come before the answer to the start.
+                if !self.is_capturing && !self.expected.can_answer(Operation::Start, arrived) {
+                    return Err("a group outside of a capture".to_owned());
+                }
                 self.expected.renew(Operation::DeliverGroup, arrived);
                 Event::Group(self.accept(group, at)?)
             }
