@@ -7,7 +7,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
-    MonotonicNanos, PulseReading, StartCapture, StopCapture, ToCameras,
+    MonotonicNanos, PulseReading, QuietBoundaries, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
@@ -268,6 +268,81 @@ fn a_slow_reading_of_the_front_input_says_nothing_after_its_capture() {
     stopped(&mut recorder, &pool);
     std::thread::sleep(slow);
     assert_eq!(recorder.until_now(), []);
+}
+
+/// A transfer that takes long shows nowhere, so the counts look final before it ends.
+#[test]
+fn images_that_are_still_on_their_way_are_not_lost() {
+    let bench = Bench::new();
+    let late = [Camera1, Camera2].map(|camera| Incident::LateImage {
+        camera,
+        pulse: 1,
+        by: Duration::from_millis(250),
+    });
+    let slow = Fault::Slow(Duration::from_millis(350));
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: late.into(),
+        faults: vec![PlannedFault::new(Step::StopAcquisition, slow)],
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 100, START);
+    bench.wait_for_board("pulses", |board| board.pulses_running);
+    std::thread::sleep(Duration::from_millis(30));
+    recorder.send(ToCameras::Stop(STOP));
+    let end = loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => break end.unwrap(),
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(Ok(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(end.boundaries.settled() && pulses(&end) > 0);
+    for camera in end.boundaries.later.cameras.values() {
+        assert_eq!(camera.received, pulses(&end));
+    }
+}
+
+/// A camera that skips pulses makes each stop a little longer, but the counts are final
+/// long before the limit.
+#[test]
+fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
+    let skipped = Incident::SkippedPulse {
+        camera: Camera2,
+        pulse: 4,
+    };
+    let latest = QuietBoundaries::LATEST_IMAGE;
+    for (incidents, missing) in [(vec![], 0), (vec![skipped], 1)] {
+        let mut recorder = Recorder::start(Script {
+            incidents,
+            ..Script::default()
+        });
+        let pool = recorder.default_capture(&request(2));
+        for _ in 0..8 {
+            recorder.group(&pool);
+        }
+        let begin = Instant::now();
+        // One more group than the other camera has images for would be a fault.
+        recorder.send(ToCameras::Stop(STOP));
+        let end = loop {
+            match recorder.next() {
+                FromCameras::Stopped(end) => break end.unwrap(),
+                FromCameras::Group(group) => {
+                    drop(accept(&pool, group));
+                    recorder.grant(&pool);
+                }
+                FromCameras::Fault(_) if missing > 0 => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let took = begin.elapsed();
+        assert_eq!(took >= latest, missing > 0, "{took:?}");
+        assert!(took < STOP.limit / 2, "{took:?}");
+        assert!(end.boundaries.is_complete && end.boundaries.is_none_on_its_way);
+        let received = end.boundaries.later.cameras[&Camera2].received;
+        assert_eq!(received + missing, pulses(&end));
+    }
 }
 
 /// The cameras still run then, so nothing else may begin.

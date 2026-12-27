@@ -455,7 +455,7 @@ impl<C: Cameras> Open<C> {
             Err(NotOn::Refused(error)) => return Err(error),
             Err(NotOn::Failed { error, off }) => return Err(still_on(error, *off)),
         }
-        capture.expect_images();
+        capture.expect_images(&boundaries);
         capture
             .announce(boundaries)
             .map_err(|error| still_on(error, shared.outputs.turn_off(Output::Pulses)))

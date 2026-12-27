@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     io,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
@@ -79,6 +79,8 @@ struct Context<C: Cameras> {
     waits: AtomicU64,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
+    /// The count of the pulses before the first one of this capture.
+    count_before: OnceLock<u64>,
 }
 
 /// What the recorder has been told.
@@ -95,6 +97,16 @@ struct Delivered {
     sent: u64,
     /// Taken from the driver, and neither in a group nor in a fault yet.
     in_hand: u64,
+    /// In a fault, because they cannot be used.
+    failed: u64,
+}
+
+/// One reading of all counts.
+#[derive(Debug)]
+struct Counts {
+    reading: BoundaryReading,
+    /// Whether each camera has made as many images as pulses came.
+    all_answered: bool,
 }
 
 /// Who hears about an error of the capture thread.
@@ -132,6 +144,7 @@ impl<C: Cameras> Capture<C> {
             ending: AtomicBool::new(false),
             waits: AtomicU64::new(0),
             pulses_since: Mutex::new(None),
+            count_before: OnceLock::new(),
         });
         let mut capture = Self {
             context,
@@ -198,15 +211,17 @@ impl<C: Cameras> Capture<C> {
             if !self.context.sleep(self.context.quiet) {
                 return QuietBoundaries {
                     earlier: None,
-                    later: earlier,
+                    later: earlier.reading,
                     is_complete: false,
+                    is_none_on_its_way: false,
                 };
             }
             let counted = self.context.waits.load(SeqCst) != waits || self.has_delivered();
             let later = self.context.read_counts(false);
             let boundaries = QuietBoundaries {
-                earlier: Some(earlier),
-                later: later.clone(),
+                earlier: Some(earlier.reading),
+                is_none_on_its_way: later.is_none_on_its_way(stopped),
+                later: later.reading.clone(),
                 is_complete: counted,
             };
             if boundaries.settled() || Instant::now() >= give_up {
@@ -238,7 +253,8 @@ impl<C: Cameras> Capture<C> {
         let last = LastCounts {
             boundaries: QuietBoundaries {
                 earlier: quiet.earlier,
-                later,
+                is_none_on_its_way: later.is_none_on_its_way(stopped),
+                later: later.reading,
                 is_complete: has_ended,
             },
             // Last, because the driver can still lose an image of the last pulses.
@@ -269,8 +285,13 @@ impl<C: Cameras> Capture<C> {
         self.counters = None;
     }
 
-    /// The pulses have started, so silence of all cameras is a fault.
-    pub fn expect_images(&self) {
+    /// The pulses have started, so from now on they are counted, and silence of all cameras
+    /// is a fault. `before` has the counts from before the first pulse.
+    pub fn expect_images(&self, before: &QuietBoundaries) {
+        if let Ok(count) = before.later.pulse_count {
+            // Only the first start of a capture counts.
+            let _ = self.context.count_before.set(count);
+        }
         *self.context.pulses_since() = Some(Instant::now());
     }
 
@@ -321,6 +342,14 @@ fn wait_until(give_up: Instant, is_true: impl Fn() -> bool) -> bool {
         thread::sleep(Duration::from_millis(1));
     }
     true
+}
+
+impl Counts {
+    /// Whether no image can come any more after the pulses have `stopped`. Nothing shows an
+    /// image that is being transferred, so a missing one has some time to come.
+    fn is_none_on_its_way(&self, stopped: Instant) -> bool {
+        self.all_answered || stopped.elapsed() >= QuietBoundaries::LATEST_IMAGE
+    }
 }
 
 impl<C: Cameras> Drop for Capture<C> {
@@ -377,7 +406,7 @@ impl<C: Cameras> Context<C> {
     }
 
     /// After the last reading nothing of this capture is sent any more.
-    fn read_counts(&self, is_last: bool) -> BoundaryReading {
+    fn read_counts(&self, is_last: bool) -> Counts {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
         let cameras = self.names.iter();
@@ -389,18 +418,34 @@ impl<C: Cameras> Context<C> {
             sent.images.clone()
         };
         let pulse_count = self.cameras.pulse_count();
+        // Before the first pulse no image is expected.
+        let pulses = self.count_before.get().zip(pulse_count.as_ref().ok());
+        // The counter has at least 16 bits and wraps.
+        let pulses = pulses.map(|(before, count)| count.wrapping_sub(*before) as u16);
+        let mut all_answered = true;
         let cameras = waiting.into_iter().map(|(camera, waiting)| {
             let delivered = delivered[&camera];
             let queued = waiting.map(|waiting| waiting + delivered.in_hand);
+            if let Some(pulses) = pulses {
+                let lost = self.cameras.lost_images(camera);
+                let known = queued.as_ref().ok().zip(lost.ok());
+                let made =
+                    known.map(|(queued, lost)| delivered.sent + delivered.failed + queued + lost);
+                all_answered &= made.map(|made| made as u16) == Some(pulses);
+            }
             let deliveries = Deliveries {
                 received: delivered.sent,
                 queued,
             };
             (camera, deliveries)
         });
-        BoundaryReading {
+        let reading = BoundaryReading {
             cameras: cameras.collect(),
             pulse_count,
+        };
+        Counts {
+            reading,
+            all_answered,
         }
     }
 
@@ -435,6 +480,7 @@ impl<C: Cameras> Context<C> {
             for (camera, _) in fault.images() {
                 let images = sent.images.entry(camera).or_default();
                 images.in_hand = 0;
+                images.failed += 1;
             }
             self.shared.out.send(FromCameras::Fault(fault));
         }
