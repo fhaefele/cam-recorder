@@ -11,7 +11,7 @@
 set -eu
 
 fail() {
-    echo "install.sh: error: $*. Nothing was changed" >&2
+    echo "install.sh: error: $*. No program or command was changed" >&2
     exit 1
 }
 

@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     Error,
+    disk::HeldLock,
     installation::LOCK,
     manifest::{CAMERA_PROGRAM, CameraProgram, FileRecord, MANIFEST, Manifest},
     versions::{VERSIONS, is_count, is_version_name, read_manifest},
@@ -87,10 +88,11 @@ fn is_installed(directory: &Path) -> bool {
             .is_some_and(|root| root.join(LOCK).is_file())
 }
 
-static HELD: Mutex<Option<File>> = Mutex::new(None);
+static HELD: Mutex<Option<HeldLock>> = Mutex::new(None);
 
 /// Keeps the installed version of this program from being deleted by an update
-/// until the program ends. Every installed program calls this when it starts.
+/// until the program ends. A program calls this when it starts. So far only the
+/// installer does.
 ///
 /// An update also looks for running programs, but Linux hides from it what a
 /// program with special rights runs.
@@ -100,20 +102,20 @@ static HELD: Mutex<Option<File>> = Mutex::new(None);
 pub fn keep_version_in_use() {
     if let Ok(program) = this_program()
         && let Some(directory) = program.parent()
-        && let Some(file) = lock_version(directory)
+        && let Some(lock) = lock_version(directory)
     {
-        *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+        *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(lock);
     }
 }
 
-pub(crate) fn lock_version(directory: &Path) -> Option<File> {
+pub(crate) fn lock_version(directory: &Path) -> Option<HeldLock> {
     if !is_installed(directory) {
         return None;
     }
-    let file = File::open(directory.join(MANIFEST)).ok()?;
+    let lock = HeldLock(File::open(directory.join(MANIFEST)).ok()?);
     for _ in 0..20 {
-        match file.try_lock_shared() {
-            Ok(()) => return Some(file),
+        match lock.0.try_lock_shared() {
+            Ok(()) => return Some(lock),
             // An installer looks whether the version is in use, which is short.
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
             Err(TryLockError::Error(_)) => return None,

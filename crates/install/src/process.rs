@@ -1,15 +1,21 @@
 //! Running other programs with a time limit.
 
 use std::{
+    ffi::CString,
     io::{self, ErrorKind, Read},
-    os::unix::process::CommandExt,
+    os::unix::{ffi::OsStrExt, process::CommandExt},
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
+    ptr,
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, getpid, getppid, kill_process_group, set_parent_process_death_signal},
+};
 
 const PAUSE: Duration = Duration::from_millis(10);
 const LONGEST_OUTPUT: u64 = 16 << 20;
@@ -28,7 +34,8 @@ pub(crate) enum Failure {
 }
 
 /// Runs a program that gets no input, in a process group of its own. On the time
-/// limit, everything that it started ends with it.
+/// limit, everything that it started ends with it. If this process ends, the
+/// program ends too.
 pub(crate) fn run(command: &mut Command, limit: Duration) -> Result<Finished, Failure> {
     run_into(command, Stdio::piped(), limit)
 }
@@ -39,12 +46,29 @@ pub(crate) fn run_into(
     output: Stdio,
     limit: Duration,
 ) -> Result<Finished, Failure> {
-    let deadline = Instant::now() + limit;
+    prepare(command, output);
+    wait_for(command, limit)
+}
+
+/// Asks a program for its version, like [`run`].
+pub(crate) fn run_for_version(path: &Path, limit: Duration) -> Result<Finished, Failure> {
+    let mut command = Command::new(path);
+    prepare(&mut command, Stdio::piped());
+    start_exactly(&mut command, path).map_err(Failure::Start)?;
+    wait_for(&mut command, limit)
+}
+
+fn prepare(command: &mut Command, output: Stdio) {
     command
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(Stdio::piped())
         .process_group(0);
+    end_with_this_thread(command);
+}
+
+fn wait_for(command: &mut Command, limit: Duration) -> Result<Finished, Failure> {
+    let deadline = Instant::now() + limit;
     let mut child = start(command, deadline).map_err(Failure::Start)?;
     let output = child.stdout.take().map(collect);
     let errors = child.stderr.take().map(collect);
@@ -110,4 +134,39 @@ fn start(command: &mut Command, deadline: Instant) -> io::Result<Child> {
             result => return result,
         }
     }
+}
+
+/// Lets the system end the program when the thread ends that starts it, because
+/// Ctrl+C does not reach another process group. The thread has to wait for it.
+fn end_with_this_thread(command: &mut Command) {
+    let parent = getpid();
+    let prepare = move || {
+        set_parent_process_death_signal(Some(Signal::KILL))?;
+        // It may have ended before that.
+        if getppid() == Some(parent) {
+            Ok(())
+        } else {
+            Err(Errno::SRCH.into())
+        }
+    };
+    // SAFETY: Between fork and exec, this makes only two system calls and
+    // allocates nothing.
+    unsafe { command.pre_exec(prepare) };
+}
+
+/// Starts the program here and not with the standard library, which after other
+/// preparations gives a program for another kind of computer to the shell.
+fn start_exactly(command: &mut Command, path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let execute = move || {
+        let arguments = [path.as_ptr(), c"--version".as_ptr(), ptr::null()];
+        // SAFETY: The texts and the list of them end with a zero and live until
+        // this returns, which it only does after an error.
+        unsafe { libc::execv(path.as_ptr(), arguments.as_ptr()) };
+        Err(io::Error::last_os_error())
+    };
+    // SAFETY: Between fork and exec, this makes only one system call and allocates
+    // nothing.
+    unsafe { command.pre_exec(execute) };
+    Ok(())
 }

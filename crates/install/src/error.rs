@@ -54,7 +54,8 @@ pub enum Error {
     },
     /// A path of the installation leads to something that no installer creates.
     Unexpected(PathBuf),
-    NotInstalled,
+    /// With the directory of the installation.
+    NotInstalled(PathBuf),
     /// The commands were created in another directory than the one asked for.
     OtherCommandDirectory(PathBuf),
     /// The file with the settings of the installation cannot be used.
@@ -62,8 +63,14 @@ pub enum Error {
         path: PathBuf,
         problem: String,
     },
-    /// Programs that are running need the files. The processes that are known.
-    Running(Vec<u32>),
+    /// Programs that are running need the files.
+    Running {
+        processes: Vec<u32>,
+        /// The files that programs have locked whose processes are not known.
+        hidden: Vec<PathBuf>,
+    },
+    /// Versions that could not be removed, one sentence each.
+    NotRemoved(Vec<String>),
     NoHome,
     Disk {
         action: String,
@@ -146,23 +153,41 @@ impl fmt::Display for Error {
                 "{} was not created by this installer, so it stays as it is",
                 path.display()
             ),
-            Self::NotInstalled => f.write_str("no version is installed"),
+            Self::NotInstalled(root) => write!(
+                f,
+                "no version is installed in {}. XDG_DATA_HOME can lead to another place",
+                root.display()
+            ),
             Self::OtherCommandDirectory(directory) => write!(
                 f,
                 "the commands are in {}. Uninstall first to choose another directory",
                 directory.display()
             ),
             Self::Settings { path, problem } => {
-                write!(f, "{} cannot be used: {problem}", path.display())
+                write!(
+                    f,
+                    "{} cannot be used: {problem}. Delete this file and install again, with the \
+                     same --command-directory, --channel and --cameras as before",
+                    path.display()
+                )
             }
-            Self::Running(processes) => {
+            Self::Running { processes, hidden } => {
                 f.write_str("programs of this installation are still running")?;
                 for (index, process) in processes.iter().enumerate() {
                     let before = if index == 0 { ", process" } else { "" };
                     write!(f, "{before} {process}")?;
                 }
-                f.write_str(". End them first")
+                f.write_str(". End them first")?;
+                for file in hidden {
+                    write!(
+                        f,
+                        ". Linux hides one of them, `sudo fuser -v {}` names it",
+                        file.display()
+                    )?;
+                }
+                Ok(())
             }
+            Self::NotRemoved(versions) => f.write_str(&versions.join(", and ")),
             Self::NoHome => f.write_str("HOME does not name the home directory"),
             Self::Disk {
                 action,

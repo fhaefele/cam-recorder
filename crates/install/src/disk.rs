@@ -42,6 +42,17 @@ impl fmt::Display for Step {
 pub(crate) const PLAIN: u32 = 0o644;
 pub(crate) const PROGRAM: u32 = 0o755;
 
+/// A file whose lock ends with this value. Closing the file alone is not enough
+/// while a process that another thread is starting right now still has a copy of
+/// the handle.
+pub(crate) struct HeldLock(pub File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Runs before each [`Step`] with the path that it changes. An error takes the
 /// place of the change. Tests fail a step or end the process there.
 pub(crate) type Gate = Arc<dyn Fn(Step, &Path) -> io::Result<()> + Send + Sync>;
@@ -97,8 +108,16 @@ impl Disk {
         if path.is_dir() {
             // An installer that was killed may have created it without syncing.
             return match parent.map_or(Ok(()), |parent| self.sync_directory(parent)) {
-                // Then it is older than the first installation.
-                Err(Error::Disk { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
+                // No installer can have created something there, or the file system
+                // has no such thing, as some that are mounted when they are used.
+                Err(Error::Disk { source, .. })
+                    if matches!(
+                        source.kind(),
+                        ErrorKind::PermissionDenied
+                            | ErrorKind::InvalidInput
+                            | ErrorKind::Unsupported
+                    ) =>
+                {
                     Ok(())
                 }
                 result => result,

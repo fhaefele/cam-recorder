@@ -77,6 +77,18 @@ fn an_update_does_not_move_the_commands() {
     );
     scene.assert_runs(OLD);
     assert!(!scene.path("elsewhere").exists());
+
+    // The same one with another name is no other one.
+    symlink(scene.path("bin"), scene.path("link")).unwrap();
+    for name in ["link", "data/../bin"] {
+        let options = Options {
+            commands: Some(scene.path(name)),
+            ..Options::default()
+        };
+        let release = scene.release(NEW);
+        scene.installation().install(&release, &options).unwrap();
+        scene.assert_runs(NEW);
+    }
 }
 
 /// Programs are started between the first look at the names and their use.

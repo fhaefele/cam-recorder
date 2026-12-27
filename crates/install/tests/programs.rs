@@ -98,6 +98,14 @@ fn installing_is_refused_with_a_way_out() {
 
 #[cfg(target_os = "linux")]
 mod installed {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use rustix::process::{Pid, Signal, kill_process};
+
     use super::*;
 
     fn installer(program: impl AsRef<Path>, home: &Path) -> Command {
@@ -316,6 +324,99 @@ mod installed {
     }
 
     #[test]
+    fn the_state_names_everything_that_an_operator_can_do() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let status = || {
+            let output = installer(INSTALLER, &home).arg("status").output();
+            let output = output.unwrap();
+            assert!(output.stderr.is_empty(), "{output:?}");
+            (
+                output.status.success(),
+                String::from_utf8(output.stdout).unwrap(),
+            )
+        };
+        let (is_good, text) = status();
+        assert!(!is_good && text.contains("looked in"), "{text}");
+
+        let archive = archive(directory.path(), "a");
+        // Another program with the name is found, because ~/.local/bin is not
+        // searched.
+        let other = directory.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::copy(INSTALLER, other.join("cam-recorder-install")).unwrap();
+        let mut install = installer(INSTALLER, &home);
+        let done = install.env("PATH", &other).arg("install").arg(archive);
+        let done = done.output().unwrap();
+        let text = String::from_utf8(done.stdout).unwrap();
+        let note = "is not in PATH, so the shell finds";
+        assert!(text.contains(note), "{text}");
+
+        fs::remove_file(home.join(".local/bin/cam-recorder-install")).unwrap();
+        let (is_good, text) = status();
+        assert!(!is_good && text.contains("is missing. Restore"), "{text}");
+        let old =
+            home.join(".local/share/cam-recorder-install/versions/0.9.0-aaaaaaaaaaaa-bbbbbbbbbbbb");
+        fs::create_dir(old).unwrap();
+        let settings = home.join(".local/share/cam-recorder-install/settings.json");
+        fs::write(settings, "{").unwrap();
+        let (is_good, text) = status();
+        assert!(
+            !is_good && text.contains("commands, channel, cameras and shells: unknown"),
+            "{text}"
+        );
+        assert!(
+            text.contains("other version: ") && text.contains("Delete it"),
+            "{text}"
+        );
+    }
+
+    /// Ctrl+C reaches only the installer, and nothing can react to a kill.
+    #[test]
+    fn a_program_that_hangs_ends_with_the_installer() {
+        for signal in [Signal::INT, Signal::KILL] {
+            let directory = tempfile::tempdir().unwrap();
+            let home = directory.path().join("home");
+            let program = directory.path().join("cam-recorder-install");
+            let started = directory.path().join("started");
+            let shown = started.display();
+            // The packager also asks for the version.
+            let script = format!(
+                "#!/bin/sh\n\
+                 [ -n \"$HANGS\" ] || {{ echo 'cam-recorder-install 1.0.0'; exit; }}\n\
+                 echo $$ >'{shown}.new'\n\
+                 mv '{shown}.new' '{shown}'\n\
+                 exec sleep 600\n"
+            );
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let done = package(directory.path(), "a", &[&program]);
+            assert!(done.status.success(), "{done:?}");
+            let archive = String::from_utf8(done.stdout).unwrap();
+            let mut child = installer(INSTALLER, &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HANGS", "yes")
+                .args(["install", archive.trim()])
+                .spawn()
+                .unwrap();
+            let wait_until = |is_true: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(20);
+                while !is_true() {
+                    assert!(Instant::now() < end, "{signal:?}: this takes too long");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait_until(&|| started.exists());
+            let process = fs::read_to_string(&started).unwrap();
+            let program = Path::new("/proc").join(process.trim()).join("exe");
+            assert!(fs::read_link(&program).is_ok());
+            kill_process(Pid::from_child(&child), signal).unwrap();
+            child.wait().unwrap();
+            wait_until(&|| fs::read_link(&program).is_err());
+        }
+    }
+
+    #[test]
     fn a_foreign_command_is_refused_with_one_line() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
@@ -329,7 +430,10 @@ mod installed {
             .unwrap();
         let error = error(&refused);
         assert!(error.contains("belongs to another program"), "{error}");
-        assert!(error.ends_with("Nothing was changed\n"), "{error}");
+        assert!(
+            error.ends_with("No program or command was changed\n"),
+            "{error}"
+        );
         assert_eq!(error.lines().count(), 1);
     }
 

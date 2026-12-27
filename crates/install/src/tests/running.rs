@@ -88,14 +88,26 @@ fn a_running_recorder_keeps_its_version() {
         for version in [NEW, "1.2.0"] {
             let change = installation.install(&scene.release(version), &Options::default());
             let notes = change.unwrap().notes;
-            let note = format!("{who} still runs {old}");
+            let note = format!("{who} still runs {old}. The first installation after");
             assert!(notes.iter().any(|text| text.contains(&note)), "{notes:?}");
             assert!(directory.join("cam-recorder").exists());
         }
         scene.assert_runs("1.2.0");
         let error = installation.uninstall().unwrap_err();
         let known: &[u32] = if is_hidden { &[] } else { &[process] };
-        assert!(matches!(&error, Error::Running(found) if found == known));
+        assert!(matches!(&error, Error::Running { processes, hidden }
+                if processes == known && hidden.is_empty() != is_hidden));
+        // The operator learns which one it is, or how to find it.
+        let status = installation.status().unwrap();
+        assert_eq!(status.running.len(), known.len());
+        assert_eq!(status.hidden.len(), usize::from(is_hidden));
+        if is_hidden {
+            assert!(error.to_string().contains("sudo fuser -v "), "{error}");
+            assert_eq!(status.hidden[0], old);
+        }
+        let others: Vec<_> = status.others.iter().map(|other| &other.directory).collect();
+        assert_eq!(others, [&directory]);
+        assert!(status.others[0].is_removable);
         scene.assert_runs("1.2.0");
 
         drop(recorder);
@@ -146,4 +158,16 @@ fn a_version_that_cannot_be_locked_does_not_matter_to_its_program() {
     assert!(crate::running::lock_version(&version).is_some());
     fs::remove_file(version.join(MANIFEST)).unwrap();
     assert!(crate::running::lock_version(&version).is_none());
+}
+
+/// A process that is just being started has a copy of every handle.
+#[test]
+fn a_copy_of_the_handle_does_not_keep_a_version() {
+    let scene = Scene::with_old();
+    let lock = crate::running::lock_version(&scene.active()).unwrap();
+    let _copy = lock.0.try_clone().unwrap();
+    assert_eq!(scene.installation().status().unwrap().hidden.len(), 1);
+    drop(lock);
+    assert_eq!(scene.installation().status().unwrap().hidden, [""; 0]);
+    assert_eq!(scene.installation().uninstall().unwrap().notes, [""; 0]);
 }

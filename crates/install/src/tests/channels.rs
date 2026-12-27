@@ -497,7 +497,7 @@ fn a_preview_changes_nothing() {
     assert!(plan[0].contains("install release 1.0.0"), "{plan:?}");
     assert!(!online.scene.root().exists());
     let result = installation.plan_uninstall();
-    assert!(matches!(result, Err(Error::NotInstalled)));
+    assert!(matches!(result, Err(Error::NotInstalled(_))));
 
     installation.install_from_channel(None, &stable).unwrap();
     online.publish_newest(NEW);

@@ -12,9 +12,9 @@ use tempfile::TempDir;
 
 use crate::{
     BlockState, Channel, Error, Owner, Running, Sdk, Shell, ShellSetup, camera,
-    commands::Commands,
+    commands::{Commands, is_same},
     computer::{self, Computer},
-    disk::{CopyError, Disk, PROGRAM},
+    disk::{CopyError, Disk, HeldLock, PROGRAM},
     github::{Build, GitHub, Order},
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
     probe,
@@ -105,10 +105,23 @@ pub struct Status {
     /// The commands of the active version and whom their names belong to.
     pub commands: Vec<(PathBuf, Owner)>,
     pub running: Vec<Running>,
+    /// The versions that a program uses whose process Linux hides.
+    pub hidden: Vec<String>,
+    pub others: Vec<OtherVersion>,
+    /// Why nothing is known about commands, channel, cameras and shells.
+    pub problem: Option<Error>,
     pub channel: Option<Channel>,
     pub cameras: bool,
     pub sdk: Option<Sdk>,
     pub shells: Vec<(Shell, PathBuf, Result<BlockState, Error>)>,
+}
+
+/// A version that is not active, but still on the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherVersion {
+    pub directory: PathBuf,
+    /// Whether the next installation removes it, unless a program runs it.
+    pub is_removable: bool,
 }
 
 #[derive(Debug)]
@@ -186,7 +199,7 @@ impl Installation {
                 let directory = std::path::absolute(directory)
                     .map_err(|error| Error::disk("find", directory, error))?;
                 match saved {
-                    Some(saved) if saved.commands == directory => saved,
+                    Some(saved) if is_same(&saved.commands, &directory) => saved,
                     Some(saved) => return Err(Error::OtherCommandDirectory(saved.commands)),
                     None => Settings::new(directory),
                 }
@@ -265,7 +278,7 @@ impl Installation {
     pub fn update(&self, version: Option<String>, options: &Options) -> Result<Change, Error> {
         let _lock = self.lock()?;
         if self.versions().current()?.is_none() {
-            return Err(Error::NotInstalled);
+            return Err(self.not_installed());
         }
         self.change_version(&Source::Channel(version), options)
     }
@@ -273,20 +286,23 @@ impl Installation {
     fn change_version(&self, source: &Source, options: &Options) -> Result<Change, Error> {
         let versions = self.versions();
         let before = versions.current()?;
-        // Also removes what an interrupted installation left.
-        let result = versions.prune().and_then(|_| match source {
+        // Also removes what an interrupted installation left. Whatever stays here
+        // is looked at again at the end, and is no reason to refuse a release.
+        let _ = versions.prune();
+        let result = match source {
             Source::File(release) => self.install_from(release, options, before.as_deref()),
             Source::Channel(version) => {
                 self.install_found(version.as_deref(), options, before.as_deref())
             }
-        });
+        };
         match &result {
             // The version before is what a power failure could return to.
             Ok(_) | Err(Error::Incomplete { .. }) => {}
             Err(_) => {
                 let left = versions.prune();
                 if before.is_none() && left.is_ok_and(|left| left.is_empty()) {
-                    let _ = self.remove_storage();
+                    // What stays is no reason to hide the first error.
+                    let _ = self.remove_commands().and_then(|()| self.remove_storage());
                 }
             }
         }
@@ -436,7 +452,10 @@ impl Installation {
         options: &Options,
         patience: Duration,
     ) -> Result<Update, Error> {
-        let before = self.versions().current()?.ok_or(Error::NotInstalled)?;
+        let before = self
+            .versions()
+            .current()?
+            .ok_or_else(|| self.not_installed())?;
         let github = self.github(patience);
         Ok(match self.find(&github, version, options, Some(&before))? {
             Found::Build(build) => Update::Available(build.name()),
@@ -453,8 +472,10 @@ impl Installation {
             Source::File(path) => {
                 let release = Release::open(path)?;
                 let manifest = release.manifest();
-                if let Some(before) = &before {
-                    self.check_nothing_is_lost(before, manifest)?;
+                if let Some(before) = &before
+                    && let Some(note) = self.check_nothing_is_lost(before, manifest)?
+                {
+                    plan.push(format!("go on, although {note}"));
                 }
                 let commands = self.commands(&settings);
                 commands.check(manifest.commands())?;
@@ -506,8 +527,9 @@ impl Installation {
         let commands = self.commands(&settings);
         let release = Release::open(release)?;
         let mut manifest = release.manifest().clone();
+        let mut notes = Vec::new();
         if let Some(before) = before {
-            self.check_nothing_is_lost(before, &manifest)?;
+            notes.extend(self.check_nothing_is_lost(before, &manifest)?);
         }
         commands.check(manifest.commands())?;
         // Its files are needed until they are copied.
@@ -532,9 +554,11 @@ impl Installation {
             self.copy_camera_program(program, &manifest, &staged)?;
         }
         let name = versions.add(&staged)?;
+        if let Some(program) = &camera_program {
+            check_copy(program, &versions.path(&name), &manifest)?;
+        }
         let is_new = before != Some(&*name);
         self.switch(&name, is_new, &manifest, &settings, saved.as_ref())?;
-        let mut notes = Vec::new();
         if !is_new {
             notes.push("this version was already active".to_owned());
         }
@@ -603,19 +627,9 @@ impl Installation {
         check_recorder(manifest).map_err(Error::CameraBuild)?;
         // A build uses all of the computer for minutes, which could cost a
         // recording images.
-        self.check_nothing_runs()?;
+        self.versions().check_nothing_runs()?;
         let github = self.github(PATIENCE);
         camera::build(&self.computer, &github, manifest, work)
-    }
-
-    fn check_nothing_runs(&self) -> Result<(), Error> {
-        let running = self.versions().running()?;
-        let locked = self.versions().locked()?;
-        if running.is_empty() && locked.is_empty() {
-            return Ok(());
-        }
-        let processes = running.iter().map(|running| running.process);
-        Err(Error::Running(processes.collect()))
     }
 
     fn set_up_shells(&self, setups: &[ShellSetup], settings: &mut Settings) -> Vec<String> {
@@ -671,7 +685,7 @@ impl Installation {
     pub fn repair(&self) -> Result<Change, Error> {
         let _lock = self.lock()?;
         let versions = self.versions();
-        let name = versions.current()?.ok_or(Error::NotInstalled)?;
+        let name = versions.current()?.ok_or_else(|| self.not_installed())?;
         let settings = self.settings()?;
         let mut change = match versions.verify(&name) {
             Ok(manifest) => {
@@ -757,7 +771,7 @@ impl Installation {
     /// What [`Self::repair`] would do, one sentence each.
     pub fn plan_repair(&self) -> Result<Vec<String>, Error> {
         let versions = self.versions();
-        let name = versions.current()?.ok_or(Error::NotInstalled)?;
+        let name = versions.current()?.ok_or_else(|| self.not_installed())?;
         let settings = self.settings()?;
         let mut plan = Vec::new();
         match versions.verify(&name) {
@@ -807,15 +821,22 @@ impl Installation {
         }
     }
 
-    /// Refuses an update after which a program would be missing.
-    fn check_nothing_is_lost(&self, active: &str, new: &Manifest) -> Result<(), Error> {
-        // An update also repairs a damaged version, whose content is unknown.
-        let Ok(old) = self.versions().verify(active) else {
-            return Ok(());
+    /// Refuses an update after which a program would be missing. Returns a note if
+    /// that cannot be known.
+    fn check_nothing_is_lost(&self, active: &str, new: &Manifest) -> Result<Option<String>, Error> {
+        // An update also repairs damaged files. The manifest still says which
+        // programs there were.
+        let old = match read_manifest(&self.versions().path(active)) {
+            Ok(old) => old,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "it could not be checked whether the new version lacks something: {error}"
+                )));
+            }
         };
         match old.commands().find(|name| !new.files.contains_key(*name)) {
             Some(lost) => Err(Error::MissingProgram(lost.to_owned())),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 
@@ -825,11 +846,9 @@ impl Installation {
         let _lock = self.lock()?;
         let versions = self.versions();
         let settings = self.settings()?;
-        self.check_nothing_runs()?;
+        versions.check_nothing_runs()?;
         let partly = |error: Error| error.after("only a part of the installation is removed");
-        self.commands(&settings)
-            .remove_except(&BTreeSet::new())
-            .map_err(partly)?;
+        self.remove_commands().map_err(partly)?;
         // Looks again for programs, because one can have been started since.
         let left = versions.remove_all().map_err(partly)?;
         let mut notes: Vec<_> = left
@@ -850,6 +869,10 @@ impl Installation {
                     ));
                 }
             }
+        }
+        let is_failed = |(_, why): &(String, Removal)| matches!(why, Removal::Failed(_));
+        if left.iter().any(is_failed) {
+            return Err(partly(Error::NotRemoved(notes)));
         }
         let is_used = |(_, why): &(String, Removal)| matches!(why, Removal::InUse(_));
         if left.iter().any(is_used) {
@@ -872,11 +895,11 @@ impl Installation {
     /// What [`Self::uninstall`] would do, one sentence each.
     pub fn plan_uninstall(&self) -> Result<Vec<String>, Error> {
         if !self.root.is_dir() {
-            return Err(Error::NotInstalled);
+            return Err(self.not_installed());
         }
         // This program does not count, as when it uninstalls.
         running::release_version();
-        self.check_nothing_runs()?;
+        self.versions().check_nothing_runs()?;
         let settings = self.settings()?;
         let mut plan: Vec<_> = self
             .commands(&settings)
@@ -899,6 +922,13 @@ impl Installation {
         Ok(plan)
     }
 
+    /// Removes all commands from the directory in the saved settings, which are
+    /// the only ones that know it.
+    fn remove_commands(&self) -> Result<(), Error> {
+        self.commands(&self.settings()?)
+            .remove_except(&BTreeSet::new())
+    }
+
     /// Removes the files around the versions. Returns whether something of
     /// somebody else is still there.
     fn remove_storage(&self) -> Result<bool, Error> {
@@ -908,6 +938,10 @@ impl Installation {
         self.disk.remove_file(&settings)?;
         // Whoever waits for this file notices that it is gone, see `lock`.
         self.disk.remove_file(&self.root.join(LOCK))?;
+        if self.root.is_symlink() {
+            // A person created the link and the directory behind it.
+            return Ok(false);
+        }
         Ok(self.disk.remove_empty(&self.root)?.is_some())
     }
 
@@ -919,33 +953,54 @@ impl Installation {
                     [] => "a program".to_owned(),
                     processes => format!("process {}", processes.join(" and ")),
                 };
-                format!("{who} still runs {name} and keeps it until it ends")
+                format!(
+                    "{who} still runs {name}. The first installation after it has ended removes \
+                     that version"
+                )
             }
-            _ => format!(
-                "{} was changed by somebody else, so it is still there",
+            Removal::Failed(problem) => format!("{name} was not removed: {problem}"),
+            Removal::Left | Removal::Done => format!(
+                "{} was changed by somebody else, so it is still there. Delete it if you do not \
+                 need it",
                 self.versions().path(name).display()
             ),
         }
     }
 
+    fn not_installed(&self) -> Error {
+        Error::NotInstalled(self.root.clone())
+    }
+
+    /// The directory with everything but the commands.
+    pub fn directory(&self) -> &Path {
+        &self.root
+    }
+
     pub fn status(&self) -> Result<Status, Error> {
+        // This program does not count as one that uses a version.
+        running::release_version();
         let versions = self.versions();
-        let active = versions.current()?.map(|name| Version {
-            manifest: versions.verify(&name),
-            name,
+        let current = versions.current()?;
+        let mut problem = None;
+        let settings = self.settings().unwrap_or_else(|error| {
+            problem = Some(error);
+            Settings::new(self.default_commands.clone())
         });
-        let settings = self.settings()?;
-        let mut owners = Vec::new();
-        if let Some(Ok(manifest)) = active.as_ref().map(|active| &active.manifest) {
-            let commands = self.commands(&settings);
+        let mut commands = Vec::new();
+        if let Some(name) = &current
+            && problem.is_none()
+            // Also if other files of the version are damaged.
+            && let Ok(manifest) = read_manifest(&versions.path(name))
+        {
+            let own = self.commands(&settings);
             for name in manifest.commands() {
-                owners.push((commands.path(name), commands.owner(name.as_ref())?));
+                commands.push((own.path(name), own.owner(name.as_ref())?));
             }
         }
+        let names = versions.names()?.into_iter();
+        let others = names.filter(|name| current.as_ref() != Some(name));
+        let running = versions.running()?;
         Ok(Status {
-            active,
-            commands: owners,
-            running: versions.running()?,
             channel: settings.channel,
             cameras: settings.cameras,
             sdk: self.sdk(),
@@ -954,14 +1009,28 @@ impl Installation {
                 .iter()
                 .map(|block| (block.shell, block.file.clone(), block.state()))
                 .collect(),
+            others: others
+                .map(|name| OtherVersion {
+                    is_removable: versions.is_own(&name),
+                    directory: versions.path(&name),
+                })
+                .collect(),
+            hidden: versions.hidden(&running)?,
+            active: current.map(|name| Version {
+                manifest: versions.verify(&name),
+                name,
+            }),
+            commands,
+            running,
+            problem,
         })
     }
 
     /// Keeps other processes from changing the installation. The system releases
     /// the lock when this process ends, however that happens.
-    fn lock(&self) -> Result<Lock, Error> {
+    fn lock(&self) -> Result<HeldLock, Error> {
         if !self.root.is_dir() {
-            return Err(Error::NotInstalled);
+            return Err(self.not_installed());
         }
         running::release_version();
         let path = self.root.join(LOCK);
@@ -973,7 +1042,7 @@ impl Installation {
                 Err(TryLockError::WouldBlock) => return Err(Error::Busy(self.root.clone())),
                 Err(TryLockError::Error(error)) => return Err(failed(error)),
             }
-            let lock = Lock(file);
+            let lock = HeldLock(file);
             // Another process may have removed the installation and with it the
             // file, before it was locked here.
             let own = lock.0.metadata().map_err(failed)?;
@@ -1041,12 +1110,21 @@ fn add_camera_program(program: &Path, manifest: &mut Manifest) -> Result<(), Err
     Ok(())
 }
 
-struct Lock(File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // Closing alone is not enough while a process that another thread is
-        // starting right now still has a copy of the handle.
-        let _ = self.0.unlock();
-    }
+/// Asks the installed copy of a camera program as well, because a program can
+/// need files that are beside the original.
+fn check_copy(program: &Path, directory: &Path, manifest: &Manifest) -> Result<(), Error> {
+    let copy = directory.join(CAMERA_PROGRAM);
+    let problem = match probe::check_camera_program(&copy, &manifest.version, &manifest.commit) {
+        Ok(built) if manifest.camera_program.as_ref() == Some(&built) => return Ok(()),
+        Ok(built) => format!("it says SDK {}", built.sdk),
+        Err(Error::Program { problem, .. } | Error::OtherCameraProgram { problem, .. }) => problem,
+        Err(error) => return Err(error),
+    };
+    Err(Error::OtherCameraProgram {
+        path: program.to_owned(),
+        problem: format!(
+            "it works there, but not from {}: {problem}",
+            directory.display()
+        ),
+    })
 }

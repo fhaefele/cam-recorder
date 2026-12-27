@@ -24,12 +24,12 @@
 //!   that, also a power failure, leaves the version working that was active. That
 //!   one is deleted only after the new link is synced to disk.
 //! - Only one process changes an installation at a time. Others are refused.
-//! - A running program keeps its version, see [`keep_version_in_use`].
+//! - A version stays while Linux shows a process that runs a program of it, or
+//!   while a program holds it with [`keep_version_in_use`].
 //! - A command that belongs to somebody else is never replaced. The installer
 //!   names the owner and changes nothing.
 //! - Only files that a manifest of the installation names are deleted, never a
 //!   whole directory. Whatever else somebody put there stays.
-//!
 //! - The camera program is built before anything changes, from the source of the
 //!   commit that the new version comes from. Without it, the installed version
 //!   stays on a computer with cameras.
@@ -44,6 +44,9 @@
 //!
 //! # What is not protected
 //!
+//! - Linux hides what a program with special rights runs. Only the installer calls
+//!   [`keep_version_in_use`] so far, so an update can delete the version of another
+//!   program that runs with such rights.
 //! - The checksums find damage. They do not prove who made a release. Whoever can
 //!   publish releases of the repository or change its main branch decides what is
 //!   installed.
@@ -99,7 +102,9 @@ pub use {
     camera::Sdk,
     commands::Owner,
     error::Error,
-    installation::{Cameras, Change, Installation, Options, Source, Status, Update, Version},
+    installation::{
+        Cameras, Change, Installation, Options, OtherVersion, Source, Status, Update, Version,
+    },
     maintenance::{Report, ask, finish, plan},
     running::{InstalledVersion, keep_version_in_use},
     shell::{BlockState, ShellSetup},

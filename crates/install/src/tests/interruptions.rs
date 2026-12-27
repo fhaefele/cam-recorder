@@ -118,7 +118,7 @@ fn check_and_repeat(scene: &Scene, change: &str, context: &str) {
     check(scene, change, context);
     match make(change, &scene.installation(), scene.home.path()) {
         Ok(_) => {}
-        Err(Error::NotInstalled) if change == "uninstall" => {}
+        Err(Error::NotInstalled(_)) if change == "uninstall" => {}
         Err(error) => panic!("{context}: the next attempt failed: {error}"),
     }
     assert_eq!(printed(scene), [expected(change)[1]; 2], "{context}");
@@ -137,7 +137,7 @@ fn check_and_uninstall(scene: &Scene, change: &str, context: &str) {
     check(scene, change, context);
     match scene.installation().uninstall() {
         Ok(change) => assert_eq!(change.notes, [""; 0], "{context}"),
-        Err(Error::NotInstalled) => {}
+        Err(Error::NotInstalled(_)) => {}
         Err(error) => panic!("{context}: {error}"),
     }
     assert_eq!(everything(scene), [BASHRC], "{context}");
@@ -218,12 +218,23 @@ fn a_failed_step_is_reported_and_leaves_everything_or_a_working_version() {
                 break;
             }
             match result {
-                // Only what comes after the switch may fail without an error.
+                // Only what comes after the switch may fail without an error. What
+                // failed while cleaning up at first can have worked at the end.
                 Ok(done) => {
                     let is_told = |note: &String| {
                         note.contains("not removed") || note.contains("was not set up")
                     };
-                    assert!(done.notes.iter().any(is_told), "{context}: {done:?}");
+                    let is_complete = if change == "uninstall" {
+                        everything(&scene) == [BASHRC]
+                    } else {
+                        let status = scene.installation().status().unwrap();
+                        let state = status.shells.first().map(|shell| &shell.2);
+                        status.others.is_empty() && matches!(state, Some(Ok(BlockState::Intact)))
+                    };
+                    assert!(
+                        done.notes.iter().any(is_told) || is_complete,
+                        "{context}: {done:?}"
+                    );
                 }
                 Err(Error::Incomplete { .. }) => {}
                 Err(error) => assert_eq!(everything(&scene), before, "{context}: {error}"),
@@ -275,6 +286,14 @@ fn everything_is_synced_before_it_is_used() {
                     created += 1;
                     assert!(synced(Step::SyncFile, path), "{shown}");
                     assert!(synced(Step::SyncDirectory, parent), "{shown}");
+                    // A directory with programs but without a manifest would
+                    // belong to nobody.
+                    if path.ends_with(MANIFEST) {
+                        let is_file = |(step, _): &&(Step, PathBuf)| *step == Step::CreateFile;
+                        let next = later.iter().position(|step| is_file(&step)).unwrap();
+                        let sync = (Step::SyncDirectory, parent.to_owned());
+                        assert!(later[..next].contains(&sync), "{shown}");
+                    }
                 }
                 // The link that the switch renames is synced with it.
                 Step::CreateLink if parent == scene.root() => {}
@@ -405,4 +424,35 @@ fn a_second_installation_at_the_same_time_is_refused() {
         .unwrap();
     assert_eq!(*refused.lock().unwrap(), 4);
     scene.assert_runs(NEW);
+}
+
+/// Nobody but the settings knows where the commands of the first attempt are.
+#[test]
+fn a_failed_attempt_after_an_interrupted_one_leaves_no_commands() {
+    let scene = Scene::new();
+    let options = Options {
+        commands: Some(scene.path("own")),
+        ..Options::default()
+    };
+    // From the switch on nothing works, as after a kill.
+    let is_ended = Mutex::new(false);
+    let gate: Gate = Arc::new(move |step, path: &Path| {
+        let mut is_ended = is_ended.lock().unwrap();
+        *is_ended |= step == Step::Rename && path.ends_with("current");
+        if *is_ended {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &options)
+        .unwrap_err();
+    assert_eq!(names(&scene.path("own")).len(), 2);
+
+    let installation = scene.installation();
+    installation
+        .install(&scene.path("nowhere"), &Options::default())
+        .unwrap_err();
+    assert_eq!(names(&scene.path("own")), [""; 0]);
+    assert!(!scene.root().exists());
 }

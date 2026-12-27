@@ -15,18 +15,16 @@ use std::{
 };
 
 use cam_recorder_install::manifest::{
-    CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, is_program, sha256,
+    CAMERA_PROGRAM, FileRecord, LICENSES, MANIFEST, Manifest, is_program, sha256,
 };
 use clap::Parser;
 use flate2::{Compression, write::GzEncoder};
 
-const LICENSES: [(&str, &[u8]); 3] = [
-    ("LICENSE", include_bytes!("../../../../LICENSE")),
-    (
-        "LICENSE-APACHE",
-        include_bytes!("../../../../LICENSE-APACHE"),
-    ),
-    ("LICENSE-MIT", include_bytes!("../../../../LICENSE-MIT")),
+/// In the order of [`LICENSES`].
+const LICENSE_TEXTS: [&[u8]; 3] = [
+    include_bytes!("../../../../LICENSE"),
+    include_bytes!("../../../../LICENSE-APACHE"),
+    include_bytes!("../../../../LICENSE-MIT"),
 ];
 
 /// Names of libraries and functions of the Framegrabber SDK. A program that
@@ -87,7 +85,7 @@ fn package(arguments: &Arguments) -> Result<PathBuf, Box<dyn Error>> {
             return Err(format!("{} is given twice", program.name).into());
         }
     }
-    for (name, text) in LICENSES {
+    for (name, text) in LICENSES.into_iter().zip(LICENSE_TEXTS) {
         contents.insert(name.to_owned(), text.to_owned());
     }
     let records = contents.iter().map(|(name, content)| {

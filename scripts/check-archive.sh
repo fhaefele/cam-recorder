@@ -8,11 +8,12 @@
 set -eu
 
 old=$1 new=$2
+home=$HOME
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export HOME="$work/home"
 unset XDG_DATA_HOME
-mkdir "$HOME" "$work/old"
+mkdir "$HOME" "$work/old" "$work/new"
 
 fail() {
     echo "error: $1" >&2
@@ -29,10 +30,18 @@ for archive in "$old" "$new"; do
     done
 done
 tar -xzf "$old" -C "$work/old"
+tar -xzf "$new" -C "$work/new"
 release=$(echo "$work"/old/*)
 if grep -r -l -e fglib5 -e siso_genicam -e Fg_Init "$release"; then
     fail "these files use the camera SDK"
 fi
+# The home directory of this computer, and those of the usual build computers. In
+# a container the first one is not where the programs were built.
+for path in "$home/" /home/ /Users/ "\\Users\\"; do
+    if [ "$path" != // ] && grep -r -l -F -e "$path" "$work/old" "$work/new"; then
+        fail "these files contain the path $path of a build computer"
+    fi
+done
 commit_of() {
     tar -xzOf "$1" "$(tar -tzf "$1" | head -n 1)" | sed -n 's/.*"commit": "\(.*\)".*/\1/p'
 }

@@ -1,6 +1,6 @@
 //! Asking programs for their version before they are used.
 
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, time::Duration};
 
 use crate::{
     Error,
@@ -75,7 +75,7 @@ fn version_output(path: &Path) -> Result<String, Error> {
 }
 
 fn run(path: &Path) -> Result<String, String> {
-    match process::run(Command::new(path).arg("--version"), LONGEST_START) {
+    match process::run_for_version(path, LONGEST_START) {
         Ok(ended) if ended.status.success() => Ok(ended.output),
         Ok(ended) => Err(format!(
             "it ended with {} and printed {:?}",

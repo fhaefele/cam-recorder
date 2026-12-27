@@ -120,7 +120,15 @@ mod linux {
         /// `program` is what the operator has called, for example
         /// `cam-recorder self`.
         pub fn run(&self, program: &str) -> ExitCode {
-            finish(program, self.report(program))
+            finish(program, self.is_change(), self.report(program))
+        }
+
+        fn is_change(&self) -> bool {
+            match self {
+                Self::Status => false,
+                Self::Update(arguments) => !arguments.check && !arguments.change.dry_run,
+                Self::Repair(change) | Self::Uninstall { change, .. } => !change.dry_run,
+            }
         }
 
         fn report(&self, program: &str) -> Report {
@@ -197,12 +205,14 @@ mod linux {
         }
     }
 
-    /// Prints a report and turns it into the result of the program.
-    pub fn finish(program: &str, result: Report) -> ExitCode {
+    /// Prints a report and turns it into the result of the program. If a change
+    /// failed, the operator also learns that everything works as before.
+    pub fn finish(program: &str, is_change: bool, result: Report) -> ExitCode {
         let (text, is_good) = result.unwrap_or_else(|error| {
             let unchanged = match error {
+                _ if !is_change => "",
                 Error::Incomplete { .. } => "",
-                _ => ". Nothing was changed",
+                _ => ". No program or command was changed",
             };
             let _ = writeln!(io::stderr(), "{program}: error: {error}{unchanged}");
             (String::new(), false)
@@ -277,7 +287,11 @@ mod linux {
             cameras,
             sdk,
             shells,
+            hidden,
+            others,
+            problem,
         } = installation.status()?;
+        let is_known = problem.is_none();
         let mut is_good = active.is_some();
         let mut text = active_line(active.as_ref().map(|version| &*version.name));
         let is_installed = active.is_some();
@@ -300,6 +314,21 @@ mod linux {
                 }
             };
             let _ = writeln!(text, "  {detail}");
+        } else {
+            let directory = installation.directory().display();
+            let _ = writeln!(
+                text,
+                "  looked in {directory}. XDG_DATA_HOME can lead to another place"
+            );
+        }
+        if let Some(problem) = problem {
+            is_good = false;
+            let _ = writeln!(
+                text,
+                "commands, channel, cameras and shells: unknown, {problem}"
+            );
+        }
+        if is_installed && is_known {
             let channel = channel.map_or("none, installed from a file".to_owned(), |channel| {
                 channel.to_string()
             });
@@ -307,7 +336,14 @@ mod linux {
         }
         for (path, owner) in commands {
             is_good &= owner == Owner::ThisInstallation;
-            let _ = writeln!(text, "command: {} belongs to {owner}", path.display());
+            let path = path.display();
+            let _ = match owner {
+                Owner::Nobody => writeln!(
+                    text,
+                    "command: {path} is missing. Restore it with `{program} repair`"
+                ),
+                owner => writeln!(text, "command: {path} belongs to {owner}"),
+            };
         }
         for (shell, file, state) in shells {
             let state = match state {
@@ -320,15 +356,14 @@ mod linux {
             };
             let _ = writeln!(text, "{shell}: {state} in {}", file.display());
         }
-        let _ = writeln!(
-            text,
-            "cameras: {}",
-            if cameras {
+        if is_known {
+            let cameras = if cameras {
                 "used here"
             } else {
                 "not used here"
-            }
-        );
+            };
+            let _ = writeln!(text, "cameras: {cameras}");
+        }
         is_good &= !cameras || sdk.is_some();
         let _ = match sdk {
             Some(sdk) => writeln!(
@@ -344,6 +379,24 @@ mod linux {
                 text,
                 "running: process {} with {}",
                 running.process, running.version
+            );
+        }
+        for version in hidden {
+            let _ = writeln!(
+                text,
+                "running: a program with {version}, whose process Linux hides"
+            );
+        }
+        for version in others {
+            let end = if version.is_removable {
+                "The next installation removes it, unless a program still runs it"
+            } else {
+                "It was changed by somebody else. Delete it if you do not need it"
+            };
+            let _ = writeln!(
+                text,
+                "other version: {}. {end}",
+                version.directory.display()
             );
         }
         if is_installed && channel.is_some() {

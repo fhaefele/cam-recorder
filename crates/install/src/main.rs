@@ -103,7 +103,10 @@ mod linux {
     pub fn run() -> ExitCode {
         cam_recorder_install::keep_version_in_use();
         match Program::parse().command {
-            Command::Install(arguments) => finish(NAME, install(*arguments)),
+            Command::Install(arguments) => {
+                let is_change = !arguments.change.dry_run;
+                finish(NAME, is_change, install(*arguments))
+            }
             Command::Maintenance(command) => command.run(NAME),
         }
     }
