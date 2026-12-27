@@ -75,6 +75,7 @@ impl DiskTurn {
 pub enum Command {
     Unlock,
     Lock,
+    Apply,
     RefuseCommit,
     ExpectDraining,
     ExpectUnlocked,
@@ -469,6 +470,9 @@ impl Bench {
                     Command::Unlock => self.core.begin_tuning(now),
                     Command::Lock => {
                         assert!(self.core.retire_for_tuning(RestartPurpose::Lock, now))
+                    }
+                    Command::Apply => {
+                        assert!(self.core.retire_for_tuning(RestartPurpose::Apply, now))
                     }
                     Command::RefuseCommit => {
                         assert!(self.core.is_deciding());
@@ -1339,5 +1343,45 @@ fn finishing_rejects_stale_release_or_cleanup() {
             cam_recorder_events::ErrorType::Hardware
         );
         assert_shutdown(bench.log, report, AcknowledgementOutput::Unknown);
+    }
+}
+
+#[test]
+fn tuning_apply_requires_the_matching_pool_and_a_clean_retirement() {
+    use crate::{Disposition, Session};
+    for same_pool in [true, false] {
+        let (bench, _root) = captured(
+            &Story {
+                tuning: vec![(300, Command::Unlock), (350, Command::Apply)],
+                ..Story::default()
+            },
+            true,
+            false,
+        );
+        let pool = bench.cameras.pool;
+        let id = pool.id();
+        let mut ended = safely_ended(Some(pool));
+        let mut session = Session::with_core(
+            bench.core,
+            bench.run,
+            ended.process.launch.clone(),
+            same_pool.then_some(id),
+            &bench.log,
+        )
+        .unwrap();
+        let retired = session.retire(&mut ended, None);
+        if same_pool {
+            assert_eq!(retired.unwrap().unwrap().id(), id);
+            assert_eq!(
+                session.disposition(),
+                Disposition::Replacing(RestartPurpose::Apply)
+            );
+        } else {
+            assert!(retired.is_err());
+            assert_eq!(session.disposition(), Disposition::Stopping);
+        }
+        let report = session.finish_retired();
+        assert!(report.outcome.problem.is_some());
+        assert_shutdown(bench.log, report, AcknowledgementOutput::Low);
     }
 }

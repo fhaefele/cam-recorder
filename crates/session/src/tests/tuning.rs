@@ -352,3 +352,48 @@ fn recovery_during_lock_requires_another_explicit_lock() {
         done.report.text()
     );
 }
+
+#[test]
+fn a_contradiction_in_the_final_counts_overrides_a_planned_restart() {
+    for command in [Apply, Lock] {
+        let done = play(&Story {
+            tuning: vec![(300, Unlock), (350, command), (780, ExpectUnlocked)],
+            requests_ms: vec![810],
+            troubles: vec![Trouble::ImageUncounted],
+            replacements: vec![vec![]],
+            ..Story::default()
+        });
+        assert_eq!(done.count("tuning-restarting"), 0);
+        assert_eq!(done.count("recovery-complete"), 1, "{}", done.log());
+        assert_eq!(rejected(&done), [RejectionReason::Tuning]);
+        no_open_gate_after_unlock(&done);
+        assert_eq!(
+            done.report.outcome(),
+            Outcome::Explained,
+            "{}",
+            done.report.text()
+        );
+    }
+}
+
+#[test]
+fn stop_during_lock_never_rearms_or_starts_a_second_replacement() {
+    for stop_ms in [500, 575] {
+        let done = play(&Story {
+            tuning: vec![(300, Unlock), (500, Lock)],
+            stop_ms,
+            ..Story::default()
+        });
+        assert_eq!(done.count("tuning-locked"), 0);
+        assert_eq!(done.count("shutdown-complete"), 1);
+        assert_eq!(done.count("recovery-started"), 0);
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        no_open_gate_after_unlock(&done);
+        assert_eq!(
+            done.report.outcome(),
+            Outcome::Complete,
+            "{}",
+            done.report.text()
+        );
+    }
+}
