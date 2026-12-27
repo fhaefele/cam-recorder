@@ -23,7 +23,8 @@ use cam_recorder_model::{CameraName, ReadoutRegion};
 use crate::{
     DifferentSetting, Fault, Incident, Moment, Pace, Script, Setting, Step,
     board::{
-        ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PULSES_OFF, PULSES_ON, begun,
+        ACKNOWLEDGEMENT_HIGH, ACKNOWLEDGEMENT_LOW, CLOSED, Connection, PASSES_PULSES_ON,
+        PULSES_OFF, PULSES_ON, TRIGGER_OUTPUT_LOW, begun,
     },
     picture,
 };
@@ -95,6 +96,9 @@ impl CameraDriver for SimulatedDriver {
 
         match set_up(&hardware.script, request) {
             Ok((opened, cameras)) => {
+                if request.hardware.frame_trigger_output_enabled {
+                    hardware.board.note(PASSES_PULSES_ON);
+                }
                 let cameras = SimulatedCameras::new(hardware, &opened, cameras);
                 Ok((cameras, opened))
             }
@@ -219,6 +223,7 @@ impl Hardware {
         // Opening a board that the previous process left behind stops its pulses.
         self.board.note(PULSES_OFF);
         self.board.note(ACKNOWLEDGEMENT_LOW);
+        self.board.note(TRIGGER_OUTPUT_LOW);
         ReleaseReport {
             triggers_stopped: Ok(()),
             acknowledgement_low: Ok(()),
@@ -829,7 +834,10 @@ impl Cameras for SimulatedCameras {
     }
 
     fn ground_trigger_output(&self) -> Result<(), CameraError> {
-        self.hardware.call(Step::GroundTriggerOutput, || Ok(()))
+        self.hardware.call(Step::GroundTriggerOutput, || {
+            self.hardware.board.note(TRIGGER_OUTPUT_LOW);
+            Ok(())
+        })
     }
 
     fn close(self) -> Result<(), CameraError> {

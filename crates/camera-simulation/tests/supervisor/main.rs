@@ -214,7 +214,8 @@ const STEPS: [(Step, Operation); 7] = [
     (Step::Close, Operation::Close),
 ];
 /// The camera process limits these itself.
-const SWITCHING_OFF: [(Step, Operation); 2] = [
+const SWITCHING_OFF: [(Step, Operation); 3] = [
+    (Step::GroundTriggerOutput, Operation::Close),
     (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
     (Step::StopTriggers, Operation::Stop),
 ];
@@ -239,7 +240,8 @@ fn with_fault_at_each_step(
             let failure = whole_session(&mut process).err();
             let id = process.id().to_string();
             let end = process.finish();
-            assert_eq!(failure.is_none(), step == Step::Close, "{step:?}");
+            let is_last = matches!(step, Step::GroundTriggerOutput | Step::Close);
+            assert_eq!(failure.is_none(), is_last, "{step:?}");
             check(operation, end.failure, end.exit);
             assert!(has_ended(&id));
             assert_eq!(end.outputs, Outputs::Unknown, "{step:?}");

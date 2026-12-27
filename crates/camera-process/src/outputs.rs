@@ -26,7 +26,15 @@ pub const SWITCH_OFF_LIMIT: Duration = Duration::from_secs(2);
 pub enum Output {
     /// The generator of the Frame Triggers.
     Pulses,
+    /// The output that passes the pulses on to other devices. Opening the cameras lets it do
+    /// that, so this only ever switches it off. Stopped pulses alone do not prove that it is
+    /// low.
+    ExportedPulses,
     Acknowledgement,
+}
+
+impl Output {
+    pub const ALL: [Self; 3] = [Self::Pulses, Self::ExportedPulses, Self::Acknowledgement];
 }
 
 /// The only owner of everything that the board can keep doing without this
@@ -54,6 +62,7 @@ struct State {
     cameras: Option<Arc<dyn Switches>>,
     board: Board,
     pulses: Line,
+    exported_pulses: Line,
     acknowledgement: Line,
     /// The recorder has asked to close, so the acknowledgement is not raised any more.
     is_closing: bool,
@@ -107,6 +116,10 @@ impl<C: Cameras> Switches for C {
         match (output, on) {
             (Output::Pulses, true) => self.start_triggers(),
             (Output::Pulses, false) => self.stop_triggers(),
+            (Output::ExportedPulses, true) => Err(CameraError::NotPossibleNow(
+                "only opening the cameras lets the output follow the pulses".to_owned(),
+            )),
+            (Output::ExportedPulses, false) => self.ground_trigger_output(),
             (Output::Acknowledgement, on) => self.set_acknowledgement(on),
         }
     }
@@ -128,14 +141,13 @@ impl State {
     fn line(&mut self, output: Output) -> &mut Line {
         match output {
             Output::Pulses => &mut self.pulses,
+            Output::ExportedPulses => &mut self.exported_pulses,
             Output::Acknowledgement => &mut self.acknowledgement,
         }
     }
 
-    /// Both were read back by the driver.
-    fn set_both_off(&mut self) {
-        self.pulses.switch.set_off();
-        self.acknowledgement.switch.set_off();
+    fn lines(&self) -> [&Line; 3] {
+        [&self.pulses, &self.exported_pulses, &self.acknowledgement]
     }
 
     fn cameras(&self) -> Result<Arc<dyn Switches>, CameraError> {
@@ -167,12 +179,13 @@ impl Outputs {
         self.state().board == Board::Opening
     }
 
-    /// The cameras are open, and both outputs were read back as off.
+    /// The cameras are open, and pulses and acknowledgement were read back as off.
     pub fn connect(&self, cameras: Arc<impl Cameras>) {
         let mut state = self.state();
         state.cameras = Some(cameras);
         state.board = Board::Used;
-        state.set_both_off();
+        state.pulses.switch.set_off();
+        state.acknowledgement.switch.set_off();
     }
 
     /// The cameras did not open. `released` is what was done with the board, or `None`
@@ -185,7 +198,9 @@ impl Outputs {
         };
         state.board = Board::Used;
         if released.outputs_are_safe() {
-            state.set_both_off();
+            for output in Output::ALL {
+                state.line(output).switch.set_off();
+            }
         } else {
             drop(state);
             self.alarm.raise(ExitReason::OutputsUnknown);
@@ -200,8 +215,7 @@ impl Outputs {
     /// Whether nobody has to switch anything off after this process.
     fn is_settled(&self) -> bool {
         let state = self.state();
-        state.board == Board::Untouched
-            || state.pulses.switch.is_off() && state.acknowledgement.switch.is_off()
+        state.board == Board::Untouched || state.lines().iter().all(|line| line.switch.is_off())
     }
 
     /// From now on the acknowledgement is not raised any more, also not for a request that
@@ -227,6 +241,7 @@ impl Outputs {
             if !state.line(output).switch.begin_raising() {
                 return refused(match output {
                     Output::Pulses => "the pulses are running already",
+                    Output::ExportedPulses => "the output follows the pulses already",
                     Output::Acknowledgement => {
                         "the acknowledgement is still high from an earlier pulse"
                     }
@@ -301,8 +316,7 @@ impl Outputs {
 
     /// Whether a thread tries to switch an output for too long already. Never blocks for long.
     pub fn is_overdue(&self) -> bool {
-        let state = self.state();
-        state.pulses.is_overdue() || state.acknowledgement.is_overdue()
+        self.state().lines().into_iter().any(Line::is_overdue)
     }
 
     /// Waits for the alarm, and then switches off until the output is off.
@@ -338,6 +352,7 @@ impl fmt::Debug for Outputs {
         f.debug_struct("Outputs")
             .field("board", &state.board)
             .field("pulses", &state.pulses)
+            .field("exported_pulses", &state.exported_pulses)
             .field("acknowledgement", &state.acknowledgement)
             .finish_non_exhaustive()
     }

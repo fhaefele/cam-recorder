@@ -597,22 +597,29 @@ fn a_program_that_does_not_know_the_request_still_says_its_version() {
 /// gets more time.
 #[test]
 fn a_close_that_hangs_with_an_output_on_ends_soon() {
-    let bench = Bench::new();
-    let refuse = Fault::Fail("stays high".to_owned());
-    let mut recorder = Recorder::start(Script {
-        faults: vec![
-            PlannedFault::new(Step::LowerAcknowledgement, refuse).times(u32::MAX),
-            PlannedFault::new(Step::Close, Fault::Hang),
-        ],
-        ..bench.script()
-    });
-    recorder.open(&request(2));
-    recorder.raise_acknowledgement(FOREVER);
-    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
-    let begin = Instant::now();
-    recorder.send(ToCameras::Close);
-    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
-    assert!(begin.elapsed() < OPENING_LIMIT / 2, "{:?}", begin.elapsed());
+    at_once(
+        [Step::LowerAcknowledgement, Step::GroundTriggerOutput],
+        |step| {
+            let bench = Bench::new();
+            let refuse = Fault::Fail("stays high".to_owned());
+            let script = Script {
+                faults: vec![
+                    PlannedFault::new(step, refuse).times(u32::MAX),
+                    PlannedFault::new(Step::Close, Fault::Hang),
+                ],
+                ..bench.script()
+            };
+            let mut recorder = all_on(&bench, script);
+            let begin = Instant::now();
+            recorder.send(ToCameras::Close);
+            assert_eq!(
+                recorder.reason(),
+                Some(ExitReason::OutputsUnknown),
+                "{step:?}"
+            );
+            assert!(begin.elapsed() < OPENING_LIMIT / 2, "{:?}", begin.elapsed());
+        },
+    );
 }
 
 #[test]

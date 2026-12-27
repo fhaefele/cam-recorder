@@ -129,7 +129,7 @@ fn serve<D: CameraDriver>(driver: D, socket: UnixStream, signals: OwnedFd) -> io
         let alarm = Arc::new(Alarm::new()?);
         let outputs = Arc::new(Outputs::new(Arc::clone(&alarm)));
         let out = Outbox::start(socket.try_clone()?, Arc::clone(&alarm))?;
-        for output in [Output::Pulses, Output::Acknowledgement] {
+        for output in Output::ALL {
             let outputs = Arc::clone(&outputs);
             spawn("guard output", move || outputs.guard(output))?;
         }

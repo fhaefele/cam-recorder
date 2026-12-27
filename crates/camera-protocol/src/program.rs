@@ -51,10 +51,9 @@ pub enum ExitReason {
     Hung,
     /// A signal asked the process to end.
     Terminated,
-    /// The process could not show that the pulses are stopped and the
-    /// acknowledgement is low, whatever else made it end. A cleanup has to follow.
-    /// If the recorder is gone as well, the next one that opens the board stops
-    /// both.
+    /// The process could not show that the pulses are stopped and both outputs are
+    /// low, whatever else made it end. A cleanup has to follow. If the recorder is gone
+    /// as well, the next one that opens the board does this.
     OutputsUnknown,
 }
 
@@ -107,7 +106,7 @@ impl fmt::Display for ExitReason {
             Self::Hung => "it had to end while the cameras did not respond",
             Self::Terminated => "a signal asked it to end",
             Self::OutputsUnknown => {
-                "it could not make sure that the pulses and the acknowledgement are off"
+                "it could not make sure that the pulses are stopped and both outputs are low"
             }
         })
     }

@@ -429,15 +429,12 @@ impl<D: CameraDriver> Session<D> {
             capture.expect_silence();
         }
         let triggers_stopped = outputs.turn_off(Output::Pulses).map(drop);
+        let grounded = outputs.turn_off(Output::ExportedPulses).map(drop);
         let acquisition = open.abandon_capture();
         if let Some(thread) = self.acknowledgement.take() {
             let _ = thread.join();
         }
         let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
-        let grounded = open.cameras.ground_trigger_output();
-        if grounded.is_err() {
-            self.shared.alarm.raise(ExitReason::OutputsUnknown);
-        }
         outputs.disconnect();
         let mut shared = open.cameras;
         // Only a guard of the outputs or a thread that reads something for a capture can

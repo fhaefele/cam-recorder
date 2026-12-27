@@ -208,7 +208,7 @@ fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {
     assert_eq!(start_error(&mut recorder), "no image");
     let board = bench.board();
     assert!(board.log.contains(&"pulses on".to_owned()));
-    assert!(board.is_safe());
+    assert!(!board.pulses_running);
     close(recorder);
 }
 
@@ -328,7 +328,7 @@ fn an_acknowledgement_raised_without_a_readback_is_lowered_at_once() {
         lowered,
         FromCameras::AcknowledgementLowered(Ok(_))
     ));
-    assert!(bench.board().is_safe());
+    assert!(!bench.board().acknowledgement_high);
     close(recorder);
 }
 

@@ -332,7 +332,11 @@ impl Bench {
     /// Lets the board be as a killed process left it.
     pub fn leave_outputs_on(&self) {
         let board = self.script().board.unwrap();
-        std::fs::write(board, "pulses on\nacknowledgement high\n").unwrap();
+        std::fs::write(
+            board,
+            "pulses on\nacknowledgement high\ntrigger output follows the pulses\n",
+        )
+        .unwrap();
         assert!(!self.board().is_safe());
     }
 }
