@@ -1,6 +1,7 @@
 //! The commands with invented cameras, in a process of their own with real
 //! pipes, files and terminals.
 
+mod cameras;
 mod record;
 mod reports;
 mod terminal;

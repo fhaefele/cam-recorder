@@ -798,7 +798,8 @@ mod tests {
                 json!({"minimum": 4, "maximum": 64, "increment": 4}),
                 "4 to 64, step 4",
             ),
-            (json!({"maximum": 64}), "{\"maximum\":64}"),
+            (json!({"maximum": 64}), "at most 64"),
+            (json!({"minimum": 4}), "{\"minimum\":4}"),
             (json!(null), "nothing"),
         ] {
             assert_eq!(describe(&value), text);

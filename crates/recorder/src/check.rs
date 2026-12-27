@@ -35,8 +35,8 @@ use std::{
 ///
 /// But looking at the cameras opens the frame grabber, which stops its pulses,
 /// sets its outputs to ground and resets its trigger settings. An exposure below
-/// 121 us can be 121 us afterwards. It is refused while a recording or a search
-/// uses the frame grabber.
+/// 121 us can be 121 us afterwards. The check is refused while a recording or a
+/// search uses the frame grabber.
 ///
 /// The highest frame rate is calculated from the size and format of the images.
 /// Only a camera that already has the settings of the session tells the exact one.

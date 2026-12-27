@@ -11,7 +11,7 @@ use std::process::ExitCode;
 ///
 /// No setting of a camera is written. But looking at the cameras opens the frame
 /// grabber, which stops its pulses, sets its outputs to ground and resets its
-/// trigger settings. An exposure below 121 us can be 121 us afterwards. It is
+/// trigger settings. An exposure below 121 us can be 121 us afterwards. This is
 /// refused while a recording or another search uses the frame grabber.
 ///
 /// The number of a camera is that of its CXP connector, as printed on the
