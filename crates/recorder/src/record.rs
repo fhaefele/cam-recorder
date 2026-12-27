@@ -102,8 +102,11 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         Err(failure) => status.failed(&failure),
     };
     status.close();
-    // Before this, Ctrl+C would have cut off the last line.
-    drop(signals);
+    // Whoever has read the last line may send a signal at once. It must not change
+    // the exit code that the line names.
+    if let Some(signals) = signals {
+        signals.keep_until_exit(outcome.exit_code());
+    }
     outcome.into()
 }
 

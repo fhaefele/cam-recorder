@@ -57,8 +57,8 @@ pub trait Cameras {
 
 /// How the operator controls a session.
 ///
-/// The command keeps the signals until the last line is delivered, so that
-/// Ctrl+C pressed twice does not cut off the outcome.
+/// The command keeps the signals until the process ends, so that Ctrl+C pressed
+/// twice neither cuts off the outcome nor changes the exit code.
 pub struct Controls<'a> {
     /// For [`Keyboard::open`](cam_recorder_requests::Keyboard::open).
     pub signals: &'a StopSignals,

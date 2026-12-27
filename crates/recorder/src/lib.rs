@@ -60,6 +60,10 @@ enum Command {
 
 /// Runs the command that the arguments ask for, without the name of the program
 /// among them, and returns its exit code.
+///
+/// The process has to end with that code. After `record` it is ended within 5
+/// seconds in any case, see
+/// [`StopSignals::keep_until_exit`](cam_recorder_requests::StopSignals::keep_until_exit).
 pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
     match parse::<Program>(arguments) {
         Ok(Program { command }) => match command {

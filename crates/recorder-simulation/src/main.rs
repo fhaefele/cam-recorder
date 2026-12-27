@@ -232,5 +232,9 @@ fn camera(serial: &str, port: u32) -> Camera {
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let scenario = Scenario(env::var("SIMULATION").unwrap_or_default());
-    cam_recorder::run(&arguments, &mut Simulated { scenario })
+    // Such as a library that has much to do before the process can end.
+    let late = scenario.number("late-end-ms").map(Duration::from_millis);
+    let exit_code = cam_recorder::run(&arguments, &mut Simulated { scenario });
+    thread::sleep(late.unwrap_or_default());
+    exit_code
 }

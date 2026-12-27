@@ -1,7 +1,10 @@
 //! `record` and readers that are slow, gone or never there.
 
 use super::*;
-use std::os::unix::process::ExitStatusExt;
+use std::{
+    io::{BufRead, BufReader},
+    os::unix::process::ExitStatusExt,
+};
 
 #[test]
 fn a_recording_is_the_same_whoever_reads_its_output() {
@@ -505,6 +508,40 @@ fn a_stop_that_is_asked_for_again_does_not_cut_off_the_end() {
         assert_eq!(end_of(child).code(), Some(1), "{repeated:?}");
         assert_eq!(session.recorded().0.len(), 3);
     }
+}
+
+/// A client can end the program as soon as it has read the last event, which names
+/// the exit code.
+#[test]
+fn a_stop_after_the_last_event_does_not_change_the_exit_code() {
+    for (scenario, code) in [("", 0), ("last-invalid", 1), ("interrupted", 130)] {
+        for end in [Signal::INT, Signal::TERM, Signal::HUP] {
+            let session = Session::new();
+            let (output, stdout) = pipe().unwrap();
+            let child = start(&format!("{scenario} late-end-ms=300"), &session)
+                .stdout(stdout)
+                .spawn()
+                .unwrap();
+            let mut events = BufReader::new(output).lines().map(Result::unwrap);
+            let last = events.find(|line| line.contains("\"exit_code\""));
+            let last: Value = serde_json::from_str(&last.unwrap()).unwrap();
+            assert_eq!(last["exit_code"], code);
+            // By then the command has returned.
+            thread::sleep(Duration::from_millis(100));
+            signal(&child, end);
+            assert_eq!(end_of(child).code(), Some(code), "{scenario} {end:?}");
+        }
+    }
+}
+
+#[test]
+fn a_program_that_hangs_at_its_end_needs_no_signal() {
+    let session = Session::new();
+    let child = start("last-invalid late-end-ms=600000", &session)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(end_of(child).code(), Some(1));
 }
 
 /// A parent process can leave signals blocked. A crash in a thread for which

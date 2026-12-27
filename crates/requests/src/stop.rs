@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io, mem,
     os::fd::{AsFd, BorrowedFd},
     sync::{
         Arc,
@@ -7,6 +7,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
         note_stop, refuse_to_suspend, refuse_too_large_files, restore_terminal_in_crash,
         watch_for_continuing,
     },
-    terminal::{is_closed, is_terminal},
+    terminal::{is_closed, is_terminal, restore_in_crash},
 };
 
 /// Turns `SIGINT`, `SIGTERM` and `SIGHUP` into [`Input::Stop`] instead of ending the
@@ -27,7 +28,8 @@ use crate::{
 /// does not end the process.
 ///
 /// Keep it until everything that was recorded is on disk. Once it is dropped, these
-/// signals end or suspend the process at once. A [`Keyboard`](crate::Keyboard) keeps it
+/// signals end or suspend the process at once. A program that has told its outcome keeps it
+/// with [`keep_until_exit`](Self::keep_until_exit). A [`Keyboard`](crate::Keyboard) keeps it
 /// alive too.
 ///
 /// Install it before anything that can take long, because a script that starts the recorder
@@ -56,6 +58,9 @@ pub(crate) struct Handling {
     /// handlers of this one for those of a library.
     _claim: Claim,
 }
+
+/// How long a program may take to end after it has told its outcome.
+const END_LIMIT: Duration = Duration::from_secs(5);
 
 static IS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -101,6 +106,26 @@ impl StopSignals {
         handling.thread = Some(thread);
         let shared = Arc::new(handling);
         Ok((Self { shared }, receiver))
+    }
+
+    /// For the last step of a program, after it has told its outcome. A signal can no longer
+    /// change the exit code.
+    ///
+    /// The program should now end with `exit_code`. Because signals cannot end it any more,
+    /// it is ended with that code if something still keeps it for 5 seconds, such as a
+    /// library that waits when it is unloaded.
+    pub fn keep_until_exit(self, exit_code: u8) {
+        let end = thread::Builder::new().name("last-chance".into());
+        let end = end.spawn(move || {
+            thread::sleep(END_LIMIT);
+            restore_in_crash();
+            // SAFETY: This runs nothing that could wait.
+            unsafe { libc::_exit(exit_code.into()) }
+        });
+        // Without that thread, the signals have to be able to end the program.
+        if end.is_ok() {
+            mem::forget(self);
+        }
     }
 
     /// Whether the session should end, for a reason that is in the receiver or on its way
