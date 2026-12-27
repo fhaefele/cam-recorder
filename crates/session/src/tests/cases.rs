@@ -382,6 +382,23 @@ fn a_recording_without_a_proof_is_kept_as_invalid_if_the_camera_process_ends() {
     assert!(problem.message.contains("synthetic end"), "{problem:?}");
 }
 
+#[test]
+fn a_missing_answer_to_a_trigger_is_a_warning_if_the_image_came() {
+    let story = Story {
+        requests_ms: vec![400],
+        troubles: vec![Trouble::NoAnswers { camera: 1, ms: 415 }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.count("integrity-fault"), 0);
+    let notices = &done.outcome.notices;
+    assert!(notices[0].contains("SYN-1 did not confirm"), "{notices:?}");
+    assert_eq!(notices.len(), 1);
+}
+
 /// Nobody else says that no more readings come. The camera process can hang in one.
 #[test]
 fn counters_that_are_not_read_any_more_end_the_session() {

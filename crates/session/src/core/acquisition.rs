@@ -442,6 +442,14 @@ impl Core {
         if capture.counters.unread(&self.cameras).is_none() {
             capture.watch.report = self.now;
         }
+        // Alone it proves no loss: the image can have come although the answer did not.
+        for index in findings.without_answers {
+            self.notices.push(format!(
+                "Camera {} did not confirm every Frame Trigger. Check its cable, connector and \
+                 port. No image is missing because of this alone.",
+                self.cameras.ids[index]
+            ));
+        }
         self.found(faults);
         self.log(EventBody::IntegrityCounters(findings.event));
         self.log_timing();

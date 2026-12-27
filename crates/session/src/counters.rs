@@ -1,5 +1,7 @@
 //! The transport counters of the board as events and faults.
 
+use std::mem;
+
 use cam_recorder_camera_protocol::{CameraCounters, CounterReading, CounterReport};
 use cam_recorder_events::{
     Fault, FaultEvidence, HostNanos, IntegrityCounters, PerCamera, TransportCounters,
@@ -44,6 +46,8 @@ pub(crate) struct CounterFindings {
     pub event: IntegrityCounters,
     /// Each with the time after which it happened.
     pub faults: Vec<(Fault, HostNanos)>,
+    /// The cameras for which the board has missed an answer for the first time.
+    pub without_answers: Vec<usize>,
 }
 
 impl Counters {
@@ -79,17 +83,19 @@ impl Counters {
 
     pub fn observe(&mut self, cameras: &Cameras, report: &CounterReport) -> CounterFindings {
         let mut faults = Vec::new();
+        let mut without_answers = Vec::new();
         let mut last = Vec::new();
         let missing = CameraCounters::unavailable("the camera process did not report it");
         for (index, name) in cameras.names.iter().enumerate() {
             let counters = report.cameras.get(name).unwrap_or(&missing);
             let sample = sample(counters);
             let found = self.monitor.observe(index, &sample);
-            let rises = found.suspicions.iter();
-            let rises = rises.chain(found.fault.iter().flat_map(|fault| &fault.increases));
-            self.misses_answers[index] |= rises
-                .into_iter()
-                .any(|rise| rise.counter == TransportCounter::TriggerAckMissing);
+            let mut rises = found.suspicions.iter();
+            if rises.any(|rise| rise.counter == TransportCounter::TriggerAckMissing)
+                && !mem::replace(&mut self.misses_answers[index], true)
+            {
+                without_answers.push(index);
+            }
             if let Some(fault) = found.fault {
                 let increases = fault.increases.iter();
                 let read = increases.filter_map(|rise| self.read[index][rise.counter as usize]);
@@ -123,7 +129,11 @@ impl Counters {
         };
         self.reported = Some(HostNanos(report.at.0));
         self.last = Some(last.into_iter().map(|(values, _)| values).collect());
-        CounterFindings { event, faults }
+        CounterFindings {
+            event,
+            faults,
+            without_answers,
+        }
     }
 
     /// Every counter has shown what happened before this. It stays behind the last report if

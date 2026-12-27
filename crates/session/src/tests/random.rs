@@ -44,6 +44,7 @@ fn trouble() -> impl Strategy<Value = Trouble> {
             let until_ms = ms + length;
             Trouble::NoInput { ms, until_ms }
         }),
+        (0_usize..2, 1_u64..2500).prop_map(|(camera, ms)| Trouble::NoAnswers { camera, ms }),
         Just(Trouble::NoBoundary),
         Just(Trouble::Unsettled),
         Just(Trouble::UnsettledStart { starts: 1 }),
@@ -263,6 +264,7 @@ pub fn check(story: &Story, done: &Done) {
                 | Trouble::UnsettledStart { .. }
                 | Trouble::SlowCopy { .. }
                 | Trouble::NoBoundary
+                | Trouble::NoAnswers { .. }
         ),
     };
     if !has_disk_trouble && !done.was_accused && story.troubles.iter().all(is_healthy) {

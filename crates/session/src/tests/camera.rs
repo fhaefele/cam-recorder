@@ -66,6 +66,11 @@ pub enum Trouble {
         camera: usize,
         ms: u64,
     },
+    /// From then on the board gets no answer to a trigger, but every image comes.
+    NoAnswers {
+        camera: usize,
+        ms: u64,
+    },
     /// The board gives no value for that counter in the reports of this time. From 0 on it
     /// never had one.
     Unreadable {
@@ -121,6 +126,7 @@ impl Trouble {
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
             | Self::Unreadable { ms, .. }
+            | Self::NoAnswers { ms, .. }
             | Self::NoPulseReadings { ms }
             | Self::NoReports { ms }
             | Self::Dies { ms } => ms * MS,
@@ -630,6 +636,11 @@ impl Cameras {
                         && (*ms == 0 || origin.saturating_add(ms * MS) <= at)
                         && at < origin.saturating_add(until_ms.saturating_mul(MS)))
             });
+            let without_answers = self.troubles.iter().any(|trouble| {
+                matches!(trouble, Trouble::NoAnswers { camera: of, ms }
+                    if *of == camera && origin + ms * MS <= at)
+            });
+            counters.trigger_acks_missing = CounterReading::Value(without_answers.into());
             if is_unreadable {
                 let unavailable = CounterReading::unavailable("a synthetic failure", None);
                 counters.packet_buffer_overflows = unavailable;

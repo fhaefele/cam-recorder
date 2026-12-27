@@ -1245,13 +1245,16 @@ fn each_counter_is_compared_and_known_by_its_own_name() {
         );
         run.stop();
         let report = run.report();
-        assert_eq!(states(&report), [("one", Doubtful)], "{name}");
+        // This one alone is no fault, so the recorder does not report it as one.
+        let is_hint = name == "trigger_ack_missing_count";
+        let state = if is_hint { Valid } else { Doubtful };
+        assert_eq!(states(&report), [("one", state)], "{name}");
         let mut warnings = report.warnings().iter();
         let is_shown = warnings.any(|one| {
             one.contains(&format!("the value 90 for {name} of camera SYN-A"))
                 && one.contains("tells of a change from 1")
         });
-        assert!(is_shown, "{name} {:?}", report.warnings());
+        assert_eq!(is_shown, !is_hint, "{name} {:?}", report.warnings());
 
         // A reading without only this one.
         for (missing, state) in [(name, Doubtful), ("trigger_input_count", Valid)] {
@@ -1267,6 +1270,18 @@ fn each_counter_is_compared_and_known_by_its_own_name() {
             assert_eq!(states(&run.report()), [("one", state)], "{name} {missing}");
         }
     }
+}
+
+/// The recorder tells of the other counter only, although both rose.
+#[test]
+fn a_fault_can_leave_out_missing_trigger_acknowledgements() {
+    let mut run = Run::start();
+    let mut fault = transport(2);
+    fault["after"]["trigger_ack_missing_count"] = json!(3);
+    run.event("integrity-fault", fault);
+    run.stop();
+    let report = run.report();
+    assert_eq!(report.errors(), [] as [String; 0]);
 }
 
 #[test]

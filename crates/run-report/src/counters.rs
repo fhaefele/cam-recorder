@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Read = fn(&TransportCounters) -> Option<u64>;
 
-/// The recorder reports a fault if one of them rises.
+/// Every fault of the transport shows in one of them.
 pub(crate) const FAULT_COUNTERS: [(&str, Read); 7] = [
     ("overflow_count", |all| all.overflow_count),
     ("camera_frame_lost_count", |all| all.camera_frame_lost_count),
@@ -92,6 +92,12 @@ impl Counter {
         FAULT_COUNTERS[self.0].1(values)
     }
 
+    /// Whether the recorder always reports a fault if it rises. Without an acknowledgement of
+    /// a trigger, the image can still have come. Older versions reported that as well.
+    pub(crate) fn proves_loss(self) -> bool {
+        self.name() != "trigger_ack_missing_count"
+    }
+
     /// It tells of the last moments only and can fall again.
     fn can_fall(self) -> bool {
         matches!(
@@ -118,7 +124,8 @@ pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
         let values = counter.of(&fault.before).zip(counter.of(&fault.after));
         let told = fault.increments.get(counter.name()).copied().unwrap_or(0);
         values.map_or(told > 0, |(before, after)| {
-            !counter.is_increment(told, before, after)
+            let is_left_out = told == 0 && !counter.proves_loss();
+            !is_left_out && !counter.is_increment(told, before, after)
         })
     };
     Counter::all().find(is_wrong).map(Counter::name)
@@ -155,7 +162,8 @@ impl Told<'_> {
             let is_known = |one: Counter| {
                 one.of(values).is_some() && !values.unavailable_reasons.contains_key(one.name())
             };
-            Counter::all().all(|one| is_known(one) || is_excused(one.name(), reasons))
+            Counter::all()
+                .all(|one| is_known(one) || !one.proves_loss() || is_excused(one.name(), reasons))
         });
         whole.map(|(camera, _)| *camera)
     }
