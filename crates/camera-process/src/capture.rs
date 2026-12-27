@@ -349,20 +349,20 @@ impl<C: Cameras> Context<C> {
     /// Returns false if the start reports it, which also stops the pulses.
     fn report(&self, fault: CaptureFault) -> bool {
         let mut phase = self.phase();
+        if matches!(*phase, Phase::Starting) {
+            *phase = Phase::Failed(fault.error().clone());
+            return false;
+        }
+        // The last counts have an image of the fault only if the fault is not sent, so
+        // no reading may come in between.
         let mut sent = self.sent();
         if !sent.is_final {
             for (camera, _) in fault.images() {
                 sent.images.entry(camera).or_default().in_hand = 0;
             }
+            self.shared.out.send(FromCameras::Fault(fault));
         }
-        drop(sent);
-        let has_started = !matches!(*phase, Phase::Starting);
-        if has_started {
-            self.send(FromCameras::Fault(fault));
-        } else {
-            *phase = Phase::Failed(fault.error().clone());
-        }
-        has_started
+        true
     }
 
     /// Sends the next group. Returns false if the capture ended before that. After
