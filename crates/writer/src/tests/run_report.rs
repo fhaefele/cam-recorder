@@ -194,7 +194,8 @@ fn every_recording_agrees_with_the_log() {
         rig.groups(1);
         rig.stop_capture_because(&long);
     };
-    let cases: [(&str, &dyn Fn(&mut Rig), RequestState); 4] = [
+    type Capture<'a> = &'a dyn Fn(&mut Rig);
+    let cases: [(&str, Capture, RequestState); 4] = [
         ("Ctrl+R", &|rig| rig.groups(3), RequestState::Valid),
         (&long, &|rig| rig.groups(3), RequestState::Valid),
         ("Ctrl+R", &lose, RequestState::Invalid),
