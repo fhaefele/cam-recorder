@@ -160,6 +160,9 @@ fn the_same_settings_differ_at_most_in_the_noise_of_the_rate() {
     assert!(!fits.has_same_settings(&does_not) && !does_not.has_same_settings(&fits));
     // Both fit, or none does.
     assert!(does_not.has_same_settings(&with_rate(100.000_000_05)));
+    // The difference is a tiny bit more than the tolerance for one of these rates.
+    let (slow, fast) = (with_rate(43.0), with_rate(43.000_000_043));
+    assert!(slow.has_same_settings(&fast) && fast.has_same_settings(&slow));
 }
 
 #[test]

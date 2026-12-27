@@ -514,7 +514,10 @@ impl World {
 
     /// Writes or reads the session file.
     fn use_file(&mut self, action: LastingAction, outcome: FileOutcome) {
+        // A save looks at the file first and leaves one alone that it does not know.
+        let is_foreign = action.task != LastingTask::Reload && self.status.saved != self.file;
         let is_replaced = match outcome {
+            _ if is_foreign => false,
             FileOutcome::Works | FileOutcome::NotSynced => true,
             FileOutcome::Fails => false,
             FileOutcome::Lost { is_replaced } => is_replaced,
@@ -536,6 +539,7 @@ impl World {
             not_synced: matches!(outcome, FileOutcome::NotSynced).then(|| "disk failed".into()),
         };
         let result = match outcome {
+            _ if is_foreign => Err(FileProblem::Unknown("another content".into())),
             FileOutcome::Works | FileOutcome::NotSynced => Ok(content),
             FileOutcome::Fails if action.task != LastingTask::Reload => {
                 Err(FileProblem::AsKnown("no access".into()))
