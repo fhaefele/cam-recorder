@@ -90,6 +90,10 @@ fn help_can_be_asked_for_in_every_usual_way() {
         if ["check", "list"].contains(&command) {
             assert!(shown.contains("any other program has"), "{shown}");
         }
+        if command == "record" {
+            assert!(shown.contains("Ctrl+C again"), "{shown}");
+            assert!(shown.contains("auto_recovery"), "{shown}");
+        }
         assert!(shown.contains(&format!("Usage: cam-recorder {command} ")));
         assert!(shown.contains(option), "{shown}");
         let short = recorder(&[command, "-h"]);
@@ -336,7 +340,6 @@ fn keyboard_requests_need_a_terminal_before_anything_is_created() {
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
-/// `record` has no cameras yet.
 #[test]
 fn commands_without_a_camera_program_fail_and_say_how_to_get_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -350,19 +353,15 @@ fn commands_without_a_camera_program_fail_and_say_how_to_get_it() {
         assert_eq!(output.status.code(), Some(3));
         // Everything that needs no camera can be checked.
         assert_eq!(output.stdout.is_empty(), arguments[0] != "check");
-        let reason = match arguments[0] {
-            "record" => "this version cannot use cameras yet",
-            _ => "this recorder was not installed, so it has no camera program",
-        };
+        let reason = "this recorder was not installed, so it has no camera program";
         let errors = text(&output.stderr);
         let reason = format!("Hardware discovery failed: {reason}");
         assert!(errors.starts_with(&reason), "{errors}");
         let is_unknown = errors.contains("nothing has checked the outputs");
-        assert_eq!(is_unknown, arguments[0] != "record", "{errors}");
-        if is_unknown {
-            assert!(errors.contains("Switch off what they control"), "{errors}");
-            assert!(errors.contains("cam-recorder list"), "{errors}");
-        }
+        assert!(is_unknown, "{errors}");
+        assert!(errors.contains("CAM_RECORDER_CAMERA_PROGRAM"));
+        assert!(errors.contains("Switch off what they control"), "{errors}");
+        assert!(errors.contains("cam-recorder list"), "{errors}");
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }

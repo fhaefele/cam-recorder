@@ -148,11 +148,13 @@ dependencies = [
  "cam-recorder-model",
  "cam-recorder-output",
  "cam-recorder-requests",
+ "cam-recorder-session",
  "clap",
  "libc",
  "num-bigint",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -202,8 +204,14 @@ dependencies = [
  "cam-recorder-events",
  "cam-recorder-images",
  "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-recording",
+ "cam-recorder-requests",
+ "cam-recorder-run-report",
+ "cam-recorder-session",
  "proptest",
  "rustix",
+ "serde_json",
  "tempfile",
 ]
 
@@ -414,6 +422,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-session"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-camera-protocol",
+ "cam-recorder-camera-supervisor",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-images",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-recording",
+ "cam-recorder-requests",
+ "cam-recorder-run-report",
+ "cam-recorder-segments",
+ "cam-recorder-timing",
+ "cam-recorder-writer",
+ "proptest",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-session-file"
 version = "1.0.0-dev"
 dependencies = [
@@ -438,6 +468,7 @@ dependencies = [
  "cam-recorder-events",
  "cam-recorder-model",
  "cam-recorder-output",
+ "cam-recorder-recording",
  "cam-recorder-requests",
  "rustix",
  "serde_json",

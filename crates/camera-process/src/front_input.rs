@@ -7,8 +7,11 @@ use crate::Cameras;
 const READ_INTERVAL: Duration = Duration::from_micros(100);
 /// While the level stays the same.
 const REPORT_INTERVAL: Duration = Duration::from_millis(1);
-/// A pause that is longer is reported, because a pulse can have been missed.
-const LONGEST_PAUSE: Duration = Duration::from_millis(2);
+/// From this length on a pause between two readings is reported, because a signal can have been
+/// missed. In every session the system holds up this thread for some milliseconds now and then,
+/// which would only hide the pauses that matter. So a signal that is shorter than this can be
+/// missed, and nobody is told.
+const REPORTED_PAUSE: Duration = Duration::from_millis(10);
 
 /// Reads the front input until `stopped`, and reports the first and the last
 /// sample of every level.
@@ -80,7 +83,7 @@ impl Thinning {
             if last.high != sample.high {
                 self.keep_last();
             }
-            if sample.at.since(last.at) > LONGEST_PAUSE {
+            if sample.at.since(last.at) >= REPORTED_PAUSE {
                 self.finish(&mut report);
                 report(FromCameras::InputPaused {
                     from: last.at,
@@ -196,10 +199,10 @@ mod tests {
 
     #[test]
     fn a_reading_that_takes_too_long_is_a_pause() {
-        let same = [(0, 10, 0), (100, 3000, 0), (3100, 3110, 0)];
-        assert!(reports_of_readings(same).contains(&Pause(100, 3100)));
-        let new = [(0, 10, 0), (100, 3000, 1)];
-        assert!(reports_of_readings(new).contains(&Pause(10, 3000)));
+        let same = [(0, 10, 0), (100, 11_000, 0), (11_100, 11_110, 0)];
+        assert!(reports_of_readings(same).contains(&Pause(100, 11_100)));
+        let new = [(0, 10, 0), (100, 11_000, 1)];
+        assert!(reports_of_readings(new).contains(&Pause(10, 11_000)));
     }
 
     #[test]
@@ -226,17 +229,16 @@ mod tests {
     }
 
     #[test]
-    fn a_long_pause_is_reported_between_its_samples() {
-        let samples = [(0, 0), (150, 0), (5150, 0), (9000, 1)];
+    fn a_pause_of_10_ms_is_reported_between_its_samples_and_a_shorter_one_is_not() {
+        let samples = [(0, 0), (150, 0), (10_150, 0), (20_149, 1)];
         assert_eq!(
             reports(&samples),
             [
                 Samples(vec![(0, 0)]),
                 Samples(vec![(150, 0)]),
-                Pause(150, 5150),
-                Samples(vec![(5150, 0)]),
-                Pause(5150, 9000),
-                Samples(vec![(9000, 1)])
+                Pause(150, 10_150),
+                Samples(vec![(10_150, 0)]),
+                Samples(vec![(20_149, 1)])
             ]
         );
     }

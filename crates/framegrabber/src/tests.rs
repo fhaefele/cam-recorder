@@ -328,22 +328,20 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
         &|fake| fake.put(1, p::RESULTING_TRANSFER_FRAME_RATE, f64::NAN),
         "camera2 reports the unusable BslResultingTransferFrameRate NaN",
     );
-    let single = PciLink {
-        lanes: 1,
-        ..PCIE_3_X8
-    };
-    check(
-        &|fake| {
-            fake.state().connection = Some(BoardConnection {
-                current: PciLink {
-                    gigatransfers_per_s: 2.5,
-                    ..single
-                },
-                highest: PCIE_3_X8,
-            });
-        },
-        "over PCIe 2.5 GT/s x1",
-    );
+    for highest in [Some(PCIE_3_X8), None] {
+        check(
+            &|fake| {
+                fake.state().connection = Some(BoardConnection {
+                    current: PciLink {
+                        gigatransfers_per_s: 2.5,
+                        lanes: 1,
+                    },
+                    highest,
+                });
+            },
+            "over PCIe 2.5 GT/s x1",
+        );
+    }
 }
 
 #[test]
@@ -396,9 +394,16 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
                     lanes: 4,
                     ..PCIE_3_X8
                 },
-                highest: PCIE_3_X8,
+                highest: Some(PCIE_3_X8),
             }),
             "connected with PCIe 8 GT/s x4, but supports 8 GT/s x8",
+        ),
+        (
+            Some(BoardConnection {
+                current: PCIE_3_X8,
+                highest: None,
+            }),
+            "maximum link speed or lane count is unknown",
         ),
         (None, "a synthetic reason"),
     ] {
@@ -473,8 +478,13 @@ fn installed() -> Fake {
     for (camera, (port, dma)) in fake.state().cameras.iter_mut().zip([(3, 0), (1, 2)]) {
         (camera.port, camera.dma) = (port, dma);
     }
-    for (channel, first) in [(0, 0), (2, 500)] {
-        let base = f64::from(first);
+    set_up_cameras(&fake, &[0, 2]);
+    fake
+}
+
+fn set_up_cameras(fake: &Fake, channels: &[u32]) {
+    for &channel in channels {
+        let base = f64::from(channel) * 250.0;
         fake.put(channel, p::SENSOR_WIDTH, 2448);
         fake.put(channel, p::SENSOR_HEIGHT, 2048);
         // The limits that a region of 1024 x 768 leaves.
@@ -508,7 +518,73 @@ fn installed() -> Fake {
         // What a real board has after it was opened.
         fake.put_unlisted(channel, p::LINK_TRIGGER_SOURCE, 0);
     }
-    fake
+}
+
+#[test]
+fn a_search_leaves_time_for_the_other_three_cameras() {
+    let fake = Fake::new(&["a", "b", "c", "d"]);
+    set_up_cameras(&fake, &[0, 1, 2, 3]);
+    for channel in 0..4 {
+        fake.state().xml.insert(channel, description(&["Mono10"]));
+        fake.put(channel, p::TRIGGER_STATE, TriggerState::SyncStop);
+    }
+    let start = Instant::now();
+    let search = |delay| {
+        fake.state().calls.clear();
+        // Each read, including the description and limits, advances the clock.
+        let now = || {
+            let mut time = start;
+            for call in &fake.state().calls {
+                time += if call.split_whitespace().nth(1) == Some("3") {
+                    delay
+                } else {
+                    Duration::from_millis(5)
+                };
+            }
+            time
+        };
+        let found = crate::discovery::inventory_at(&fake, None, now);
+        assert!(now() - start < SHORT_RUN_LIMIT / 2, "{:?}", now() - start);
+        found.cameras
+    };
+    let healthy = search(Duration::from_millis(5));
+    // Even successful reads must stop when they take too long together.
+    let slow = search(Duration::from_millis(250));
+    assert_eq!(slow[1..], healthy[1..]);
+    let state = slow[0].state.as_ref().unwrap();
+    assert_eq!(state.settings.width, Ok(1024));
+    let reason = state
+        .trigger
+        .pulse_width_us
+        .as_ref()
+        .unwrap_err()
+        .to_string();
+    assert!(reason.contains("too slowly"), "{reason}");
+
+    fake.state().unreadable = [
+        p::LINK_CONFIGURATION_STATUS.name(),
+        p::OFFSET_X.name(),
+        p::OFFSET_Y.name(),
+        p::WIDTH.name(),
+    ]
+    .map(|name| (3, name))
+    .to_vec();
+    for delay in [Duration::from_secs(1), Duration::ZERO] {
+        let dead = search(delay);
+        assert_eq!(dead[1..], healthy[1..]);
+        let state = dead[0].state.as_ref().unwrap();
+        let reason = state.settings.height.as_ref().unwrap_err().to_string();
+        let cause = if delay.is_zero() {
+            "first three"
+        } else {
+            "too slowly"
+        };
+        assert!(
+            reason.contains("not read") && reason.contains(cause),
+            "{reason}"
+        );
+        assert!(state.pixel_formats.is_err() && state.ranges.gamma.is_err());
+    }
 }
 
 #[test]
@@ -594,26 +670,21 @@ fn a_search_reads_all_cameras_and_changes_none() {
 
 #[test]
 fn a_search_shows_what_it_can() {
-    // One camera does not answer, and the kernel says nothing about the board.
+    // One width and the connection of the board cannot be read.
     let fake = installed();
     fake.state().connection = None;
     fake.state().unreadable = vec![(2, p::WIDTH.name())];
-    let discovery = Driver::new(fake.clone()).discover();
+    let discovery = Driver::new(fake).discover();
     assert!(discovery.released.unwrap().outputs_are_safe());
     let inventory = discovery.found.unwrap();
     assert_eq!(inventory.connection, None);
-    let error = inventory.cameras[0].state.as_ref().unwrap_err();
-    let error = error.to_string();
+    let state = inventory.cameras[0].state.as_ref().unwrap();
+    let error = state.settings.width.as_ref().unwrap_err().to_string();
     let expected = "could not read camera 32 parameter Width: ";
     assert!(error.starts_with(expected), "{error}");
-    let reads = fake
-        .state()
-        .calls
-        .iter()
-        .filter(|call| call.starts_with("read 2 "))
-        .count();
-    // Each further one could take long.
-    assert_eq!(reads, 2);
+    assert_eq!(state.settings.height, Ok(768));
+    assert_eq!(state.limits.as_ref().unwrap().link_hz, 240.0);
+    assert!(state.ranges.height.is_ok());
     assert!(inventory.cameras[1].state.is_ok());
 
     // No camera at all is no error, a board that does not open is.
@@ -624,6 +695,38 @@ fn a_search_shows_what_it_can() {
     fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
     let discovery = Driver::new(fake).discover();
     assert!(discovery.found.is_err() && discovery.released.is_none());
+}
+
+#[test]
+fn a_search_reports_the_other_timings_when_one_is_missing() {
+    for (missing, known) in [
+        (p::EXPOSURE_TIME.name(), ["260 Hz", "240 Hz", "4700 us"]),
+        (
+            p::RESULTING_ACQUISITION_FRAME_RATE.name(),
+            ["501 us", "240 Hz", "4700 us"],
+        ),
+        (
+            p::RESULTING_TRANSFER_FRAME_RATE.name(),
+            ["501 us", "260 Hz", "4700 us"],
+        ),
+        (
+            p::SENSOR_READOUT_TIME.name(),
+            ["501 us", "260 Hz", "240 Hz"],
+        ),
+    ] {
+        let fake = installed();
+        fake.state().unreadable = vec![(2, missing)];
+        let found = Driver::new(fake).discover().found.unwrap();
+        let state = found.cameras[0].state.as_ref().unwrap();
+        assert_eq!(state.settings.width, Ok(1024));
+        assert!(state.ranges.frame_rate_hz.is_ok());
+        let error = state.limits.as_ref().unwrap_err().to_string();
+        assert!(error.contains(missing), "{error}");
+        assert!(
+            known.iter().all(|reading| error.contains(reading)),
+            "{error}"
+        );
+    }
 }
 
 /// The description of a camera with these pixel formats.
@@ -676,6 +779,16 @@ fn an_error_of_the_library_says_what_to_do() {
         fake.state().open_error = Some((error, OutputState::Untouched));
         Driver::new(fake).discover().found.unwrap_err().to_string()
     };
+    let newer = search(Error::UnsupportedSdk {
+        version: "5.12".into(),
+    });
+    for step in [
+        "remove any newer SDK",
+        "set BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory",
+        "cam-recorder self update --cameras",
+    ] {
+        assert!(newer.contains(step), "{newer}");
+    }
     let boards = |found: &str| {
         search(Error::BoardCount {
             found: found.to_owned(),
@@ -694,7 +807,26 @@ fn an_error_of_the_library_says_what_to_do() {
         (
             search(Error::BuiltWithoutSdk),
             "without the Framegrabber SDK",
-            "install",
+            "cam-recorder self update --cameras",
+        ),
+        (
+            search(Error::UnsupportedBoard {
+                model: "other".into(),
+            }),
+            "unsupported frame grabber other",
+            "use an imaWorx CXP-12 Quad",
+        ),
+        (
+            search(Error::UnsupportedSdk {
+                version: "5.9".into(),
+            }),
+            "unsupported Framegrabber SDK 5.9",
+            "install Framegrabber SDK 5.11",
+        ),
+        (
+            search(Error::AmbiguousCameras),
+            "ambiguous",
+            "one camera at a time",
         ),
         (
             search(connect),

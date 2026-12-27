@@ -258,22 +258,23 @@ mod installed {
     }
 
     impl NewComputer {
-        fn new() -> Self {
+        fn offline() -> Self {
             let directory = tempfile::tempdir().unwrap();
             fs::create_dir(directory.path().join("home")).unwrap();
-            let order = Arc::new(Mutex::new("ahead"));
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let api = format!("http://{}", listener.local_addr().unwrap());
-            // It ends with the process of the tests.
-            thread::spawn({
-                let order = order.clone();
-                move || compare(&listener, &order)
-            });
             Self {
                 directory,
-                order,
-                api,
+                order: Arc::new(Mutex::new("ahead")),
+                api: "http://127.0.0.1:9".to_owned(),
             }
+        }
+
+        fn new() -> Self {
+            let mut computer = Self::offline();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            computer.api = format!("http://{}", listener.local_addr().unwrap());
+            let order = computer.order.clone();
+            thread::spawn(move || compare(&listener, &order));
+            computer
         }
 
         fn path(&self, path: &str) -> PathBuf {
@@ -295,8 +296,9 @@ mod installed {
         fn build(&self, commit: &str) {
             let build = archive(self.directory.path(), commit);
             let script = format!(
-                "#!/bin/sh\ncase $* in\n'auth token'*) echo secret ;;\n*/runs\\?*) echo 7 ;;\n\
+                "#!/bin/sh\ncase $* in\n'auth token'*) echo secret ;;\n*/runs\\?*head_sha*) echo 7 {} ;;\n*/runs\\?*) echo 7 ;;\n\
                  */runs/7/artifacts*) echo '8 sha256:{}' ;;\n*) exit 1 ;;\nesac\n",
+                commit.repeat(40),
                 &checksum(&build)[..64],
             );
             self.gh(&script);
@@ -367,6 +369,93 @@ mod installed {
 
     fn checksum(path: &Path) -> String {
         text(&Command::new("sha256sum").arg(path).output().unwrap())
+    }
+
+    #[test]
+    fn the_script_refuses_a_link_in_place_of_the_installer() {
+        let computer = NewComputer::offline();
+        let place = computer.path("fhaefele/cam-recorder/releases/latest/download");
+        fs::create_dir_all(&place).unwrap();
+        let archive = place.join(FILE);
+        let release = computer.path("release");
+        fs::create_dir(&release).unwrap();
+        std::os::unix::fs::symlink(
+            computer.path("another"),
+            release.join("cam-recorder-install"),
+        )
+        .unwrap();
+        let done = Command::new("tar")
+            .current_dir(&computer.directory)
+            .arg("-czf")
+            .arg(&archive)
+            .arg("release")
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        fs::write(place.join(format!("{FILE}.sha256")), checksum(&archive)).unwrap();
+        let refused = error(&computer.run("sh", &[]));
+        assert!(refused.contains("no installer"), "{refused}");
+    }
+
+    #[test]
+    fn the_script_checks_the_commit_of_the_main_build() {
+        let computer = NewComputer::offline();
+        computer.build("a");
+        let gh = fs::read_to_string(computer.path("tools/gh")).unwrap();
+        computer.gh(&gh.replace(&"a".repeat(40), &"b".repeat(40)));
+        let refused = error(&computer.run("sh", &["--channel", "main"]));
+        assert!(
+            refused.contains("commit") && refused.contains(&"b".repeat(12)),
+            "{refused}"
+        );
+        assert!(computer.names_in_home().is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_release_on_stable_does_not_call_for_gh() {
+        let computer = NewComputer::offline();
+        computer.publish("latest/download", "a");
+        text(&computer.run("sh", &[]));
+        let before = computer.settings();
+        fs::rename(computer.path("fhaefele"), computer.path("unavailable")).unwrap();
+        computer.gh("#!/bin/sh\nexit 1\n");
+        let refused = error(&computer.run("sh", &[]));
+        assert!(refused.contains("cannot be reached"), "{refused}");
+        assert!(!refused.contains("gh "), "{refused}");
+        assert_eq!(computer.settings(), before);
+    }
+
+    #[test]
+    fn the_script_lets_the_installer_read_the_channel() {
+        let computer = NewComputer::offline();
+        computer.publish("latest/download", "a");
+        computer.build("b");
+        text(&computer.run("sh", &["--channel", "main"]));
+        let settings = computer.path("home/.local/share/cam-recorder-install/settings.json");
+        let compact: serde_json::Value = serde_json::from_str(&computer.settings()).unwrap();
+        fs::write(&settings, compact.to_string()).unwrap();
+        let again = text(&computer.run("sh", &[]));
+        assert!(
+            again.contains("already installed") && again.contains(&"b".repeat(12)),
+            "{again}"
+        );
+        fs::rename(computer.path("fhaefele"), computer.path("unavailable")).unwrap();
+        let again = text(&computer.run("sh", &[]));
+        assert!(
+            again.contains("already installed") && again.contains(&"b".repeat(12)),
+            "{again}"
+        );
+        fs::rename(computer.path("unavailable"), computer.path("fhaefele")).unwrap();
+        fs::remove_file(&settings).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&settings)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let refused = error(&computer.run("sh", &[]));
+        assert!(refused.contains("not a regular file"), "{refused}");
     }
 
     #[test]
@@ -552,6 +641,67 @@ mod installed {
     }
 
     #[test]
+    fn maintenance_refuses_another_installation() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = archive(directory.path(), "a");
+        let homes = ["one", "two"].map(|name| directory.path().join(name));
+        let command = ".local/bin/cam-recorder-install";
+        for home in &homes {
+            text(
+                &installer(INSTALLER, home)
+                    .args(["install", "--non-interactive"])
+                    .arg(&archive)
+                    .output()
+                    .unwrap(),
+            );
+        }
+        for args in [&["repair"][..], &["update"], &["uninstall", "--yes"]] {
+            let refused = installer(homes[0].join(command), &homes[1])
+                .args(args)
+                .output()
+                .unwrap();
+            let message = error(&refused);
+            assert!(
+                message.contains("XDG_DATA_HOME")
+                    && message.contains("one/")
+                    && message.contains("two/"),
+                "{message}"
+            );
+        }
+        assert!(homes.iter().all(|home| home.join(command).is_file()));
+    }
+
+    #[test]
+    fn maintenance_names_its_own_program_when_another_is_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home with space");
+        let archive = archive(directory.path(), "a");
+        text(
+            &installer(INSTALLER, &home)
+                .args(["install", "--non-interactive"])
+                .arg(archive)
+                .output()
+                .unwrap(),
+        );
+        let name = "cam-recorder-install";
+        let program = home.join(".local/bin").join(name);
+        let other = directory.path().join(name);
+        write_program(&other, "#!/bin/sh\nexit 9\n");
+        fs::remove_file(home.join(".local/share/cam-recorder-install/current/LICENSE")).unwrap();
+        let output = installer(&program, &home)
+            .env("PATH", directory.path())
+            .arg("status")
+            .output()
+            .unwrap();
+        let report = String::from_utf8(output.stdout).unwrap();
+        let path = program.canonicalize().unwrap();
+        assert!(
+            report.contains(&format!("'{}' repair", path.display())),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn removing_needs_consent_and_previews_change_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().join("home");
@@ -650,7 +800,10 @@ mod installed {
         let intact = fs::read(&license).unwrap();
         fs::write(&license, "changed").unwrap();
         let (is_good, text) = status();
-        let next = "Restore it with `cam-recorder-install repair`";
+        let next = &format!(
+            "Restore it with `'{}' repair`",
+            Path::new(INSTALLER).canonicalize().unwrap().display()
+        );
         assert!(!is_good && text.contains(next), "{text}");
         fs::write(&license, intact).unwrap();
         let manifest = active.join("manifest.json");
@@ -892,18 +1045,28 @@ fn the_check_of_an_archive_fails_with_the_programs() {
     let end = start + script[start..].find("\n}\n").unwrap() + 3;
     let release = tempfile::tempdir().unwrap();
     fs::write(release.path().join("cam-recorder-viewer"), "").unwrap();
+    let commands = release.path().join(".local/bin");
+    fs::create_dir_all(&commands).unwrap();
     let is_accepted = |status: i32, version: i32, commit: &str| {
+        let viewer = commands.join("cam-recorder-viewer");
+        write_program(
+            &viewer,
+            format!("#!/bin/sh\necho 'cam-recorder-viewer 1.0.0'\nexit {version}\n"),
+        );
         let text = format!(
             "set -eu\nfail() {{ echo \"error: $1\"; exit 1; }}\n\
              commit_of() {{ echo '{commit}'; }}\n\
              show() {{ printf 'active: example\\n  commit abc, no camera program\\n'; return {status}; }}\n\
-             cam-recorder-viewer() {{ echo 'cam-recorder-viewer 1.0.0'; return {version}; }}\n\
+             cam-recorder-viewer() {{ echo 'cam-recorder-viewer 1.0.0'; }}\n\
              installer=show release=$1\n{}\nexpect archive\n",
             &script[start..end]
         );
         // Not every sh accepts the name of the viewer for a function.
         let mut check = Command::new("bash");
-        check.args(["-c", &text, "bash"]).arg(release.path());
+        check
+            .env("HOME", release.path())
+            .args(["-c", &text, "bash"])
+            .arg(release.path());
         check.output().unwrap().status.success()
     };
     assert!(is_accepted(0, 0, "abc"));

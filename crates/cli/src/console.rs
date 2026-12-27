@@ -54,8 +54,8 @@ pub fn style(color: impl Into<ColorChoice>) -> Style {
 }
 
 /// Shows on stderr what the camera program printed, line by line.
-pub fn show_camera_output(text: &str) {
-    if let Some(lines) = camera_output(text) {
+pub fn show_camera_output(text: &str, verbose: bool, failed: bool) {
+    if let Some(lines) = camera_output(text, verbose, failed) {
         let _ = tell(&lines);
     }
 }

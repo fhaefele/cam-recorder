@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::FromCameras;
+use cam_recorder_camera_protocol::{FromCameras, SwitchError};
 
 use crate::{
     outbox::Outbox,
@@ -39,10 +39,13 @@ pub fn serve(outputs: &Outputs, commands: &Receiver<Command>, out: &Outbox) {
                     out.send(FromCameras::AcknowledgementRaised(Ok(raised)));
                 }
                 Err(NotOn::Refused(error)) => {
-                    out.send(FromCameras::AcknowledgementRaised(Err(error)));
+                    out.send(FromCameras::AcknowledgementRaised(Err(SwitchError {
+                        error,
+                        timing: None,
+                    })));
                 }
-                Err(NotOn::Failed { error, off }) => {
-                    out.send(FromCameras::AcknowledgementRaised(Err(error)));
+                Err(NotOn::Failed { failure, off }) => {
+                    out.send(FromCameras::AcknowledgementRaised(Err(failure)));
                     out.send(FromCameras::AcknowledgementLowered(*off));
                 }
             },

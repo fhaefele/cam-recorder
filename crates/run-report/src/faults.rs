@@ -378,7 +378,7 @@ impl Faults {
                 // An increment of another size than the rise contradicts the line itself.
                 if by.is_some_and(|by| *by > 0) {
                     affected.extend(acquisition.rose(at, read, Doubt::BeforeReading(at)));
-                } else if let Some((known, reading)) = found {
+                } else if let Some((known, reading)) = found.filter(|_| counter.proves_loss()) {
                     affected.extend(acquisition.rose(at, reading, Doubt::Untold(at)));
                     unexplained.push(format!(
                         "the value {} for {} of camera {name}, but no line before it tells of a \

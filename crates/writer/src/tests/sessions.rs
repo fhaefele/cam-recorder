@@ -139,7 +139,7 @@ proptest! {
                 prop_assert!(!is_whole);
                 &event.path
             }
-            Publication::Failed(failure) => panic!("{}", failure.error),
+            Publication::Failed(failure, _) => panic!("{}", failure.error),
         };
         let recording = Recording::open(path.as_ref()).unwrap();
         for finding in recording.findings().iter() {

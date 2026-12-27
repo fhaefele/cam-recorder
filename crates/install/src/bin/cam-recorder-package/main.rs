@@ -24,10 +24,12 @@ use cam_recorder_install::{
 use clap::Parser;
 use flate2::{Compression, write::GzEncoder};
 
+const APACHE_LICENSE: &str = include_str!("../../../../../LICENSE-APACHE");
+
 /// In the order of [`OWN_LICENSES`].
 const LICENSE_TEXTS: [&[u8]; 3] = [
     include_bytes!("../../../../../LICENSE"),
-    include_bytes!("../../../../../LICENSE-APACHE"),
+    APACHE_LICENSE.as_bytes(),
     include_bytes!("../../../../../LICENSE-MIT"),
 ];
 

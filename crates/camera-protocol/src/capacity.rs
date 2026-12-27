@@ -139,8 +139,8 @@ impl fmt::Display for PciLink {
 pub struct BoardConnection {
     /// As negotiated.
     pub current: PciLink,
-    /// What the board supports.
-    pub highest: PciLink,
+    /// What the board supports, if the system reports both speed and width.
+    pub highest: Option<PciLink>,
 }
 
 impl BoardConnection {
@@ -170,13 +170,19 @@ impl BoardConnection {
         };
         Ok(Self {
             current: link("current")?,
-            highest: link("max")?,
+            highest: link("max").ok(),
         })
     }
 
-    /// A text about a connection that is slower than the board allows.
+    /// Warns if the connection is slower than the board allows or cannot be compared.
     pub fn warning(&self) -> Option<String> {
-        let Self { current, highest } = self;
+        let current = self.current;
+        let Some(highest) = self.highest else {
+            return Some(format!(
+                "the frame grabber is connected with PCIe {current}, but its maximum link \
+                 speed or lane count is unknown"
+            ));
+        };
         (current.bytes_per_s() < highest.bytes_per_s()).then(|| {
             format!(
                 "the frame grabber is connected with PCIe {current}, but supports {highest}, \
@@ -312,7 +318,10 @@ mod tests {
             lanes,
         };
         let highest = link(8.0, 8);
-        let connected = |current| BoardConnection { current, highest };
+        let connected = |current| BoardConnection {
+            current,
+            highest: Some(highest),
+        };
         let full = connected(highest);
         assert_eq!(full.warning(), None);
         full.check(&[image(2448, 2048, Mono8); 4], 210.0).unwrap();
@@ -348,10 +357,36 @@ mod tests {
         write("max_link_width", "8\n");
         let connection = BoardConnection::read_from(device.path()).unwrap();
         assert_eq!(connection.current.to_string(), "5 GT/s x4");
-        assert_eq!(connection.highest.to_string(), "8 GT/s x8");
+        assert_eq!(connection.highest.unwrap().to_string(), "8 GT/s x8");
         write("current_link_speed", "Unknown\n");
         let error = BoardConnection::read_from(device.path()).unwrap_err();
         assert_eq!(error.to_string(), "current_link_speed is \"Unknown\"");
+    }
+
+    #[test]
+    fn the_negotiated_link_limits_the_rate_even_if_the_maximum_is_unknown() {
+        for (name, value) in [
+            ("max_link_speed", "8.0 GT/s PCIe\n"),
+            ("max_link_width", "8\n"),
+        ] {
+            let device = tempfile::tempdir().unwrap();
+            let write = |name: &str, text: &str| fs::write(device.path().join(name), text).unwrap();
+            write("current_link_speed", "8.0 GT/s PCIe\n");
+            write("current_link_width", "1\n");
+            write(name, value);
+            let connection = BoardConnection::read_from(device.path()).unwrap();
+            let warning = connection.warning().unwrap();
+            assert!(
+                warning.contains("PCIe 8 GT/s x1") && warning.contains("unknown"),
+                "{warning}"
+            );
+
+            // One of eight lanes carries 815 MB/s.
+            let images = [image(1000, 1000, Mono8); 2];
+            connection.check(&images, 407.5).unwrap();
+            let error = connection.check(&images, 408.0).unwrap_err();
+            assert!(error.to_string().contains("at most 815 MB/s"), "{error}");
+        }
     }
 
     #[test]

@@ -145,7 +145,7 @@ impl Log {
                 Validity::Invalid { cause } => vec![cause],
             },
             Publication::Incomplete(event) => vec![&event.failure_cause],
-            Publication::Failed(failure) => panic!("{failure:?}"),
+            Publication::Failed(failure, _) => panic!("{failure:?}"),
         };
         if let Publication::Incomplete(_) = publication {
             self.about(
@@ -170,7 +170,7 @@ impl Log {
             body: match publication {
                 Publication::Complete(event) => EventBody::WriterComplete(event),
                 Publication::Incomplete(event) => EventBody::SegmentIncomplete(event),
-                Publication::Failed(failure) => EventBody::WriterFailure(failure),
+                Publication::Failed(failure, _) => EventBody::WriterFailure(failure),
             },
         };
         self.lines.push(event.to_json());

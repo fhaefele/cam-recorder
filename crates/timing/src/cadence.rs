@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, time::Duration};
 
-use cam_recorder_events::{DeviceNanos, HostNanos};
+use cam_recorder_events::{DeviceNanos, FrameTiming, HostNanos};
 
 use crate::{FrameRate, pairing::saturate};
 
@@ -34,6 +34,32 @@ pub struct CadenceStatistics {
     /// delays do not count.
     pub sustained_drift: bool,
 }
+
+impl CadenceStatistics {
+    /// As events and recordings have it. `clock_source` names the clock of the transfers.
+    pub fn to_frame_timing(&self, clock_source: &str) -> FrameTiming {
+        FrameTiming {
+            configured_rate_hz: Some(self.configured_rate_hz),
+            observed_rate_hz: self.observed_rate_hz,
+            receive_rate_hz: self.receive_rate_hz,
+            clock_source: clock_source.into(),
+            observed_frames: self.observed_frames,
+            frame_id_gaps: self.frame_id_gaps,
+            nonmonotonic_timestamps: self.nonmonotonic_timestamps,
+            longest_interval_ns: self.longest_interval_ns,
+            drift_ns: self.drift_ns,
+            segment_rate_hz: self.segment_rate_hz,
+            interval_stddev_ns: Some(self.interval_stddev_ns),
+            stall_count: self.stall_count,
+            drift_ppm: Some(self.drift_ppm),
+            sustained_drift: self.sustained_drift,
+        }
+    }
+}
+
+/// The clock with which the frame grabber stamps the end of a transfer, as events and
+/// recordings name it.
+pub const TRANSFER_CLOCK: &str = "sdk-dma-transfer";
 
 /// Collects the cadence of one camera in bounded memory.
 #[derive(Debug)]

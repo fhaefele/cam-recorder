@@ -14,6 +14,9 @@ use cam_recorder_timing::{
 };
 use std::{ops::Range, time::Duration};
 
+/// How long a segment waits at most for readings of the pulse counter that do not come.
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
+
 /// What is known about the pairing of one acquisition.
 pub(crate) struct Pairing {
     capture: CaptureId,
@@ -28,6 +31,10 @@ pub(crate) struct Pairing {
     is_clock_wrong: bool,
     /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
+    /// When the newest good reading of the pulse counter began.
+    last_reading: HostNanos,
+    /// The end of the last pause in these readings.
+    readings_since: HostNanos,
     /// The loss of the pulse counter was reported.
     has_lost_counter: bool,
     /// Why there are no counts of the end.
@@ -94,6 +101,8 @@ impl Pairing {
             longest_wait: PulseRun::longest_wait(frame_rate),
             run: Some(Run::Running(run)),
             last_received: baseline_read,
+            last_reading: baseline_read,
+            readings_since: baseline_read,
             has_lost_counter: false,
             counts_failed: None,
         })
@@ -270,8 +279,14 @@ impl Pairing {
         reading: PulseReading,
         camera_ids: &[String],
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
+        let began = reading.began;
         match self.run_mut().read_pulses(reading) {
             Ok(counted) => {
+                let pause = Duration::from_nanos(began.0.saturating_sub(self.last_reading.0));
+                if pause > self.longest_wait / 8 {
+                    self.readings_since = began;
+                }
+                self.last_reading = began;
                 let (_, found) = counted.into_parts();
                 Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
             }
@@ -362,9 +377,16 @@ impl Pairing {
     /// Whether a segment whose last group was received then has waited too long for its
     /// proof. The time of the newest group counts, because a group that is still queued
     /// may prove it. Without pulses only the counts of the end can come, whenever that is.
+    ///
+    /// Only readings of the pulse counter prove something, so after a pause in them the time
+    /// begins again. If they do not come at all, it ends all the same.
     pub fn has_waited_too_long(&self, last_received: HostNanos) -> bool {
-        let waited = self.last_received.0.saturating_sub(last_received.0);
-        self.is_running() && Duration::from_nanos(waited) > self.longest_wait
+        let between = |from: HostNanos, to: HostNanos| to.0.saturating_sub(from.0);
+        let waited = Duration::from_nanos(between(last_received, self.last_received));
+        let until = self.last_received.min(self.last_reading);
+        let read = Duration::from_nanos(between(last_received.max(self.readings_since), until));
+        self.is_running()
+            && (read > self.longest_wait || waited > self.longest_wait + LONGEST_PAUSE)
     }
 
     /// Everything that speaks against the pairing of these groups, or nothing
@@ -393,10 +415,7 @@ impl Pairing {
 
     /// The objection against a segment that has waited too long.
     pub fn never_proven(&self) -> String {
-        let seconds = self.longest_wait.as_secs_f64();
-        unconfirmed(&format!(
-            "nothing proved it within {seconds:.3} s after the last frame"
-        ))
+        unconfirmed("nothing proved it in time after the last frame")
     }
 }
 

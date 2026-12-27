@@ -12,8 +12,8 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitStatus},
-    sync::Arc,
-    thread,
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -42,6 +42,8 @@ pub struct CameraProgram {
     pub arguments: Vec<OsString>,
     /// Variables besides those of the recorder.
     pub environment: Vec<(OsString, OsString)>,
+    #[cfg(test)]
+    pub before_spawn: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 /// How a process ended.
@@ -82,6 +84,36 @@ impl From<ExitStatus> for Exit {
     }
 }
 
+/// No other process may start while the system is still starting or ending one.
+#[derive(Debug)]
+pub enum Stuck {
+    Starting(JoinHandle<()>),
+    Running(Child),
+}
+
+impl Stuck {
+    pub fn ended(&mut self) -> bool {
+        match self {
+            Self::Starting(worker) => worker.is_finished(),
+            Self::Running(child) => child.wait(LAST_ATTEMPT) != Exit::StillRunning,
+        }
+    }
+
+    pub fn error(&self) -> crate::StartError {
+        match self {
+            Self::Starting(_) => crate::StartError::Program(spawn_timeout()),
+            Self::Running(child) => crate::StartError::PreviousStillRuns { id: child.id() },
+        }
+    }
+}
+
+fn spawn_timeout() -> io::Error {
+    io::Error::new(
+        ErrorKind::TimedOut,
+        "the system did not finish starting the camera program in time",
+    )
+}
+
 /// A running program with its own session and process group.
 ///
 /// Nobody else waits for it, so its process id stays its own until this does.
@@ -94,6 +126,42 @@ pub struct Child {
 }
 
 impl Child {
+    /// The system can hang between fork and exec. Only the caller sends the
+    /// greeting that lets a process use the board.
+    pub fn start_until(
+        program: &CameraProgram,
+        role: Role,
+        device: &Arc<File>,
+        deadline: Instant,
+    ) -> Result<(Self, UnixStream), (io::Error, Option<Stuck>)> {
+        let (program, device) = (program.clone(), Arc::clone(device));
+        // A late child stays with the worker, even if the deadline and the
+        // return from spawn coincide.
+        let (send, receive) = mpsc::sync_channel(0);
+        let worker = thread::Builder::new()
+            .name("start cameras".into())
+            .spawn(move || {
+                let started = Self::start(&program, role, &device);
+                if let Err(mpsc::SendError(Ok((mut child, socket)))) = send.send(started) {
+                    drop(socket);
+                    child.kill(LAST_ATTEMPT);
+                    child.reap();
+                }
+            })
+            .map_err(|error| (error, None))?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(left) {
+            Ok(result) => result.map_err(|error| (error, None)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err((spawn_timeout(), Some(Stuck::Starting(worker))))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err((
+                io::Error::other("camera launch thread ended unexpectedly"),
+                None,
+            )),
+        }
+    }
+
     /// Returns the recorder's end of the socket as well.
     ///
     /// The process gets the very same open `device`. So the lock on it lasts until the
@@ -122,6 +190,10 @@ impl Child {
         // SAFETY: The closure only makes system calls, which are allowed between
         // fork and exec.
         unsafe { command.pre_exec(prepare) };
+        #[cfg(test)]
+        if let Some(gate) = &program.before_spawn {
+            drop(gate.lock().unwrap());
+        }
         let process = command.spawn()?;
         // It has no copy of the pipe or the socket after this.
         drop(command);
@@ -183,6 +255,17 @@ impl Child {
         self.output.finish();
         self.exit = Some(exit);
         exit
+    }
+
+    /// Only a detached worker can wait this long. Leave the id reserved
+    /// until wait has ended the rest of the group.
+    pub fn reap(mut self) {
+        while self.wait(Duration::ZERO) == Exit::StillRunning {
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+            if waitid(WaitId::Pid(self.id), options).is_err() {
+                thread::sleep(LAST_ATTEMPT);
+            }
+        }
     }
 
     pub fn kill(&mut self, limit: Duration) -> Exit {
@@ -335,7 +418,7 @@ mod tests {
         let program = CameraProgram {
             path: "/bin/sh".into(),
             arguments: ["-c", "exec sleep 1000"].map(Into::into).into(),
-            environment: vec![],
+            ..CameraProgram::default()
         };
         let device = Arc::new(File::open("/dev/null").unwrap());
         let begin = Instant::now();

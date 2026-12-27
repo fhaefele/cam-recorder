@@ -10,7 +10,8 @@ use crate::{Discovery, MonotonicNanos, wire_enum, wire_struct};
 ///
 /// Each kind of request has at most one answer outstanding. Another one of the same
 /// kind before the answer ends the process. A `Start` before the answer to a `Stop` is
-/// refused. `Grants`, `LowerAcknowledgement` and `Alive` have none.
+/// refused. `Grants`, `LowerAcknowledgement` and `Alive` have none, and `FindBoundary` can be
+/// sent again without one.
 #[derive(Debug, PartialEq)]
 pub enum ToCameras {
     /// Answered by [`FromCameras::Opened`]. A process can do this once.
@@ -42,11 +43,16 @@ pub enum ToCameras {
     /// by [`FromCameras::AcknowledgementRaised`] and later exactly one
     /// [`FromCameras::AcknowledgementLowered`], also if raising failed. If nothing
     /// was tried, because the output is still high or no camera is open, the first
-    /// answer is [`CameraError::NotPossibleNow`] and the second one does not come.
+    /// answer has [`CameraError::NotPossibleNow`] without any [timing](SwitchError::timing)
+    /// and the second one does not come.
     PulseAcknowledgement { length: Duration },
     /// Ends the current pulse early. It has no answer of its own, and does nothing
     /// if the pulse has ended in the meantime.
     LowerAcknowledgement,
+    /// Asks for a sign that the driver has no complete group left to send.
+    /// Answered by [`FromCameras::BoundaryFound`] with the same number, unless a newer one of
+    /// these comes first or no capture delivers groups.
+    FindBoundary { request: u64 },
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message. The
     /// acknowledgement is lowered at once and not raised any more, also while a request from
     /// before is still being done.
@@ -77,13 +83,22 @@ pub enum FromCameras {
         handover: Option<u64>,
         result: Result<(), CameraError>,
     },
-    AcknowledgementRaised(Result<Switched, CameraError>),
-    AcknowledgementLowered(Result<Switched, CameraError>),
+    AcknowledgementRaised(Result<Switched, SwitchError>),
+    AcknowledgementLowered(Result<Switched, SwitchError>),
     /// The last message. A request that has no answer until then gets none any more. `None`
     /// if this process did not touch the pulses or the outputs, so that they are as before.
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
+    /// After [`ToCameras::FindBoundary`], every group in hand was sent and the driver
+    /// reported no complete group waiting. New images can arrive after that check.
+    ///
+    /// The thread that takes the images answers between two groups, so this comes after the
+    /// group that it has in hand, and without images after some milliseconds. It does not come
+    /// while a group waits for a free slot.
+    BoundaryFound {
+        request: u64,
+    },
     /// Once before the pulses of a capture start, then about every second, and once after
     /// the request to stop has switched them off, unless that reading takes too long. If
     /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
@@ -103,7 +118,9 @@ pub enum FromCameras {
     /// The next samples of the front input, oldest first. If a reading takes too long at a
     /// stop, the last ones are missing.
     Input(Vec<InputSample>),
-    /// The front input was not read in between, so a pulse can have been missed.
+    /// The front input was not read for so long that a signal can have been missed. The camera
+    /// process leaves out pauses of a few milliseconds, although a very short signal can be
+    /// missed in one.
     InputPaused {
         from: MonotonicNanos,
         to: MonotonicNanos,
@@ -515,6 +532,10 @@ pub struct FrameFacts {
     /// This can be long after the transfer. If the group before had to wait for a slot, it is
     /// later by that time. So a late image alone does not show an unanswered pulse.
     pub received: MonotonicNanos,
+    /// How long the camera process waited for this image. It waits for one camera after the
+    /// other, so this does not contain the time for the others. It is short if the image was
+    /// there already.
+    pub waited: Duration,
     /// Images between the previous frame and this one that were not delivered.
     pub missing_before: u64,
     /// Images since the start that the driver discarded because all buffers were
@@ -672,11 +693,26 @@ pub struct InputSample {
     pub high: bool,
 }
 
-/// An output has a new level, which was read back.
+/// The interval spent switching an output and checking its level, including retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switched {
     pub started: MonotonicNanos,
     pub completed: MonotonicNanos,
+}
+
+/// An output could not be switched or its level could not be confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchError {
+    pub error: CameraError,
+    /// Absent for a refused pulse. Only an attempted raise is followed by a low reply.
+    pub timing: Option<Switched>,
+}
+
+impl SwitchError {
+    /// A refused pulse has no low reply. A failed driver call still needs one.
+    pub fn was_refused(&self) -> bool {
+        self.timing.is_none() && matches!(self.error, CameraError::NotPossibleNow(_))
+    }
 }
 
 /// The result of each step that makes the hardware safe.
@@ -716,6 +752,10 @@ pub enum CameraError {
     /// The request does not fit the state of the camera process.
     NotPossibleNow(String),
     Failed(String),
+    /// Only in [`FromCameras::Started`]. The initial counts were incomplete when time
+    /// ran out. No image or pulse came, the triggers are off and acquisition has stopped.
+    /// The recorder may request a fresh capture.
+    UnsettledBaseline,
 }
 
 impl CameraError {
@@ -750,6 +790,7 @@ impl fmt::Display for CameraError {
                 )
             }
             Self::NotPossibleNow(text) | Self::Failed(text) => f.write_str(text),
+            Self::UnsettledBaseline => f.write_str("the initial counts did not settle in time"),
         }
     }
 }
@@ -767,6 +808,7 @@ wire_enum!(ToCameras {
     8 => LowerAcknowledgement,
     9 => Close,
     10 => Alive { read },
+    11 => FindBoundary { request },
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
@@ -787,6 +829,7 @@ wire_enum!(FromCameras {
     16 => Pulses(reading),
     17 => LinkErrors(errors),
     18 => Found(discovery),
+    19 => BoundaryFound { request },
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -880,6 +923,7 @@ wire_struct!(FrameFacts {
     number,
     transferred_ns,
     received,
+    waited,
     missing_before,
     lost,
 });
@@ -911,6 +955,7 @@ wire_enum!(CounterReading {
 });
 wire_struct!(InputSample { at, high });
 wire_struct!(Switched { started, completed });
+wire_struct!(SwitchError { error, timing });
 wire_struct!(ReleaseReport {
     triggers_stopped,
     acknowledgement_low,
@@ -921,4 +966,5 @@ wire_enum!(CameraError {
     2 => SettingDiffers { camera, setting, requested, actual },
     3 => NotPossibleNow(text),
     4 => Failed(text),
+    5 => UnsettledBaseline,
 });

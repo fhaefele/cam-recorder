@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use cam_recorder_events::{FrameIdSource, FrameSource, FrameStatus};
 use cam_recorder_recording::layout::DICTIONARY;
 use cam_recorder_segments::Received;
+use cam_recorder_timing::TRANSFER_CLOCK;
 
 use super::{CompletionState, images::chunk_rows};
 use crate::{
     CapturedImage, Failure,
     content::{CameraContent, Content, fill_unknown},
     hdf5::{Column, Dataset, File, Group, ImageLayout, Images, Value},
-    timing::TRANSFER_CLOCK,
 };
 
 const VIDEO: &str = "/Video";

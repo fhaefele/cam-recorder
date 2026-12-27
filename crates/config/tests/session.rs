@@ -251,6 +251,17 @@ fn a_home_directory_is_not_guessed() {
 }
 
 #[test]
+fn the_acknowledgement_pulse_must_fit_the_camera_protocol() {
+    let field = "recording.acknowledgement_pulse_ms";
+    accepted(&[(field, r#""18446744073709551615 ns""#)]);
+    for value in [r#""18446744073709551616 ns""#, "18446744073710", "1e100"] {
+        let error = refused(&[(field, value)]);
+        assert_eq!(error.field(), field);
+        assert_eq!(error.diagnostic().unwrap().unit, "ms");
+    }
+}
+
+#[test]
 fn quantities_out_of_range_report_value_unit_and_bounds() {
     let wide = format!("0x{}", "8".repeat(1000));
     for (path, value, diagnostic) in [

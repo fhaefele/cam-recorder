@@ -1,0 +1,275 @@
+//! What a session needs to know before the pulses start.
+
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
+
+use cam_recorder_camera_protocol::Opened;
+use cam_recorder_config::{AppliedSession, RequestedSession, Settings};
+use cam_recorder_events::AcknowledgementRoute;
+use cam_recorder_model::{CameraName, RunId};
+use cam_recorder_timing::{
+    CameraTiming, FrameRate, InvalidTiming, PulseRole, PulseRun, capture_deadline,
+};
+use cam_recorder_writer::{SessionRecord, UnstorableSession};
+
+/// One revision of the settings.
+///
+/// Everything that depends on the settings of a recording comes from here, so its file
+/// cannot get those of another revision.
+#[derive(Clone, Debug)]
+pub struct Revision {
+    pub(crate) number: u64,
+    requested: Arc<RequestedSession>,
+    pub(crate) applied: Arc<AppliedSession>,
+    pub(crate) record: Arc<SessionRecord>,
+}
+
+impl Revision {
+    /// `number` counts the changes of the settings within the session, from 0.
+    pub fn new(
+        number: u64,
+        requested: RequestedSession,
+        applied: AppliedSession,
+    ) -> Result<Self, UnstorableSession> {
+        let record = SessionRecord::new(number, requested.clone(), applied.clone())?;
+        Ok(Self {
+            number,
+            requested: Arc::new(requested),
+            applied: Arc::new(applied),
+            record: Arc::new(record),
+        })
+    }
+
+    /// Whether these are the settings that the open cameras have reported.
+    fn is_of(&self, opened: &Opened) -> bool {
+        let reported = self.requested.applied(&opened.applied);
+        reported.is_ok_and(|reported| reported == *self.applied)
+    }
+
+    /// Whether the images of each camera come from the one that these settings give its name.
+    /// `requested` has the hardware IDs with which the cameras were opened.
+    ///
+    /// What the cameras have reported does not show an exchange of two cameras with equal
+    /// settings, because it only has their hardware IDs.
+    pub(crate) fn check_names(
+        &self,
+        requested: Option<&BTreeMap<CameraName, String>>,
+    ) -> Result<(), PlanError> {
+        if let Some(extra) = requested
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .find(|name| !self.settings().cameras.contains_key(name))
+        {
+            return Err(PlanError::OtherCameras(*extra));
+        }
+        let cameras = self.settings().cameras.iter();
+        for (name, camera) in cameras {
+            let requested = requested.and_then(|cameras| cameras.get(name));
+            let requested = requested.ok_or(PlanError::OtherCameras(*name))?;
+            if *requested != camera.hardware_id {
+                return Err(PlanError::OtherHardware {
+                    camera: *name,
+                    opened: requested.clone(),
+                    planned: camera.hardware_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn settings(&self) -> &Settings {
+        self.applied.settings()
+    }
+}
+
+/// How long the session waits for what may never come.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Without a good reading of the pulse counter, of each transport counter or of the front
+    /// input. Only the time counts in which the camera process sends images.
+    pub counters: Duration,
+    /// For counts that do not change any more after the frame triggers were stopped.
+    /// Also bounds the wait for the last acknowledgement once raised during shutdown.
+    pub final_counts: Duration,
+    /// For the writers once the cameras are closed. It begins again whenever one of them
+    /// has reached something, and grows with the images that they still have.
+    pub writers: Duration,
+    /// So much is written in each second at least, unless the disk hangs.
+    pub written_bytes_per_second: u64,
+    /// For the answer of the disk to a question about the run directory at the end.
+    pub files: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            counters: Duration::from_secs(5),
+            final_counts: Duration::from_secs(3),
+            writers: Duration::from_secs(60),
+            written_bytes_per_second: 5_000_000,
+            files: Duration::from_secs(10),
+        }
+    }
+}
+
+/// A session whose cameras are open and have their image slots.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub revision: Revision,
+    pub run_id: RunId,
+    /// What the camera process said about the open cameras.
+    pub opened: Opened,
+    /// The acknowledgement output as `acknowledgement-startup` announced it.
+    pub route: AcknowledgementRoute,
+    /// For each recording. The number of recordings that are written at once is a setting.
+    pub writer_threads: NonZeroUsize,
+    pub limits: Limits,
+}
+
+/// The facts about the cameras, always in the same order.
+#[derive(Debug)]
+pub(crate) struct Cameras {
+    pub names: Vec<CameraName>,
+    /// Hardware IDs, as events and recordings name the cameras.
+    pub ids: Vec<String>,
+    pub timings: Vec<CameraTiming>,
+    pub roles: Vec<PulseRole>,
+    /// The channel of each camera, and that of the generator.
+    pub channels: Vec<u8>,
+    pub generator_channel: u8,
+    pub rate: FrameRate,
+    pub deadline: Duration,
+    /// Between two readings of the counts without pulses.
+    pub quiet: Duration,
+    pub reading_interval: Duration,
+}
+
+impl Cameras {
+    pub fn reopened(revision: &Revision, first: &Opened, next: &Opened) -> Result<Self, PlanError> {
+        if first.board != next.board
+            || first.generator != next.generator
+            || first.cameras.len() != next.cameras.len()
+            || next.cameras.len() != revision.settings().cameras.len()
+            || first.applied.cameras.keys().ne(next.applied.cameras.keys())
+        {
+            return Err(PlanError::ChangedHardware);
+        }
+        for (name, old) in &first.cameras {
+            let new = next
+                .cameras
+                .get(name)
+                .ok_or(PlanError::OtherCameras(*name))?;
+            if old.model != new.model
+                || old.connector != new.connector
+                || old.channel != new.channel
+                || old.driver_buffers != new.driver_buffers
+            {
+                return Err(PlanError::ChangedHardware);
+            }
+        }
+        Self::new(revision, next)
+    }
+
+    pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
+        let settings = revision.settings();
+        let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
+        let mut cameras = Self {
+            names: Vec::new(),
+            ids: Vec::new(),
+            timings: Vec::new(),
+            roles: Vec::new(),
+            channels: Vec::new(),
+            generator_channel: 0,
+            rate,
+            deadline: Duration::ZERO,
+            quiet: opened.shortest_quiet(),
+            reading_interval: PulseRun::reading_interval(rate),
+        };
+        for (&name, camera) in &settings.cameras {
+            let facts = opened
+                .cameras
+                .get(&name)
+                .ok_or(PlanError::OtherCameras(name))?;
+            let exposure_us = camera.settings.exposure_time_us;
+            let timing = CameraTiming::new(exposure_us, facts.sensor_readout_us)?;
+            cameras.names.push(name);
+            cameras.ids.push(camera.hardware_id.clone());
+            cameras.timings.push(timing);
+            cameras.channels.push(facts.channel);
+            cameras.roles.push(if name == opened.generator {
+                cameras.generator_channel = facts.channel;
+                PulseRole::Generator
+            } else {
+                PulseRole::Follower
+            });
+        }
+        if !cameras.names.contains(&opened.generator) {
+            return Err(PlanError::OtherCameras(opened.generator));
+        }
+        if !revision.is_of(opened) {
+            return Err(PlanError::OtherSettings);
+        }
+        let deadline = capture_deadline(rate, &cameras.timings);
+        cameras.deadline = deadline.max(opened.shortest_group_limit());
+        Ok(cameras)
+    }
+
+    /// One value for each camera, by its hardware ID.
+    pub fn by_id<T>(&self, values: impl IntoIterator<Item = T>) -> BTreeMap<String, T> {
+        self.ids.iter().cloned().zip(values).collect()
+    }
+}
+
+/// Why no session is possible with these cameras.
+#[derive(Debug)]
+pub enum PlanError {
+    Timing(InvalidTiming),
+    ChangedHardware,
+    NotRecovering,
+    /// The settings and the open cameras do not both have this one.
+    OtherCameras(CameraName),
+    /// The images of this camera would be stored under the hardware ID of another one.
+    OtherHardware {
+        camera: CameraName,
+        opened: String,
+        planned: String,
+    },
+    /// The recordings would be described with settings that the cameras do not have.
+    OtherSettings,
+    /// A thread of the session could not be started.
+    Thread(std::io::Error),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChangedHardware => {
+                f.write_str("the board, camera group or acknowledgement route changed")
+            }
+            Self::NotRecovering => f.write_str("the session cannot start another acquisition"),
+            Self::Timing(error) => error.fmt(f),
+            Self::OtherCameras(camera) => {
+                write!(f, "{camera} is not both in the settings and open")
+            }
+            Self::OtherHardware {
+                camera,
+                opened,
+                planned,
+            } => write!(
+                f,
+                "{camera} was opened as {opened}, but the settings say {planned}"
+            ),
+            Self::OtherSettings => {
+                f.write_str("the settings are not those that the open cameras have reported")
+            }
+            Self::Thread(error) => write!(f, "cannot start a thread: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+impl From<InvalidTiming> for PlanError {
+    fn from(error: InvalidTiming) -> Self {
+        Self::Timing(error)
+    }
+}
