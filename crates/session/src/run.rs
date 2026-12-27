@@ -998,6 +998,11 @@ fn safe_release(
     release: Option<&ReleaseReport>,
     cleanup: Option<&CleanUpEnd>,
 ) -> bool {
+    // A final report is still evidence about the outputs, but a crash
+    // after sending it leaves no independent proof of a clean exit.
+    if release.is_some() && exit != Exit::Reason(ExitReason::Finished) {
+        return false;
+    }
     match exit {
         Exit::StillRunning
         | Exit::Reason(
@@ -1069,6 +1074,15 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
         report: Ok(report.clone()),
         output: Default::default(),
     };
+    for exit in [
+        Exit::Signal(9),
+        Exit::Code(100),
+        Exit::Reason(ExitReason::Hung),
+        Exit::Reason(ExitReason::Terminated),
+        Exit::Reason(ExitReason::RecorderGone),
+    ] {
+        assert!(!safe_release(exit, Outputs::Safe, Some(&report), None));
+    }
     let died = Exit::Signal(9);
     assert!(safe_release(died, Outputs::Unknown, None, Some(&cleanup)));
     assert!(!safe_release(died, Outputs::Unknown, None, None));
