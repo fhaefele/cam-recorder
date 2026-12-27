@@ -91,8 +91,8 @@ struct Summary<'a> {
     rejected_count: u64,
     /// The accepted requests by their state. All states are there.
     request_states: BTreeMap<&'static str, u64>,
-    /// The log has the whole session. Otherwise a fault of a recording that is
-    /// called valid can be missing in it.
+    /// The outcome is not unknown. Otherwise the log can lack a fault of a
+    /// recording that is called valid, or not every file is known.
     request_states_final: bool,
     discovered_artifact_count: u64,
     artifact_count: u64,
