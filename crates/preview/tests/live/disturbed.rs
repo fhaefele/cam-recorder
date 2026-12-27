@@ -503,6 +503,10 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
     }
     assert_eq!(text(&mut browser, "#adjusted-camera"), "camera2");
     assert_eq!(
+        browser.run("document.querySelector('#auto-clahe').disabled"),
+        true
+    );
+    assert_eq!(
         browser.run("document.querySelector('#native').ariaPressed"),
         "true"
     );

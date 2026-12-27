@@ -10,8 +10,8 @@ const HISTOGRAM_COLOUR = '#9ccdf5';
 
 export class DisplayPanel {
   /** `send(camera, settings)` returns the version of the state that has them. */
-  constructor({form, camera, histogram, problem, progress, autoHdr, reset}, send) {
-    Object.assign(this, {form, cameraName: camera, histogram, problem, progress, send});
+  constructor({form, camera, histogram, problem, progress, autoHdr, autoClahe, reset}, send) {
+    Object.assign(this, {form, cameraName: camera, histogram, problem, progress, autoHdr, autoClahe, send});
     this.camera = null;
     /** By camera, as the recorder has them. */
     this.known = {};
@@ -21,29 +21,41 @@ export class DisplayPanel {
     this.isSending = false;
     /** The state that has the last change, and the one that the images are of. */
     this.accepted = this.shown = 0;
-    this.counts = null;
+    this.clip = form.elements.clipNumber;
+    this.clip.addEventListener('blur', () => this.write());
     form.addEventListener('submit', event => event.preventDefault());
     form.addEventListener('input', event => {
+      if (event.target === this.clip) {
+        const value = this.clip.valueAsNumber;
+        if (!Number.isFinite(value)) return;
+        // The range control enforces the supported bounds.
+        form.elements.clipLimit.value = Math.round(value);
+      }
       const {switch: name} = event.target.dataset;
       if (name) form.elements[name].checked = true;
       this.change(this.read());
     });
     autoHdr.addEventListener('click', () => this.setAutoHdr());
+    autoClahe.addEventListener('click', () => {
+      this.change({...this.read(), claheEnabled: Boolean(this.recommendation), ...this.recommendation});
+    });
     reset.addEventListener('click', () => this.change({...DEFAULTS}));
   }
 
   clear() {
+    this.clip.blur();
     this.wanted.clear();
-    this.showHistogram(null);
+    this.source(null);
     this.problem.textContent = '';
     this.accepted = this.shown = 0;
   }
 
   select(camera) {
     if (this.camera === camera) return;
+    this.clip.blur();
     this.camera = camera;
     this.cameraName.textContent = camera;
-    this.showHistogram(null);
+    this.source(null);
     this.write();
   }
 
@@ -57,6 +69,7 @@ export class DisplayPanel {
   }
 
   change(settings) {
+    if (!this.camera) return;
     this.wanted.set(this.camera, settings);
     this.write();
     this.sendAll();
@@ -71,6 +84,8 @@ export class DisplayPanel {
       const [camera, settings] = this.wanted.entries().next().value;
       try {
         const version = await this.send(camera, settings);
+        // A replacement discards pending edits, even for the same camera name.
+        if (this.wanted.get(camera) !== settings) continue;
         // The live answers may already have brought another page's later change.
         this.update({...this.known, [camera]: settings}, version);
       } catch (error) {
@@ -109,11 +124,15 @@ export class DisplayPanel {
       else elements[name].value = value;
     }
     elements.shownLevel.value = settings.hdrLevel;
-    elements.shownLimit.value = settings.clipLimit;
+    if (document.activeElement !== this.clip) this.clip.value = settings.clipLimit;
     this.showProgress();
   }
 
-  showHistogram(counts) {
+  source(image) {
+    const counts = image?.name === this.camera ? image.histogram : null;
+    this.autoHdr.disabled = this.autoClahe.disabled = !counts;
+    this.recommendation = counts ? image.auto_clahe : null;
+    if (!counts && !this.counts) return;
     this.counts = counts;
     const {width, height} = this.histogram;
     const context = this.histogram.getContext('2d');
@@ -130,7 +149,11 @@ export class DisplayPanel {
 
   /** More for a darker image. An image with one value only says nothing. */
   setAutoHdr() {
-    if (!this.counts || this.counts.filter(Boolean).length < 2) return;
+    if (!this.counts) return;
+    if (this.counts.filter(Boolean).length < 2) {
+      this.change({...this.read(), hdrEnabled: false});
+      return;
+    }
     const enough = this.counts.reduce((sum, count) => sum + count) * 0.9;
     let sum = 0;
     const bright = this.counts.findIndex(count => (sum += count) >= enough);

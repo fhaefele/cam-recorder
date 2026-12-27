@@ -325,6 +325,67 @@ fn display_settings_of_one_page_appear_on_the_other() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn auto_contrast_and_clip_entry_follow_the_selected_camera() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 90)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono12,
+        "port = 0",
+        |_, camera, x, _| {
+            if camera == CameraName::Camera1 && x % 2 == 1 {
+                3000
+            } else {
+                100
+            }
+        },
+    );
+    let mut tab = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut tab);
+    tab.wait_for("!document.querySelector('#auto-clahe').disabled");
+    tab.click("#auto-clahe");
+    let adjusted = "document.querySelector('[name=claheEnabled]').checked";
+    let number = "document.querySelector('[name=clipNumber]')";
+    let slider = "document.querySelector('[name=clipLimit]')";
+    assert_eq!(tab.run(adjusted), true);
+    assert_eq!(tab.run(&format!("{number}.value")), "16");
+    // The operator can type several digits without a redraw replacing
+    // the partial entry. The slider and the recorder only get legal values.
+    for (entered, expected) in [("0", "1"), ("15.6", "16"), ("90", "64"), ("", "64")] {
+        tab.run(&format!(
+            "{number}.focus(); {number}.value = '{entered}';
+             {number}.dispatchEvent(new Event('input', {{bubbles:true}}))"
+        ));
+        assert_eq!(tab.run(&format!("{number}.value")), entered);
+        assert_eq!(tab.run(&format!("{slider}.value")), expected);
+        tab.run(&format!("{number}.blur(); true"));
+        assert_eq!(tab.run(&format!("{number}.value")), expected);
+    }
+    tab.wait_for("document.querySelector('#display-progress').textContent === ''");
+    assert_eq!(recorder.state()["display"]["camera1"]["clipLimit"], 64);
+
+    // A keyboard selection invalidates the first camera's recommendation.
+    tab.run("document.querySelector('.card:nth-child(2) .view').focus(); true");
+    tab.press("Enter");
+    tab.wait_for(
+        "document.querySelector('#adjusted-camera').textContent === 'camera2'
+                  && !document.querySelector('#auto-clahe').disabled",
+    );
+    assert_eq!(tab.run(adjusted), false);
+    assert_eq!(tab.run(&format!("{number}.value")), "3");
+    tab.click("[name=claheEnabled]");
+    tab.click("[name=hdrEnabled]");
+    tab.click("#auto-clahe");
+    tab.click("#auto-hdr");
+    tab.wait_for("document.querySelector('#display-progress').textContent === ''");
+    let state = recorder.state();
+    assert_eq!(state["display"]["camera2"]["hdrEnabled"], false);
+    assert_eq!(state["display"]["camera2"]["claheEnabled"], false);
+    assert_eq!(state["display"]["camera1"]["clipLimit"], 64);
+    assert_eq!(state["display"]["camera1"]["claheEnabled"], true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn warnings_are_listed_and_counted() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);

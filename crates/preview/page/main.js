@@ -20,7 +20,8 @@ const warnings = new WarningsPanel({
 });
 const display = new DisplayPanel({
   form: $('display-settings'), camera: $('adjusted-camera'), histogram: $('histogram'),
-  problem: $('display-problem'), progress: $('display-progress'), autoHdr: $('auto-hdr'), reset: $('reset-display'),
+  problem: $('display-problem'), progress: $('display-progress'),
+  autoHdr: $('auto-hdr'), autoClahe: $('auto-clahe'), reset: $('reset-display'),
 }, sendDisplay);
 const connection = new Connection({
   wish() {
@@ -45,8 +46,7 @@ const connection = new Connection({
   draw(images, displayVersion) {
     if (!stage.draw(images)) return;
     display.drawn(displayVersion);
-    const selected = images.find(({name}) => name === stage.selected);
-    if (!selected || selected.histogram) display.showHistogram(selected?.histogram ?? null);
+    display.source(images.find(({name}) => name === stage.selected));
   },
 });
 
@@ -149,7 +149,7 @@ const showPanel = setUpView(stage, {adjustments: $('display'), warnings: $('show
 addEventListener('keydown', event => {
   if (event.key === 'Escape') showPanel(null);
 });
-stage.element.addEventListener('click', showState);
+for (const event of ['pointerdown', 'click', 'keydown']) stage.element.addEventListener(event, showState);
 document.addEventListener('visibilitychange', showState);
 setInterval(showState, 200);
 connection.run();

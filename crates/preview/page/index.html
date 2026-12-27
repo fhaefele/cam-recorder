@@ -57,13 +57,16 @@
       <label><input type="checkbox" name="hdrEnabled"> HDR</label>
       <label class="level">HDR level <input type="range" name="hdrLevel" min="1" max="6" step="1" data-switch="hdrEnabled">
         <output name="shownLevel"></output></label>
-      <button type="button" id="auto-hdr">Auto HDR</button>
+      <button type="button" id="auto-hdr" disabled>Auto HDR</button>
     </section>
     <section>
       <h3>CLAHE</h3>
       <label><input type="checkbox" name="claheEnabled"> CLAHE</label>
-      <label class="level">CLAHE clip <input type="range" name="clipLimit" min="1" max="64" step="1" data-switch="claheEnabled">
-        <output name="shownLimit"></output></label>
+      <div class="clip">
+        <label for="clip-limit">CLAHE clip</label>
+        <input type="range" id="clip-limit" name="clipLimit" min="1" max="64" step="1" data-switch="claheEnabled">
+        <input type="number" aria-label="CLAHE clip value" name="clipNumber" min="1" max="64" step="1" data-switch="claheEnabled">
+      </div>
       <label class="level">CLAHE grid
         <select name="tileGridSize" data-switch="claheEnabled">
           <option value="8">8 × 8</option>
@@ -73,6 +76,7 @@
           <option value="128">128 × 128</option>
           <option value="256">256 × 256</option>
         </select></label>
+      <button type="button" id="auto-clahe" disabled>Auto CLAHE</button>
     </section>
     <section>
       <h3>Overlays</h3>

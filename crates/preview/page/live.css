@@ -22,6 +22,12 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 .panel output { min-width: 18px; text-align: right; }
 .panel select { padding: 4px 6px; }
 #histogram { width: 100%; height: 48px; background: var(--soft); }
+#display-settings .clip {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) 56px;
+  gap: 8px; align-items: center; color: var(--muted);
+}
+#display-settings .clip input { min-width: 0; }
+#display-settings .clip input[type="number"] { padding: 4px; color: var(--text); }
 #display-problem { color: var(--problem); }
 #reset-display { margin: 4px 0 12px; }
 
