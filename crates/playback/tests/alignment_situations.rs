@@ -452,6 +452,35 @@ fn a_gap_proves_no_level_at_the_start_either() {
     assert_eq!(shown(&alignment, 1), "? ? ? 2 3 4 5 6 7 8");
 }
 
+/// The end of the delay was lost, and a pulse was skipped right after it.
+#[test]
+fn a_late_image_before_a_lost_frame_proves_no_level() {
+    let every = times(200.0, (0..12).map(f64::from));
+    let mut recorded = cameras([&every, &every]);
+    recorded[1].frames[4].time_ns += 5_000_000;
+    recorded[1].frames.remove(5);
+    assert_eq!(align(200.0, &recorded), Err(AlignmentError::NoMatch));
+}
+
+/// Allowed jitter and an allowed error of the clock together make the last image
+/// of the second camera come more than half a period before its expected time.
+#[test]
+fn an_early_image_at_the_end_is_not_said_to_be_missing() {
+    let clock = 0.9998;
+    let late = |pulse: i32| match pulse {
+        0..8 => 0.24,
+        249 => -0.24,
+        _ if pulse % 2 == 0 => 0.24,
+        _ => 0.0,
+    };
+    let time = |pulse: i32| f64::from(pulse) * clock + late(pulse);
+    let every = times(4.0, (0..250).map(time));
+    let skipped = times(4.0, (0..250).filter(|pulse| *pulse != 200).map(time));
+    let alignment = align(4.0, &cameras([&every, &skipped])).unwrap();
+    assert_eq!(alignment.len(), 250);
+    assert_eq!(alignment.cell(1, 249), Some(Cell::Uncertain));
+}
+
 #[test]
 fn extreme_times_are_refused() {
     let every = times(200.0, (0..20).map(f64::from));
