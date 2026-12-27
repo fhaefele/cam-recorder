@@ -460,6 +460,21 @@ fn extreme_times_are_refused() {
     assert_eq!(alignment.first_trigger_relative(), Some(-1));
 }
 
+#[test]
+fn frame_numbers_can_be_of_any_size() {
+    let every = times(200.0, (0..20).map(f64::from));
+    for first_id in [(1 << 63) - 10, u64::MAX - 19] {
+        let mut recorded = cameras([&every, &every]);
+        for (id, frame) in (first_id..=u64::MAX).zip(&mut recorded[1].frames) {
+            frame.id = id;
+        }
+        recorded[1].trigger_id = first_id + 1;
+        let alignment = align(200.0, &recorded).unwrap();
+        assert_eq!(shown(&alignment, 1), images(0, 20));
+        assert_eq!(alignment.first_trigger_relative(), Some(-1));
+    }
+}
+
 /// Every image could be compared with all later ones.
 #[test]
 fn a_delay_in_a_large_recording_takes_no_longer_than_its_frames() {

@@ -217,8 +217,10 @@ impl Camera<'_> {
         anchors
     }
 
+    /// Negative if `to` comes first.
     fn apart(&self, from: usize, to: usize) -> i64 {
-        self.frames[to].id as i64 - self.frames[from].id as i64
+        // They are never more than `MAX_CELLS` apart.
+        self.frames[to].id.wrapping_sub(self.frames[from].id) as i64
     }
 
     /// The pulse of a frame if none was skipped between the anchor and it.
