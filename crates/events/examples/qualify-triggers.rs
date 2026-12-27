@@ -6,9 +6,9 @@
 //! the files and a scope to measure the actual edges on the acknowledgement pin.
 
 use cam_recorder_events::{
-    Acknowledgement, AcknowledgementPhase, Capacity, Decision, EventBody, EventId, HostNanos,
-    LogReader, ReadLimits, Record, RejectionReason, Request, RequestRoute, RequestSource,
-    SessionEnd,
+    Acknowledgement, AcknowledgementPhase, AcknowledgementRoute, Capacity, Decision, EventBody,
+    EventId, FrontGpio, HostNanos, LifecycleState, LogReader, ReadLimits, Record, RejectionReason,
+    Request, RequestGate, RequestRoute, RequestSource, SessionEnd,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -130,6 +130,7 @@ impl Pending {
 struct Settings {
     limit: u64,
     pulse: Duration,
+    timeout: Duration,
     keyboard: Option<String>,
     gpio: Option<&'static str>,
 }
@@ -140,6 +141,12 @@ impl Settings {
         let limit = recording.get("recording_capacity")?.as_u64()?;
         let ms = recording.get("acknowledgement_pulse_ms")?.as_f64()?;
         let pulse = Duration::try_from_secs_f64(ms / 1000.0).ok()?;
+        let timeout_ms = recording.get("boundary_timeout_ms")?.as_f64()?;
+        if timeout_ms <= 0.0 {
+            return None;
+        }
+        // Match Core::expire_pending, including its rounding to nanoseconds.
+        let timeout = Duration::try_from_secs_f64(timeout_ms / 1000.0).unwrap_or(Duration::MAX);
         let binding = recording.get("keyboard_binding")?.as_str()?;
         let keyboard = recording
             .get("keyboard_enabled")?
@@ -157,12 +164,18 @@ impl Settings {
         (limit > 0 && ms >= 1.0 && !binding.is_empty()).then_some(Self {
             limit,
             pulse,
+            timeout,
             keyboard,
             gpio,
         })
     }
 
-    fn check(&self, request: &Request, now: HostNanos) -> Result<(), &'static str> {
+    fn check(
+        &self,
+        request: &Request,
+        start: HostNanos,
+        now: HostNanos,
+    ) -> Result<(), &'static str> {
         let input = match request.source {
             RequestSource::Keyboard => self.keyboard.as_deref(),
             RequestSource::FrontGpi0 => self.gpio,
@@ -171,10 +184,45 @@ impl Settings {
         if input != Some(request.configured_input.as_str()) {
             return Err("request does not match an enabled input");
         }
-        if request.detected_ns > request.decision_timestamp_ns
-            || request.decision_timestamp_ns > now
-        {
+        let decision = request.decision_timestamp_ns;
+        if request.detected_ns < start || request.detected_ns > decision || decision > now {
             return Err("decision outside request interval");
+        }
+        match request.decision {
+            // The request is accepted at commitment, after admission. A
+            // refusal can wait in a queue but is logged at its decision.
+            Decision::Accepted { .. }
+                if Duration::from_nanos(now.0 - decision.0) > self.timeout =>
+            {
+                Err("boundary committed after the configured timeout")
+            }
+            Decision::Rejected { .. } if decision != now => {
+                Err("refusal time differs from decision")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Acquisition {
+    gpio: Option<FrontGpio>,
+    started: bool,
+    route: Option<AcknowledgementRoute>,
+    armed: Option<HostNanos>,
+}
+
+impl Acquisition {
+    fn check_acceptance(&self, request: &Request) -> Result<(), &'static str> {
+        // Core::commit can already have announced capturing_post. Use the
+        // first arming of this acquisition, not the last lifecycle state.
+        if self.armed.is_none_or(|armed| request.detected_ns < armed) {
+            return Err("accepted request detected before arming");
+        }
+        if let RequestRoute::Changed(route) = &request.route
+            && route != &self.route
+        {
+            return Err("unconfirmed acknowledgement route");
         }
         Ok(())
     }
@@ -216,7 +264,8 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
     // A refusal can belong to an older revision. A recovery repeats startup
     // within the same run and requires a fresh acknowledgement announcement.
     let mut revisions = HashMap::<u64, Settings>::new();
-    let mut announced = None;
+    let mut start = None;
+    let mut acquisition = Acquisition::default();
     let mut last_commit = HostNanos(0);
     let mut last_event = HostNanos(0);
     // The acknowledgement output is shared even when several writers are busy.
@@ -228,18 +277,46 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             .and_then(Record::into_event)
             .ok_or("damaged, unsupported or oversized log")?;
         let now = event.monotonic_ns;
-        // The Rust session core emits all decisions and segment events from
-        // one nondecreasing clock, even while several writers are active.
-        if event.body.segment().is_some() || matches!(&event.body, EventBody::Request(_)) {
+        // The Rust session core timestamps these events on one clock.
+        if event.body.segment().is_some()
+            || matches!(
+                &event.body,
+                EventBody::SessionStart(_)
+                    | EventBody::RecoveryRestarting(_)
+                    | EventBody::FrontGpioStartup(_)
+                    | EventBody::Startup(_)
+                    | EventBody::AcknowledgementStartup(_)
+                    | EventBody::Lifecycle(_)
+                    | EventBody::ConfigurationApplied(_)
+                    | EventBody::Request(_)
+            )
+        {
             if now < last_event {
-                return Err("request or segment event time went backwards");
+                return Err("session event time went backwards");
             }
             last_event = now;
         }
         let revision = event.configuration_revision;
-        let acquisition = event.acquisition_index;
         match event.body {
+            EventBody::SessionStart(_) => start = Some(now),
+            // LogReader checks the acquisition number on each line.
+            EventBody::RecoveryRestarting(_) => acquisition = Acquisition::default(),
+            EventBody::FrontGpioStartup(gpio) => {
+                if gpio.signal_mode != "single-ended"
+                    || gpio.input_bias != "pull-up"
+                    || gpio.output_inversion != "not-inverted"
+                    || !gpio.front_gpi1_high
+                    || gpio.front_gpo1_source != "GND"
+                {
+                    return Err("unexpected front GPIO readback");
+                }
+                acquisition.gpio = Some(gpio);
+            }
             EventBody::Startup(startup) => {
+                if acquisition.gpio.is_none() {
+                    return Err("startup without front GPIO readback");
+                }
+                acquisition.started = true;
                 if revisions.is_empty() && !totals.runs.insert(startup.run_id) {
                     return Err("duplicate run across logs");
                 }
@@ -256,14 +333,20 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 occupancy(startup.capacity, settings.limit, pending.len())?;
                 revisions.insert(revision, settings);
             }
-            EventBody::FrontGpioStartup(gpio) if !gpio.front_gpi1_high => {
-                return Err("front GPIO reference input was low");
-            }
             EventBody::AcknowledgementStartup(route) => {
-                if !route.validated || !route.details.gpio.front_gpi1_high {
+                if !acquisition.started
+                    || !route.validated
+                    || acquisition.gpio.as_ref() != Some(&route.details.gpio)
+                {
                     return Err("unsound acknowledgement route");
                 }
-                announced = Some((acquisition, route));
+                acquisition.route = Some(route);
+            }
+            EventBody::Lifecycle(event) if event.state == LifecycleState::Armed => {
+                if acquisition.route.is_none() || event.request_gate != Some(RequestGate::Open) {
+                    return Err("arming without an open gate and confirmed route");
+                }
+                acquisition.armed.get_or_insert(now);
             }
             EventBody::ConfigurationApplied(change) => {
                 let settings = Settings::read(&change.resolved_configuration)
@@ -272,7 +355,10 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             }
             EventBody::Request(request) => {
                 let settings = revisions.get(&revision).ok_or("request without settings")?;
-                settings.check(&request, now)?;
+                settings.check(&request, start.ok_or("request before session start")?, now)?;
+                if matches!(request.decision, Decision::Accepted { .. }) {
+                    acquisition.check_acceptance(&request)?;
+                }
                 let limit = settings.limit;
                 let counts = totals.source(&request.source)?;
                 match request.decision {
@@ -280,14 +366,6 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                         segment,
                         boundary_committed_ns: committed,
                     } => {
-                        let Some((index, route)) = &announced else {
-                            return Err("missing acknowledgement route");
-                        };
-                        if *index != acquisition
-                            || matches!(&request.route, RequestRoute::Changed(new) if new.as_ref() != Some(route))
-                        {
-                            return Err("unconfirmed acknowledgement route");
-                        }
                         // Core::commit uses the same clock reading for the boundary and
                         // acceptance, then queues the command that raises the output.
                         if committed != now {
@@ -427,6 +505,7 @@ mod tests {
     use common::Recorder;
     use serde_json::json;
 
+    const ARMED: u64 = 900_000_000;
     const COMMIT: u64 = 1_000_000_000;
     const HIGH: u64 = COMMIT + 200;
     const HIGH_DONE: u64 = HIGH + 100;
@@ -445,6 +524,10 @@ mod tests {
         };
         let mut recorder = Recorder::of_run(run);
         recorder.open();
+        let mut capturing = recorder.last("lifecycle");
+        capturing["state"] = json!("capturing_post");
+        capturing.as_object_mut().unwrap().remove("request_gate");
+        recorder.events.push(capturing);
         recorder.accept();
         recorder.capture(valid);
         recorder.reject();
@@ -456,10 +539,17 @@ mod tests {
             if event.get("recording_capacity").is_some() {
                 event["recording_capacity"] = json!(1);
             }
+            if event["event"] == "front-gpio-startup" {
+                event["front_gpo1_source"] = json!("GND");
+            }
+            if event["event"] == "acknowledgement-startup" {
+                event["details"]["front_gpo1_source"] = json!("GND");
+            }
             if event["event"] == "startup" {
                 let recording = &mut event["resolved_configuration"]["recording"];
                 recording["recording_capacity"] = json!(1);
                 recording["acknowledgement_pulse_ms"] = json!(1.25);
+                recording["boundary_timeout_ms"] = json!(1000.0);
                 recording["keyboard_enabled"] = json!(true);
                 recording["keyboard_binding"] = json!("Ctrl+R");
                 recording["front_gpio_enabled"] = json!(true);
@@ -488,8 +578,9 @@ mod tests {
                 }
             }
             let time = match event["event"].as_str().unwrap() {
-                "lifecycle" if event["state"] == "armed" => COMMIT - 100_000_000,
-                "trigger-eligibility" => COMMIT - 100_000_000,
+                "lifecycle" if event["state"] == "armed" => ARMED,
+                "trigger-eligibility" => ARMED,
+                "lifecycle" if event["state"] == "capturing_post" => COMMIT,
                 "request" if event["decision"] == "accepted" => COMMIT,
                 "request" => REFUSAL,
                 "acknowledgement" if event["phase"] == "command-issued" => HIGH_DONE,
@@ -603,16 +694,101 @@ mod tests {
     }
 
     #[test]
-    fn a_low_reference_in_either_startup_event_disqualifies_the_run() {
-        let mut session = trial("front-gpi0", true);
-        let gpio = session.place("front-gpio-startup");
-        session.events[gpio]["front_gpi1_high"] = json!(false);
-        fails(&session);
+    fn both_gpio_readbacks_must_match_the_recorder() {
+        let mut missing = trial("keyboard", true);
+        let gpio = missing.place("front-gpio-startup");
+        missing.events.remove(gpio);
+        fails(&missing);
 
+        for (field, wrong) in [
+            ("front_gpi1_high", json!(false)),
+            ("signal_mode", json!("differential")),
+            ("input_bias", json!("pull-down")),
+            ("output_inversion", json!("inverted")),
+            ("front_gpo1_source", json!("NotBypassFrontGPI1")),
+        ] {
+            let mut session = trial("front-gpi0", true);
+            let gpio = session.place("front-gpio-startup");
+            let route = session.place("acknowledgement-startup");
+            session.events[route]["details"][field] = wrong.clone();
+            fails(&session);
+            // Even two matching reports cannot certify the wrong wiring.
+            session.events[gpio][field] = wrong;
+            fails(&session);
+        }
+        let mut unvalidated = trial("keyboard", true);
+        let route = unvalidated.place("acknowledgement-startup");
+        unvalidated.events[route]["validated"] = json!(false);
+        fails(&unvalidated);
+    }
+
+    fn armed(session: &Recorder) -> usize {
+        session
+            .events
+            .iter()
+            .position(|event| event["state"] == "armed")
+            .unwrap()
+    }
+
+    #[test]
+    fn startup_and_initial_arming_must_precede_acceptance() {
+        for name in ["front-gpio-startup", "startup", "acknowledgement-startup"] {
+            let mut session = trial("keyboard", true);
+            let index = session.place(name);
+            session.events[index]["monotonic_ns"] = json!(ARMED + 1);
+            fails(&session);
+        }
         let mut session = trial("keyboard", true);
-        let route = session.place("acknowledgement-startup");
-        assert_eq!(session.events[route]["validated"], json!(true));
-        session.events[route]["details"]["front_gpi1_high"] = json!(false);
+        let index = armed(&session);
+        session.events[index]["monotonic_ns"] = json!(COMMIT + 1);
+        fails(&session);
+        session.events.remove(index);
+        fails(&session);
+    }
+
+    #[test]
+    fn only_accepted_inputs_have_to_be_detected_after_arming() {
+        for decision in [ARMED - 1, COMMIT - 100] {
+            let mut session = trial("keyboard", true);
+            let request = session
+                .events
+                .iter_mut()
+                .find(|e| e["decision"] == "accepted")
+                .unwrap();
+            request["detected_ns"] = json!(ARMED - 2);
+            request["decision_timestamp_ns"] = json!(decision);
+            fails(&session);
+        }
+        // A queued refusal can describe input from before arming, but not
+        // before this session began. Its timestamp is the decision itself.
+        let mut session = trial("keyboard", true);
+        let start = session.last("session-start")["monotonic_ns"]
+            .as_u64()
+            .unwrap();
+        let refused = session.place("request");
+        session.events[refused]["detected_ns"] = json!(start);
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        session.events[refused]["detected_ns"] = json!(start - 1);
+        fails(&session);
+        session.events[refused]["detected_ns"] = json!(start);
+        session.events[refused]["decision_timestamp_ns"] = json!(REFUSAL - 1);
+        fails(&session);
+    }
+
+    #[test]
+    fn the_boundary_deadline_includes_the_last_rounded_nanosecond() {
+        let mut session = trial("keyboard", true);
+        let startup = session.place("startup");
+        let set_limit = |session: &mut Recorder, ms: Value| {
+            session.events[startup]["resolved_configuration"]["recording"]["boundary_timeout_ms"] =
+                ms;
+        };
+        // The fixture waits 100 ns from admission to commitment.
+        set_limit(&mut session, json!(0.000_099_6));
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        set_limit(&mut session, json!(0.000_099_4));
+        fails(&session);
+        set_limit(&mut session, Value::Null);
         fails(&session);
     }
 
