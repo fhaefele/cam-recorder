@@ -895,6 +895,42 @@ fn the_first_recording_that_is_finished_opens_by_itself() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn waiting_for_the_first_recording_survives_a_viewer_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let sources = Sources {
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: false,
+        }),
+        watch: true,
+        ..Sources::default()
+    };
+    let current = Arc::new(RwLock::new(viewer(sources.clone())));
+    let mut browser = Chromium::start();
+    browser.open(&serve_current(&current));
+    status(&mut browser, "Waiting for completed recordings");
+    *current.write().unwrap() = viewer(sources.clone());
+    let path = directory.path().join("clip.h5");
+    let recording = Recording::simple(4);
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    recording.write(&path);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    assert_eq!(text(&mut browser, "collection-error"), "");
+    assert_eq!(browser.run(SHOWN)[0], image(&recording.cameras[0], 4, 0));
+
+    // Now the tab belongs to this recording, like a tab that started with one.
+    *current.write().unwrap() = viewer(sources);
+    browser.wait_for(
+        "document.querySelector('#collection-error').textContent.includes('was started again')",
+    );
+    assert_eq!(
+        browser.run("document.querySelector('#recordings').value"),
+        ""
+    );
+}
+
 /// Every session numbers its recordings from one.
 #[test]
 #[ignore = "needs a Chromium"]
