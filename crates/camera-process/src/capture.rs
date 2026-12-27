@@ -100,6 +100,20 @@ struct Delivered {
     reported: u64,
     /// Taken from the driver, and not reported yet.
     in_hand: u64,
+    /// When the last one was taken.
+    received: Option<MonotonicNanos>,
+}
+
+impl Delivered {
+    /// Returns when the image was taken, which is later than for the one before. Two
+    /// readings of the clock can be equal.
+    fn take_in_hand(&mut self, now: MonotonicNanos) -> MonotonicNanos {
+        let next = self.received.map(|last| MonotonicNanos(last.0 + 1));
+        let received = next.map_or(now, |next| next.max(now));
+        self.received = Some(received);
+        self.in_hand = 1;
+        received
+    }
 }
 
 /// One reading of all counts.
@@ -614,8 +628,8 @@ impl<C: Cameras> Context<C> {
             deadline = deadline.or_else(|| Some(Instant::now() + limit));
             let frame = match image {
                 Ok(Some(image)) => {
-                    let facts = image.facts().received_now();
-                    self.take_in_hand(camera);
+                    let received = self.take_in_hand(camera);
+                    let facts = image.facts().received_at(received);
                     group.images.insert(camera, image);
                     Frame::Delivered(facts)
                 }
@@ -638,8 +652,10 @@ impl<C: Cameras> Context<C> {
         Ok(group)
     }
 
-    fn take_in_hand(&self, camera: CameraName) {
-        self.sent().images.entry(camera).or_default().in_hand = 1;
+    fn take_in_hand(&self, camera: CameraName) -> MonotonicNanos {
+        let now = MonotonicNanos::now();
+        let mut sent = self.sent();
+        sent.images.entry(camera).or_default().take_in_hand(now)
     }
 
     fn other_image_waits(&self, camera: CameraName) -> Result<bool, CameraError> {
@@ -775,6 +791,15 @@ mod tests {
             next_reading(due, due + late, INTERVAL).unwrap()
         });
         assert_eq!(last - begin, 1000 * INTERVAL);
+    }
+
+    /// Whoever compares an image with the pulses finds it by its time.
+    #[test]
+    fn no_two_images_of_a_camera_have_the_same_time() {
+        let mut camera = Delivered::default();
+        let clock = [70, 70, 70, 71, 90];
+        let times = clock.map(|now| camera.take_in_hand(MonotonicNanos(now)).0);
+        assert_eq!(times, [70, 71, 72, 73, 90]);
     }
 
     #[test]

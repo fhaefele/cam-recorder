@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, FailedImage, FrameFacts, OpenRequest, Opened, ReleaseReport,
+    CameraCounters, CameraError, FailedImage, FrameFacts, MonotonicNanos, OpenRequest, Opened,
+    ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -151,11 +152,11 @@ pub struct ImageFacts {
 }
 
 impl ImageFacts {
-    pub(crate) fn received_now(self) -> FrameFacts {
+    pub(crate) fn received_at(self, received: MonotonicNanos) -> FrameFacts {
         FrameFacts {
             number: self.number,
             transferred_ns: self.transferred_ns,
-            received: cam_recorder_camera_protocol::MonotonicNanos::now(),
+            received,
             missing_before: self.missing_before,
             lost: self.lost,
         }

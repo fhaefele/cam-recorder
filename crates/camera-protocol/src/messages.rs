@@ -431,7 +431,8 @@ pub struct FrameFacts {
     /// End of the transfer on the clock of the board, which all cameras share.
     pub transferred_ns: u64,
     /// When the camera process had taken the image from the driver, before it copied any
-    /// image of the group.
+    /// image of the group. Within a capture each image of a camera has a later time than the
+    /// one before.
     ///
     /// This can be long after the transfer. If the group before had to wait for a slot, it is
     /// later by that time. So a late image alone does not show an unanswered pulse.
