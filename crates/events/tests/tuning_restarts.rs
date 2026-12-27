@@ -55,6 +55,12 @@ fn applied() -> Recorder {
     run.emit_settings([3, 5]);
     start(&mut run);
     run.reject();
+    let request = run.events.last_mut().unwrap().as_object_mut().unwrap();
+    request.insert("decision".into(), json!("tuning"));
+    request.insert("rejection_reason".into(), json!("tuning"));
+    request.insert("outstanding_segments".into(), json!(0));
+    request.remove("rejection_limit");
+    request.remove("acknowledgement_route_startup");
     run
 }
 
@@ -199,6 +205,27 @@ fn a_fault_during_tuning_needs_recovery_that_returns_disarmed() {
     start(&mut run);
     run.emit("tuning-locked", run.history());
     verify(&run.stop().events, None);
+}
+
+#[test]
+fn unlocked_requests_and_status_reports_must_stay_drained() {
+    let mut run = applied();
+    run.emit(
+        "trigger-eligibility",
+        json!({"eligible": false, "outstanding_segments": 0}),
+    );
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+    for name in ["request", "trigger-eligibility", "publication-monitor"] {
+        let mut lines = run.events.clone();
+        let at = run.place(name);
+        assert_eq!(lines[at]["outstanding_segments"], 0);
+        lines[at]["outstanding_segments"] = json!(1);
+        verify(&lines, None);
+    }
+    let mut lines = run.events.clone();
+    lines[run.place("trigger-eligibility")]["eligible"] = json!(true);
+    verify(&lines, None);
 }
 
 #[test]

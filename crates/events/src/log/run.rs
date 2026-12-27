@@ -283,7 +283,10 @@ impl Run {
                 Decision::Accepted { segment, .. } => self.accept(segment),
                 Decision::Rejected { .. } => {
                     self.rejected += 1;
-                    Ok(())
+                    fits(
+                        self.tuning
+                            .allows_outstanding(request.capacity.outstanding_segments),
+                    )
                 }
             },
             EventBody::IntegrityFault(fault) => {
@@ -303,7 +306,7 @@ impl Run {
             EventBody::RecoveryAcquisitionStopped(stopped) => {
                 let is_due = self.recovery == Recovery::Started && self.cameras == Cameras::Stopped;
                 let is_safe = has_stopped(stopped)
-                    && (!self.tuning.unlocked() || stopped.outstanding_segments == 0);
+                    && self.tuning.allows_outstanding(stopped.outstanding_segments);
                 self.recover(is_due && is_safe, Recovery::Closed, ENDLESS)
             }
             EventBody::RecoveryRestarting(restart) => {
@@ -397,13 +400,15 @@ impl Run {
                     self.note_camera_use();
                     fits(!self.tuning.unlocked())?;
                 }
-                Ok(())
+                fits(self.tuning.allows_outstanding(trigger.outstanding_segments))
+            }
+            EventBody::PublicationMonitor(monitor) => {
+                fits(self.tuning.allows_outstanding(monitor.outstanding_segments))
             }
             EventBody::ResourcePreflight(_)
             | EventBody::PreviewFailure(_)
             | EventBody::Notice(_)
             | EventBody::BoundaryUnavailable(_)
-            | EventBody::PublicationMonitor(_)
             | EventBody::TuningOverwrite(_)
             | EventBody::TuningReload(_)
             | EventBody::TuningRearmWaitingInput(_)

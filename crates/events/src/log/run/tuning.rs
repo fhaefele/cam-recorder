@@ -116,6 +116,10 @@ impl Tuning {
         !matches!(self.phase, Phase::Initial | Phase::Legacy | Phase::Locked)
     }
 
+    pub fn allows_outstanding(&self, count: u64) -> bool {
+        !self.unlocked() || count == 0
+    }
+
     pub fn apply(&mut self, cameras: Cameras, applied: &ConfigurationApplied) -> bool {
         if !matches!(
             self.phase,
