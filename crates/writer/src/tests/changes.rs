@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     Publication, Written,
-    probe::{Probe, Step},
+    probe::{Probe, Production, Step},
     store::write_segment_with,
 };
 
@@ -148,6 +148,23 @@ fn assert_failed(rig: &Rig, name: &str) {
     assert_eq!(state, Some(CompletionState::VerificationFailed));
     assert!(matches!(kept.playback(), Playback::Unpublished(_)));
     assert!(!rig.path(&name.replace(".incomplete", "")).exists());
+}
+
+/// Otherwise the images of one recording would get the name of another one.
+#[test]
+fn a_reservation_counts_only_for_its_recording() {
+    let mut rig = Rig::new(Setup::small());
+    let (first, first_handoff) = rig.record();
+    let (second, second_handoff) = rig.record();
+    for (reservation, handoff) in [(second, first_handoff), (first, second_handoff)] {
+        let publication = rig.store_handoff(reservation, handoff, Arc::new(Production));
+        let error = failure(publication);
+        assert!(error.contains("reserved for another recording"), "{error}");
+    }
+    assert_eq!(rig.files(), [].into());
+    assert_eq!(rig.retained(), 0);
+    let next = rig.store_with(Arc::new(Production));
+    assert!(matches!(next, Publication::Complete(_)), "{next:?}");
 }
 
 /// Mixing up two recordings must not publish the wrong one.

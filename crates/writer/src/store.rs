@@ -60,7 +60,9 @@ impl From<Publication> for EventBody {
 
 /// Writes a segment and compares the file with the images in memory.
 ///
-/// `outcome` is the one that the segment was handed over with. This takes long
+/// `reservation` must be the one whose path identifies the segment, otherwise
+/// no file is created. `outcome` is the one that the segment was handed over
+/// with. This takes long
 /// and waits for the disk, so call it on a thread of its own. It does not panic.
 /// The images are compressed and compared by `threads` more threads, see the
 /// [documentation of the crate](crate#threads-and-memory).
@@ -92,6 +94,9 @@ pub(crate) fn write_segment_with(
     let identity = segment.identity.clone();
     let create = move || {
         let path = reservation.path();
+        if path.to_string_lossy() != segment.identity.event_id.as_str() {
+            return Err(format!("{} is reserved for another recording", path.display()).into());
+        }
         let file_name = path.file_name().unwrap_or_default().to_string_lossy();
         let content = Content::new(&segment, &outcome, &session, &file_name)?;
         let report = report(&content);
