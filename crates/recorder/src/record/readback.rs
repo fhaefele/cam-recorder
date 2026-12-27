@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use cam_recorder_camera_protocol::{
     BLACK_LEVEL_STEP, CameraFacts, EXPOSURE_STEP_US, Fact, Inventory, OpenRefusal, Opened,
-    RATE_MARGIN, SettingRange as FoundRange,
+    RATE_MARGIN, RejectedSettings, SettingRange as FoundRange,
 };
 use cam_recorder_config::{Readback, RequestedSession, Settings};
 use cam_recorder_model::CameraName;
@@ -44,8 +44,16 @@ pub(super) fn lower_rate(
 ) -> Option<f64> {
     let measured = refusal.readback.as_ref()?;
     let (_, limits) = limits(requested.settings(), inventory).ok()?;
+    suggested_rate(requested, measured, &limits)
+}
+
+fn suggested_rate(
+    requested: &RequestedSession,
+    measured: &RejectedSettings,
+    limits: &Limits,
+) -> Option<f64> {
     let observed = trial(&measured.applied, &measured.cameras, measured.board_hz);
-    let rejected = judge(requested, &observed, &limits).err()?;
+    let rejected = judge(requested, &observed, limits).err()?;
     rejected
         .conflict
         .suggestions
@@ -53,6 +61,26 @@ pub(super) fn lower_rate(
         .find_map(|suggestion| match suggestion {
             Suggestion::LowerRate(hz) => Some(hz),
             _ => None,
+        })
+        .filter(|&hz| {
+            // An exposure conflict can suggest a rate before any speeds
+            // are compared. Check the entire group and reject unusable
+            // readout times just as the driver would on the next opening.
+            measured
+                .board_hz
+                .is_none_or(|board| board.is_finite() && hz <= board)
+                && measured.cameras.iter().all(|(&name, facts)| {
+                    measured
+                        .applied
+                        .cameras
+                        .get(&facts.serial)
+                        .is_some_and(|camera| {
+                            facts
+                                .limits(camera.settings.exposure_time_us)
+                                .check(name, hz)
+                                .is_ok()
+                        })
+                })
         })
 }
 
@@ -143,4 +171,117 @@ fn range(found: &Fact<FoundRange>, measured_step: Option<f64>) -> Result<Setting
         highest: range.highest,
         step: range.step.or(measured_step),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_config::{CameraReadback, DeclaredSession};
+    use cam_recorder_model::CameraName::{Camera1, Camera2};
+    use std::path::Path;
+
+    fn refused(exposure_us: u32) -> (RequestedSession, RejectedSettings, Limits) {
+        let session = format!(
+            r#"schema_version = 2
+[hardware]
+board_serial = "synthetic"
+frame_rate_hz = 200
+pulse_width_us = 12
+[camera]
+roi = [0, 0, 80, 60]
+exposure_time_us = 1000
+[camera1]
+hardware_id = "left"
+exposure_time_us = {exposure_us}
+[camera2]
+hardware_id = "right"
+[recording]
+directory = "recordings"
+pre_trigger_frames = 10
+post_trigger_frames = 20
+"#
+        );
+        let requested = DeclaredSession::parse(session.as_bytes())
+            .unwrap()
+            .with_directory(Path::new("/recordings"))
+            .unwrap();
+        let settings = requested.settings();
+        let applied = Readback {
+            frame_rate_hz: 200.0,
+            pulse_width_us: 12.0,
+            cameras: settings
+                .cameras
+                .values()
+                .map(|camera| {
+                    (
+                        camera.hardware_id.clone(),
+                        CameraReadback {
+                            pixel_format: settings.pixel_format,
+                            settings: camera.settings.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let camera = |serial: &str, channel| CameraFacts {
+            serial: serial.to_owned(),
+            model: "synthetic".into(),
+            connector: channel + 1,
+            channel,
+            driver_buffers: 8,
+            sensor_readout_us: 300.0,
+            highest_acquisition_rate_hz: 250.0,
+            highest_transfer_rate_hz: 225.0,
+            link: Ok("simulated".into()),
+        };
+        let measured = RejectedSettings {
+            applied,
+            cameras: [(Camera1, camera("left", 0)), (Camera2, camera("right", 1))].into(),
+            board_hz: Some(300.0),
+        };
+        let limits = Limits {
+            cameras: BTreeMap::new(),
+            frame_rate_hz: SettingRange {
+                lowest: 1.0,
+                highest: 1000.0,
+                step: None,
+            },
+            rate_margin: RATE_MARGIN,
+        };
+        (requested, measured, limits)
+    }
+
+    #[test]
+    fn no_rate_can_fix_an_unusable_readout() {
+        let (requested, mut measured, limits) = refused(1000);
+        measured
+            .cameras
+            .get_mut(&Camera1)
+            .unwrap()
+            .highest_acquisition_rate_hz = 100.0;
+        assert_eq!(suggested_rate(&requested, &measured, &limits), Some(99.5));
+        measured
+            .cameras
+            .get_mut(&Camera1)
+            .unwrap()
+            .sensor_readout_us = 0.0;
+        assert_eq!(suggested_rate(&requested, &measured, &limits), None);
+    }
+
+    #[test]
+    fn a_rate_for_a_long_exposure_must_also_fit_the_other_camera_and_board() {
+        // With the margin, 200 Hz leaves only 4975 us for the exposure.
+        let (requested, mut measured, limits) = refused(4980);
+        let hz = suggested_rate(&requested, &measured, &limits).unwrap();
+        assert!((180.0..200.0).contains(&hz));
+        measured.board_hz = Some(120.0);
+        assert_eq!(suggested_rate(&requested, &measured, &limits), None);
+        measured.board_hz = None;
+        measured
+            .cameras
+            .get_mut(&Camera2)
+            .unwrap()
+            .highest_transfer_rate_hz = 100.0;
+        assert_eq!(suggested_rate(&requested, &measured, &limits), None);
+    }
 }
