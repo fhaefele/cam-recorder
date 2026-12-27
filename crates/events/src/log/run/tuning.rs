@@ -207,12 +207,13 @@ impl Tuning {
         // A failed Lock invalidates its history even if startup has already
         // succeeded. Still require the remaining hardware and route evidence.
         if action == "lock" {
-            self.phase = match self.phase {
-                Phase::Started(_) => Phase::Started(Restart::StayUnlocked),
-                Phase::Hardware(_) => Phase::Hardware(Restart::StayUnlocked),
-                Phase::Confirmed => Phase::Drained,
-                other => other,
-            };
+            match &mut self.phase {
+                Phase::Started(restart) | Phase::Hardware(restart) => {
+                    *restart = Restart::StayUnlocked
+                }
+                Phase::Confirmed => self.phase = Phase::Drained,
+                _ => {}
+            }
         }
         // A delayed Save or export failure says nothing about the camera attempt.
         if matches!(action, "apply" | "lock" | "restore")
