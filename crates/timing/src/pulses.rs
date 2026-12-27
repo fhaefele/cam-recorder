@@ -702,18 +702,18 @@ mod tests {
         }
     }
 
-    /// The counter starts again at 0 after 1000 pulses. After 78 s its value would be possible
-    /// again.
+    /// The counter starts again at 0 after 1000 pulses. After 73 s its value would be possible
+    /// again, as if there had been 14536 more pulses than there were.
     #[test]
     fn a_counter_that_starts_again_makes_the_end_inconclusive() {
         let reading = Duration::from_millis(5);
-        let mut audit = begin(200.0, quiet(0, &[0, 0]));
+        let mut audit = begin(200.0, quiet(50_000, &[0, 0]));
         for pulses in 1..=1000 {
-            assert_eq!(audit.sample(pulses, reading), Ok(pulses));
+            assert_eq!(audit.sample(50_000 + pulses, reading), Ok(pulses));
         }
         for pulses in 1..39_000 {
             let error = PulseCountError::TooManyPulses {
-                pulses: 64_537,
+                pulses: 14_537,
                 possible: 4,
             };
             assert_eq!(audit.sample(pulses, reading), Err(error));
