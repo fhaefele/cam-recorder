@@ -14,7 +14,10 @@ use std::{
 
 /// A tool that only looks at the board can be gone a moment later.
 const PATIENCE: Duration = Duration::from_millis(500);
-const PAUSE: Duration = Duration::from_millis(50);
+const PAUSE: Duration = Duration::from_millis(20);
+/// So often in a row the board has to look free, because others open and close it at any
+/// moment.
+const FREE_LOOKS: usize = 3;
 
 /// The names of other programs that have the device open. `file` is that of this
 /// supervisor, whose lock keeps out all others of this recorder.
@@ -22,14 +25,36 @@ const PAUSE: Duration = Duration::from_millis(50);
 /// `None` if there are none, or if the driver does not tell.
 pub(crate) fn others(file: &File, device: &Path) -> Option<String> {
     let count = driver_count(file)?;
+    // At least this supervisor would count.
+    read(&count).ok().filter(|&users| users > 0)?;
     let begin = Instant::now();
-    while is_shared(|| read(&count), || File::open(device)).ok()? {
-        if begin.elapsed() > PATIENCE {
-            return Some(names(device));
+    let is_free = is_free(
+        || look(|| read(&count), || File::open(device)),
+        || {
+            thread::sleep(PAUSE);
+            begin.elapsed()
+        },
+    );
+    (!is_free).then(|| names(device))
+}
+
+/// `pause` returns the time since the beginning.
+fn is_free(mut look: impl FnMut() -> Look, mut pause: impl FnMut() -> Duration) -> bool {
+    let mut free = 0;
+    let mut waited = Duration::ZERO;
+    loop {
+        match look() {
+            Look::Free => free += 1,
+            Look::Shared if waited > PATIENCE => return false,
+            // The last other one may just have left.
+            Look::Unclear if waited > 2 * PATIENCE => return false,
+            Look::Shared | Look::Unclear => free = 0,
         }
-        thread::sleep(PAUSE);
+        if free == FREE_LOOKS {
+            return true;
+        }
+        waited = pause();
     }
-    None
 }
 
 /// Where the kernel tells how often the driver of a device is in use.
@@ -49,17 +74,34 @@ fn read(count: &Path) -> io::Result<u64> {
     text.trim().parse().map_err(io::Error::other)
 }
 
-/// Whether more than one opening counts. How much one counts depends on the driver, so
-/// this opens the device once more for a moment.
-fn is_shared<T>(
-    count: impl Fn() -> io::Result<u64>,
-    open: impl FnOnce() -> io::Result<T>,
-) -> io::Result<bool> {
-    let before = count()?;
-    let again = open()?;
-    let after = count()?;
-    drop(again);
-    Ok(before > after.saturating_sub(before))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Look {
+    Free,
+    Shared,
+    /// The count changed in the meantime, or could not be read.
+    Unclear,
+}
+
+/// Compares the count with that of one opening. How much one counts depends on the
+/// driver, so this opens the device once more for a moment.
+fn look<T>(count: impl Fn() -> io::Result<u64>, open: impl FnOnce() -> io::Result<T>) -> Look {
+    let counts = || -> io::Result<_> {
+        let before = count()?;
+        let again = open()?;
+        let with_it = count()?;
+        drop(again);
+        Ok((before, with_it, count()?))
+    };
+    match counts() {
+        Ok((before, with_it, after)) if before == after && with_it > before => {
+            if before > with_it - before {
+                Look::Shared
+            } else {
+                Look::Free
+            }
+        }
+        _ => Look::Unclear,
+    }
 }
 
 /// Only the processes of the same user can be named.
@@ -94,22 +136,76 @@ mod tests {
     use super::*;
     use std::{cell::Cell, process::Command};
 
+    /// `counts` are those before, during and after the second opening.
+    fn look_at(counts: [u64; 3]) -> Look {
+        let next = Cell::new(0);
+        let count = || {
+            next.set(next.get() + 1);
+            Ok(counts[next.get() - 1])
+        };
+        look(count, || Ok(()))
+    }
+
     #[test]
     fn only_a_second_user_counts() {
-        // One opening counts once or twice, or the driver does not count at all.
-        for each in [0, 1, 2] {
+        // One opening counts once or twice.
+        for each in [1, 2] {
             for others in [0, 1, 2] {
-                let count = Cell::new(each * (1 + others));
-                let open = || {
-                    count.set(count.get() + each);
-                    Ok(())
+                let before = each * (1 + others);
+                let expected = if others == 0 {
+                    Look::Free
+                } else {
+                    Look::Shared
                 };
-                let is_shared = is_shared(|| Ok(count.get()), open).unwrap();
-                assert_eq!(is_shared, each > 0 && others > 0, "{each} {others}");
+                assert_eq!(look_at([before, before + each, before]), expected);
             }
         }
+    }
+
+    #[test]
+    fn a_change_in_the_meantime_tells_nothing() {
+        // Another one comes, which looks like a higher count for each, or the last leaves.
+        for counts in [[4, 8, 6], [2, 6, 4], [4, 4, 2], [4, 6, 2]] {
+            assert_eq!(look_at(counts), Look::Unclear, "{counts:?}");
+        }
+        let failed = || Err::<(), _>(io::Error::other("too many open files"));
+        assert_eq!(look(|| Ok(4), failed), Look::Unclear);
         let unknown = || Err(io::Error::other("no count"));
-        assert!(is_shared(unknown, || Ok(())).is_err());
+        assert_eq!(look(unknown, || Ok(())), Look::Unclear);
+    }
+
+    /// `last` goes on forever. Returns whether the board counts as free, and the time.
+    fn decide(first: &[Look], last: Look) -> (bool, Duration) {
+        let mut looks = first.iter().copied().chain(std::iter::repeat(last));
+        let mut waited = Duration::ZERO;
+        let is_free = is_free(
+            || looks.next().unwrap(),
+            || {
+                waited += PAUSE;
+                waited
+            },
+        );
+        (is_free, waited)
+    }
+
+    #[test]
+    fn a_board_is_free_after_several_looks_in_a_row() {
+        use Look::{Free, Shared, Unclear};
+        assert_eq!(decide(&[], Free), (true, 2 * PAUSE));
+        for in_between in [Shared, Unclear] {
+            let looks = [Free, Free, in_between];
+            assert_eq!(decide(&looks, Free), (true, 5 * PAUSE));
+            assert!(
+                !decide(&looks, Shared).0,
+                "one look by chance is not enough"
+            );
+        }
+        // Whoever leaves at the last moment is not in the way.
+        let mut looks = vec![Shared; 26];
+        looks.push(Unclear);
+        assert!(decide(&looks, Free).0);
+        assert_eq!(decide(&[], Shared), (false, PATIENCE + PAUSE));
+        assert_eq!(decide(&[], Unclear), (false, 2 * PATIENCE + PAUSE));
     }
 
     #[test]
