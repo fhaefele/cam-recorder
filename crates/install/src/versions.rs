@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     Error,
-    disk::{Disk, HeldLock},
+    disk::{Disk, HeldLock, PLAIN},
     manifest::{MANIFEST, Manifest, is_lower_hex, is_program, is_version, version_name},
     ownership::{
         LONGEST_TEXT, exists, is_directory, is_file_with, is_incomplete, is_link_to,
@@ -129,7 +129,7 @@ impl Versions<'_> {
         self.disk.create_directory(&path)?;
         // First, so that an interrupted installation can be told from files of
         // somebody else.
-        self.disk.write_text(&path.join(MANIFEST), &bytes)?;
+        self.disk.write_text(&path.join(MANIFEST), &bytes, PLAIN)?;
         // Otherwise a power failure could leave programs without it.
         self.disk.sync_directory(&path)?;
         Ok(path)
@@ -464,6 +464,14 @@ pub(crate) fn is_version_name(name: &str, rest: impl Fn(&str) -> bool) -> bool {
     };
     let (checksum, end) = end.split_at_checked(12).unwrap_or((end, ""));
     digits(checksum) && digits(commit) && is_version(version) && rest(end)
+}
+
+/// The version and the first digits of the commit in the name of a version, which
+/// are known even if its files are damaged.
+pub(crate) fn parts_of_name(name: &str) -> (&str, &str) {
+    let mut parts = name.rsplitn(3, '-').skip(1);
+    let commit = parts.next().unwrap_or_default();
+    (parts.next().unwrap_or_default(), commit)
 }
 
 /// The version that a link with this target leads to.

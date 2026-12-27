@@ -1,26 +1,35 @@
+mod decision;
+mod plan;
+
 use std::{
     collections::BTreeSet,
-    env,
     fs::{File, TryLockError},
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use rustix::fs::{Access, access};
 
+use self::decision::{Decision, Wanted, older_note};
+
 use crate::{
-    Error, Owner, Running,
+    BlockState, Channel, Error, Owner, Running, Sdk, Shell, ShellSetup, camera,
     commands::{Commands, is_same},
-    disk::{CopyError, Disk, HeldLock},
+    computer::{self, Computer},
+    disk::{CopyError, Disk, HeldLock, PROGRAM},
     error::quoted,
+    github::{Build, GitHub},
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
     ownership::{self, exists, is_directory},
     probe,
     release::Release,
     running,
     settings::Settings,
-    versions::{Removal, Versions, is_unfinished_version, read_manifest},
+    shell::{self, Block},
+    versions::{Removal, Versions, is_unfinished_version, parts_of_name, read_manifest},
+    work::{self, Work},
 };
 
 /// The directory below that of the data of all programs. It is not called
@@ -30,6 +39,9 @@ pub(crate) const DIRECTORY: &str = "cam-recorder-install";
 pub(crate) const LOCK: &str = "lock";
 const SETTINGS: &str = "settings.json";
 const RECORDER: &str = "cam-recorder";
+/// For one question to GitHub, when nobody or somebody waits for more than that.
+const PATIENCE: Duration = Duration::from_secs(30);
+const SHORT_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 /// The programs that one user has installed.
 #[derive(Clone)]
@@ -37,6 +49,33 @@ pub struct Installation {
     root: PathBuf,
     default_commands: PathBuf,
     disk: Disk,
+    computer: Computer,
+}
+
+/// Where a release comes from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// An archive or a directory on this computer.
+    File(PathBuf),
+    /// The same, but it is the newest build of the channel, which was loaded before.
+    Loaded(PathBuf),
+    /// The channel of the installation, with a version if it should not be the
+    /// newest one.
+    Channel(Option<String>),
+}
+
+/// Whether this computer records with cameras. Then every version needs a camera
+/// program.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Cameras {
+    /// As it was. A new installation has no cameras.
+    #[default]
+    Keep,
+    No,
+    /// Every version gets a camera program that is built here.
+    Build,
+    /// This version gets a camera program that exists already.
+    Ready(PathBuf),
 }
 
 /// What an installation needs to know besides the release.
@@ -45,10 +84,21 @@ pub struct Options {
     /// Where the first installation creates the commands, instead of
     /// `~/.local/bin`. An update keeps the directory.
     pub commands: Option<PathBuf>,
-    /// The camera program that was built on this computer.
-    pub camera_program: Option<PathBuf>,
-    /// Allows an update to lose the ability to use cameras.
-    pub without_camera_program: bool,
+    /// Where updates come from, instead of where they came from before.
+    pub channel: Option<Channel>,
+    pub cameras: Cameras,
+    pub shells: Vec<ShellSetup>,
+}
+
+/// What an update would do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// There is nothing newer, for the reason that is given.
+    None(String),
+    /// The build with this name would be installed.
+    Available(String),
+    /// There is nothing newer, but the build with this name would be installed again.
+    Again { build: String, problem: String },
 }
 
 /// The state after a change.
@@ -70,8 +120,12 @@ pub struct Status {
     /// the version that this program holds with [`crate::keep_version_in_use`].
     pub hidden: Vec<String>,
     pub others: Vec<OtherVersion>,
-    /// Why nothing is known about the commands.
+    /// Why nothing is known about commands, channel, cameras and shells.
     pub problem: Option<Error>,
+    pub channel: Option<Channel>,
+    pub cameras: bool,
+    pub sdk: Option<Sdk>,
+    pub shells: Vec<(Shell, PathBuf, Result<BlockState, Error>)>,
 }
 
 /// A version that is not active, but still on the disk.
@@ -119,35 +173,40 @@ fn make_writable(directory: &Path) -> String {
 #[derive(Debug)]
 pub struct Version {
     pub name: String,
-    /// An error if a file is missing or was changed.
+    /// An error if a file is missing or was changed, or if the programs do not
+    /// belong together.
     pub manifest: Result<Manifest, Error>,
+    /// Whether the programs were asked what they were built from. They are not while
+    /// one of them runs, because that could disturb a recording.
+    pub is_asked: bool,
 }
 
 impl Installation {
     /// The installation in the home directory of this user.
     pub fn of_this_user() -> Result<Self, Error> {
-        let absolute = |name| {
-            env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        };
-        let home = absolute("HOME").ok_or(Error::NoHome)?;
-        let data = absolute("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
-        Ok(Self::at(&data, &home.join(".local/bin")))
+        let computer = Computer::this()?;
+        let home = &computer.home;
+        let data = computer::absolute("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
+        let commands = home.join(".local/bin");
+        Ok(Self::new(&data, &commands, computer, Disk::default()))
     }
 
     /// An installation that keeps its files in a directory of its own in `data`
     /// and creates its commands in `commands`, unless it was told otherwise. Both
     /// paths are absolute.
-    pub fn at(data: &Path, commands: &Path) -> Self {
-        Self::with_disk(data, commands, Disk::default())
-    }
-
-    pub(crate) fn with_disk(data: &Path, commands: &Path, disk: Disk) -> Self {
+    pub(crate) fn new(data: &Path, commands: &Path, computer: Computer, disk: Disk) -> Self {
         Self {
             root: data.join(DIRECTORY),
             default_commands: commands.to_owned(),
             disk,
+            computer,
+        }
+    }
+
+    fn github(&self, limit: Duration) -> GitHub<'_> {
+        GitHub {
+            computer: &self.computer,
+            limit,
         }
     }
 
@@ -170,10 +229,14 @@ impl Installation {
         commands
     }
 
+    fn saved(&self) -> Result<Option<Settings>, Error> {
+        Settings::read(&self.root.join(SETTINGS))
+    }
+
     fn settings(&self) -> Result<Settings, Error> {
         let path = self.root.join(SETTINGS);
         let versions = self.versions();
-        match Settings::read(&path)? {
+        match self.saved()? {
             Some(saved) => Ok(saved),
             // They are written before a version is complete, so they were lost, and
             // its commands can be in any directory.
@@ -184,6 +247,38 @@ impl Installation {
         }
     }
 
+    /// The settings with everything that was asked for, except the shells.
+    fn chosen_settings(&self, options: &Options) -> Result<Settings, Error> {
+        let mut settings = if let Some(directory) = &options.commands {
+            let directory = std::path::absolute(directory)
+                .map_err(|error| Error::disk("find", directory, error))?;
+            match self.saved()? {
+                Some(saved) if is_same(&saved.commands, &directory) => saved,
+                Some(saved) if self.commands(&saved).is_used => {
+                    return Err(Error::OtherCommandDirectory(saved.commands));
+                }
+                Some(mut saved) => {
+                    saved.commands = directory;
+                    saved
+                }
+                None => {
+                    let mut settings = Settings::new(directory);
+                    settings.cameras = self.has_camera_program()?;
+                    settings
+                }
+            }
+        } else {
+            self.usable_settings()?
+        };
+        settings.channel = options.channel.or(settings.channel);
+        settings.cameras = match options.cameras {
+            Cameras::Keep => settings.cameras,
+            Cameras::No => false,
+            Cameras::Build | Cameras::Ready(_) => true,
+        };
+        Ok(settings)
+    }
+
     /// The settings, if commands can be created in their directory.
     fn usable_settings(&self) -> Result<Settings, Error> {
         let settings = self.settings()?;
@@ -192,10 +287,11 @@ impl Installation {
             !exists(&self.root.join(SETTINGS))
         } else {
             let versions = self.versions();
-            // Another one than the usual one can be on a disk that is not mounted.
-            // It is created before a version is complete.
+            // Another one than the usual one can be on a disk that is not mounted,
+            // and the usual one can be a link to such a disk. It is created before a
+            // version is complete.
             settings.commands.is_dir()
-                || settings.commands == self.default_commands
+                || settings.commands == self.default_commands && !exists(&settings.commands)
                 || !exists(&versions.current_link()) && versions.complete()?.is_empty()
         };
         if is_usable {
@@ -205,34 +301,146 @@ impl Installation {
         }
     }
 
-    /// The settings with the directory that was asked for.
-    fn chosen_settings(&self, options: &Options) -> Result<Settings, Error> {
-        let Some(directory) = &options.commands else {
-            return self.usable_settings();
-        };
-        let directory = std::path::absolute(directory)
-            .map_err(|error| Error::disk("find", directory, error))?;
-        match Settings::read(&self.root.join(SETTINGS))? {
-            Some(saved) if is_same(&saved.commands, &directory) => Ok(saved),
-            Some(saved) if self.commands(&saved).is_used => {
-                Err(Error::OtherCommandDirectory(saved.commands))
-            }
-            _ => Ok(Settings::new(directory)),
+    /// The version to repair. The link to it can be missing, but not be guessed.
+    fn version_to_repair(&self, active: Option<String>) -> Result<String, Error> {
+        let mut installed = self.installed(active.as_deref())?;
+        match (installed.pop(), installed.is_empty()) {
+            (Some(name), true) => Ok(name),
+            (None, _) => Err(self.not_installed()),
+            (Some(_), false) => Err(Error::Choice(
+                "it is not known which version was active. An update installs the newest one"
+                    .to_owned(),
+            )),
         }
     }
 
-    /// Installs a release, which is an archive or a directory, and makes it the
-    /// active version. The one that was active is removed.
+    /// The version that is active. Without the link to it, any of the complete ones
+    /// can have been that.
+    fn installed(&self, active: Option<&str>) -> Result<Vec<String>, Error> {
+        match active {
+            Some(name) => Ok(vec![name.to_owned()]),
+            None => self.versions().complete(),
+        }
+    }
+
+    /// Whether an installed version could use cameras, as far as its files tell.
+    fn has_camera_program(&self) -> Result<bool, Error> {
+        let versions = self.versions();
+        let installed = self.installed(versions.current()?.as_deref())?;
+        Ok(installed
+            .iter()
+            .any(|name| exists(&versions.path(name).join(CAMERA_PROGRAM))))
+    }
+
+    /// Whether nothing is installed yet.
+    pub fn is_empty(&self) -> Result<bool, Error> {
+        Ok(self.versions().current()?.is_none())
+    }
+
+    /// The shells of this computer that are not set up yet.
+    pub fn new_shells(&self) -> Result<Vec<Shell>, Error> {
+        let blocks = self.saved()?.map_or_else(Vec::new, |saved| saved.shells);
+        let is_new = |shell: &Shell| {
+            shell::is_used(*shell, &self.computer)
+                && !blocks.iter().any(|block| block.shell == *shell)
+        };
+        Ok(Shell::ALL.into_iter().filter(is_new).collect())
+    }
+
+    pub fn startup_file(&self, shell: Shell) -> PathBuf {
+        shell::file(shell, &self.computer)
+    }
+
+    /// Where the commands are or would be created, and whether a shell looks
+    /// there.
+    pub fn command_directory(&self, options: &Options) -> Result<(PathBuf, bool), Error> {
+        let directory = self.chosen_settings(options)?.commands;
+        let is_found = self.computer.finds_commands_in(&directory);
+        Ok((directory, is_found))
+    }
+
+    /// Whether the release has the recorder, which can use cameras.
+    pub fn has_recorder(release: &Path) -> Result<bool, Error> {
+        Ok(check_recorder(Release::open(release)?.manifest()).is_ok())
+    }
+
+    /// Refuses a release that is not the one that was asked for.
+    pub fn check_version(release: &Path, wanted: &str) -> Result<(), Error> {
+        let release = Release::open(release)?;
+        let found = &release.manifest().version;
+        if found == number(wanted) {
+            Ok(())
+        } else {
+            Err(Error::Choice(format!(
+                "the files are version {found} and not {wanted}, which was asked for"
+            )))
+        }
+    }
+
+    pub fn sdk(&self) -> Option<Sdk> {
+        Sdk::find(&self.computer)
+    }
+
+    /// Installs a release from an archive or a directory and makes it the active
+    /// version. The one that was active is removed.
     ///
     /// Programs that are running keep their version until they end.
     pub fn install(&self, release: &Path, options: &Options) -> Result<Change, Error> {
         // What cannot be used is refused before anything is changed.
         let release = Release::open(release)?;
+        self.change_first(|before| {
+            let mut change = self.install_from(&release, options, before)?;
+            let new = &release.manifest().version;
+            change
+                .notes
+                .extend(before.and_then(|before| older_note(new, before)));
+            Ok(change)
+        })
+    }
+
+    /// The same with the newest build of a channel that was loaded before, unless the
+    /// installed one is newer.
+    pub fn install_loaded(&self, release: &Path, options: &Options) -> Result<Change, Error> {
+        self.change_first(|before| self.install_found(Wanted::Loaded(release), options, before))
+    }
+
+    /// Where the first version comes from, or `None` if that is known.
+    pub fn first_channel(&self) -> Result<Option<Channel>, Error> {
+        let is_known = self.saved()?.is_some_and(|saved| saved.channel.is_some());
+        Ok((!is_known && self.is_empty()?).then_some(Channel::Stable))
+    }
+
+    /// The same with the newest build of a channel, or the release with a version.
+    pub fn install_from_channel(
+        &self,
+        version: Option<String>,
+        options: &Options,
+    ) -> Result<Change, Error> {
+        self.change_first(|before| self.install_found(Wanted::new(&version), options, before))
+    }
+
+    /// Installs a newer version from the channel of the installation, or the
+    /// version that is named.
+    pub fn update(&self, version: Option<String>, options: &Options) -> Result<Change, Error> {
+        let (_lock, before) = self.begin()?;
+        if self.installed(before.as_deref())?.is_empty() {
+            return Err(self.not_installed());
+        }
+        self.change_version(before.as_deref(), |before| {
+            self.install_found(Wanted::new(&version), options, before)
+        })
+    }
+
+    /// Changes an installation that may not exist yet.
+    fn change_first(
+        &self,
+        install: impl FnOnce(Option<&str>) -> Result<Change, Error>,
+    ) -> Result<Change, Error> {
         self.disk.create_directories(&self.root)?;
         let _lock = self.lock()?;
         let result = self
-            .check()
-            .and_then(|before| self.change_version(&release, options, before.as_deref()));
+            .check_and_clean()
+            .and_then(|before| self.change_version(before.as_deref(), install));
         if !matches!(result, Ok(_) | Err(Error::Incomplete { .. })) && self.is_unused() {
             // What stays is no reason to hide the first error.
             let _ = self.remove_storage();
@@ -240,20 +448,19 @@ impl Installation {
         result
     }
 
-    /// Installs a release. If that fails, everything that was there before is as it
-    /// was, except for what an interrupted installation left.
+    /// Runs a change of the active version. If that fails, everything that was there
+    /// before is as it was, except for what an interrupted installation left.
     fn change_version(
         &self,
-        release: &Release<'_>,
-        options: &Options,
         before: Option<&str>,
+        install: impl FnOnce(Option<&str>) -> Result<Change, Error>,
     ) -> Result<Change, Error> {
         let versions = self.versions();
         let existing = versions.names()?;
         let path = self.root.join(SETTINGS);
-        let saved = Settings::read(&path)?;
-        let was_installed = before.is_some() || !versions.complete()?.is_empty();
-        let result = self.install_from(release, options, before);
+        let saved = self.saved()?;
+        let was_installed = !self.installed(before)?.is_empty();
+        let result = install(before);
         // After an incomplete change, a power failure could return to the version
         // before.
         if !matches!(result, Ok(_) | Err(Error::Incomplete { .. })) {
@@ -294,6 +501,94 @@ impl Installation {
             && !matches!(versions.current(), Ok(Some(_)))
     }
 
+    /// What to say if the commands of an earlier installation are not where they are
+    /// expected. Then they can be in another directory, which nobody remembers.
+    fn other_directory(&self, saved: Option<&Settings>, settings: &Settings) -> Option<String> {
+        let is_installed = self
+            .versions()
+            .current()
+            .and_then(|active| self.installed(active.as_deref()))
+            .is_ok_and(|installed| !installed.is_empty());
+        let expected = saved.unwrap_or(settings);
+        (is_installed && !self.commands(expected).is_used).then(|| self.no_commands_in(expected))
+    }
+
+    fn install_found(
+        &self,
+        wanted: Wanted<'_>,
+        options: &Options,
+        before: Option<&str>,
+    ) -> Result<Change, Error> {
+        let options = &self.with_channel(wanted, options)?;
+        let github = self.github(PATIENCE);
+        match self.decide(&github, wanted, options, before)? {
+            Decision::Install { build, note, .. } => {
+                let program = self.kept_camera_program(before, &build, options)?;
+                let options = Options {
+                    cameras: program.map_or_else(|| options.cameras.clone(), Cameras::Ready),
+                    ..options.clone()
+                };
+                let mut change = self.install_build(&github, &build, &options, before)?;
+                change.notes.extend(note);
+                Ok(change)
+            }
+            Decision::Stay { version, reason } => self.complete(&version, reason, options),
+        }
+    }
+
+    /// Does what was asked for although no version has to be installed for that.
+    fn complete(&self, name: &str, reason: String, options: &Options) -> Result<Change, Error> {
+        let saved = self.saved()?;
+        let mut settings = self.chosen_settings(options)?;
+        let mut notes = vec![reason];
+        notes.extend(self.other_directory(saved.as_ref(), &settings));
+        let manifest = read_manifest(&self.versions().path(name))?;
+        self.commands(&settings).check(manifest.commands())?;
+        if saved.as_ref() != Some(&settings) {
+            settings.write(&self.disk, &self.root.join(SETTINGS))?;
+        }
+        let created = self.switch(name, false, &manifest, &settings)?;
+        notes.extend(created.iter().map(|path| is_back(path)));
+        notes.extend(new_channel(saved.as_ref(), &settings));
+        let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
+        notes.extend(self.set_up_shells(&setups, &mut settings));
+        Ok(Change {
+            active: Some(name.to_owned()),
+            notes,
+        })
+    }
+
+    fn install_build(
+        &self,
+        github: &GitHub<'_>,
+        build: &Build,
+        options: &Options,
+        before: Option<&str>,
+    ) -> Result<Change, Error> {
+        if let Some(path) = build.local_path() {
+            return self.install_from(&Release::open(path)?, options, before);
+        }
+        let work = Work::create(&self.disk, &self.root, work::LOADED)?;
+        let archive = work.path.join("release.tar.gz");
+        github.load(build, &archive)?;
+        let release = Release::open(&archive)?;
+        let manifest = release.manifest();
+        let is_wanted = manifest.commit == build.commit
+            && build
+                .version
+                .as_ref()
+                .is_none_or(|version| *version == manifest.version);
+        if !is_wanted {
+            return Err(Error::Online(format!(
+                "GitHub gave version {} from commit {} instead of {}",
+                manifest.version,
+                &manifest.commit[..12],
+                build.name()
+            )));
+        }
+        self.install_from(&release, options, before)
+    }
+
     fn install_from(
         &self,
         release: &Release<'_>,
@@ -301,36 +596,41 @@ impl Installation {
         before: Option<&str>,
     ) -> Result<Change, Error> {
         let versions = self.versions();
-        let settings = self.chosen_settings(options)?;
+        let saved = self.saved()?;
+        let mut settings = self.chosen_settings(options)?;
         let commands = self.commands(&settings);
         let mut manifest = release.manifest().clone();
-        if let Some(program) = &options.camera_program {
-            add_camera_program(program, &mut manifest)?;
-        }
         let mut notes = Vec::new();
-        // Without the link, any of the complete versions can have been active.
-        let old = before.map_or_else(|| versions.complete(), |name| Ok(vec![name.to_owned()]))?;
-        for name in &old {
-            notes.extend(self.check_nothing_is_lost(name, &manifest, options)?);
+        for name in self.installed(before)? {
+            notes.extend(self.check_nothing_is_lost(&name, &manifest)?);
         }
+        notes.extend(self.other_directory(saved.as_ref(), &settings));
         commands.check(manifest.commands())?;
-        let path = self.root.join(SETTINGS);
-        let saved = Settings::read(&path)?;
-        // Then they can be in another one, which nobody remembers.
-        let searched = saved.as_ref().unwrap_or(&settings);
-        if !old.is_empty() && !self.commands(searched).is_used {
-            notes.push(self.no_commands_in(searched));
+        // Its files are needed until they are copied.
+        let work;
+        let is_built = settings.cameras && !matches!(options.cameras, Cameras::Ready(_));
+        let camera_program = match &options.cameras {
+            Cameras::Ready(program) => Some(program.clone()),
+            _ if is_built => {
+                work = Work::create(&self.disk, &self.root, work::BUILT)?;
+                Some(self.build_camera_program(&manifest, &work.path)?)
+            }
+            _ => None,
+        };
+        if let Some(program) = &camera_program {
+            add_camera_program(program, &mut manifest)?;
         }
         // What an interrupted installation left could fill the disk. Whatever stays
         // is looked at again at the end, and is no reason to refuse a release.
         let _ = versions.prune_except(|name| !is_unfinished_version(name));
-        let _ = Settings::remove_unfinished(&self.disk, &path);
+        let _ = Settings::remove_unfinished(&self.disk, &self.root.join(SETTINGS));
         let staged = versions.stage(&manifest)?;
         release.copy(&self.disk, &staged)?;
         for name in manifest.commands() {
-            probe::check_command(&staged.join(name), name, &manifest.version)?;
+            let path = staged.join(name);
+            probe::check_command(&path, name, &manifest.version, &manifest.commit)?;
         }
-        if let Some(program) = &options.camera_program
+        if let Some(program) = &camera_program
             && let Some(record) = manifest.files.get(CAMERA_PROGRAM)
         {
             self.copy_camera_program(program, record, &staged)?;
@@ -339,20 +639,18 @@ impl Installation {
         // were lost.
         self.disk.create_directories(&settings.commands)?;
         if saved.as_ref() != Some(&settings) {
-            settings.write(&self.disk, &path)?;
+            settings.write(&self.disk, &self.root.join(SETTINGS))?;
         }
         let name = versions.add(&staged)?;
-        if let Some(program) = &options.camera_program {
+        if let Some(program) = &camera_program {
             check_copy(program, &versions.path(&name), &manifest)?;
         }
-        let created = commands.create_missing(manifest.commands())?;
-        let is_new = before != Some(&*name);
-        if is_new {
-            versions.activate(&name).map_err(|error| match error {
-                Error::Incomplete { .. } => error,
-                error => commands.take_back(&created, error),
-            })?;
+        if is_built {
+            // A recording can have been started since.
+            versions.check_nothing_runs()?;
         }
+        let is_new = before != Some(&*name);
+        self.switch(&name, is_new, &manifest, &settings)?;
         if !is_new {
             notes.push("this version was already active".to_owned());
         }
@@ -373,11 +671,213 @@ impl Installation {
             Ok(left) => notes.extend(left.iter().map(|(name, why)| self.still_there(name, why))),
             Err(error) => notes.push(format!("old versions were not removed: {error}")),
         }
-        notes.extend(names.iter().find_map(|name| commands.hidden(name)));
+        notes.extend(new_channel(saved.as_ref(), &settings));
+        let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
+        notes.extend(self.set_up_shells(&setups, &mut settings));
+        if !settings
+            .shells
+            .iter()
+            .any(|block| block.setup().search_path)
+        {
+            notes.extend(names.iter().find_map(|name| commands.hidden(name)));
+        }
         Ok(Change {
             active: Some(name),
             notes,
         })
+    }
+
+    /// Makes a complete version the active one and creates the commands that are
+    /// missing. Returns those. If that fails, the commands are as before.
+    fn switch(
+        &self,
+        name: &str,
+        is_new: bool,
+        manifest: &Manifest,
+        settings: &Settings,
+    ) -> Result<Vec<PathBuf>, Error> {
+        let commands = self.commands(settings);
+        let created = commands.create_missing(manifest.commands())?;
+        if is_new && let Err(error) = self.versions().activate(name) {
+            return Err(match error {
+                Error::Incomplete { .. } => error,
+                error => commands.take_back(&created, error),
+            });
+        }
+        Ok(created)
+    }
+
+    fn build_camera_program(&self, manifest: &Manifest, work: &Path) -> Result<PathBuf, Error> {
+        check_recorder(manifest).map_err(Error::CameraBuild)?;
+        // A build uses all of the computer for minutes, which could cost a
+        // recording images.
+        self.versions().check_nothing_runs()?;
+        let github = self.github(PATIENCE);
+        let program = camera::build(&self.computer, &github, manifest, work)?;
+        // Before the new programs are asked for their version.
+        self.versions().check_nothing_runs()?;
+        Ok(program)
+    }
+
+    fn set_up_shells(&self, setups: &[ShellSetup], settings: &mut Settings) -> Vec<String> {
+        let mut notes = Vec::new();
+        for setup in setups {
+            notes.push(match self.set_up_shell(*setup, settings) {
+                Ok(file) => format!(
+                    "{} is set up in {}. Start a new shell to use it",
+                    setup.shell,
+                    file.display()
+                ),
+                Err(error) => format!("{} was not set up: {error}", setup.shell),
+            });
+        }
+        notes
+    }
+
+    fn block(
+        &self,
+        setup: ShellSetup,
+        settings: &Settings,
+        before: Option<&Block>,
+    ) -> Result<Block, Error> {
+        let programs = self.versions().current_link();
+        Block::new(setup, &self.computer, &settings.commands, &programs, before)
+    }
+
+    /// Writes the block of a shell. The settings come first, so that a block that
+    /// exists is always known.
+    fn set_up_shell(&self, setup: ShellSetup, settings: &mut Settings) -> Result<PathBuf, Error> {
+        let old = settings
+            .shells
+            .iter()
+            .position(|block| block.shell == setup.shell);
+        let before = old.map(|index| settings.shells[index].clone());
+        let block = self.block(setup, settings, before.as_ref())?;
+        let file = block.file.clone();
+        let changed = {
+            let mut changed = settings.clone();
+            match old {
+                Some(index) => changed.shells[index] = block.clone(),
+                None => changed.shells.push(block.clone()),
+            }
+            changed
+        };
+        let path = self.root.join(SETTINGS);
+        // First the old text is removed, because only one text can be known.
+        if let Some(before) = &before
+            && before != &block
+        {
+            before.remove(&self.disk)?;
+        }
+        changed.write(&self.disk, &path)?;
+        *settings = changed;
+        if before.as_ref() != Some(&block) || block.state()? == BlockState::Missing {
+            block.write(&self.disk)?;
+        }
+        Ok(file)
+    }
+
+    /// Restores the files of the active version, its commands and what was written
+    /// into the startup files of the shells.
+    pub fn repair(&self) -> Result<Change, Error> {
+        let (_lock, active) = self.begin()?;
+        let is_active = active.is_some();
+        let name = self.version_to_repair(active)?;
+        let settings = self.usable_settings()?;
+        let mut change = match self.inspect(&name, &Options::default(), &settings) {
+            Ok((manifest, is_asked)) => {
+                let missing = self.switch(&name, !is_active, &manifest, &settings)?;
+                let mut notes: Vec<_> = missing.iter().map(|path| is_back(path)).collect();
+                if !is_active {
+                    notes.push("this version is active again".to_owned());
+                }
+                if !is_asked {
+                    notes.push(NOT_ASKED.to_owned());
+                }
+                Change {
+                    active: Some(name),
+                    notes,
+                }
+            }
+            Err(_) => self.replace(&name, is_active, &settings)?,
+        };
+        for block in &settings.shells {
+            let file = block.file.display();
+            match block.state() {
+                Ok(BlockState::Intact) => {}
+                Ok(BlockState::Missing) => change.notes.push(match block.write(&self.disk) {
+                    Ok(()) => format!("{} is set up again in {file}", block.shell),
+                    Err(error) => format!("{} was not set up: {error}", block.shell),
+                }),
+                Ok(BlockState::Changed) => change.notes.push(changed_block(block)),
+                Err(error) => change.notes.push(error.to_string()),
+            }
+        }
+        if change.notes.is_empty() {
+            change.notes.push("everything was in order".to_owned());
+        }
+        Ok(change)
+    }
+
+    /// Compares the files of a version with its manifest, and asks its programs
+    /// whether all of them come from the same commit. The second result is whether
+    /// they were asked. While a program runs, that could disturb a recording.
+    fn examine(&self, name: &str) -> Result<(Manifest, bool), Error> {
+        let versions = self.versions();
+        let manifest = versions.verify(name)?;
+        let is_quiet = versions.check_nothing_runs().is_ok();
+        if is_quiet {
+            probe::check_programs(&versions.path(name), &manifest)?;
+        }
+        Ok((manifest, is_quiet))
+    }
+
+    /// Installs the build of a version again.
+    fn replace(&self, name: &str, is_active: bool, settings: &Settings) -> Result<Change, Error> {
+        let github = self.github(PATIENCE);
+        let build = self.build_of(&github, name, settings.channel)?;
+        let mut options = Options::default();
+        if let Some(program) = self.kept_camera_program(Some(name), &build, &options)? {
+            options.cameras = Cameras::Ready(program);
+        }
+        self.change_version(is_active.then_some(name), |before| {
+            self.install_build(&github, &build, &options, before)
+        })
+    }
+
+    /// The build that a version was installed from. It can come from the other channel,
+    /// because a newer version stays if the channel changes.
+    fn build_of(
+        &self,
+        github: &GitHub<'_>,
+        name: &str,
+        channel: Option<Channel>,
+    ) -> Result<Build, Error> {
+        let (version, commit) = parts_of_name(name);
+        let release = || {
+            let build = github.release(Some(version))?;
+            if build.commit.starts_with(commit) {
+                Ok(build)
+            } else {
+                Err(Error::Online(format!(
+                    "{} is not from commit {commit}",
+                    build.name()
+                )))
+            }
+        };
+        let main = || {
+            let full = github.commit(commit)?.ok_or_else(|| {
+                Error::Online(format!("GitHub does not know the commit {commit}"))
+            })?;
+            github.main_build(Some(&full), None)
+        };
+        match channel {
+            Some(Channel::Stable) => release().or_else(|error| main().map_err(|_| error)),
+            Some(Channel::Main) => main().or_else(|error| release().map_err(|_| error)),
+            None => Err(Error::Choice(format!(
+                "version {name} was installed from a file. Install the same file again"
+            ))),
+        }
     }
 
     fn copy_camera_program(
@@ -393,7 +893,7 @@ impl Installation {
         };
         File::open(program)
             .map_err(CopyError::Source)
-            .and_then(|source| self.disk.write_new(&copy, source, record, true))
+            .and_then(|source| self.disk.write_new(&copy, source, record, PROGRAM))
             .map_err(|error| match error {
                 CopyError::Source(error) => refuse(format!("it cannot be read: {error}")),
                 CopyError::Disk(error) => error,
@@ -403,51 +903,34 @@ impl Installation {
 
     /// Refuses an update after which a program would be missing. Returns a note if
     /// that cannot be known.
-    fn check_nothing_is_lost(
-        &self,
-        active: &str,
-        new: &Manifest,
-        options: &Options,
-    ) -> Result<Option<String>, Error> {
+    fn check_nothing_is_lost(&self, active: &str, new: &Manifest) -> Result<Option<String>, Error> {
         // An update also repairs damaged files. The manifest still says which
         // programs there were.
         let old = match read_manifest(&self.versions().path(active)) {
             Ok(old) => old,
             Err(error) => {
-                let mut note = format!(
-                    "whether the new version lacks something could not be checked: {error}"
-                );
-                if new.camera_program.is_none() && !options.without_camera_program {
-                    note.push_str(
-                        ". If this computer has cameras, install the release again with \
-                         --camera-program",
-                    );
-                }
-                return Ok(Some(note));
+                return Ok(Some(format!(
+                    "it could not be checked whether the new version lacks something: {error}"
+                )));
             }
         };
-        if let Some(lost) = old.commands().find(|name| !new.files.contains_key(*name)) {
-            return Err(Error::MissingProgram(lost.to_owned()));
+        match old.commands().find(|name| !new.files.contains_key(*name)) {
+            Some(lost) => Err(Error::MissingProgram(lost.to_owned())),
+            None => Ok(None),
         }
-        if old.camera_program.is_some()
-            && new.camera_program.is_none()
-            && !options.without_camera_program
-        {
-            return Err(Error::CameraProgramNeeded);
-        }
-        Ok(None)
     }
 
-    /// Removes all versions and commands. Files that no installer created stay.
+    /// Removes all versions and commands and the setup of the shells. Files that no
+    /// installer created stay.
     pub fn uninstall(&self) -> Result<Change, Error> {
-        let _lock = self.lock()?;
-        let active = self.check()?;
+        let (_lock, active) = self.begin()?;
         let versions = self.versions();
         // Fails here if it is not known where the commands are, before anything is
         // changed.
         let settings = self.settings()?;
+        settings.shells.iter().try_for_each(Block::check)?;
         versions.check_nothing_runs()?;
-        let was_installed = active.is_some() || !versions.complete()?.is_empty();
+        let was_installed = !self.installed(active.as_deref())?.is_empty();
         let commands = self.commands(&settings);
         let partly = |error: Error| error.after("only a part of the installation is removed");
         // A directory that cannot be read is named below.
@@ -460,6 +943,22 @@ impl Installation {
             .iter()
             .map(|(name, why)| self.still_there(name, why))
             .collect();
+        let mut is_complete = true;
+        for block in &settings.shells {
+            match block.remove(&self.disk) {
+                Ok(BlockState::Changed) => notes.push(changed_block(block)),
+                Ok(_) => {}
+                Err(error) => {
+                    is_complete = false;
+                    notes.push(format!(
+                        "the lines for {} were not removed from {}: {error}",
+                        block.shell,
+                        block.file.display()
+                    ));
+                }
+            }
+        }
+        notes.extend(self.unknown_blocks(&settings));
         let is_failed = |(_, why): &(String, Removal)| matches!(why, Removal::Failed(_));
         if left.iter().any(is_failed) {
             return Err(partly(Error::NotRemoved(notes)));
@@ -470,6 +969,9 @@ impl Installation {
         let is_used = |(_, why): &(String, Removal)| matches!(why, Removal::InUse(_));
         if left.iter().any(is_used) {
             notes.push("uninstall again when the programs have ended".to_owned());
+        } else if !is_complete {
+            // Only the settings know what to remove.
+            notes.push("uninstall again when this is solved".to_owned());
         } else if self.remove_storage().map_err(partly)? && left.is_empty() {
             notes.push(format!(
                 "{} contains other files, so it is still there",
@@ -480,6 +982,20 @@ impl Installation {
             active: None,
             notes,
         })
+    }
+
+    /// Names the startup files with lines that only settings which were lost knew.
+    fn unknown_blocks(&self, settings: &Settings) -> Vec<String> {
+        shell::unknown_blocks(&self.computer, &settings.shells)
+            .iter()
+            .map(|file| {
+                format!(
+                    "{} has lines of cam-recorder that this installation does not know, so they \
+                     stay. Delete them if you do not need them",
+                    file.display()
+                )
+            })
+            .collect()
     }
 
     /// Removes the files around the versions. Returns whether something of
@@ -540,6 +1056,10 @@ impl Installation {
         }
     }
 
+    fn not_installed(&self) -> Error {
+        Error::NotInstalled(self.root.clone())
+    }
+
     /// The commands are nowhere else remembered, so a person has to look.
     fn no_commands_in(&self, settings: &Settings) -> String {
         let directory = settings.commands.display();
@@ -563,20 +1083,23 @@ impl Installation {
     pub fn status(&self) -> Result<Status, Error> {
         let versions = self.versions();
         let current = versions.current()?;
-        let mut commands = Vec::new();
         let mut problem = None;
+        let settings = self.settings().unwrap_or_else(|error| {
+            problem = Some(error);
+            Settings::new(self.default_commands.clone())
+        });
+        if current.is_some() && problem.is_none() {
+            problem = self.usable_settings().err();
+        }
+        let mut commands = Vec::new();
         if let Some(name) = &current
+            && problem.is_none()
             // Also if other files of the version are damaged.
             && let Ok(manifest) = read_manifest(&versions.path(name))
         {
-            match self.usable_settings() {
-                Ok(settings) => {
-                    let own = self.commands(&settings);
-                    for name in manifest.commands() {
-                        commands.push((own.path(name), own.owner(name.as_ref())?));
-                    }
-                }
-                Err(error) => problem = Some(error),
+            let own = self.commands(&settings);
+            for name in manifest.commands() {
+                commands.push((own.path(name), own.owner(name.as_ref())?));
             }
         }
         let names = versions.names()?.into_iter();
@@ -584,6 +1107,14 @@ impl Installation {
         let running = versions.running()?;
         let hidden = versions.hidden(&running)?;
         Ok(Status {
+            channel: settings.channel,
+            cameras: settings.cameras,
+            sdk: self.sdk(),
+            shells: settings
+                .shells
+                .iter()
+                .map(|block| (block.shell, block.file.clone(), block.state()))
+                .collect(),
             others: others
                 .map(|name| OtherVersion {
                     is_removable: versions.is_own(&name),
@@ -594,9 +1125,16 @@ impl Installation {
                 })
                 .collect(),
             hidden,
-            active: current.map(|name| Version {
-                manifest: versions.verify(&name),
-                name,
+            active: current.map(|name| {
+                let (manifest, is_asked) = match self.examine(&name) {
+                    Ok((manifest, is_asked)) => (Ok(manifest), is_asked),
+                    Err(error) => (Err(error), false),
+                };
+                Version {
+                    name,
+                    manifest,
+                    is_asked,
+                }
             }),
             commands,
             running,
@@ -608,7 +1146,30 @@ impl Installation {
     /// that it stops before it begins. Returns the active version.
     fn check(&self) -> Result<Option<String>, Error> {
         Settings::check(&self.root.join(SETTINGS))?;
+        work::check(&self.root)?;
         self.versions().check()
+    }
+
+    /// The same before a change. Also removes what a killed installer loaded or built.
+    fn check_and_clean(&self) -> Result<Option<String>, Error> {
+        let active = self.check()?;
+        work::remove_all(&self.disk, &self.root)?;
+        Ok(active)
+    }
+
+    /// Begins to change an installation that exists. Returns the active version.
+    fn begin(&self) -> Result<(HeldLock, Option<String>), Error> {
+        let lock = self.lock()?;
+        Ok((lock, self.check_and_clean()?))
+    }
+
+    /// The same for a preview, which creates nothing. Without the file for the lock,
+    /// no other process is changing the installation.
+    fn look(&self) -> Result<(Option<HeldLock>, Option<String>), Error> {
+        let lock = exists(&self.root.join(LOCK))
+            .then(|| self.lock())
+            .transpose()?;
+        Ok((lock, self.check()?))
     }
 
     /// Keeps other processes from changing the installation. The system releases
@@ -616,7 +1177,7 @@ impl Installation {
     /// here can be judged, because another process may be changing it.
     fn lock(&self) -> Result<HeldLock, Error> {
         if !self.root.is_dir() {
-            return Err(Error::NotInstalled(self.root.clone()));
+            return Err(self.not_installed());
         }
         running::release_version();
         let path = self.root.join(LOCK);
@@ -640,6 +1201,42 @@ impl Installation {
                 _ => {}
             }
         }
+    }
+}
+
+/// What a repair says instead of that everything is in order.
+const NOT_ASKED: &str = "the files are intact, but whether the programs work was not checked, \
+                         because one of them runs. Repair again when it has ended";
+
+/// The version that a person means, who can also give the name of its tag.
+fn number(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
+}
+
+/// Says that later updates come from another place than before.
+fn new_channel(saved: Option<&Settings>, settings: &Settings) -> Option<String> {
+    let channel = settings.channel?;
+    let is_new = saved.is_some_and(|saved| saved.channel != Some(channel));
+    is_new.then(|| format!("later updates come from the channel {channel}"))
+}
+
+fn is_back(path: &Path) -> String {
+    format!("{} is there again", path.display())
+}
+
+fn changed_block(block: &Block) -> String {
+    format!(
+        "the lines for {} in {} were changed, so they stay as they are",
+        block.shell,
+        block.file.display()
+    )
+}
+
+fn check_recorder(manifest: &Manifest) -> Result<(), String> {
+    if manifest.commands().any(|name| name == RECORDER) {
+        Ok(())
+    } else {
+        Err(format!("the release has no {RECORDER}, which would use it"))
     }
 }
 
@@ -667,9 +1264,7 @@ fn add_camera_program(program: &Path, manifest: &mut Manifest) -> Result<(), Err
         path: program.to_owned(),
         problem,
     };
-    if !manifest.commands().any(|name| name == RECORDER) {
-        return Err(refuse(format!("the release has no {RECORDER}")));
-    }
+    check_recorder(manifest).map_err(refuse)?;
     let unreadable = |error| refuse(format!("it cannot be read: {error}"));
     if !program.metadata().map_err(unreadable)?.is_file() {
         return Err(refuse("it is not a file".to_owned()));

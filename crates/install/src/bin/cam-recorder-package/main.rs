@@ -4,6 +4,8 @@
 //! contain or need the camera SDK, which must not be passed on.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod licenses;
+
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -15,17 +17,18 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use cam_recorder_install::manifest::{
-    CAMERA_PROGRAM, FileRecord, LICENSES, MANIFEST, Manifest, is_program,
+use cam_recorder_install::{
+    manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, OWN_LICENSES, is_program},
+    version::Printed,
 };
 use clap::Parser;
 use flate2::{Compression, write::GzEncoder};
 
-/// In the order of [`LICENSES`].
+/// In the order of [`OWN_LICENSES`].
 const LICENSE_TEXTS: [&[u8]; 3] = [
-    include_bytes!("../../../../LICENSE"),
-    include_bytes!("../../../../LICENSE-APACHE"),
-    include_bytes!("../../../../LICENSE-MIT"),
+    include_bytes!("../../../../../LICENSE"),
+    include_bytes!("../../../../../LICENSE-APACHE"),
+    include_bytes!("../../../../../LICENSE-MIT"),
 ];
 
 /// Names of libraries of the Framegrabber SDK, in lower case. A program that uses
@@ -45,7 +48,8 @@ const VENDOR_FUNCTIONS: [&str; 4] = [
 /// Put programs into the archive of a release
 ///
 /// Prints the path of the archive. The programs must be built from COMMIT for
-/// this kind of computer, because each of them is asked for its version.
+/// this kind of computer, because each of them is asked for its version. Run this in
+/// the repository, where the licence texts of all dependencies are looked for.
 #[derive(Parser)]
 #[command(name = "cam-recorder-package")]
 struct Arguments {
@@ -58,6 +62,9 @@ struct Arguments {
     /// A directory of this computer whose path no program may contain
     #[arg(long, value_name = "DIRECTORY")]
     private: Vec<String>,
+    /// The Rust target that the programs were built for [default: that of rustc]
+    #[arg(long)]
+    target: Option<String>,
     #[arg(required = true, value_name = "PROGRAM")]
     programs: Vec<PathBuf>,
 }
@@ -90,8 +97,8 @@ fn package(arguments: &Arguments) -> Result<PathBuf, Box<dyn Error>> {
     let mut contents = BTreeMap::new();
     let mut version = None;
     for path in &arguments.programs {
-        let program =
-            read_program(path, &private).map_err(|error| format!("{}: {error}", path.display()))?;
+        let program = read_program(path, &arguments.commit, &private)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         if version.get_or_insert(program.version.clone()) != &program.version {
             return Err("the programs have different versions".into());
         }
@@ -102,8 +109,16 @@ fn package(arguments: &Arguments) -> Result<PathBuf, Box<dyn Error>> {
             return Err(format!("{} is given twice", program.name).into());
         }
     }
-    for (name, text) in LICENSES.into_iter().zip(LICENSE_TEXTS) {
-        contents.insert(name.to_owned(), text.to_owned());
+    let programs: Vec<_> = contents
+        .keys()
+        .map(|name| name.strip_suffix(EXE_SUFFIX).unwrap_or(name))
+        .collect();
+    let dependencies = licenses::collect(&programs, arguments.target.as_deref())?;
+    let own = OWN_LICENSES
+        .into_iter()
+        .zip(LICENSE_TEXTS.map(<[u8]>::to_vec));
+    for (name, text) in own.chain(dependencies) {
+        contents.insert(name.to_owned(), text);
     }
     let records = contents
         .iter()
@@ -134,7 +149,11 @@ struct Built {
     content: Vec<u8>,
 }
 
-fn read_program(path: &Path, private: &[(&str, Vec<String>)]) -> Result<Built, Box<dyn Error>> {
+fn read_program(
+    path: &Path,
+    commit: &str,
+    private: &[(&str, Vec<String>)],
+) -> Result<Built, Box<dyn Error>> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -164,15 +183,16 @@ fn read_program(path: &Path, private: &[(&str, Vec<String>)]) -> Result<Built, B
         .arg("--version")
         .output()?;
     let text = String::from_utf8(output.stdout)?;
-    let version = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix(command)?.strip_prefix(' '))
+    let printed = Printed::read(&text, command)
         .filter(|_| output.status.success())
         .ok_or("it does not print its version")?;
+    if printed.commit != Some(commit) {
+        let found = printed.commit.unwrap_or("unknown");
+        return Err(format!("it was built from commit {found} and not from {commit}").into());
+    }
     Ok(Built {
         name: name.to_owned(),
-        version: version.to_owned(),
+        version: printed.version.to_owned(),
         content,
     })
 }

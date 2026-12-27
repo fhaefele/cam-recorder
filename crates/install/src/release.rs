@@ -15,7 +15,7 @@ use flate2::bufread::GzDecoder;
 
 use crate::{
     Error,
-    disk::{CopyError, Disk},
+    disk::{CopyError, Disk, PLAIN, PROGRAM},
     manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, is_program},
 };
 
@@ -73,7 +73,8 @@ impl<'a> Release<'a> {
     /// Copies the files of the manifest into a new directory and checks them again.
     pub fn copy(&self, disk: &Disk, directory: &Path) -> Result<(), Error> {
         self.each_file(|name, record, source| {
-            disk.write_new(&directory.join(name), source, record, is_program(name))
+            let mode = if is_program(name) { PROGRAM } else { PLAIN };
+            disk.write_new(&directory.join(name), source, record, mode)
         })
     }
 

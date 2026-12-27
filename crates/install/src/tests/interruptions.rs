@@ -19,14 +19,40 @@ fn scene_before(change: &str) -> Scene {
         _ => Scene::with_old(),
     };
     scene.release(NEW);
+    fs::write(scene.path(".bashrc"), BASHRC).unwrap();
+    if change != "first" {
+        let options = shell_options(true);
+        let release = scene.release(OLD);
+        scene.installation().install(&release, &options).unwrap();
+    }
     scene
+}
+
+/// The startup file of the person before the first installation.
+const BASHRC: &str = "alias ll='ls -l'";
+
+fn shell_options(completion: bool) -> Options {
+    let setup = ShellSetup {
+        shell: Shell::Bash,
+        completion,
+        search_path: true,
+    };
+    Options {
+        channel: Some(if completion {
+            Channel::Stable
+        } else {
+            Channel::Main
+        }),
+        shells: vec![setup],
+        ..Options::default()
+    }
 }
 
 fn make(change: &str, installation: &Installation, home: &Path) -> Result<Change, Error> {
     let release = home.join("releases").join(NEW);
     match change {
         "uninstall" => installation.uninstall(),
-        _ => installation.install(&release, &Options::default()),
+        _ => installation.install(&release, &shell_options(false)),
     }
 }
 
@@ -70,6 +96,13 @@ fn everything(scene: &Scene) -> Vec<String> {
             found.extend(names.map(|name| format!("{}/{name}", directory.display())));
         }
     }
+    for file in [".bashrc", "data/cam-recorder-install/settings.json"] {
+        found.extend(fs::read_to_string(scene.path(file)));
+    }
+    let unfinished = ".bashrc.cam-recorder-new";
+    if scene.path(unfinished).exists() {
+        found.push(unfinished.to_owned());
+    }
     found
 }
 
@@ -91,6 +124,12 @@ fn check_and_repeat(scene: &Scene, change: &str, context: &str) {
     assert_eq!(printed(scene), [expected(change)[1]; 2], "{context}");
     if change != "uninstall" {
         assert_eq!(scene.versions().len(), 1, "{context}");
+        let status = scene.installation().status().unwrap();
+        assert_eq!(status.channel, Some(Channel::Main), "{context}");
+        let state = status.shells[0].2.as_ref().unwrap();
+        assert_eq!(*state, BlockState::Intact, "{context}");
+    } else {
+        assert_eq!(everything(scene), [BASHRC], "{context}");
     }
 }
 
@@ -107,7 +146,7 @@ fn check_and_uninstall(scene: &Scene, change: &str, context: &str) {
         Err(Error::NotInstalled(_)) => {}
         Err(error) => panic!("{context}: {error}"),
     }
-    assert_eq!(everything(scene), [""; 0], "{context}");
+    assert_eq!(everything(scene), [BASHRC], "{context}");
     assert!(!scene.root().exists(), "{context}");
 }
 
@@ -185,13 +224,24 @@ fn a_failed_step_is_reported_and_leaves_everything_or_a_working_version() {
                 break;
             }
             match result {
-                // Only cleaning up may fail without an error. What failed at first
-                // can have worked at the end.
-                Ok(done) => assert!(
-                    done.notes.iter().any(|note| note.contains("not removed"))
-                        || scene.versions().len() == 1,
-                    "{context}: {done:?}"
-                ),
+                // Only what comes after the switch may fail without an error. What
+                // failed while cleaning up at first can have worked at the end.
+                Ok(done) => {
+                    let is_told = |note: &String| {
+                        note.contains("not removed") || note.contains("was not set up")
+                    };
+                    let is_complete = if change == "uninstall" {
+                        everything(&scene) == [BASHRC]
+                    } else {
+                        let status = scene.installation().status().unwrap();
+                        let state = status.shells.first().map(|shell| &shell.2);
+                        status.others.is_empty() && matches!(state, Some(Ok(BlockState::Intact)))
+                    };
+                    assert!(
+                        done.notes.iter().any(is_told) || is_complete,
+                        "{context}: {done:?}"
+                    );
+                }
                 Err(Error::Incomplete { .. }) => {}
                 Err(error) => assert_eq!(everything(&scene), before, "{context}: {error}"),
             }
@@ -266,8 +316,8 @@ fn everything_is_synced_before_it_is_used() {
                 _ => {}
             }
         }
-        // Two programs, the manifest and at first the settings.
-        assert_eq!(created, if change == "first" { 4 } else { 3 });
+        // Two programs, the manifest and the settings.
+        assert_eq!(created, 4);
         assert_eq!(steps[switch + 1], (Step::SyncDirectory, scene.root()));
         // Also for directories that exist, because an installer that was killed
         // may have created them.
@@ -417,7 +467,7 @@ fn nothing_is_judged_while_another_installer_works() {
     let scene = Scene::with_old();
     let lock = fs::File::open(scene.root().join("lock")).unwrap();
     lock.lock().unwrap();
-    for name in ["settings.json.new", "current.new"] {
+    for name in ["settings.json.cam-recorder-new", "current.new"] {
         fs::write(scene.root().join(name), "{").unwrap();
     }
     for result in [

@@ -78,7 +78,7 @@ fn a_missing_link_to_the_active_version() {
     let scene = Scene::new();
     let installation = scene.installation();
     let with_cameras = Options {
-        camera_program: Some(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
         ..default()
     };
     installation
@@ -94,11 +94,11 @@ fn a_missing_link_to_the_active_version() {
     };
     fs::remove_file(scene.root().join("current")).unwrap();
     let release = scene.release(NEW);
-    refused(&release, &default(), "can use cameras");
+    refused(&release, &default(), "camera program");
     let viewer = scene.release_with("1.2.0", &["cam-recorder-viewer"]);
     refused(&viewer, &default(), "has no cam-recorder,");
     let without_cameras = Options {
-        without_camera_program: true,
+        cameras: Cameras::No,
         ..default()
     };
     refused(&broken(&scene), &without_cameras, "cannot be used");
@@ -147,10 +147,10 @@ fn a_version_that_is_gone_is_not_active_before_its_check() {
         marker.display(),
         program.display()
     );
-    write_program(&program, &script.replacen("#!/bin/sh\n", &needs, 1));
+    write_program(&program, script.replacen("#!/bin/sh\n", &needs, 1));
     fs::write(&marker, "").unwrap();
     let options = Options {
-        camera_program: Some(program),
+        cameras: Cameras::Ready(program),
         ..default()
     };
     installation.install(&release, &options).unwrap();
@@ -360,6 +360,33 @@ fn a_directory_for_the_commands_that_cannot_be_read() {
     }
 }
 
+#[test]
+fn the_usual_directory_can_be_a_link_to_a_disk_that_is_not_mounted() {
+    let scene = Scene::new();
+    let disk = scene.path("disk");
+    fs::create_dir(&disk).unwrap();
+    symlink(&disk, scene.path("bin")).unwrap();
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(OLD), &default())
+        .unwrap();
+    fs::rename(&disk, scene.path("away")).unwrap();
+    let before = state(&scene);
+    let error = installation
+        .install(&scene.release(NEW), &default())
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::MissingCommandDirectory(_)),
+        "{error}"
+    );
+    assert_eq!(state(&scene), before);
+    fs::rename(scene.path("away"), &disk).unwrap();
+    installation
+        .install(&scene.release(NEW), &default())
+        .unwrap();
+    scene.assert_runs(NEW);
+}
+
 /// Its names can be read, but not what they are.
 #[test]
 fn a_directory_whose_commands_cannot_be_examined() {
@@ -554,6 +581,83 @@ fn missing_commands() {
     told(installation.uninstall(), &had_none);
 }
 
+// Which channel updates come from, whether the computer has cameras and which lines
+// the startup files got: `settings.json`. For the lines see also
+// `shells::lines_that_only_lost_settings_knew_are_named` and
+// `shells::lines_that_a_person_changed_stay`, for the channel
+// `channels::a_change_of_the_channel_is_remembered`.
+
+#[test]
+fn a_missing_channel_and_missing_cameras() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let with_cameras = Options {
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        channel: Some(Channel::Stable),
+        ..default()
+    };
+    installation
+        .install(&scene.release(OLD), &with_cameras)
+        .unwrap();
+    fs::remove_file(scene.root().join("settings.json")).unwrap();
+    let before = state(&scene);
+    // The camera program would be lost.
+    let options = commands_in(scene.path("bin"));
+    let error = installation
+        .install(&scene.release(NEW), &options)
+        .unwrap_err();
+    assert!(error.to_string().contains("camera program"), "{error}");
+    assert_eq!(state(&scene), before);
+
+    let without_cameras = Options {
+        cameras: Cameras::No,
+        ..options
+    };
+    installation
+        .install(&scene.release(NEW), &without_cameras)
+        .unwrap();
+    assert!(!installation.status().unwrap().cameras);
+    let error = installation.update(None, &default()).unwrap_err();
+    assert!(error.to_string().contains("--channel"), "{error}");
+}
+
+#[test]
+fn a_repair_after_missing_facts() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let version = scene.versions();
+    let current = scene.root().join("current");
+    fs::remove_file(&current).unwrap();
+    let plan = installation.plan_repair().unwrap();
+    assert!(plan[0].contains("active again"), "{plan:?}");
+    assert!(!current.is_symlink());
+    told(installation.repair(), "active again");
+    scene.assert_runs(OLD);
+    assert_eq!(scene.versions(), version);
+
+    // The usual directory is created again.
+    fs::remove_dir_all(scene.path("bin")).unwrap();
+    assert!(installation.plan_repair().unwrap()[0].contains("create"));
+    installation.repair().unwrap();
+    scene.assert_runs(OLD);
+    installation.uninstall().unwrap();
+
+    // Creating another one again would hide that it was only not mounted.
+    installation
+        .install(&scene.release(OLD), &commands_in(scene.path("own")))
+        .unwrap();
+    fs::rename(scene.path("own"), scene.path("away")).unwrap();
+    let plan = installation.plan_repair().map(drop);
+    for result in [plan, installation.repair().map(drop)] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::MissingCommandDirectory(_)));
+    }
+    assert!(!scene.path("own").exists());
+    let plan = installation.plan_uninstall().unwrap();
+    let had_none = format!("{} had no command", scene.path("own").display());
+    assert!(plan.iter().any(|step| step.contains(&had_none)), "{plan:?}");
+}
+
 /// Then the settings are the only ones that still know them.
 #[test]
 fn commands_that_a_failed_installation_cannot_remove() {
@@ -589,8 +693,8 @@ fn commands_that_a_failed_installation_cannot_remove() {
 fn unfinished_settings_are_removed_by_the_next_installation() {
     let scene = Scene::with_old();
     let settings = scene.root().join("settings.json");
-    let unfinished = scene.root().join("settings.json.new");
-    fs::copy(settings, &unfinished).unwrap();
+    let unfinished = Disk::unfinished(&settings);
+    fs::copy(&settings, &unfinished).unwrap();
     scene
         .installation()
         .install(&scene.release(NEW), &default())
@@ -629,7 +733,7 @@ fn a_program_that_changes_while_it_is_copied() {
                 },
             );
             let options = Options {
-                camera_program: Some(program.clone()),
+                cameras: Cameras::Ready(program.clone()),
                 ..default()
             };
             Scene::with_gate(scene.home.path(), gate)
