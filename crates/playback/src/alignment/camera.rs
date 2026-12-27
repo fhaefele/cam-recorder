@@ -46,6 +46,9 @@ pub(super) fn steady(frames: &[Frame], origin_ns: i64, limits: &Limits) -> Vec<b
     // The first frame since the level has risen.
     let mut risen = 0;
     for index in 0..frames.len() {
+        if index > 0 && base.is_some() && frames[index].id != frames[index - 1].id + 1 {
+            risen = index;
+        }
         if is_late[index] {
             continue;
         }
@@ -57,9 +60,6 @@ pub(super) fn steady(frames: &[Frame], origin_ns: i64, limits: &Limits) -> Vec<b
                 risen = index + 1;
                 continue;
             }
-        }
-        if index > 0 && base.is_some() && frames[index].id != frames[index - 1].id + 1 {
-            risen = index;
         }
         let is_proven = match base {
             None => at_first.is_level(&levels[index..]),
