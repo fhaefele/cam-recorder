@@ -860,10 +860,21 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
 #[test]
 fn ending_during_a_stop_still_gets_all_groups() {
     let bench = Bench::new();
-    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let seventh = Step::TakeImage {
+        camera: Camera1,
+        pulse: 7,
+    };
+    // It does nothing, but the board notes this step then.
+    let mark = PlannedFault::new(seventh, Fault::Slow(Duration::ZERO));
+    let script = Script {
+        faults: vec![mark],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 6, START).unwrap();
     let held: Vec<_> = (0..6).map(|_| group(&mut process).unwrap()).collect();
+    bench.wait_for_board("an image without a slot", |board| board.has_begun(seventh));
     process.stop_capture(STOP).unwrap();
     // It would get no more slots then.
     let refused = Err(RequestError::NotAnsweredYet(Operation::Stop));
