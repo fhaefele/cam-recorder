@@ -617,6 +617,18 @@ fn another_version_ends_the_process_before_a_camera_is_opened() {
     assert_eq!(bench.board().log, [""; 0]);
 }
 
+#[test]
+fn even_a_refused_start_uses_up_its_number() {
+    let mut recorder = Recorder::start(Script::default());
+    recorder.send(ToCameras::Start(1, START));
+    assert!(matches!(
+        recorder.next(),
+        FromCameras::Started(1, Err(CameraError::NotPossibleNow(_)))
+    ));
+    recorder.send(ToCameras::Start(1, START));
+    assert_eq!(recorder.reason(), Some(ExitReason::WrongMessage));
+}
+
 /// Such requests would fill the memory while a call to the cameras hangs.
 #[test]
 fn a_request_that_comes_again_before_its_answer_is_wrong() {

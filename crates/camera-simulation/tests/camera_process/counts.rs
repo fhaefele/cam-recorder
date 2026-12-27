@@ -584,7 +584,7 @@ fn a_start_before_the_answer_to_a_stop_is_refused() {
     recorder.begin_capture(START);
     stopped(&mut recorder, &pool);
     let answer = recorder.next();
-    let FromCameras::Started(_, Err(CameraError::NotPossibleNow(_))) = answer else {
+    let FromCameras::Started(2, Err(CameraError::NotPossibleNow(_))) = answer else {
         panic!("unexpected {answer:?}");
     };
     let starts = bench.board().log;
@@ -665,7 +665,7 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
     };
     let pool = recorder.capture(&request(2), 6, START);
     let mut before = FIRST_PULSE_COUNT as u16;
-    for _ in 0..2 {
+    for attempt in 1..=2 {
         recorder.group(&pool);
         let (_, end) = stop(&mut recorder, &pool);
         // Otherwise no trigger would have crossed the bad connection.
@@ -674,7 +674,10 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
         assert!(pulses > 0);
         before = count;
         let expected = [(Camera1, rise(3 * pulses)), (Camera2, rise(0))];
-        assert_eq!(link_errors(&mut recorder), expected.into());
+        assert_eq!(
+            recorder.receive().unwrap(),
+            FromCameras::LinkErrors(attempt, expected.into())
+        );
         assert!(end.boundaries.settled());
         recorder.grant(&pool);
         recorder.begin_capture(START);
