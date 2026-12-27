@@ -89,7 +89,8 @@ pub enum FromCameras {
     /// capture that fails before [`Self::Started`] is an error of the start instead.
     ///
     /// The front input and the pulses are not read any more either, and only their last
-    /// readings can still follow. So the recorder may take as long as it needs until it stops the capture.
+    /// readings can still follow. So the recorder may take as long as it needs until it
+    /// stops the capture.
     Fault(CaptureFault),
 
     /// The only message of a cleanup process.
@@ -230,7 +231,8 @@ pub struct StartCapture {
     /// An image on its way is in no reading, so less than
     /// [`Opened::shortest_quiet`] is refused.
     pub quiet: Duration,
-    /// Time between the beginnings of two [`FromCameras::Pulses`]. Less than
+    /// Average time between the beginnings of two [`FromCameras::Pulses`]. A reading that is
+    /// a little late does not delay the ones after it. Less than
     /// [`PulseReading::SHORTEST_INTERVAL`] is refused.
     pub pulse_reading_interval: Duration,
     /// Whether to read the front input from here to the stop or a fault.
@@ -455,7 +457,7 @@ pub struct FrameFacts {
 /// every pulse before it was answered.
 ///
 /// The first reading begins after the generator was started, and none begins after the
-/// process has begun to stop it. One that was late is not made up for.
+/// process has begun to stop it. Those that were missed are not made up for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PulseReading {
     /// Every pulse that began before this is counted.
