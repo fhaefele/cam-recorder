@@ -272,7 +272,8 @@ mod tests {
         let text = String::from_utf8(text).unwrap();
         for notice in [
             "Portions of HDF5 were developed with support from",
-            "Jean-loup Gailly and Mark Adler",
+            // The HDF5 notice also names both authors of zlib.
+            "Copyright notice:\n\n (C) 1995-",
             "Copyright 2016 Eric Biggers",
         ] {
             assert!(text.contains(notice), "{notice}");
