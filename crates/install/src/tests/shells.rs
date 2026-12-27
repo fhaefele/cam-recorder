@@ -1,5 +1,7 @@
 //! What is written into the startup files, tried in the real shells.
 
+use std::os::unix::fs::MetadataExt;
+
 use super::*;
 
 const OWN: &str = "# mine\nalias ll='ls -l'\n";
@@ -218,6 +220,22 @@ fn a_link_to_a_startup_file_stays_a_link() {
     assert!(bashrc.symlink_metadata().unwrap().is_symlink());
     assert_eq!(fs::read_to_string(&real).unwrap(), OWN);
     assert!(!scene.path("nowhere").exists());
+}
+
+/// The installer could write into it only with special rights.
+#[test]
+fn a_startup_file_of_another_user_stays() {
+    let scene = Scene::new();
+    let other = Path::new("/etc/passwd");
+    let own = rustix::process::geteuid().as_raw();
+    assert_ne!(other.metadata().unwrap().uid(), own, "run this as a user");
+    symlink(other, scene.path(".bashrc")).unwrap();
+    let installation = scene.installation();
+    let release = release(&scene, OLD);
+    let notes = installation.install(&release, &all()).unwrap().notes;
+    let is_told = |note: &String| note.contains("it belongs to another user");
+    assert!(notes.iter().any(is_told), "{notes:?}");
+    assert!(scene.path(".bashrc").is_symlink());
 }
 
 #[test]

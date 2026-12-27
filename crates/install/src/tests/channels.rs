@@ -1,6 +1,10 @@
 //! Builds from the channels, with a local server in the place of GitHub.
 
-use std::env;
+use std::{
+    env,
+    net::TcpListener,
+    time::{Duration, Instant},
+};
 
 use serde_json::json;
 
@@ -379,6 +383,17 @@ fn a_failed_download_changes_nothing() {
     fs::write(online.scene.path("artifact-110"), other).unwrap();
     assert_says(update(&online), "GitHub gave version 3.0.0");
 
+    // The right commit, but another version than the release says.
+    online
+        .server
+        .set("files/1.1.0", 200, online.archive("3.0.0"));
+    let release = online.publish("3.0.0").to_string();
+    let release = release.replace("v3.0.0", "v3.0.1");
+    online.server.set("releases/latest", 200, release);
+    online.server.set("commits/v3.0.1", 200, commit("3.0.0"));
+    let result = installation.update(None, &stable);
+    assert_says(result, "GitHub gave version 3.0.0");
+
     online.scene.tool("gh", "#!/bin/sh\nexit 4\n");
     assert_says(update(&online), "gh auth login");
     online
@@ -425,6 +440,29 @@ fn the_state_is_known_without_a_network() {
     assert_eq!(status.channel, Some(Channel::Main));
     let error = installation.find_update_quickly().unwrap_err();
     assert!(matches!(error, Error::Online(_)), "{error}");
+}
+
+/// Whoever asks for the state does not wait as long as whoever wants an update.
+#[test]
+fn the_state_does_not_wait_long_for_an_answer() {
+    let scene = Scene::new();
+    // Nobody ever accepts the connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let computer = Computer {
+        api: format!("http://{}", listener.local_addr().unwrap()),
+        ..Scene::computer(scene.home.path())
+    };
+    let installation = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+    installation
+        .install(&scene.release(NEW), &from(Channel::Stable))
+        .unwrap();
+    let begin = Instant::now();
+    let error = installation.find_update_quickly().unwrap_err();
+    assert!(
+        error.to_string().contains("did not answer in time"),
+        "{error}"
+    );
+    assert!(begin.elapsed() < Duration::from_secs(15));
 }
 
 #[test]

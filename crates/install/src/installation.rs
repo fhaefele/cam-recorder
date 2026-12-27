@@ -37,7 +37,7 @@ const SETTINGS: &str = "settings.json";
 const RECORDER: &str = "cam-recorder";
 /// For one question to GitHub, when nobody or somebody waits for more than that.
 const PATIENCE: Duration = Duration::from_secs(30);
-const SHORT_PATIENCE: Duration = Duration::from_secs(5);
+const SHORT_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 /// The programs that one user has installed.
 #[derive(Clone)]

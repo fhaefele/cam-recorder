@@ -28,7 +28,7 @@
 //! | Which files a version has | its `manifest.json`, whose checksum is in the name of the directory | The files are nobody's. An update works, says that it could not compare the versions, and names the directory, which stays. | The same. |
 //! | Which version is active | `current` | The commands do nothing. The next installation makes its version active, and a repair the installed one if there is only one. Until then all complete versions stay, and the new one must have what they have. | A link or file of somebody else: every change is refused. A version that is gone: an update works and says that it could not compare. The same release gets another directory, so that the link does not lead to it before it is checked. |
 //! | Where the commands are | `settings.json`. A first installation that failed keeps it as long as a command is left. | Every change is refused until an installation names the directory. | Unreadable: the same, after moving it away. A directory that is gone, or whose commands cannot be examined: an update is refused until another one is named, but the usual one is created again if it is gone. A directory without commands of this installation: installing and uninstalling name it. |
-//! | Which channel updates come from | `settings.json` | An update asks for it. | Another one is chosen with `--channel`. |
+//! | Which channel updates come from | `settings.json` | An update asks for it. | Another one is chosen with `--channel`. The installed version can be from the other channel, because a newer one stays. |
 //! | Whether the computer has cameras | `settings.json` | The camera program of the installed version shows it. | It is chosen again with `--cameras` or `--no-cameras`. |
 //! | Which lines a startup file got | `settings.json` | They stay and are named. | Lines that a person changed stay and are named. |
 //! | Which commands there are | the links in that directory, by name and absolute target | A repair or the next installation creates them. Uninstalling says that there were none. | A name that belongs to somebody else: a change that needs it is refused, others leave it alone. |
@@ -40,6 +40,11 @@
 //! - A version is complete, checked and synced to disk before anything leads to
 //!   it, and is never changed afterwards. Its name contains the checksum of its
 //!   manifest, which contains those of all files.
+//! - If there is nothing newer, the installed version is installed again if it is
+//!   damaged or does not have the camera program that is wanted. Everything else that a
+//!   call asks for is done as well. A preview uses the same decision.
+//! - A newer version is replaced by an older one only if somebody names the version or
+//!   the file. Then the installer says so.
 //! - An update replaces `current` in one step. Whatever ends the installer before
 //!   that, also a power failure, leaves the version working that was active. That
 //!   one is deleted only after the new link is synced to disk.
