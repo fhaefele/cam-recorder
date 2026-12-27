@@ -210,9 +210,13 @@ pub struct RunEnd {
 ///
 /// - The counter counts every pulse of the generator, and a camera sends at most one
 ///   frame per pulse, in the order of the pulses.
+/// - The counter counts the *start* of a pulse. With one that counts the end, a wide pulse
+///   could give a wrong proof. Measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths
+///   up to 150 ms.
+/// - All cameras share one transfer clock.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
-/// - No frame ends sooner after its pulse than exposure plus readout less
+/// - No frame ends sooner after the start of its pulse than exposure plus readout less
 ///   0.2 ms. On the hardware no frame ended more than 0.1 ms sooner.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`

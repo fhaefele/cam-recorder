@@ -6,7 +6,10 @@ use crate::{CameraTiming, Contradiction, FrameRate, pairing::saturate};
 
 /// A frame may end this much sooner than exposure and readout after the counter
 /// showed its pulse. This covers the read-back values, the way of the pulse to the
-/// camera and the width of the pulse, if the counter counts its end.
+/// camera and the time until the counter shows the start of a pulse.
+///
+/// The width of the pulse does not matter, because the counter counts the start. That was
+/// measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths up to 150 ms.
 ///
 /// It also covers a frame after which no exposure starts: the last one of a run and the
 /// one before a pulse that the camera skips. On the hardware such a frame ends about

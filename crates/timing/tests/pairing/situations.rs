@@ -1069,6 +1069,21 @@ fn a_generator_faster_than_its_rate_is_reported_with_a_camera_and_a_group() {
     );
 }
 
+/// The comparison relies on a counter that counts the start of a pulse. A reading directly
+/// after a start already shows the pulse, however wide it is, and so says nothing about it.
+#[test]
+fn a_reading_right_after_the_start_of_a_pulse_already_counts_it() {
+    // Camera 0 is always one period late, which hides that camera 1 skipped pulse 0.
+    let late = Camera::steady(40).delayed(0, vec![5 * MS; 40]);
+    let mut rig = Rig::at(200.0, vec![late, Camera::steady(40).skipping(&[0])]);
+    let readings = (0..40).map(|pulse| Reading::at(pulse * 5 * MS + 1000));
+    rig.host.readings = Some(readings.collect());
+    let (run, _, fault) = play(&rig);
+    assert_eq!((fault, run.contradiction()), (None, None));
+    assert!(rig.is_torn(20) && confirmed(&run).contains(&20));
+    assert_eq!(judge(20..21, &run), SegmentProof::Open);
+}
+
 #[test]
 fn a_reading_after_a_fault_proves_nothing_more() {
     let mut camera = Camera::steady(START + 9);
