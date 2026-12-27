@@ -12,7 +12,7 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -65,10 +65,10 @@ pub enum Waiting {
     ForSegment,
     /// The acknowledgement output was not switched back yet.
     ForAcknowledgement,
-    /// The pairing of its groups is not proven yet. Ask again after the next group
-    /// or reading of the pulse counter. While the session records, this ends after
-    /// [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait).
-    /// Requests are accepted in the meantime if a slot is free.
+    /// The pairing of its groups is not proven yet. Ask again after the next group,
+    /// the next reading of the pulse counter or the counts of the end. Requests are
+    /// accepted in the meantime if a slot is free. Do not give the segment up from
+    /// outside: [`Selector::hand_over`] does that when waiting is no use any more.
     ForPairing,
 }
 
@@ -94,6 +94,11 @@ pub enum Waiting {
 /// [`clear_for_publication`](Self::clear_for_publication) and ends with
 /// [`release`](Self::release), in any of these phases. If it cannot be
 /// published, it ends with [`abandon`](Self::abandon).
+///
+/// Get the clearance and give the file its final name in one step, without
+/// observing a group, passing on a reading or reporting a fault in between. A
+/// recording with a clearance would otherwise be published as valid although it was
+/// refuted just before.
 pub struct Selector<H> {
     camera_ids: Vec<String>,
     capacity: NonZeroU64,
@@ -221,8 +226,11 @@ impl<H> Selector<H> {
     /// but it can still show a fault or a contradiction.
     ///
     /// Missing and damaged frames, gaps and wrong pairing are found here. What a
-    /// group cannot show is reported with [`fault`](Self::fault). A group that
-    /// cannot follow the one before it ends the session.
+    /// group cannot show is reported with [`fault`](Self::fault).
+    ///
+    /// A group with another number of cameras, or with a frame that seems to be older
+    /// than the one before it, ends the session. Once a fault or the end has stopped the
+    /// use of the frames, such a group is not reported any more and a recovery goes on.
     ///
     /// A group of another acquisition is released and changes nothing.
     pub fn observe(&mut self, group: Group<H>) -> Result<Observed, OtherCapture> {
@@ -576,10 +584,14 @@ impl<H> Selector<H> {
     /// The oldest segment whose capture ended, once its outcome is known, with
     /// the requests that were rejected until now.
     ///
-    /// A segment that nothing has proven in time is invalid and stays so. Otherwise
-    /// it could block the only recording slot for as long as the pulses run. Once
-    /// they are about to stop, the counts at the end are awaited instead.
-    pub fn hand_over(&mut self, now: HostNanos) -> Result<Handoff<H>, Waiting> {
+    /// A segment is invalid and stays so if nothing has proven it when a group comes
+    /// more than [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait)
+    /// after its last one. Otherwise it could block the only recording slot for as long
+    /// as the pulses run. During a recovery or a stop, and always after
+    /// [`stop_generator`](Self::stop_generator), it waits for the counts of the end
+    /// instead. So always call [`end_acquisition`](Self::end_acquisition), also if they
+    /// cannot be read.
+    pub fn hand_over(&mut self) -> Result<Handoff<H>, Waiting> {
         let oldest = self.captured.front().ok_or(Waiting::ForSegment)?;
         let Progress::Finished(acknowledgement) = &oldest.acknowledgement else {
             return Err(Waiting::ForAcknowledgement);
@@ -587,7 +599,7 @@ impl<H> Selector<H> {
         let evidence = &self.acquisition.evidence;
         let objections = match evidence.objections(&oldest.whole_groups(), &self.camera_ids) {
             Some(objections) => objections,
-            None if self.has_waited_too_long(oldest, now) => {
+            None if self.has_waited_too_long(oldest) => {
                 vec![evidence.pairing.never_proven()]
             }
             None => return Err(Waiting::ForPairing),
@@ -613,12 +625,11 @@ impl<H> Selector<H> {
 
     /// Only a session that records or drains keeps the pulses running until every
     /// segment is written.
-    fn has_waited_too_long(&self, segment: &Capture<H>, now: HostNanos) -> bool {
-        let limit = self.acquisition.evidence.pairing.longest_wait();
-        let waited = segment.last_received;
-        let waited = waited.map(|received| now.0.saturating_sub(received.0));
+    fn has_waited_too_long(&self, segment: &Capture<H>) -> bool {
+        let pairing = &self.acquisition.evidence.pairing;
+        let last_received = segment.last_received;
         matches!(self.phase, Phase::Open | Phase::Draining)
-            && waited.is_some_and(|waited| Duration::from_nanos(waited) > limit)
+            && last_received.is_some_and(|time| pairing.has_waited_too_long(time))
     }
 
     /// Asks for the outcome of a segment again. Do this immediately before it

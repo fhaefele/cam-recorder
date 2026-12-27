@@ -69,3 +69,66 @@ impl Evidence {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AcquisitionStart, Frame, Group, acquisition::Acquisition};
+    use cam_recorder_events::{DeviceNanos, HostNanos};
+    use cam_recorder_model::SegmentWindow;
+    use cam_recorder_timing::{
+        BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, FrameRate, QuietBoundary,
+    };
+
+    /// A segment is only handed over without objections if it was proven, and a proof
+    /// is never open again. If it were, the segment must not stay valid.
+    #[test]
+    fn a_segment_without_objections_and_without_a_proof_is_invalid() {
+        let capture = CaptureId(1);
+        let reading = BoundaryReading {
+            capture,
+            pulse_count: 0,
+            cameras: vec![CameraDeliveries {
+                received: 0,
+                queued: 0,
+            }],
+        };
+        let start = AcquisitionStart {
+            capture,
+            window: SegmentWindow::new(0, 1).unwrap(),
+            frame_rate: FrameRate::from_hz(50.0).unwrap(),
+            cameras: vec![CameraTiming::new(4000.0, 4000.0).unwrap()],
+            baseline: QuietBoundary::settled(&reading, reading.clone()).unwrap(),
+            baseline_read: HostNanos(0),
+        };
+        let ids = ["cam-red".to_owned()];
+        let mut acquisition = Acquisition::new(1, start).unwrap();
+        let first = acquisition.evidence.pairing.first_recordable_group();
+        let groups = (0..=first).map(|number| {
+            let ended_ns = number * 20_000_000 + 8_000_000;
+            let frame = Frame {
+                frame_id: number,
+                timestamp_ns: Some(DeviceNanos(ended_ns)),
+                received_ns: HostNanos(ended_ns),
+                image: Ok(()),
+            };
+            let frames = vec![Some(frame)];
+            acquisition
+                .assess(&Group { capture, frames }, &ids)
+                .unwrap()
+        });
+        let (group, findings) = groups.last().unwrap();
+        assert!(findings.is_none());
+        let kept = first..first + 1;
+        let claim = Claim {
+            whole_groups: Ok(Some(group)),
+            kept: vec![kept],
+            end_group: first + 1,
+            losses: Vec::new(),
+            ended: None,
+            objections: Vec::new(),
+        };
+        let outcome = acquisition.evidence.judge(&claim, &ids);
+        assert!(matches!(outcome, SegmentOutcome::Invalid { .. }));
+    }
+}

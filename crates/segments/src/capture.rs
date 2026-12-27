@@ -85,7 +85,7 @@ impl<H> Capture<H> {
     pub fn push(&mut self, name: CaptureGroups, group: Group<H>) {
         self.first.get_or_insert_with(|| name.clone());
         self.last = name;
-        self.last_received = group.received_ns().max(self.last_received);
+        self.last_received = group.received_ns();
         self.append(group.frames);
     }
 

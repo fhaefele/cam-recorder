@@ -413,25 +413,27 @@ fn nothing_from_another_acquisition_counts() {
     assert_eq!(selector.read_pulses(reading), refusal);
     let fault = selector.fault(old, fault("cable"), 0, AfterFault::Stop);
     assert_eq!(fault, Err(other));
-    let unread = NoFinalCounts::Failed {
-        capture: old,
-        error: "no pulse count".into(),
+    let ends = || {
+        let unread = NoFinalCounts::Failed {
+            capture: old,
+            error: "no pulse count".into(),
+        };
+        [Err(unread), Ok(boundary(old, 6, [6, 6].into_iter()))]
     };
-    let refused = Err(EndRefused::WrongBoundary(WrongBoundary::OtherCapture(
-        other,
-    )));
-    assert_eq!(selector.end_acquisition(Err(unread), time), refused);
-    let counts = boundary(old, 6, [6, 6].into_iter());
-    let ended = selector.end_acquisition(Ok(counts), time);
-    assert_eq!(ended, Err(EndRefused::StillRunning));
+    for end in ends() {
+        let ended = selector.end_acquisition(end, time);
+        assert_eq!(ended, Err(EndRefused::StillRunning));
+    }
 
     assert!(rig.selector.is_capturing());
     rig.groups(1);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
     rig.stop_generator();
-    let counts = boundary(old, 6, [6, 6].into_iter());
-    let ended = rig.selector.end_acquisition(Ok(counts), time);
-    assert_eq!(ended, refused);
+    let refused = WrongBoundary::OtherCapture(other);
+    for end in ends() {
+        let ended = rig.selector.end_acquisition(end, time);
+        assert_eq!(ended, Err(EndRefused::WrongBoundary(refused)));
+    }
     assert!(!rig.end());
     let mut late_group = rig.next();
     late_group.capture = old;
@@ -444,6 +446,24 @@ fn nothing_from_another_acquisition_counts() {
     };
     let refused = rig.selector.read_pulses(late_reading);
     assert!(matches!(refused, Err(Refused::Failed(_))));
+}
+
+/// The pulses of this acquisition could still come when the next one begins.
+#[test]
+fn an_acquisition_with_unread_counts_ends_only_after_the_stop_command() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.fault("cable", 0, AfterFault::Recover);
+    let unread = NoFinalCounts::Failed {
+        capture: rig.capture(),
+        error: "no pulse count".into(),
+    };
+    let time = rig.host_now();
+    let ended = rig.selector.end_acquisition(Err(unread), time);
+    assert_eq!(ended, Err(EndRefused::StillRunning));
+    let refused = rig.restart(window(1, 1));
+    assert_eq!(refused, Err(RestartRefused::NotEnded));
+    assert!(!rig.end_unread());
+    rig.restart(window(1, 1)).unwrap();
 }
 
 /// Counts of other cameras decide nothing, so the right ones can still follow.

@@ -324,7 +324,7 @@ impl Rig {
     }
 
     pub fn hand_over(&mut self) -> Result<Handoff<Image>, Waiting> {
-        self.selector.hand_over(self.host_now())
+        self.selector.hand_over()
     }
 
     /// The driver loses frames of a camera before the next group.

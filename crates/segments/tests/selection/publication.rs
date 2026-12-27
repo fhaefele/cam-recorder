@@ -1,7 +1,7 @@
 //! The outcome of a segment can change until it is published.
 
 use crate::rig::*;
-use cam_recorder_events::{Fault, HostNanos};
+use cam_recorder_events::Fault;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{PulseReading, Refused};
 use std::time::Duration;
@@ -177,18 +177,15 @@ const NEVER_PROVEN: &str = "Frame Trigger correspondence could not be confirmed:
 fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
     for tuning in [false, true] {
         let mut rig = unproven();
-        let received = rig.selector.boundary().unwrap().timestamp_ns;
         if tuning {
             rig.selector.begin_tuning().unwrap();
         }
-        let limit = later(received, rig.longest_wait());
-        assert_eq!(
-            rig.selector.hand_over(limit).unwrap_err(),
-            Waiting::ForPairing
-        );
+        // The limit is ten periods, and only more than that is too long.
+        rig.groups(10);
+        assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
         assert!(!rig.selector.is_eligible());
-        let late = HostNanos(limit.0 + 1);
-        let handoff = rig.selector.hand_over(late).unwrap();
+        rig.groups(1);
+        let handoff = rig.hand_over().unwrap();
         let written = handoff.provisional_outcome;
         assert_eq!(loss_texts(&written), [NEVER_PROVEN]);
         assert!(matches!(written, SegmentOutcome::Invalid { .. }));
@@ -209,6 +206,24 @@ fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
     }
 }
 
+/// The program was busy for longer than the limit. The next group proves the segment.
+#[test]
+fn a_group_that_comes_late_still_proves_a_segment() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    rig.groups(1);
+    rig.trigger();
+    rig.delay_next();
+    rig.groups(1);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    let mut group = rig.next();
+    for frame in group.frames.iter_mut().flatten() {
+        frame.received_ns = later(frame.received_ns, 2 * rig.longest_wait());
+    }
+    rig.reads = false;
+    assert_eq!(rig.observe_group(group).faults, []);
+    assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
 /// The timestamps show no fault up to the gap, but they are no proof.
 #[test]
 fn a_fault_refutes_a_segment_that_was_not_compared() {
@@ -224,20 +239,24 @@ fn a_fault_refutes_a_segment_that_was_not_compared() {
 #[test]
 fn a_session_that_stops_waits_for_the_end() {
     type Close = fn(&mut Rig);
-    let cases: [Close; 2] = [
+    let cases: [Close; 4] = [
         |rig| rig.selector.stop(),
         |rig| {
             rig.fault("cable", rig.next_group, AfterFault::Recover);
+        },
+        |rig| {
+            rig.selector.begin_tuning().unwrap();
+            rig.stop_generator();
+        },
+        |rig| {
+            rig.stop_generator();
         },
     ];
     for close in cases {
         let mut rig = unproven();
         close(&mut rig);
-        let later = later(rig.host_now(), 100 * rig.longest_wait());
-        assert_eq!(
-            rig.selector.hand_over(later).unwrap_err(),
-            Waiting::ForPairing
-        );
+        rig.groups(20);
+        assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
         assert!(!rig.end());
         assert_eq!(rig.publish().1, SegmentOutcome::Valid);
     }
