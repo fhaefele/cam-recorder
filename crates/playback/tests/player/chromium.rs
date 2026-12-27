@@ -173,6 +173,10 @@ impl Chromium {
             "Escape" => ("Escape", 27),
             "ArrowLeft" => ("ArrowLeft", 37),
             "ArrowRight" => ("ArrowRight", 39),
+            "a" => ("KeyA", 65),
+            "d" => ("KeyD", 68),
+            "s" => ("KeyS", 83),
+            "w" => ("KeyW", 87),
             _ => panic!("the number of {key} is not known here"),
         };
         for kind in ["keyDown", "keyUp"] {

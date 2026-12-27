@@ -1512,3 +1512,31 @@ fn an_image_that_is_drawn_again_does_not_count_as_viewed() {
     let fastest = fastest.as_f64().unwrap();
     assert!((0.5..2.0).contains(&fastest), "{fastest}");
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn native_pixels_can_be_moved_with_the_keyboard() {
+    let mut camera = Camera::new(1, 0..4);
+    (camera.width, camera.height) = (2400, 1500);
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera])]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.click("#native");
+    browser.wait_for("document.querySelector('canvas').width === 2400");
+    browser.run("document.querySelector('.view').focus()");
+    let view = "document.querySelector('.view')";
+    for (key, edge) in [
+        ("d", "scrollLeft + view.clientWidth === view.scrollWidth"),
+        ("a", "scrollLeft === 0"),
+        ("s", "scrollTop + view.clientHeight === view.scrollHeight"),
+        ("w", "scrollTop === 0"),
+    ] {
+        for _ in 0..12 {
+            browser.press(key);
+        }
+        browser.wait_for(&format!("(view => view.{edge})({view})"));
+    }
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    assert_eq!(browser.run(&format!("{view}.scrollTop")), 0);
+}

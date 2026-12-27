@@ -6,6 +6,10 @@ const GAPS = {
 };
 /** Over which time the shown rate is measured. */
 const RATE_SPAN_MS = 2000;
+/** Keys that move an image that is larger than its view. The arrows are taken. */
+const PAN_KEYS = {KeyA: [-1, 0], KeyD: [1, 0], KeyW: [0, -1], KeyS: [0, 1]};
+/** How much of the view one key press moves the image. */
+const PAN_STEP = 0.25;
 
 export class Stage {
   /** `changed()` is called when other images may be needed for the same view. */
@@ -128,6 +132,14 @@ class Card {
     });
     this.view.addEventListener('click', select);
     this.view.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const direction = PAN_KEYS[event.code];
+      if (direction && this.isNative) {
+        event.preventDefault();
+        const {clientWidth, clientHeight} = this.view;
+        this.view.scrollBy(direction[0] * clientWidth * PAN_STEP, direction[1] * clientHeight * PAN_STEP);
+        return;
+      }
       const isSelected = this.view.ariaPressed === 'true';
       // On the selected camera the space bar plays, as everywhere else.
       if (event.key !== 'Enter' && (event.key !== ' ' || isSelected)) return;
