@@ -55,6 +55,7 @@ fn trouble() -> impl Strategy<Value = Trouble> {
         (1_u64..2500).prop_map(|ms| Trouble::NoResponse { ms }),
         Just(Trouble::NoBoundary),
         Just(Trouble::Unsettled),
+        Just(Trouble::LossesUnknown),
         Just(Trouble::UnsettledStart { starts: 1 }),
     ]
 }

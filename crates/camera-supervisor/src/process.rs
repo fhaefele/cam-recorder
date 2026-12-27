@@ -155,6 +155,8 @@ impl Error for Failure {}
 pub enum RequestError {
     /// An earlier request of this kind has no answer yet.
     NotAnsweredYet(Operation),
+    /// This process was asked for its cameras before.
+    AskedBefore,
     /// The process has no image slots.
     NoPool,
     TooLong(MessageTooLong),
@@ -166,6 +168,7 @@ impl fmt::Display for RequestError {
             Self::NotAnsweredYet(operation) => {
                 write!(f, "the camera process is still {operation}")
             }
+            Self::AskedBefore => f.write_str("the camera process opens its cameras only once"),
             Self::NoPool => f.write_str("the camera process has no image slots"),
             Self::TooLong(error) => error.fmt(f),
         }
@@ -321,6 +324,9 @@ impl<'a> CameraProcess<'a> {
     /// Asks for the cameras with these settings. A process does this once, and
     /// [`Event::Opened`] is the answer.
     pub fn open(&mut self, request: OpenRequest) -> Result<(), RequestError> {
+        if self.requested_cameras.is_some() {
+            return Err(RequestError::AskedBefore);
+        }
         let limit = self.supervisor.limits.open;
         let cameras = request.cameras.iter();
         let cameras = cameras.map(|(&name, camera)| (name, camera.hardware_id.clone()));

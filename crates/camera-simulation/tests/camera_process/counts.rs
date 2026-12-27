@@ -1111,7 +1111,7 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
     assert_eq!(reports.last().cloned(), counts([0, 1]));
 }
 
-/// The stop does not wait for the board, but it says what is missing.
+/// The stop waits only until its limit for the board, but it says what is missing.
 #[test]
 fn a_stop_says_that_the_last_reading_of_the_counters_did_not_come() {
     let slow = Fault::Slow(Duration::from_millis(1400));
@@ -1121,7 +1121,8 @@ fn a_stop_says_that_the_last_reading_of_the_counters_did_not_come() {
     });
     let pool = recorder.default_capture(&request(1));
     recorder.group(&pool);
-    let (_, end) = stop(&mut recorder, &pool);
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = stopped(&mut recorder, &pool);
     assert!(end.boundaries.settled() && !end.has_last_counters);
     assert_eq!(end.acquisition_stopped, Ok(()));
 }

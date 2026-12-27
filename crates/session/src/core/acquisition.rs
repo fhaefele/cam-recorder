@@ -147,6 +147,12 @@ impl Watch {
         }
     }
 
+    /// What `worked` is at this time, as far as anybody knows.
+    fn worked_until(&self, time: MonotonicNanos, limit: Duration) -> Duration {
+        let since = self.group.map_or(Duration::ZERO, |group| time.since(group));
+        self.worked + since.min(limit / 2)
+    }
+
     fn is_overdue(&self, read: Duration, limit: Duration) -> bool {
         self.worked.saturating_sub(read) > limit
     }
@@ -452,14 +458,16 @@ impl Core {
         });
         // An error proves nothing. If no better reading comes, the watch notices that.
         if let Ok(fault) = result {
-            self.capture.watch.pulses = self.capture.watch.worked;
+            let watch = &mut self.capture.watch;
+            watch.pulses = watch.worked_until(reading.ended, self.plan.limits.counters);
             self.found(fault.into_iter().map(Found::applied).collect());
         }
     }
 
     fn counted(&mut self, report: &CounterReport) {
         let capture = &mut self.capture;
-        let worked = capture.watch.worked;
+        let now = MonotonicNanos(self.now.0);
+        let worked = capture.watch.worked_until(now, self.plan.limits.counters);
         let findings = capture.counters.observe(&self.cameras, report, worked);
         let faults = findings.faults.into_iter();
         let faults = faults.map(|(fault, since)| {
@@ -569,7 +577,9 @@ impl Core {
 
     fn front_samples(&mut self, samples: &[InputSample]) {
         self.capture.watches_input |= !samples.is_empty();
-        self.capture.watch.input = self.capture.watch.worked;
+        let now = MonotonicNanos(self.now.0);
+        let watch = &mut self.capture.watch;
+        watch.input = watch.worked_until(now, self.plan.limits.counters);
         for sample in samples {
             let sample = cam_recorder_requests::InputSample {
                 at: RequestNanos(sample.at.0),
@@ -677,8 +687,8 @@ mod tests {
                 }
                 _ => finished + 100_000,
             };
-            if read.iter().any(|at| (last..finished).contains(at)) {
-                watch.pulses = watch.worked;
+            for at in read.iter().filter(|at| (last..finished).contains(at)) {
+                watch.pulses = watch.worked_until(MonotonicNanos(*at), LIMIT);
             }
             last = finished;
             watch.group(MonotonicNanos(finished), MonotonicNanos(arrived), LIMIT);
@@ -687,6 +697,24 @@ mod tests {
             }
         }
         None
+    }
+
+    /// The images come every 1.75 s, so the last one was a while before the reading.
+    #[test]
+    fn the_time_before_a_reading_does_not_count_against_the_next_one() {
+        let mut watch = Watch::default();
+        let mut read = Duration::ZERO;
+        for quarter in [0, 7, 14, 21] {
+            let finished = MonotonicNanos(quarter * SECOND / 4);
+            watch.group(finished, finished, LIMIT);
+            assert!(!watch.is_overdue(read, LIMIT), "{watch:?}");
+            if quarter == 0 {
+                read = watch.worked_until(MonotonicNanos(SECOND), LIMIT);
+            }
+        }
+        let late = MonotonicNanos(7 * SECOND);
+        watch.group(late, late, LIMIT);
+        assert!(watch.is_overdue(read, LIMIT), "{watch:?}");
     }
 
     #[test]

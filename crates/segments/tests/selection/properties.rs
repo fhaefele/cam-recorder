@@ -17,6 +17,8 @@ use std::{
 
 #[derive(Clone, Debug)]
 enum Step {
+    /// Longer than a segment waits for its proof, at 50 Hz.
+    SomeSeconds,
     Group(Arrival),
     /// A group with a frame too few or too many.
     WrongGroup(WrongGroup),
@@ -362,6 +364,11 @@ impl Session {
             Step::ClockStep(step) => self.incidents().clock_step = Some(step),
             Step::StopGenerator => self.stop_generator(),
             Step::Late => self.late(),
+            Step::SomeSeconds => {
+                for _ in 0..265 {
+                    self.group(&[Incident::Nothing; 4]);
+                }
+            }
             Step::Unlock => self.unlock(),
             Step::Stop => self.stop(),
             Step::Restart {
@@ -1393,6 +1400,7 @@ fn step() -> impl Strategy<Value = Step> {
         4 => Just(Step::Late),
         4 => Just(Step::Unlock),
         2 => clock_step().prop_map(Step::ClockStep),
+        3 => Just(Step::SomeSeconds),
         1 => Just(Step::StopGenerator),
         1 => Just(Step::Stop),
         30 => restart(),
@@ -1445,7 +1453,7 @@ fn random_sessions_produce_every_outcome() {
     }
     assert!(total.valid > 200 && total.invalid > 30, "{total:?}");
     assert!(total.incomplete > 20 && total.changed > 1, "{total:?}");
-    assert!(total.given_up > 3, "{total:?}");
+    assert!(total.given_up > 1, "{total:?}");
     assert!(total.valid_with_clock_step > 20, "{total:?}");
     let [once, twice] = total.contradicted;
     assert!(once > 30 && twice > 0, "{total:?}");

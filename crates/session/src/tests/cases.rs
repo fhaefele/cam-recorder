@@ -794,6 +794,29 @@ fn losses_without_a_gap_in_the_numbers_are_in_the_total() {
     ));
 }
 
+/// The images themselves have told of the losses.
+#[test]
+fn known_losses_count_although_the_count_of_the_end_is_missing() {
+    let (camera, pulse) = (0, 50);
+    let done = play(&Story {
+        troubles: vec![
+            Trouble::NoAnswers { camera, ms: 100 },
+            Trouble::LoseUnnumbered { camera, pulse },
+            Trouble::LossesUnknown,
+        ],
+        stop_ms: 600,
+        ..Story::default()
+    });
+    let losses = done.events.iter().find_map(|event| match &event.body {
+        EventBody::AcquisitionStopped(event) => Some(event.observation_losses),
+        _ => None,
+    });
+    assert_eq!(losses, Some(1), "{}", done.log());
+    let is_soothing = |notice: &String| notice.contains("every image of it came");
+    let notices = &done.outcome.notices;
+    assert!(!notices.iter().any(is_soothing), "{notices:?}");
+}
+
 /// The fault before has ended the acquisition already, but its images still come.
 #[test]
 fn an_image_that_is_lost_after_another_fault_is_told_as_well() {
