@@ -133,7 +133,7 @@ impl Images {
     }
 
     /// Uncompressed. The limits of [`Self::check_chunks`] keep this small.
-    fn chunk_bytes(&self) -> u64 {
+    pub(crate) fn chunk_bytes(&self) -> u64 {
         self.chunk.iter().product::<u64>() * u64::from(self.sample_bytes)
     }
 

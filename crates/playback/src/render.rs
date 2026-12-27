@@ -16,7 +16,8 @@ const MAX_ANSWERS: usize = 4;
 /// needs almost all of it for one answer. The allocator keeps some for the next
 /// answers, so up to 1.1 GB were measured with many requests at a time.
 const MAX_BYTES: u64 = 900_000_000;
-/// The most that was measured for one answer, with noise of 12 bits.
+/// The most that was measured for one answer, with noise of 12 bits and one image
+/// or less in a chunk.
 const BYTES_PER_PIXEL: u64 = 12;
 const ADJUSTED_BYTES_PER_PIXEL: u64 = 19;
 /// How long a request waits for its turn.
@@ -71,19 +72,47 @@ pub(crate) fn images(
     })
 }
 
+/// What decides how much memory an image of a camera needs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Size {
+    pub(crate) pixels: u64,
+    pub(crate) bytes_per_sample: u64,
+    /// Of the part of the file that is decoded as a whole for the image.
+    pub(crate) chunk_bytes: u64,
+}
+
 /// How much memory an answer with the images of all cameras needs at most.
-pub(crate) fn needed_bytes(clip: &Clip, settings: &Settings) -> u64 {
-    let pixels = clip
-        .cameras()
-        .iter()
-        .map(|camera| camera.width * camera.height);
+pub(crate) fn needed_bytes(sizes: &[Size], settings: &Settings) -> u64 {
     let is_adjusted = *settings != Settings::default();
-    let each = if is_adjusted {
-        ADJUSTED_BYTES_PER_PIXEL
-    } else {
-        BYTES_PER_PIXEL
+    bytes_with(
+        sizes,
+        if is_adjusted {
+            ADJUSTED_BYTES_PER_PIXEL
+        } else {
+            BYTES_PER_PIXEL
+        },
+    )
+}
+
+fn bytes_with(sizes: &[Size], bytes_per_pixel: u64) -> u64 {
+    let of_image = |size: &Size| {
+        let image_bytes = size.pixels * size.bytes_per_sample;
+        // A chunk is there before and after a step of decoding it.
+        let of_others = 2 * size.chunk_bytes.saturating_sub(image_bytes);
+        size.pixels * bytes_per_pixel + of_others
     };
-    pixels.sum::<u64>() * each
+    sizes.iter().map(of_image).sum()
+}
+
+/// Fails if even a single answer could need too much memory.
+pub(crate) fn check_memory(sizes: &[Size]) -> Result<(), String> {
+    if bytes_with(sizes, ADJUSTED_BYTES_PER_PIXEL) > MAX_BYTES {
+        return Err(
+            "so many images share a chunk of the file that showing one takes too much memory"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Limits the memory of all answers together.
@@ -170,5 +199,31 @@ mod tests {
         drop(large);
         // It would never come otherwise.
         assert!(turns.take(2 * MAX_BYTES).is_some());
+    }
+
+    /// Four cameras with 1024 x 1024 samples of 12 bits.
+    #[test]
+    fn images_that_share_a_chunk_need_the_memory_of_the_whole_chunk() {
+        let recording = |images_per_chunk: u64| {
+            [Size {
+                pixels: 1 << 20,
+                bytes_per_sample: 2,
+                chunk_bytes: images_per_chunk * (2 << 20),
+            }; 4]
+        };
+        let turns = Arc::new(Turns::default());
+        let alone = needed_bytes(&recording(1), &Settings::default());
+        let _alone: Vec<_> = (0..4).map(|_| turns.take(alone).unwrap()).collect();
+
+        let shared = needed_bytes(&recording(32), &Settings::default());
+        // The chunks of all cameras before and after the checksum was checked.
+        assert!(shared >= 4 * 2 * (64 << 20), "{shared}");
+        let turns = Arc::new(Turns::default());
+        let _first = turns.take(shared).unwrap();
+        assert!(turns.take(shared).is_none());
+
+        assert_eq!(check_memory(&recording(32)), Ok(()));
+        let [camera, ..] = recording(32);
+        assert!(check_memory(&[camera; 8]).is_err());
     }
 }

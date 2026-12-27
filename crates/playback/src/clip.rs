@@ -3,6 +3,7 @@
 use crate::{
     alignment::{Alignment, Cell, align},
     file_state::FileState,
+    render::{self, Size},
     session_log, transfer_times,
 };
 use cam_recorder_model::{Orientation, PixelFormat};
@@ -106,6 +107,7 @@ pub struct Clip {
     /// recording was copied first.
     log: Option<FileState>,
     cameras: Vec<ClipCamera>,
+    sizes: Vec<Size>,
     timestamps: Result<Arc<Positions>, String>,
     recorded: Result<Arc<Positions>, String>,
 }
@@ -127,7 +129,8 @@ pub(crate) fn check(path: &Path) -> Result<Checked, String> {
         Playback::Unpublished(problem) => Err((*problem).into()),
         Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
         Playback::Ready(_) | Playback::PositionsUnknown(_) => {
-            cameras(recording.contents())?;
+            let cameras = cameras(recording.contents())?;
+            render::check_memory(&sizes(&recording, &cameras))?;
             Ok(Checked { recording, file })
         }
     }
@@ -139,6 +142,7 @@ impl Clip {
     pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
         let Checked { recording, file } = checked;
         let cameras = cameras(recording.contents())?;
+        let sizes = sizes(&recording, &cameras);
         let recorded = match recording.playback() {
             Playback::Ready(timeline) => Ok(Arc::new(Positions::Recorded(timeline.clone()))),
             Playback::PositionsUnknown(problem) | Playback::Refused(problem) => {
@@ -153,6 +157,7 @@ impl Clip {
             file,
             log,
             cameras,
+            sizes,
             timestamps,
             recorded,
         })
@@ -180,6 +185,10 @@ impl Clip {
 
     pub fn contents(&self) -> &Contents {
         self.recording.contents()
+    }
+
+    pub(crate) fn sizes(&self) -> &[Size] {
+        &self.sizes
     }
 
     /// What is damaged or contradicts itself in the file. This can concern single
@@ -240,6 +249,18 @@ fn align_cameras(recording: &Recording, path: &Path) -> Result<Arc<Positions>, S
     let rate = rate.ok_or("the frame rate is unknown")?;
     let alignment = align(rate, &cameras).map_err(|error| error.to_string())?;
     Ok(Arc::new(Positions::Timestamps(alignment)))
+}
+
+fn sizes(recording: &Recording, cameras: &[ClipCamera]) -> Vec<Size> {
+    let cameras = cameras.iter().enumerate();
+    cameras
+        .map(|(index, camera)| Size {
+            pixels: camera.width * camera.height,
+            bytes_per_sample: camera.format.bytes_per_sample() as u64,
+            // Images that cannot be read are not decoded either.
+            chunk_bytes: recording.chunk_bytes(index).unwrap_or(0),
+        })
+        .collect()
 }
 
 fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {
