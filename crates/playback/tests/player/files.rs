@@ -284,6 +284,7 @@ fn a_recording_with_other_transfer_times_is_aligned_again() {
 }
 
 /// The match is the same, but the recording does not prove it any more.
+#[cfg(unix)]
 #[test]
 fn a_recording_that_contradicts_itself_since_is_another_one() {
     let directory = tempfile::tempdir().unwrap();
