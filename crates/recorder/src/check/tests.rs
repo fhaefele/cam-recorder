@@ -168,6 +168,43 @@ fn the_readout_limits_the_rate_even_with_other_settings() {
 }
 
 #[test]
+fn only_measured_limits_refuse_a_session_that_the_cameras_are_not_set_to() {
+    use PixelFormat::{Mono8, Mono12};
+    let mut settings = session();
+    let mut found = inventory();
+    let state = found.cameras[0].state.as_mut().unwrap();
+    state.settings.width = Ok(640);
+    for (format, width, height, hz, fits, is_doubtful) in [
+        // The estimate is 0.2 us too long for this rate.
+        (Mono8, 2448, 1984, 218.68, true, true),
+        (Mono8, 2448, 1983, 218.68, true, false),
+        (Mono8, 2448, 1984, 250.0, true, true),
+        (Mono8, 1224, 2048, 213.0, true, true),
+        (Mono8, 2448, 2048, 213.0, false, false),
+        (Mono12, 2448, 2048, 144.7, true, false),
+        (Mono12, 2448, 2048, 146.0, false, false),
+        (Mono12, 2048, 1536, 218.6, true, false),
+        (Mono12, 2048, 1536, 219.0, false, false),
+    ] {
+        settings.pixel_format = format;
+        settings.hardware.frame_rate_hz = hz;
+        for camera in settings.cameras.values_mut() {
+            camera.settings.exposure_time_us = 1000.0;
+            camera.settings.readout_region =
+                cam_recorder_model::ReadoutRegion::new(0, 0, width, height).unwrap();
+        }
+        let rate = comparison(&settings, &found, "camera1.data_rate_hz");
+        assert!(rate.estimated);
+        assert_eq!(
+            rate.passed, fits,
+            "{format} {width}x{height} {hz} Hz: {rate:?}"
+        );
+        let note = rate.note.unwrap();
+        assert_eq!(note.contains("may refuse"), is_doubtful, "{hz} Hz: {note}");
+    }
+}
+
+#[test]
 fn the_black_level_range_follows_the_requested_pixel_format() {
     let mut settings = session();
     let mut found = inventory();

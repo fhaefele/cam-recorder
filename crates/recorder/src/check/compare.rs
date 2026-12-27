@@ -346,6 +346,9 @@ impl OneCamera<'_> {
 
     /// Readout and exposure overlap. The measured cameras need the time of 268
     /// extra rows for readout and a pause of 263 us between exposures.
+    ///
+    /// Only what was measured can refuse a session. The estimate is right to about a
+    /// microsecond, and for a rate at the limit that is not enough.
     fn estimated_rate(
         &self,
         name: &str,
@@ -353,25 +356,37 @@ impl OneCamera<'_> {
         readout_us: Option<f64>,
         link_hz: f64,
     ) -> Comparison {
-        let readout_us = readout_us.unwrap_or_else(|| (shape.height() as f64 + 268.0) * 2.0205);
-        let exposure_us = self.camera.settings.exposure_time_us;
-        let shortest_us = readout_us.max(exposure_us + 263.0);
-        let highest_hz = link_hz.min(1e6 / shortest_us / (1.0 + RATE_MARGIN));
+        let format = self.settings.pixel_format;
+        let exposure_us = self.camera.settings.exposure_time_us + 263.0;
+        let known_us = readout_us.or_else(|| measured_readout_us(shape, format));
+        let highest_hz = |shortest_us: f64| link_hz.min(1e6 / shortest_us / (1.0 + RATE_MARGIN));
+        // The pause was measured only with this format.
+        let certain_us = (format == PixelFormat::Mono8).then_some(exposure_us);
+        let certain_us = certain_us
+            .unwrap_or_default()
+            .max(known_us.unwrap_or_default());
+        let certain_hz = highest_hz(certain_us);
         let rate_hz = self.settings.hardware.frame_rate_hz;
-        let estimate = Comparison::rate(name, rate_hz, highest_hz).estimated();
-        if rate_hz > highest_hz {
-            return estimate.refused(format!(
+        if rate_hz > certain_hz {
+            let refused = Comparison::rate(name, rate_hz, certain_hz).estimated();
+            return refused.refused(format!(
                 "{} cannot deliver {rate_hz} Hz with the estimated timing. Reduce the frame rate, \
                  shorten the exposure or use a smaller readout region",
                 self.name
             ));
         }
+        let readout_us = readout_us.unwrap_or_else(|| (shape.height() as f64 + 268.0) * 2.0205);
+        let estimated_hz = highest_hz(readout_us.max(exposure_us).max(certain_us));
+        let mut note = format!(
+            "{} has other settings now, so `record` checks its exact highest rate when it starts",
+            self.name
+        );
+        if rate_hz > estimated_hz {
+            note += &format!(". It is about {estimated_hz:.1} Hz, so it may refuse this session");
+        }
         Comparison {
-            note: Some(format!(
-                "{} has other settings now, so `record` checks its exact highest rate when it starts",
-                self.name
-            )),
-            ..estimate
+            note: Some(note),
+            ..Comparison::rate(name, rate_hz, estimated_hz).estimated()
         }
     }
 
@@ -382,6 +397,18 @@ impl OneCamera<'_> {
         let mut region = region.into_iter().zip(wanted_region);
         region.all(|(now, wanted)| *now == Ok(wanted))
             && now.pixel_format.as_deref() == Ok(self.settings.pixel_format.name())
+    }
+}
+
+/// The shortest readout that is certain from measurements with these cameras. More lines
+/// never take less time.
+fn measured_readout_us(shape: ImageShape, format: PixelFormat) -> Option<f64> {
+    match (format, shape.width(), shape.height()) {
+        (PixelFormat::Mono8, 2448, 2048..) => Some(4680.0),
+        (PixelFormat::Mono8, 2448, 1024..) => Some(2611.0),
+        (PixelFormat::Mono12, 2448, 2048) => Some(6875.0),
+        (PixelFormat::Mono12, 2048, 1536) => Some(4550.0),
+        _ => None,
     }
 }
 
