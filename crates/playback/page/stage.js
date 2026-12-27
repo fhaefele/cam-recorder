@@ -16,15 +16,27 @@ export class Stage {
     this.selected = null;
     this.isLarge = false;
     this.isNative = false;
-    new ResizeObserver(changed).observe(element);
+    this.sizes = new ResizeObserver(changed);
+    this.watchScale();
   }
 
   open(cameras) {
     this.cards = cameras.map(camera => new Card(camera, () => this.select(camera.name)));
     this.element.replaceChildren(...this.cards.map(card => card.element));
+    this.sizes.disconnect();
+    for (const card of this.cards) this.sizes.observe(card.view);
     this.element.style.setProperty('--others', Math.max(1, cameras.length - 1));
     this.element.dataset.count = cameras.length;
     this.select(cameras[0]?.name ?? null);
+  }
+
+  /** Zooming the page changes how many pixels of the screen an image has. */
+  watchScale() {
+    const scale = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    scale.addEventListener('change', () => {
+      this.arrange();
+      this.watchScale();
+    }, {once: true});
   }
 
   select(name) {
@@ -199,11 +211,16 @@ function create(tag, properties = {}) {
 /** The settings and the timing of a camera, in two lines. */
 function details({settings, timing, pixel_format: format}) {
   const flag = value => ({true: 'on', false: 'off'})[value] ?? 'unavailable';
-  const line = (values, entries) => entries.map(([label, name, unit = '', scale = 1]) => {
+  const measured = [
+    ['Observed', 'observed_rate_hz', ' Hz', 1], ['Receive', 'receive_rate_hz', ' Hz', 1],
+    ['Segment', 'segment_rate_hz', ' Hz', 1], ['Clock', 'clock_source'],
+  ].filter(([, name]) => (timing?.[name] ?? null) !== null);
+  if (timing?.sustained_drift) measured.push(['Sustained drift', 'drift_ppm', ' ppm', 1]);
+  const line = (values, entries) => entries.map(([label, name, unit = '', scale = null]) => {
     const value = values?.[name] ?? null;
     if (value === null) return `${label} unavailable`;
     if (Array.isArray(value)) return `${label} [${value.join(', ')}]`;
-    return `${label} ${scale === 1 ? value : Number((Number(value) * scale).toPrecision(4))}${unit}`;
+    return `${label} ${scale === null ? value : Number((Number(value) * scale).toPrecision(5))}${unit}`;
   }).join(' · ');
   return [
     `${format} · ` + line(settings, [
@@ -211,7 +228,7 @@ function details({settings, timing, pixel_format: format}) {
       ['Black', 'black_level'], ['Gamma', 'gamma'],
     ]) + ` · Reverse H/V ${flag(settings?.reverse_horizontal)}/${flag(settings?.reverse_vertical)}`,
     line(timing, [
-      ['Configured', 'configured_rate_hz', ' Hz'], ['Observed frames', 'observed_frames'],
+      ['Configured', 'configured_rate_hz', ' Hz'], ...measured, ['Observed frames', 'observed_frames'],
       ['Gaps', 'frame_id_gaps'], ['Stalls', 'stall_count'],
       ['Longest interval', 'longest_interval_ns', ' ms', 1e-6],
       ['Interval jitter', 'interval_stddev_ns', ' ms', 1e-6], ['Drift', 'drift_ns', ' ms', 1e-6],

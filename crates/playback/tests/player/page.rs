@@ -562,8 +562,58 @@ fn native_pixels_are_not_scaled_and_each_camera_keeps_its_place() {
     assert_eq!(browser.run(&view("scrollLeft")), left);
     browser.click("[aria-label='Select camera1']");
     assert_eq!(browser.run(&view("scrollLeft")), left + 100.0);
+    // The page is zoomed.
+    browser.resize_scaled(960, 640, 1.25);
+    browser.wait_for(&format!("{width} === 1920"));
     browser.click("#fit");
     assert_eq!(browser.run(&view("scrollLeft")), 0);
+}
+
+/// The details take space from the image as long as they are open.
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_image_gets_its_detail_back_when_the_details_are_closed() {
+    let mut camera = Camera::new(1, 0..4);
+    (camera.width, camera.height) = (2000, 1000);
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera])]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    // Just high enough for every pixel of the image at half its size.
+    let height = browser.run("document.querySelector('.view').clientHeight");
+    browser.resize(1200, 800 + 510 - height.as_u64().unwrap() as u32);
+    browser.press("ArrowRight");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+    let width = "document.querySelector('canvas').width";
+    assert_eq!(browser.run(width), 2000);
+    browser.click("summary");
+    browser.press("ArrowRight");
+    browser.wait_for(&format!("{width} === 1000"));
+    browser.click("summary");
+    browser.wait_for(&format!("{width} === 2000"));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn measured_rates_are_shown_if_the_file_has_them() {
+    let mut cameras = vec![Camera::new(1, 0..4), Camera::new(2, 0..4)];
+    cameras[0].rates_hz = Some([199.987_654, 198.25, 197.5]);
+    cameras[0].drift_ppm = 320.0;
+    let (_directory, mut browser) = open(&[Recording::new(cameras)]);
+    let details = "[...document.querySelectorAll('details')].map(e => e.lastChild.textContent)";
+    let details = browser.run(details);
+    let [first, second] = [0, 1].map(|camera| details[camera].as_str().unwrap());
+    for expected in [
+        "Observed 199.99 Hz",
+        "Receive 198.25 Hz",
+        "Segment 197.5 Hz",
+        "Clock sdk-dma-transfer",
+        "Sustained drift 320 ppm",
+    ] {
+        assert!(first.contains(expected), "{expected}: {first}");
+    }
+    assert!(second.contains("Clock sdk-dma-transfer"), "{second}");
+    for unknown in ["Observed 1", "Receive", "Segment", "Sustained"] {
+        assert!(!second.contains(unknown), "{unknown}: {second}");
+    }
 }
 
 #[test]

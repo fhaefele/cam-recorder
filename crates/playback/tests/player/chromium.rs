@@ -76,8 +76,13 @@ impl Chromium {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        self.resize_scaled(width, height, 1.0);
+    }
+
+    /// `scale` pixels of the screen for one of the page, as after zooming.
+    pub fn resize_scaled(&mut self, width: u32, height: u32, scale: f64) {
         let size = json!({
-            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
+            "width": width, "height": height, "deviceScaleFactor": scale, "mobile": false,
         });
         self.call("Emulation.setDeviceMetricsOverride", size);
     }
