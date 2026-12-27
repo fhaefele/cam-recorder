@@ -88,7 +88,7 @@ fn a_version_records_its_camera_program() {
     let scene = Scene::new();
     let installation = scene.installation();
     let with = |version| Options {
-        camera_program: Some(scene.camera_program(version, "5.11.5")),
+        cameras: Cameras::Ready(scene.camera_program(version, "5.11.5")),
         ..Options::default()
     };
     installation
@@ -96,7 +96,8 @@ fn a_version_records_its_camera_program() {
         .unwrap();
     let release = scene.release(NEW);
     let error = installation.install(&release, &default()).unwrap_err();
-    assert!(matches!(error, Error::CameraProgramNeeded), "{error}");
+    // It remembers the cameras and would build the program itself.
+    assert!(matches!(error, Error::CameraBuild(_)), "{error}");
     scene.assert_runs(OLD);
     // It is no command.
     assert_eq!(
@@ -115,7 +116,7 @@ fn a_version_records_its_camera_program() {
     assert!(error.to_string().contains("not the one"), "{error}");
 
     let without = Options {
-        without_camera_program: true,
+        cameras: Cameras::No,
         ..Options::default()
     };
     let change = installation.install(&release, &without).unwrap();
@@ -162,7 +163,7 @@ fn a_damaged_version_does_not_hide_what_an_update_would_lose() {
     let scene = Scene::new();
     let installation = scene.installation();
     let options = Options {
-        camera_program: Some(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
         ..Options::default()
     };
     installation.install(&scene.release(OLD), &options).unwrap();
@@ -170,19 +171,23 @@ fn a_damaged_version_does_not_hide_what_an_update_would_lose() {
     write_program(&damaged.join("cam-recorder-viewer"), "#!/bin/sh\n");
     let error = installation.install(&scene.release(NEW), &default());
     let error = error.unwrap_err();
-    assert!(matches!(error, Error::CameraProgramNeeded), "{error}");
+    // The camera program would have to be built, but not on this computer.
+    assert!(error.to_string().contains("SDK"), "{error}");
     let viewer = scene.release_with(NEW, &["cam-recorder-viewer"]);
     let error = installation.install(&viewer, &default()).unwrap_err();
     assert!(matches!(error, Error::MissingProgram(_)), "{error}");
     assert_eq!(scene.active(), damaged);
 
     fs::write(damaged.join(MANIFEST), "{}").unwrap();
-    let change = installation
-        .install(&scene.release(NEW), &default())
-        .unwrap();
-    let is_told = |note: &String| {
-        note.contains("could not be checked") && note.contains("again with --camera-program")
+    let without = Options {
+        cameras: Cameras::No,
+        ..default()
     };
+    let source = Source::File(scene.release(NEW));
+    let plan = installation.plan_install(&source, &without).unwrap();
+    assert!(plan[0].contains("could not be checked"), "{plan:?}");
+    let change = installation.install(&scene.release(NEW), &without).unwrap();
+    let is_told = |note: &String| note.contains("could not be checked");
     assert!(change.notes.iter().any(is_told), "{change:?}");
     scene.assert_runs(NEW);
     // Nothing proves whose files these are, so a person has to decide.

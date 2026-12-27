@@ -107,8 +107,7 @@ fn held() -> MutexGuard<'static, Held> {
 }
 
 /// Keeps the installed version of this program from being deleted by an update
-/// until the program ends. A program calls this when it starts. So far only the
-/// installer does.
+/// until the program ends. A program calls this when it starts.
 ///
 /// An update also looks for running programs, but Linux hides from it what a
 /// program with special rights runs.

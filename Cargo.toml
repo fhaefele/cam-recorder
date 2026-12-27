@@ -28,6 +28,7 @@ cam-recorder-config = { path = "crates/config" }
 cam-recorder-display = { path = "crates/display" }
 cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }
+cam-recorder-install = { path = "crates/install" }
 cam-recorder-model = { path = "crates/model" }
 cam-recorder-output = { path = "crates/output" }
 cam-recorder-playback = { path = "crates/playback" }
@@ -54,6 +55,7 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 # compare all recordings of the test data before raising the version.
 rust-hdf5 = { version = "=0.8.7", default-features = false, features = ["threadsafe"] }
 rustix = { version = "1.1", features = ["fs"] }
+semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 # Without this feature the parser changes the last digit of some numbers.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

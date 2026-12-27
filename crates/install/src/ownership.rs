@@ -38,8 +38,11 @@ pub(crate) fn is_file_with(path: &Path, record: &FileRecord) -> bool {
 }
 
 pub(crate) fn is_empty_file(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|found| found.is_file() && found.len() == 0)
+    path.symlink_metadata().is_ok_and(|found| is_empty(&found))
+}
+
+pub(crate) fn is_empty(found: &fs::Metadata) -> bool {
+    found.is_file() && found.len() == 0
 }
 
 pub(crate) fn is_incomplete(path: &Path) -> bool {

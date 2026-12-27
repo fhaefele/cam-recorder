@@ -3,7 +3,7 @@ use std::{
     fs, io,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
 
@@ -11,17 +11,28 @@ use flate2::{Compression, write::GzEncoder};
 use tempfile::TempDir;
 
 use crate::{
+    computer::Computer,
     disk::{Disk, Gate, Step},
     manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, sha256},
     *,
 };
 
+mod cameras;
 mod changes;
+mod channels;
 mod facts;
 mod interruptions;
+mod lock;
 mod owners;
 mod releases;
+mod requests;
 mod running;
+mod server;
+mod shells;
+#[path = "../../tests/support/write.rs"]
+mod write;
+
+use write::write_program;
 
 const OLD: &str = "1.0.0";
 const NEW: &str = "1.1.0";
@@ -49,7 +60,33 @@ impl Scene {
     }
 
     fn at(home: &Path) -> Installation {
-        Installation::at(&home.join("data"), &home.join("bin"))
+        Self::with_computer(Self::computer(home), Arc::new(|_, _| Ok(())))
+    }
+
+    /// Nothing of the real computer but its programs, and no network.
+    fn computer(home: &Path) -> Computer {
+        let tools = home.join("tools");
+        Computer {
+            home: home.to_owned(),
+            zsh: home.to_owned(),
+            configuration: home.join("config"),
+            search: format!("{}:/usr/bin:/bin", tools.display()).into(),
+            sdk: None,
+            sdk_parent: home.join("vendor"),
+            api: "http://127.0.0.1:9".to_owned(),
+        }
+    }
+
+    fn with_computer(computer: Computer, gate: Gate) -> Installation {
+        let home = computer.home.clone();
+        let (data, commands) = (home.join("data"), home.join("bin"));
+        Installation::new(&data, &commands, computer, Disk::new(gate))
+    }
+
+    /// A program that the installer finds before the real one.
+    fn tool(&self, name: &str, script: &str) {
+        fs::create_dir_all(self.path("tools")).unwrap();
+        write_program(&self.path("tools").join(name), script);
     }
 
     fn installation(&self) -> Installation {
@@ -57,7 +94,7 @@ impl Scene {
     }
 
     fn with_gate(home: &Path, gate: Gate) -> Installation {
-        Installation::with_disk(&home.join("data"), &home.join("bin"), Disk::new(gate))
+        Self::with_computer(Self::computer(home), gate)
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -77,7 +114,7 @@ impl Scene {
         let directory = self.path(&format!("releases/{version}"));
         fs::create_dir_all(&directory).unwrap();
         for name in names {
-            write_program(&directory.join(name), &version_script(name, version));
+            write_program(&directory.join(name), version_script(name, version));
         }
         write_manifest(&directory, version, names);
         directory
@@ -96,13 +133,13 @@ impl Scene {
         path
     }
 
-    /// What the operator gets from a command.
+    /// The first line that the operator gets from a command.
     fn runs(&self, name: &str) -> String {
-        let output = Command::new(self.path("bin").join(name))
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|error| panic!("{name} does not start: {error}"));
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        let mut command = Command::new(self.path("bin").join(name));
+        command.arg("--version").stdout(Stdio::piped());
+        let output = start(&mut command).wait_with_output().unwrap();
+        let output = String::from_utf8(output.stdout).unwrap();
+        output.lines().next().unwrap_or_default().to_owned()
     }
 
     fn assert_runs(&self, version: &str) {
@@ -121,18 +158,26 @@ impl Scene {
     }
 }
 
+/// Starts a program that the installer has just written in this process, see
+/// [`write_program`].
+fn start(command: &mut Command) -> Child {
+    loop {
+        match command.spawn() {
+            Ok(child) => return child,
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {}
+            Err(error) => panic!("{command:?} does not start: {error}"),
+        }
+    }
+}
+
 fn version_script(name: &str, version: &str) -> String {
-    format!("#!/bin/sh\necho '{name} {version}'\n")
+    let commit = commit(version);
+    format!("#!/bin/sh\necho '{name} {version}'\necho 'commit {commit}'\n")
 }
 
 /// An invented commit for each version.
 fn commit(version: &str) -> String {
     sha256(version.as_bytes())[..40].to_owned()
-}
-
-fn write_program(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn write_manifest(directory: &Path, version: &str, names: &[&str]) -> Manifest {

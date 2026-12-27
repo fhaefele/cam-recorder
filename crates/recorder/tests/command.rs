@@ -101,7 +101,8 @@ fn help_can_be_asked_for_in_every_usual_way() {
 
 #[test]
 fn the_version_wins_over_a_command() {
-    let expected = concat!("cam-recorder ", env!("CARGO_PKG_VERSION"), "\n");
+    let version = concat!("cam-recorder ", env!("CARGO_PKG_VERSION"));
+    let expected = format!("{version}\ncommit {}\n", "0".repeat(40));
     for arguments in [&["--version"][..], &["-V"], &["-V", "list"]] {
         let output = recorder(arguments);
         assert!(output.status.success());
@@ -115,7 +116,7 @@ fn wrong_arguments_end_with_exit_code_2_and_one_message() {
     assert!(refused(&["check"]).contains("--config <PATH>"));
     assert!(refused(&["list", "--color=red"]).contains("auto, always, never"));
     assert!(refused(&["list", "--config", "x"]).contains("'--config'"));
-    assert!(refused(&["self"]).contains("completion, update"));
+    assert!(refused(&["self"]).contains("completion, status, update, repair, uninstall"));
     assert!(refused(&["inspect"]).contains("<PATH>"));
     // Settings come only from the session file.
     assert!(refused(&["record", "--config", "x", "--fps", "30"]).contains("'--fps'"));
@@ -361,13 +362,17 @@ fn inspect_needs_no_cameras() {
 }
 
 #[test]
-fn an_update_says_that_it_has_no_source_and_changes_nothing() {
+fn an_update_needs_an_installation_and_creates_none() {
+    let home = tempfile::tempdir().unwrap();
     for arguments in [&["self", "update"][..], &["update"]] {
-        let output = recorder(arguments);
+        let mut command = command(arguments);
+        command.env("HOME", home.path()).env_remove("XDG_DATA_HOME");
+        let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let errors = text(&output.stderr);
-        assert!(errors.starts_with("cam-recorder self update: there is no release source yet"));
+        assert!(errors.starts_with("cam-recorder self: error: "), "{errors}");
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
     }
 }
 

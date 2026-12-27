@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # A release runs the same checks.
+  workflow_call:
 
 permissions:
   contents: read
@@ -51,63 +53,12 @@ jobs:
       - run: cargo clippy --locked -p cam-recorder-viewer -p cam-recorder-cli -p cam-recorder-recording -p cam-recorder-run-report -p cam-recorder-model -p cam-recorder-events -p cam-recorder-install -p cam-recorder-web -p cam-recorder-display -p cam-recorder-playback --all-targets -- -D warnings
       - run: cargo test --locked -p cam-recorder-viewer -p cam-recorder-cli -p cam-recorder-recording -p cam-recorder-run-report -p cam-recorder-model -p cam-recorder-events -p cam-recorder-install -p cam-recorder-web -p cam-recorder-display -p cam-recorder-playback
 
-  # The archives of a release. They are only tried here and not published.
+  # The archives of a release. They are only tried here and not kept.
   archive:
-    name: Archive for ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            programs: cam-recorder-viewer cam-recorder-install
-          - os: macos-15
-            target: aarch64-apple-darwin
-            programs: cam-recorder-viewer
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            programs: cam-recorder-viewer
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    env:
-      TARGET: ${{ matrix.target }}
-      PROGRAMS: ${{ matrix.programs }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The first command installs the toolchain of this repository.
-      - run: cargo --version && rustup target add "$TARGET"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-      # Beside the checkout, because the cache restores old files in target/.
-      - name: Build the archive
-        run: |
-          read -ra programs <<< "$PROGRAMS"
-          scripts/build-archive.sh "$TARGET" ../archive/new "${programs[@]}"
-      - name: Start the viewer from the archive
-        run: |
-          mkdir ../archive/unpacked
-          tar -xzf ../archive/new/*.tar.gz -C ../archive/unpacked
-          ../archive/unpacked/*/cam-recorder-viewer --version
-      # The container has nothing but busybox, so the programs must bring
-      # everything themselves. The other commit makes it another version.
-      - name: Install, update and uninstall in an empty container
-        if: runner.os == 'Linux'
-        run: |
-          release="target/$TARGET/release"
-          read -ra programs <<< "$PROGRAMS"
-          mkdir ../archive/old
-          "$release/cam-recorder-package" --commit "$(printf '0%.0s' {1..40})" \
-            --output ../archive/old "${programs[@]/#/$release/}"
-          docker run --rm --network none \
-            --volume "$PWD/../archive:/archive:ro" --volume "$PWD/scripts:/scripts:ro" \
-            busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
-            sh -c 'sh /scripts/check-archive.sh /archive/old/*.tar.gz /archive/new/*.tar.gz'
+    name: Archive
+    uses: ./.github/workflows/archive.yml
+    with:
+      days: 0
 
   dependencies:
     name: Dependency licences and advisories
@@ -130,3 +81,14 @@ jobs:
       - run: test "$RESULTS" = "success success success success"
         env:
           RESULTS: ${{ needs.workspace.result }} ${{ needs.viewer.result }} ${{ needs.archive.result }} ${{ needs.dependencies.result }}
+
+  # What the installer finds on the channel main. It also looks whether this whole
+  # run has passed. Built again instead of taken from above, so that nothing is
+  # stored before all checks have passed. GitHub stores files for 90 days at most.
+  main-build:
+    name: Main build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: ci
+    uses: ./.github/workflows/archive.yml
+    with:
+      days: 90
