@@ -23,7 +23,7 @@ pub(crate) const COUNTER_SPREAD_NS: i128 = 10_000;
 /// that is up to a seventh too fast or a ninth too slow. The kernel lets a program that sets
 /// the clock change its rate by up to 10.05 %. So much tolerance costs little, because the
 /// time from a frame to a reading is short whenever the comparison is tight.
-const HOST_CLOCK_TOLERANCE: i128 = 8;
+pub(crate) const HOST_CLOCK_TOLERANCE: i128 = 8;
 
 /// The least time on the clock of the transfers if the host measured this one. Both
 /// times and the tolerance are rounded to 1 ns.

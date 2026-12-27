@@ -33,9 +33,11 @@ proptest! {
     #[test]
     fn counts_agree_only_if_every_pulse_has_its_frames(
         baseline in 0..WRAP,
-        // Pulses since the reading before, and whether this one shows a wrong value.
+        // Pulses since the reading before, how many quarters of a period more it took, and
+        // whether this one shows a wrong value.
         readings in prop::collection::vec(
-            (prop_oneof![4 => 0..300_u64, 1 => 0..140_000_u64], prop::bool::weighted(0.1)), 1..6),
+            (prop_oneof![4 => 0..300_u64, 1 => 0..140_000_u64, 1 => 32_764..32_768_u64],
+                0..4_u64, prop::bool::weighted(0.1)), 1..6),
         before in prop::collection::vec(0..5_u64, 1..4),
         missing in prop::collection::vec(prop_oneof![3 => Just(0), 1 => 0..3_u64], 3),
     ) {
@@ -45,17 +47,18 @@ proptest! {
         let first = boundary(baseline, &before);
         let mut run = PulseRun::begin(OWN, rig.rate(), &timings, first, now).unwrap();
         let (last, samples) = readings.split_last().unwrap();
-        let time = |pulses: u64| (pulses as f64 * 1e9 / RATE_HZ) as u64;
-        // The counter may have wrapped if twice the rate and two pulses more reach its range.
-        // The pulses since the last value that can be true decide.
+        let time = |quarters: u64| (quarters as f64 * 1e9 / RATE_HZ / 4.0) as u64;
+        // The counter may have wrapped if twice the rate and nearly two pulses more reach its
+        // range. The time since the last value that can be true decides, whatever is read then.
+        let is_short = |quarters: u64| quarters <= 4 * (WRAP / 2 - 2);
         let (mut pulses, mut pause, mut is_known) = (0, 0, true);
         let mut was_wrong = false;
-        for &(more, is_wrong) in samples {
+        for &(more, quarters, is_wrong) in samples {
             pulses += more;
-            pause += more;
-            now.0 += time(more);
+            pause += 4 * more + quarters;
+            now.0 += time(4 * more + quarters);
             // After two wrong values in a row the counter may have started again.
-            is_known &= 2 * pause + 3 < WRAP && !(was_wrong && is_wrong);
+            is_known &= is_short(pause) && !(was_wrong && is_wrong);
             was_wrong = is_wrong;
             let shown = (baseline + pulses) % WRAP;
             let counted = run.read_pulses(PulseReading {
@@ -69,17 +72,15 @@ proptest! {
                 assert_eq!(contradiction, None);
                 pulses
             });
-            // A value that cannot be true does not show a wrap yet.
-            let is_unnoticed = is_wrong && !run.is_counter_lost();
-            prop_assert!(run.is_counter_lost() != is_known || is_unnoticed);
+            prop_assert_eq!(run.is_counter_lost(), !is_known);
             prop_assert_eq!(counted, (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;
             }
         }
         pulses += last.0;
-        now.0 += time(last.0);
-        is_known &= 2 * (pause + last.0) + 3 < WRAP;
+        now.0 += time(4 * last.0 + last.1);
+        is_known &= is_short(pause + 4 * last.0 + last.1);
         let (mut run, ()) = run.stop_generator(now, || ());
         let frames = before.iter().zip(&missing);
         let received: Vec<_> =

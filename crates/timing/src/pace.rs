@@ -5,13 +5,30 @@
 //! reading to reading. A counter that runs at half the rate would go unnoticed. Both limits
 //! are straight lines, so of all readings the strictest one is enough, and it stays the
 //! strictest until a later one takes its place.
+//!
+//! Which one is the strictest is decided without any rounding. Otherwise each reading could take
+//! the place of a slightly stricter one, and that would add up again.
+
+use std::cmp::Ordering;
 
 use cam_recorder_events::HostNanos;
 
 use crate::{
     FrameRate,
-    tolerances::{COUNTER_SPREAD_NS, at_least, at_most, signed_ns},
+    tolerances::{COUNTER_SPREAD_NS, HOST_CLOCK_TOLERANCE, at_least, at_most, signed_ns},
 };
+
+/// Compares a time that is `factor` times what was measured with the time of so many periods.
+/// Both fractions are a numerator and a denominator. Only years are too long for the products.
+pub(crate) fn compare_exactly(
+    measured_ns: i128,
+    factor: (i128, i128),
+    periods: u64,
+    period_ns: (i128, i128),
+) -> Ordering {
+    let time = (measured_ns * factor.0).saturating_mul(period_ns.1);
+    time.cmp(&(i128::from(periods) * factor.1).saturating_mul(period_ns.0))
+}
 
 /// A pulse that the counter had not shown at some time. All later ones follow at the highest
 /// rate at best.
@@ -41,12 +58,13 @@ impl NotYetShown {
 
     /// The one of both that allows fewer pulses. `later` is from a later reading.
     pub fn stricter(self, rate: FrameRate, later: Self) -> Self {
-        let elapsed_ns = at_most(signed_ns(later.at, self.at));
-        if elapsed_ns >= rate.least_ns(later.pulse - self.pulse) {
-            later
-        } else {
-            self
-        }
+        let elapsed = compare_exactly(
+            signed_ns(later.at, self.at),
+            (HOST_CLOCK_TOLERANCE + 1, HOST_CLOCK_TOLERANCE),
+            later.pulse - self.pulse,
+            rate.shortest_period_ns(),
+        );
+        if elapsed.is_ge() { later } else { self }
     }
 }
 
@@ -80,12 +98,13 @@ impl AlreadyShown {
 
     /// The one of both after which pulses are due sooner. `later` is from a later reading.
     pub fn stricter(self, rate: FrameRate, later: Self) -> Self {
-        let elapsed_ns = at_least(signed_ns(later.by, self.by));
-        if elapsed_ns <= rate.most_ns(later.pulses - self.pulses) {
-            later
-        } else {
-            self
-        }
+        let elapsed = compare_exactly(
+            signed_ns(later.by, self.by),
+            (HOST_CLOCK_TOLERANCE - 1, HOST_CLOCK_TOLERANCE),
+            later.pulses - self.pulses,
+            rate.longest_period_ns(),
+        );
+        if elapsed.is_le() { later } else { self }
     }
 }
 

@@ -95,10 +95,8 @@ impl FrameRate {
 
     /// The most time that this many periods take, rounded up.
     pub(crate) fn most_ns(self, periods: u64) -> i128 {
-        let (numerator, denominator) = self.exact_period_ns();
-        let tolerance = i128::from(RATE_TOLERANCE);
-        let time = i128::from(periods) * numerator * tolerance;
-        time / (denominator * (tolerance - 1)) + 1
+        let (numerator, denominator) = self.longest_period_ns();
+        i128::from(periods) * numerator / denominator + 1
     }
 
     /// The most whole periods that fit into this time.
@@ -109,11 +107,19 @@ impl FrameRate {
         u64::try_from(periods).unwrap_or(u64::MAX)
     }
 
-    /// The period at the highest rate that the generator may really have.
-    fn shortest_period_ns(self) -> (i128, i128) {
+    /// The period at the highest rate that the generator may really have, as numerator and
+    /// denominator.
+    pub(crate) fn shortest_period_ns(self) -> (i128, i128) {
         let (numerator, denominator) = self.exact_period_ns();
         let tolerance = i128::from(RATE_TOLERANCE);
         (numerator * tolerance, denominator * (tolerance + 1))
+    }
+
+    /// The same for the lowest rate.
+    pub(crate) fn longest_period_ns(self) -> (i128, i128) {
+        let (numerator, denominator) = self.exact_period_ns();
+        let tolerance = i128::from(RATE_TOLERANCE);
+        (numerator * tolerance, denominator * (tolerance - 1))
     }
 
     /// The period without any rounding, as numerator and denominator.
@@ -121,7 +127,7 @@ impl FrameRate {
     /// The rate is a number of 53 bits, divided by a power of two between 2^33 and 2^64
     /// for all rates that are accepted. So products with twice the time between any two
     /// timestamps fit into 128 bits.
-    const fn exact_period_ns(self) -> (i128, i128) {
+    pub(crate) const fn exact_period_ns(self) -> (i128, i128) {
         const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
         let bits = self.hz.to_bits();
         let fraction = bits & ((1 << FRACTION_BITS) - 1);
