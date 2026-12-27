@@ -26,13 +26,21 @@ function phase(status) {
 
 function progress(status, commands) {
   if (commands.sending) return 'Sending request…';
-  if (commands.retry) return 'Answer lost. The request may have been accepted.';
-  const op = status.operation;
-  if (!op) return '';
-  // The recorder can complete the Lock command while the fresh history is
-  // still filling. Only the phase tells when the lock has taken effect.
-  if (op.name === 'lock') return '';
-  return [op.name, op.state, op.message].filter(Boolean).join(' · ');
+  // A receipt confirms acceptance only. A second controller may already
+  // have started a different operation by the time our result arrives.
+  const messages = [];
+  if (commands.retry) messages.push('Answer lost. The request may have been accepted.');
+  const latest = status.operation;
+  const own = status.outcome;
+  const describe = operation => [operation.name, operation.state, operation.message].filter(Boolean).join(' · ');
+  // The Lock command can complete before fresh history is available.
+  // Show the actual lock phase instead.
+  if (own && own.name !== 'lock' && own.client === commands.client && own.id === commands.operation?.id
+      && (latest?.client !== own.client || latest?.id !== own.id)) {
+    messages.push('Your request · ' + describe(own));
+  }
+  if (latest && latest.name !== 'lock') messages.push(describe(latest));
+  return messages.join(' — ');
 }
 
 function describe([kind, values]) {

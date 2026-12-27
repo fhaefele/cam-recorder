@@ -88,14 +88,18 @@ export class Region {
     this.card = card;
     this.limits = limits;
     // At 1:1, the bitmap outside the requested crop can be entirely blank.
-    const known = limits && status.cameras.state === 'Verified' && card?.camera.name === name
+    // A changed reversal moves the sensor coordinates with the image.
+    // Old pixels can no longer locate a draft in that coordinate system.
+    const changed = fields.reversalChanged(applied);
+    const known = limits && !changed && status.cameras.state === 'Verified' && card?.camera.name === name
       && matches(card.camera, applied) && !card.isNative && !card.canvas.hidden
       && !card.element.hasAttribute('data-stale');
     canvas.hidden = !known;
     if (!known) {
       this.enabled = false;
       this.drag = null;
-      const reason = !limits ? 'Sensor size unknown.' : card?.isNative
+      const reason = changed ? 'Apply or undo the reversal before drawing.'
+        : !limits ? 'Sensor size unknown.' : card?.isNative
         ? 'Use Fit to draw a region.' : 'Waiting for a live image with verified settings.';
       this.note(reason + ' You can enter the region in sensor pixels.');
       return;

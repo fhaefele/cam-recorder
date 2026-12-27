@@ -139,3 +139,19 @@ fn an_old_read_cannot_replace_a_new_receipt_or_export_a_changed_revision() {
     click(&mut tab, "export");
     tab.wait_for("byId('export-error').textContent.includes('changed during export')");
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_new_controller_cannot_hide_the_result_of_our_apply() {
+    let (_recorder, mut tab) = open();
+    tab.run("edit('camera1.gain_db', 4)");
+    click(&mut tab, "stage-edits");
+    tab.run("window.takeoverOnApply = true");
+    click(&mut tab, "apply");
+    tab.wait_for("byId('operation').textContent.includes('apply · failed · not verified')");
+    assert_eq!(
+        tab.run("byId('operation').textContent.includes('stage · complete')"),
+        true
+    );
+    assert_eq!(tab.run("byId('lock').disabled"), true);
+}

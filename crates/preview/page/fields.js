@@ -116,8 +116,12 @@ class Field {
     if (!keep) this.value = value(status.draft);
     const applied = show(value(status.applied));
     const saved = show(value(status.saved));
-    this.note.textContent = applied === saved
-      ? `Applied & saved ${applied}` : `Applied ${applied} · saved ${saved}`;
+    if (status.file.state === 'Unknown') {
+      this.note.textContent = `Applied ${applied} · last known file ${saved}`;
+    } else {
+      this.note.textContent = applied === saved
+        ? `Applied & saved ${applied}` : `Applied ${applied} · saved ${saved}`;
+    }
   }
 }
 
@@ -163,6 +167,12 @@ export class Fields {
     if (!this.cameras.has(name) || name === this.selected) return;
     this.selected = this.choices.value = name;
     for (const [camera, {group, region}] of this.cameras) group.hidden = region.hidden = camera !== name;
+  }
+
+  reversalChanged(applied) {
+    return this.fields.some(field => field.camera === this.selected
+      && ['reverse_horizontal', 'reverse_vertical'].includes(field.name)
+      && field.value !== applied[field.name]);
   }
 
   get region() {

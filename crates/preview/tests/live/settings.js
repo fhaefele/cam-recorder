@@ -69,7 +69,12 @@
       state.draft = request.stage;
       state.has_unapplied_changes = true;
     }
-    if (request === 'apply') {
+    if (request === 'apply' && window.takeoverOnApply) {
+      state.controller = 'other';
+      state.operation = {client: 'other', id, name: 'stage', state: 'complete'};
+      state.outcome = {client, id, name: 'apply', state: 'failed', message: 'not verified'};
+      state.cameras = {state: 'Unverified', message: 'restoration failed'};
+    } else if (request === 'apply') {
       state.applied = state.draft;
       state.has_unapplied_changes = false;
       state.has_unsaved_changes = true;
