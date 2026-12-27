@@ -195,10 +195,9 @@ fn check_camera_order(camera: &Camera, is_valid: bool, evidence: Option<&[Object
 
 fn explains_jumps(evidence: &[Object], camera: &Camera, ids: &[u64], counter: &Counter) -> bool {
     let of_camera = || evidence.iter().filter(|entry| is_about(entry, camera));
-    // The recorder saw that the numbers are wrong.
-    if of_camera().any(|entry| !entry.contains_key("expected_frame_id") && has_neighbours(entry)) {
-        return true;
-    }
+    // The recorder saw that these numbers do not follow each other.
+    let mismatches = of_camera().filter(|entry| !entry.contains_key("expected_frame_id"));
+    let mismatches: BTreeSet<_> = mismatches.filter_map(neighbours).collect();
     let losses = || of_camera().filter(|entry| entry["kind"].as_str().is_some_and(is_frame_loss));
     let lost = losses().filter_map(lost_frame_id);
     let lost: BTreeSet<_> = lost.filter(|&id| counter.has(id)).collect();
@@ -208,6 +207,9 @@ fn explains_jumps(evidence: &[Object], camera: &Camera, ids: &[u64], counter: &C
     let lost_without_id = losses().filter(|entry| lost_frame_id(entry).is_none());
     let mut lost_without_id = lost_without_id.count() as i128;
     ids.windows(2).all(|pair| {
+        if mismatches.contains(&(pair[0], pair[1])) {
+            return true;
+        }
         let Some(step) = counter.step(pair[0], pair[1]) else {
             return false;
         };
@@ -222,10 +224,10 @@ fn explains_jumps(evidence: &[Object], camera: &Camera, ids: &[u64], counter: &C
     })
 }
 
-fn has_neighbours(entry: &Object) -> bool {
-    ["previous_frame_id", "next_frame_id"]
-        .iter()
-        .all(|name| entry.get(*name).is_some_and(|id| id.is_u64()))
+/// The numbers of the frames around a gap or another jump.
+fn neighbours(entry: &Object) -> Option<(u64, u64)> {
+    let id = |name| entry.get(name).and_then(|id| id.as_u64());
+    id("previous_frame_id").zip(id("next_frame_id"))
 }
 
 /// The ID that a lost frame had or that would have been next.
@@ -459,15 +461,13 @@ impl Loss {
         if entry["source"].as_str() != counter.evidence_source {
             return Err("loss evidence contradicts identifier provenance".into());
         }
-        let id = |name| entry.get(name).and_then(|id| id.as_u64());
         let lost = lost_frame_id(entry)
             .filter(|&lost| counter.has(lost))
             .ok_or("failed observation has no placeable frame identifier")?;
         let position = counter.position(lost);
         let reported = entry.get("reported_by_transport") != Some(&false.into());
         if !reported {
-            let neighbours = id("previous_frame_id").zip(id("next_frame_id"));
-            let between = neighbours.is_some_and(|(before, after)| {
+            let between = neighbours(entry).is_some_and(|(before, after)| {
                 counter.position(before) < position && position < counter.position(after)
             });
             if !between {
@@ -622,6 +622,7 @@ mod tests {
             ),
             (vec![501, 504], json!([unnumbered, lost(0, 503)])),
             (vec![502, 9], json!([mismatch])),
+            (vec![501, 502, 9, 10], json!([mismatch])),
         ];
         for (ids, evidence) in sound {
             assert_eq!(check(SDK_DMA_NUMBER, &ids, evidence), Ok(()), "{ids:?}");
@@ -633,6 +634,9 @@ mod tests {
             // This explains the first jump only.
             (vec![501, 503, 506], json!([gap(0, 502, 501, 503)])),
             (vec![501, 503, 505], json!([unnumbered])),
+            // So does this.
+            (vec![500, 502, 9], json!([mismatch])),
+            (vec![502, 9, 11], json!([mismatch])),
             (vec![502, 501], json!([elsewhere])),
             (vec![501, 501], json!([elsewhere])),
         ];
@@ -655,6 +659,25 @@ mod tests {
             let result = check(CXP_SOURCE_TAG, &[65534, 1], evidence);
             assert_eq!(result, Err(JUMP.into()));
         }
+    }
+
+    /// The recorder names the frames around the jump, also if one was lost.
+    #[test]
+    fn a_counter_can_start_again_at_a_lost_frame() {
+        let evidence = json!([
+            {"kind": "failed_buffer", "source": "framegrabber_sdk", "camera_id": "SYN-0",
+             "frame_id": 9},
+            {"kind": "counter_mismatch", "source": "framegrabber_sdk", "camera_id": "SYN-0",
+             "previous_frame_id": 502, "next_frame_id": 9},
+        ]);
+        let mut contents = recording(SDK_DMA_NUMBER, false, &[&[501, 502, 10, 11]], evidence);
+        let camera = &mut contents.cameras[0];
+        camera.accounting = Some(Attributes::default());
+        camera.observations.frame_ids = vec![501, 502, 9, 10, 11];
+        assert_eq!(first_order(&contents), Ok(()));
+        assert!(Timeline::new(&contents).is_err());
+        contents.cameras[0].observations.frame_ids = vec![501, 502, 8, 10, 11];
+        assert!(first_order(&contents).is_err());
     }
 
     /// The next tag after 501 is 502, and this has the same lower 16 bits.
