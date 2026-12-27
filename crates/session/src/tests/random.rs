@@ -138,6 +138,7 @@ fn story() -> impl Strategy<Value = Story> {
                     keys_ms: time.1,
                     stop_ms: time.2,
                     troubles,
+                    replacements: vec![],
                     pauses_us,
                     disk,
                     disk_hangs_ms,

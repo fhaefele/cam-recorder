@@ -20,6 +20,15 @@ use crate::{
 impl Core {
     pub(super) fn stopped(&mut self, result: Result<Box<CaptureEnd>, CameraError>) {
         self.capture.resources = Some(resources::read(&self.processes));
+        if self.managed
+            && let Ok(end) = &result
+            && let Err(error) = end
+                .triggers_stopped
+                .as_ref()
+                .and(end.acquisition_stopped.as_ref())
+        {
+            self.fail(ErrorType::Hardware, format!("Camera stop failed: {error}"));
+        }
         match (self.capture.phase, result) {
             // Somebody has stopped the session in the meantime. Nothing was accepted.
             (Phase::Restarting, Ok(end)) if self.is_stopping() => {
@@ -33,17 +42,10 @@ impl Core {
                 let id = CaptureId(self.capture.id.0 + 1);
                 let settings = self.plan.revision.settings();
                 self.capture = Capture::new(id, &self.cameras, settings, self.now);
+                self.capture.retried = true;
                 self.start_capture();
             }
             (Phase::Stopping, Ok(end)) => {
-                if self.managed
-                    && let Err(error) = end
-                        .triggers_stopped
-                        .as_ref()
-                        .and(end.acquisition_stopped.as_ref())
-                {
-                    self.fail(ErrorType::Hardware, format!("Camera stop failed: {error}"));
-                }
                 self.capture_ended(&end);
                 if let Err(error) = &end.acquisition_stopped {
                     // Closing the cameras is the next step anyway, and it tries this again.
@@ -90,6 +92,10 @@ impl Core {
     /// Judges what the pulses, the images and the board have counted.
     fn capture_ended(&mut self, end: &CaptureEnd) {
         self.capture.early.clear();
+        if !self.capture.selecting {
+            self.capture.phase = Phase::Ended;
+            return;
+        }
         let mut found = Vec::new();
         let unread = if end.has_last_counters {
             self.capture.counters.unread(&self.cameras)
@@ -114,6 +120,9 @@ impl Core {
     fn end_acquisition(&mut self, counts: Result<QuietBoundary, String>, mut found: Vec<Found>) {
         self.capture.phase = Phase::Ended;
         let capture = self.capture.id;
+        if !self.capture.selecting {
+            return;
+        }
         let Some(selector) = &mut self.selector else {
             return;
         };
@@ -249,7 +258,7 @@ impl Core {
             self.found(vec![fault]);
             // Nobody could tell the camera process to stop, but its images have ended. Without
             // this the comparison would wait for more of them.
-            if let Some(selector) = &mut self.selector {
+            if let Some(selector) = self.selector.as_mut().filter(|_| self.capture.selecting) {
                 selector.stop_generator(self.now, || ());
             }
             self.end_acquisition(Err(reason), Vec::new());

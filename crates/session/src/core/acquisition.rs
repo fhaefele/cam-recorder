@@ -17,12 +17,12 @@ use cam_recorder_events::{
 };
 use cam_recorder_model::CameraName;
 use cam_recorder_requests::{FrontInput, MonotonicNanos as RequestNanos};
-use cam_recorder_segments::{AcquisitionStart, Selector};
+use cam_recorder_segments::{AcquisitionStart, NotReady, Selector};
 use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CaptureId, PulseReading, QuietBoundary,
 };
 
-use super::{CameraOrder, Core, Effect, faults::Found};
+use super::{CameraOrder, Core, Disposition, Effect, faults::Found};
 use crate::{
     counters::Counters,
     groups::{self, Deliveries},
@@ -52,6 +52,11 @@ enum Phase {
 pub(crate) struct Capture {
     pub id: CaptureId,
     phase: Phase,
+    /// Until Started, the selector may still hold the previous comparison.
+    selecting: bool,
+    retried: bool,
+    history_at: Option<HostNanos>,
+    last_pulses: Option<HostNanos>,
     pub deliveries: Deliveries,
     pub counters: Counters,
     /// What arrived before the counts from before the first pulse, in this order.
@@ -81,7 +86,7 @@ pub struct Pauses {
     pub between_groups: Duration,
     /// From the arrival of a group to the moment at which the session took it.
     pub before_a_group: Duration,
-    last_group: Option<HostNanos>,
+    pub(super) last_group: Option<HostNanos>,
 }
 
 impl Pauses {
@@ -158,6 +163,10 @@ impl Capture {
         Self {
             id,
             phase: Phase::Waiting,
+            selecting: false,
+            retried: false,
+            history_at: None,
+            last_pulses: None,
             deliveries: Deliveries::new(cameras),
             counters: Counters::new(cameras),
             early: Vec::new(),
@@ -183,6 +192,10 @@ impl Capture {
             self.phase,
             Phase::Starting | Phase::Running | Phase::Restarting
         )
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.phase == Phase::Waiting
     }
 
     pub fn has_ended(&self) -> bool {
@@ -213,11 +226,63 @@ impl Capture {
 
     /// What comes after the end, or from a capture that is given up, belongs to no recording.
     fn takes_evidence(&self) -> bool {
-        matches!(self.phase, Phase::Running | Phase::Stopping)
+        self.selecting && matches!(self.phase, Phase::Running | Phase::Stopping)
     }
 }
 
 impl Core {
+    pub(super) fn filling(&self) -> bool {
+        self.disposition == Disposition::Recovering
+            && self.capture.is_wanted()
+            && self.faults.is_empty()
+            && !self.capture.is_lost()
+    }
+
+    pub(super) fn waiting_for_slot(&self) -> bool {
+        let capacity = self.capacity();
+        self.filling()
+            && self.capture.history_at.is_some()
+            && capacity.outstanding_segments == capacity.recording_capacity.get()
+    }
+
+    pub(super) fn note_history(&mut self) {
+        if self.filling()
+            && self.capture.selecting
+            && self.capture.history_at.is_none()
+            && self.selector.as_ref().is_some_and(Selector::history_ready)
+        {
+            self.capture.history_at = Some(self.capture.deliveries.last_received);
+        }
+    }
+
+    /// Only when the camera queue is empty. Later groups keep refreshing the
+    /// history, but the counters need cover only its first full boundary.
+    pub(super) fn reopen(&mut self) {
+        let Some(at) = self.capture.history_at else {
+            return;
+        };
+        if !self.filling()
+            || !self.capture.watches_input()
+            || !self.pulse.is_idle()
+            || self.capture.last_pulses <= Some(at)
+            || self.capture.counters.counted_until() <= Some(at)
+            || self.capture.counters.unread(&self.cameras).is_some()
+        {
+            return;
+        }
+        let Some(selector) = &mut self.selector else {
+            return;
+        };
+        match selector.reopen(self.now) {
+            Ok(()) => {
+                self.disposition = Disposition::Recording;
+                self.ready_since = Some(self.now);
+            }
+            Err(NotReady::HistoryNotFull | NotReady::NoFreeSlot) => {}
+            Err(error) => self.fail(ErrorType::Acquisition, error.to_string()),
+        }
+    }
+
     pub(super) fn start_capture(&mut self) {
         if self.is_stopping() {
             self.capture.phase = Phase::Ended;
@@ -260,14 +325,14 @@ impl Core {
         });
         let effects = &mut self.effects;
         let mut send = || effects.push_back(Effect::Cameras(order));
-        match &mut self.selector {
+        match self.selector.as_mut().filter(|_| self.capture.selecting) {
             Some(selector) => selector.stop_generator(self.now, send),
             None => send(),
         }
     }
 
     pub(super) fn capture_event(&mut self, event: CameraEvent) {
-        let is_early = self.selector.is_none()
+        let is_early = !self.capture.selecting
             && matches!(self.capture.phase, Phase::Starting | Phase::Stopping);
         match event {
             CameraEvent::Started(result) => self.started(result),
@@ -322,12 +387,16 @@ impl Core {
                 return;
             }
         };
+        if self.capture.phase == Phase::Stopping && self.selector.is_some() {
+            self.capture.early.clear();
+            return;
+        }
         if let Err(reason) = self.begin_selection(&start.boundaries) {
             self.capture.early.clear();
             match self.capture.phase {
                 // Nothing was accepted, so nothing needs the counts.
                 Phase::Stopping => {}
-                _ if self.capture.id == CaptureId(1) => {
+                _ if !self.capture.retried => {
                     self.capture.phase = Phase::Restarting;
                     self.order_stop();
                     self.notices.push(format!(
@@ -361,6 +430,12 @@ impl Core {
             baseline,
             baseline_read: self.capture.ordered,
         };
+        self.capture.pulses_before = pulses;
+        if let Some(selector) = &mut self.selector {
+            selector.restart(start).map_err(|error| error.to_string())?;
+            self.capture.selecting = true;
+            return Ok(());
+        }
         let mut selector = Selector::new(
             self.cameras.ids.clone(),
             self.capacity().recording_capacity,
@@ -369,7 +444,7 @@ impl Core {
             start,
         )
         .map_err(|error| error.to_string())?;
-        self.capture.pulses_before = pulses;
+        self.capture.selecting = true;
         if self.is_stopping() {
             selector.stop();
         }
@@ -454,6 +529,7 @@ impl Core {
         // An error proves nothing. If no better reading comes, the watch notices that.
         if let Ok(fault) = result {
             self.capture.watch.pulses = self.capture.watch.worked;
+            self.capture.last_pulses = Some(HostNanos(reading.began.0));
             self.found(fault.into_iter().map(Found::applied).collect());
         }
     }
@@ -577,7 +653,10 @@ impl Core {
     }
 
     fn front_samples(&mut self, samples: &[InputSample]) {
-        self.capture.watches_input |= !samples.is_empty();
+        if samples.is_empty() {
+            return;
+        }
+        self.capture.watches_input = true;
         self.capture.watch.input = self.capture.watch.worked;
         for sample in samples {
             let sample = cam_recorder_requests::InputSample {

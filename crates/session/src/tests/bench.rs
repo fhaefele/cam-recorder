@@ -81,6 +81,7 @@ pub struct Story {
     pub keys_ms: Vec<u64>,
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
+    pub replacements: Vec<Vec<Trouble>>,
     /// How long the recorder does other things before it looks at the messages again.
     /// So long the session needs between the last message and its decisions.
     pub late_us: u64,
@@ -112,6 +113,7 @@ impl Default for Story {
             keys_ms: vec![0],
             stop_ms: 1000,
             troubles: vec![],
+            replacements: vec![],
             late_us: 0,
             busy_ms: 0,
             boundary_timeout_ms: 1000,
@@ -276,7 +278,13 @@ pub fn play(story: &Story) -> Done {
     };
     let mut bench = Bench {
         now: START,
-        core: Core::new(plan, pool.bytes(), std::process::id(), HostNanos(START)).unwrap(),
+        core: Core::new(
+            plan.clone(),
+            pool.bytes(),
+            std::process::id(),
+            HostNanos(START),
+        )
+        .unwrap(),
         cameras: Cameras::new(
             names,
             pool,
@@ -302,17 +310,18 @@ pub fn play(story: &Story) -> Done {
         watches_inputs: !story.front,
         was_accused: false,
     };
-    for body in begin {
-        bench.core.announce(body, HostNanos(START));
+    bench.core.managed = !story.replacements.is_empty();
+    for body in &begin {
+        bench.core.announce(body.clone(), HostNanos(START));
     }
     bench.core.begin(HostNanos(START));
     bench.perform(true);
-    bench.capture(story);
-    bench.finish(directory, root)
+    bench.capture(story, &plan, &begin).finish(directory, root)
 }
 
 impl Bench {
-    fn capture(&mut self, story: &Story) {
+    fn capture(mut self, story: &Story, plan: &Plan, begin: &[EventBody]) -> Self {
+        let mut replacements = story.replacements.iter();
         let requests = story.requests_ms.iter().zip(story.keys_ms.iter().cycle());
         let requests = requests.map(|(&ms, key)| (ms + key, ms, None));
         let mut inputs: Vec<_> = requests.collect();
@@ -374,7 +383,55 @@ impl Bench {
             }
             self.disk_works(false);
             self.perform(true);
+            if self.core.can_close_cameras()
+                && self.core.disposition == crate::Disposition::Recovering
+                && let Some(troubles) = replacements.next()
+            {
+                let now = HostNanos(self.now);
+                self.core.cameras_closed(
+                    Closed {
+                        frame_triggers_stopped: Some(true),
+                        acknowledgement: AcknowledgementOutput::Low,
+                    },
+                    now,
+                );
+                self.perform(false);
+                assert_eq!(self.core.disposition, crate::Disposition::Recovering);
+                let ids = plan
+                    .revision
+                    .settings()
+                    .cameras
+                    .iter()
+                    .map(|(&name, camera)| (name, camera.hardware_id.clone()))
+                    .collect();
+                self.core
+                    .restart(
+                        &plan.opened,
+                        std::process::id(),
+                        Some(&ids),
+                        &plan.route,
+                        now,
+                    )
+                    .unwrap();
+                let names = plan.opened.cameras.keys().copied().collect();
+                let pool = self.cameras.pool;
+                pool.reclaim_granted();
+                self.cameras =
+                    Cameras::new(names, pool, troubles.clone(), story.report_every_us * 1000);
+                self.last_boundary = None;
+                self.groups_taken = 0;
+                self.watches_inputs = !story.front;
+                for mut body in begin.iter().skip(1).cloned() {
+                    if let EventBody::Startup(startup) = &mut body {
+                        startup.capacity = self.core.capacity();
+                    }
+                    self.core.announce(body, now);
+                }
+                self.core.begin(now);
+                self.perform(true);
+            }
         }
+        self
     }
 
     fn finish(mut self, directory: PathBuf, root: tempfile::TempDir) -> Done {
@@ -482,7 +539,11 @@ impl Bench {
             // request begins.
             let first = match self.last_boundary {
                 Some(boundary) => boundary + 1 + self.window.post as usize,
-                None => self.cameras.first_group,
+                None => {
+                    let rate = cam_recorder_timing::FrameRate::from_hz(200.0).unwrap();
+                    self.cameras.first_group
+                        + cam_recorder_timing::PulseRun::settling_groups(rate) as usize
+                }
             };
             let (_, is_full) = self.cameras.groups[first + self.window.pre as usize - 1];
             assert!(

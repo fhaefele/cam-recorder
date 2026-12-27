@@ -54,6 +54,13 @@ impl Revision {
         &self,
         requested: Option<&BTreeMap<CameraName, String>>,
     ) -> Result<(), PlanError> {
+        if let Some(extra) = requested
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .find(|name| !self.settings().cameras.contains_key(name))
+        {
+            return Err(PlanError::OtherCameras(*extra));
+        }
         let cameras = self.settings().cameras.iter();
         for (name, camera) in cameras {
             let requested = requested.and_then(|cameras| cameras.get(name));
@@ -136,6 +143,31 @@ pub(crate) struct Cameras {
 }
 
 impl Cameras {
+    pub fn reopened(revision: &Revision, first: &Opened, next: &Opened) -> Result<Self, PlanError> {
+        if first.board != next.board
+            || first.generator != next.generator
+            || first.cameras.len() != next.cameras.len()
+            || next.cameras.len() != revision.settings().cameras.len()
+            || first.applied.cameras.keys().ne(next.applied.cameras.keys())
+        {
+            return Err(PlanError::ChangedHardware);
+        }
+        for (name, old) in &first.cameras {
+            let new = next
+                .cameras
+                .get(name)
+                .ok_or(PlanError::OtherCameras(*name))?;
+            if old.model != new.model
+                || old.connector != new.connector
+                || old.channel != new.channel
+                || old.driver_buffers != new.driver_buffers
+            {
+                return Err(PlanError::ChangedHardware);
+            }
+        }
+        Self::new(revision, next)
+    }
+
     pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
         let settings = revision.settings();
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
@@ -190,6 +222,8 @@ impl Cameras {
 #[derive(Debug)]
 pub enum PlanError {
     Timing(InvalidTiming),
+    ChangedHardware,
+    NotRecovering,
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
     /// The images of this camera would be stored under the hardware ID of another one.
@@ -207,6 +241,10 @@ pub enum PlanError {
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ChangedHardware => {
+                f.write_str("the board, camera group or acknowledgement route changed")
+            }
+            Self::NotRecovering => f.write_str("the session cannot start another acquisition"),
             Self::Timing(error) => error.fmt(f),
             Self::OtherCameras(camera) => {
                 write!(f, "{camera} is not both in the settings and open")

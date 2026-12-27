@@ -59,8 +59,10 @@ impl Core {
         // Without the front input the session is not armed, also not for a key.
         let is_watching = !self.gate_closed() && self.capture.watches_input();
         let Some(selector) = self.selector.as_mut().filter(|_| is_watching) else {
-            let reason = if self.gate_closed() {
+            let reason = if self.is_stopping() {
                 RejectionReason::ShuttingDown
+            } else if self.waiting_for_slot() {
+                RejectionReason::WriterBusy
             } else {
                 RejectionReason::NotArmed
             };

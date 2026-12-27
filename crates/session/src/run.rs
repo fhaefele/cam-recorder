@@ -7,12 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_protocol::MonotonicNanos;
-use cam_recorder_camera_supervisor::{CameraProcess, CleanUpEnd, End, Outputs};
+use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseReport};
+use cam_recorder_camera_supervisor::{CameraProcess, CleanUpEnd, End, Exit, Outputs};
 use cam_recorder_events::{
-    AcknowledgementOutput, ErrorType, Event, EventBody, HostNanos, SessionLog,
+    AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
+    SessionLog,
 };
-use cam_recorder_images::ImagePool;
+use cam_recorder_images::{ImagePool, PoolId};
 use cam_recorder_output::RunDirectory;
 use cam_recorder_requests::Input;
 
@@ -66,6 +67,7 @@ enum Work {
 /// 4. [`finish`](Self::finish) waits for the writers.
 pub struct Session<S> {
     core: Core,
+    pool: Option<PoolId>,
     sink: S,
     files: Files,
     writers: Writers,
@@ -112,6 +114,7 @@ impl<S: EventSink> Session<S> {
         let pool_bytes = process.pool().map_or(0, ImagePool::bytes);
         Ok(Self {
             limits: plan.limits.clone(),
+            pool: process.pool().map(ImagePool::id),
             core: Core::new(plan, pool_bytes, process.id(), now())?,
             sink,
             files: files.map_err(PlanError::Thread)?,
@@ -150,7 +153,20 @@ impl<S: EventSink> Session<S> {
     ///
     /// This does not wait for the writers, so the hardware is safe before the disk is.
     pub fn capture(&mut self, mut process: CameraProcess<'_>, inputs: &Receiver<Input>) -> Ended {
-        let run = AssertUnwindSafe(|| self.run(&mut process, inputs));
+        let run = AssertUnwindSafe(|| {
+            if self.core.managed
+                && (!self.core.may_start(process.id())
+                    || self.pool.is_none()
+                    || process.pool().map(ImagePool::id) != self.pool)
+            {
+                self.fail(Problem {
+                    kind: ErrorType::Hardware,
+                    message: "Unexpected camera process or image pool".into(),
+                });
+                return;
+            }
+            self.run(&mut process, inputs)
+        });
         if let Err(panic) = catch_unwind(run) {
             let reason = format!("internal error: {}", message(&*panic));
             self.core.camera_failed(&reason, false, now());
@@ -268,6 +284,72 @@ impl<S: EventSink> Session<S> {
         }
     }
 
+    /// After capture and Supervisor::settle. Returns the same pool, with all writer
+    /// leases intact, only when another opening is allowed.
+    pub fn retire(
+        &mut self,
+        ended: &mut Ended,
+        clean_up: Option<&CleanUpEnd>,
+    ) -> Result<Option<ImagePool>, Problem> {
+        let end = &ended.process;
+        let reusable = end
+            .pool
+            .as_ref()
+            .is_some_and(|pool| Some(pool.id()) == self.pool && pool.usage().granted == 0);
+        let problem = if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
+            Some("Camera release or process exit did not establish a safe restart")
+        } else if self.disposition() == Disposition::Recovering && !reusable {
+            Some("The original image pool was not returned with all grants reclaimed")
+        } else {
+            None
+        };
+        let problem = problem.map(|message| Problem {
+            kind: ErrorType::Hardware,
+            message: message.into(),
+        });
+        if let Some(problem) = &problem {
+            self.fail(problem.clone());
+        }
+        self.core.cameras_closed(closed(ended, clean_up), now());
+        self.perform(None);
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
+        Ok(if self.disposition() == Disposition::Recovering {
+            ended.process.pool.take()
+        } else {
+            None
+        })
+    }
+
+    /// Check the newly opened group against the original before handing over the
+    /// pool. Only capture starts the pulses.
+    pub fn restart(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+    ) -> Result<(), PlanError> {
+        let result = self.core.restart(
+            opened,
+            process.id(),
+            process.requested_cameras(),
+            route,
+            now(),
+        );
+        if let Err(error) = &result {
+            self.fail(Problem {
+                kind: ErrorType::Hardware,
+                message: error.to_string(),
+            });
+        }
+        result
+    }
+
+    pub fn capacity(&self) -> Capacity {
+        self.core.capacity()
+    }
+
     /// Waits for the recordings that are still being written, and ends the log.
     ///
     /// `clean_up` is what the supervisor has [done](cam_recorder_camera_supervisor::Supervisor::settle)
@@ -275,6 +357,17 @@ impl<S: EventSink> Session<S> {
     pub fn finish(mut self, ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Report {
         self.core.cameras_closed(closed(ended, clean_up), now());
         self.perform(None);
+        self.finish_retired()
+    }
+
+    /// Drain all writers once, after the last retirement.
+    pub fn finish_retired(mut self) -> Report {
+        if self.disposition() == Disposition::Recovering {
+            self.fail(Problem {
+                kind: ErrorType::Acquisition,
+                message: "Camera recovery ended before completion".into(),
+            });
+        }
         self.wait_for_writers();
         self.check_location();
         self.core.finish(now());
@@ -349,6 +442,30 @@ fn send(process: &mut CameraProcess<'_>, order: CameraOrder) -> Result<(), Strin
     sent.map_err(|error| error.to_string())
 }
 
+fn safe_release(
+    exit: Exit,
+    outputs: Outputs,
+    release: Option<&ReleaseReport>,
+    cleanup: Option<&CleanUpEnd>,
+) -> bool {
+    let complete = |report: &ReleaseReport| report.outputs_are_safe() && report.released.is_ok();
+    match exit {
+        Exit::StillRunning
+        | Exit::Reason(
+            ExitReason::Panicked
+            | ExitReason::ImageMemory
+            | ExitReason::WrongMessage
+            | ExitReason::OtherVersion
+            | ExitReason::OutputsUnknown,
+        ) => false,
+        _ if release.is_some() => outputs == Outputs::Safe && release.is_some_and(complete),
+        _ => {
+            outputs == Outputs::Unknown
+                && cleanup.is_some_and(|end| end.report.as_ref().is_ok_and(complete))
+        }
+    }
+}
+
 /// What is known about the outputs.
 fn closed(ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Closed {
     let is_safe = match ended.process.outputs {
@@ -373,4 +490,60 @@ fn closed(ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Closed {
 
 fn now() -> HostNanos {
     HostNanos(MonotonicNanos::now().0)
+}
+
+#[test]
+fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
+    let report = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    };
+    let cleanup = CleanUpEnd {
+        report: Ok(report.clone()),
+        output: Default::default(),
+    };
+    let died = Exit::Signal(9);
+    assert!(safe_release(died, Outputs::Unknown, None, Some(&cleanup)));
+    assert!(!safe_release(died, Outputs::Unknown, None, None));
+    assert!(!safe_release(
+        died,
+        Outputs::Untouched,
+        None,
+        Some(&cleanup)
+    ));
+    assert!(safe_release(
+        Exit::Reason(ExitReason::Finished),
+        Outputs::Safe,
+        Some(&report),
+        None
+    ));
+    for exit in [
+        Exit::StillRunning,
+        Exit::Reason(ExitReason::Panicked),
+        Exit::Reason(ExitReason::ImageMemory),
+        Exit::Reason(ExitReason::WrongMessage),
+    ] {
+        assert!(!safe_release(exit, Outputs::Unknown, None, Some(&cleanup)));
+    }
+    for i in 0..3 {
+        let mut bad = report.clone();
+        let failed = [
+            &mut bad.triggers_stopped,
+            &mut bad.acknowledgement_low,
+            &mut bad.released,
+        ];
+        *failed[i] = Err(cam_recorder_camera_protocol::CameraError::failed("failure"));
+        assert!(!safe_release(
+            died,
+            Outputs::Safe,
+            Some(&bad),
+            Some(&cleanup)
+        ));
+        let failed = CleanUpEnd {
+            report: Ok(bad),
+            output: Default::default(),
+        };
+        assert!(!safe_release(died, Outputs::Unknown, None, Some(&failed)));
+    }
 }

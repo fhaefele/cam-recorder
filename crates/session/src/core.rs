@@ -13,7 +13,7 @@ mod requests;
 
 use std::{collections::VecDeque, num::NonZeroU64};
 
-use cam_recorder_camera_protocol::{CameraError, StartCapture, StopCapture};
+use cam_recorder_camera_protocol::{CameraError, Opened, StartCapture, StopCapture};
 use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{
     AcknowledgementOutput, CameraTiming, Capacity, ErrorType, Event, EventBody, Fault, HostNanos,
@@ -258,6 +258,40 @@ impl Core {
         self.advance(now);
         self.capture_closed(closed);
         self.settle();
+        if self.disposition == Disposition::Recovering {
+            self.acquisition = self
+                .acquisition
+                .checked_add(1)
+                .expect("acquisition number overflow");
+        }
+    }
+
+    pub fn restart(
+        &mut self,
+        opened: &Opened,
+        process: u32,
+        names: Option<&std::collections::BTreeMap<cam_recorder_model::CameraName, String>>,
+        route: &cam_recorder_events::AcknowledgementRoute,
+        now: HostNanos,
+    ) -> Result<(), PlanError> {
+        self.advance(now);
+        if self.disposition != Disposition::Recovering || self.closed.is_none() {
+            return Err(PlanError::NotRecovering);
+        }
+        if !route.validated || route != &self.plan.route {
+            return Err(PlanError::ChangedHardware);
+        }
+        self.plan.revision.check_names(names)?;
+        self.cameras = Cameras::reopened(&self.plan.revision, &self.plan.opened, opened)?;
+        self.processes[1] = process;
+        let id = CaptureId(self.capture.id.0 + 1);
+        self.capture = Capture::new(id, &self.cameras, self.plan.revision.settings(), self.now);
+        self.pauses.last_group = None;
+        self.faults.clear();
+        self.kept.clear();
+        self.shown = None;
+        self.closed = None;
+        Ok(())
     }
 
     pub fn input(&mut self, input: Input, now: HostNanos) {
@@ -304,6 +338,7 @@ impl Core {
         self.advance(now);
         // A request whose time is over must not be accepted although everything is there now.
         self.expire_pending();
+        self.reopen();
         self.decide_pending();
         self.settle();
     }
@@ -324,6 +359,12 @@ impl Core {
         self.advance(now);
         self.fail(problem.kind, problem.message);
         self.settle();
+    }
+
+    pub fn may_start(&self, process: u32) -> bool {
+        self.closed.is_none()
+            && self.processes[1] == process
+            && (self.capture.waiting() || self.is_stopping())
     }
 
     pub fn camera_lost(&self) -> bool {
@@ -495,6 +536,7 @@ impl Core {
         self.hand_over();
         self.permit();
         self.free_slots();
+        self.note_history();
         self.watch_history();
         self.show_state();
         self.report_handoffs();
@@ -517,7 +559,7 @@ impl Core {
         }
     }
 
-    fn capacity(&self) -> Capacity {
+    pub fn capacity(&self) -> Capacity {
         match &self.selector {
             Some(selector) => selector.capacity(),
             None => {
@@ -531,6 +573,13 @@ impl Core {
     }
 
     fn state(&self) -> Option<LifecycleState> {
+        if self.filling() {
+            return Some(if self.waiting_for_slot() {
+                LifecycleState::WriterBusy
+            } else {
+                LifecycleState::Arming
+            });
+        }
         if self.gate_closed() || !self.capture.is_wanted() {
             return None;
         }

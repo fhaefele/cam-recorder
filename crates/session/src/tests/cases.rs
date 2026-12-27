@@ -860,3 +860,190 @@ fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
         "{facts:?}"
     );
 }
+
+#[test]
+fn restart_requires_the_same_board_cameras_and_readback() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let revision =
+        Revision::new(0, requested.clone(), requested.applied(&readback).unwrap()).unwrap();
+    let first = opened(&names, readback);
+    let mut next = first.clone();
+    next.warnings.push("diagnostic".into());
+    next.cameras.get_mut(&names[0]).unwrap().sensor_readout_us += 1.0;
+    assert!(Cameras::reopened(&revision, &first, &next).is_ok());
+    for change in 0..10 {
+        let mut next = first.clone();
+        let camera = next.cameras.get_mut(&names[0]).unwrap();
+        match change {
+            0 => next.board.serial.push('2'),
+            1 => next.board.applet.push('2'),
+            2 => next.board.sdk_version.push('2'),
+            3 => next.generator = names[1],
+            4 => camera.channel += 1,
+            5 => camera.driver_buffers += 1,
+            6 => camera.connector += 1,
+            7 => camera.model.push('2'),
+            8 => {
+                next.cameras.remove(&names[1]);
+            }
+            _ => {
+                next.applied
+                    .cameras
+                    .values_mut()
+                    .next()
+                    .unwrap()
+                    .settings
+                    .gain_db += 0.0001
+            }
+        }
+        assert!(
+            Cameras::reopened(&revision, &first, &next).is_err(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn old_writer_can_finish_two_acquisitions_later() {
+    let done = play(&Story {
+        requests_ms: vec![350, 650, 1250],
+        stop_ms: 1600,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 110,
+        }],
+        replacements: vec![
+            vec![Trouble::Corrupt {
+                camera: 1,
+                pulse: 60,
+            }],
+            vec![],
+        ],
+        disk: vec![
+            DiskTurn::PROMPT,
+            DiskTurn {
+                before_ms: 780,
+                ..DiskTurn::PROMPT
+            },
+            DiskTurn::PROMPT,
+        ],
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 2, "{}", done.log());
+    assert_eq!(rejections(&done), [RejectionReason::NotArmed]);
+    let old = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::PublicationDrained(d) if d.segment.capture_acquisition_index.get() == 1 => {
+                Some((event, d))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(old.0.acquisition_index.get(), 3);
+    assert_eq!(old.1.reason, cam_recorder_events::DrainReason::Recovery);
+    assert!(!old.1.rearm_expected);
+    assert!(old.1.handoff.frame_ids_before["SYN-0"] > 70);
+    assert_eq!(done.usage.retained, 0);
+}
+
+#[test]
+fn fresh_history_waits_for_counters_front_input_and_capacity() {
+    for pre in [0, 3] {
+        let done = play(&Story {
+            pre,
+            front: true,
+            capacity: 1,
+            requests_ms: vec![350, 600, 830, 1020, 1310],
+            stop_ms: 1700,
+            troubles: vec![Trouble::Lose {
+                camera: 1,
+                pulse: 110,
+            }],
+            replacements: vec![vec![
+                Trouble::NoInput {
+                    ms: 0,
+                    until_ms: 405,
+                },
+                Trouble::UnsettledStart { starts: 1 },
+            ]],
+            disk: vec![
+                DiskTurn::PROMPT,
+                DiskTurn {
+                    before_ms: 810,
+                    ..DiskTurn::PROMPT
+                },
+                DiskTurn::PROMPT,
+            ],
+            ..Story::default()
+        });
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert_eq!(done.outcome.summary.saved_valid, 2, "{}", done.log());
+        assert_eq!(rejections(&done).len(), 3);
+        assert!(rejections(&done).contains(&RejectionReason::WriterBusy));
+    }
+}
+
+#[test]
+fn no_replacement_image_completes_an_interrupted_recording() {
+    for auto_recovery in [false, true] {
+        let done = play(&Story {
+            auto_recovery,
+            post: 60,
+            requests_ms: vec![350, 950],
+            stop_ms: 1500,
+            troubles: vec![Trouble::Lose {
+                camera: 1,
+                pulse: 95,
+            }],
+            replacements: vec![vec![]],
+            ..Story::default()
+        });
+        assert_eq!(done.outcome.summary.incomplete, 1, "{}", done.log());
+        assert_eq!(done.outcome.summary.saved_valid, u64::from(auto_recovery));
+        assert_eq!(done.outcome.problem.is_none(), auto_recovery);
+        let path = done.accepted[0].path.replace(".h5", ".incomplete.h5");
+        let (_, images) = super::bench::pulses(Path::new(&path));
+        for camera in images {
+            assert_eq!(camera.last(), Some(&94));
+        }
+    }
+}
+
+#[test]
+fn the_next_gate_waits_for_a_report_and_a_live_input_and_rejects_an_old_key() {
+    for replacement in [
+        vec![Trouble::NoInput {
+            ms: 0,
+            until_ms: 480,
+        }],
+        vec![Trouble::Unreadable {
+            camera: 0,
+            ms: 100,
+            until_ms: 380,
+        }],
+    ] {
+        let done = play(&Story {
+            front: true,
+            requests_ms: vec![570, 650, 1040],
+            keys_ms: vec![0, 360, 0],
+            stop_ms: 1450,
+            troubles: vec![Trouble::Lose {
+                camera: 1,
+                pulse: 65,
+            }],
+            replacements: vec![replacement],
+            ..Story::default()
+        });
+        assert_eq!(
+            rejections(&done),
+            [RejectionReason::NotArmed, RejectionReason::NotArmed],
+            "{}",
+            done.log()
+        );
+        assert_eq!(done.outcome.summary.saved_valid, 1);
+    }
+}
