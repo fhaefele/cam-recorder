@@ -238,6 +238,14 @@ fn a_damaged_image_is_named_and_the_other_cameras_are_shown() {
     browser.wait_for(named);
     assert_eq!(browser.run(SHOWN), damaged);
     assert_eq!(text(&mut browser, "counter"), "5 / 10");
+    // The whole message can be read, and the images make room for it.
+    for width in [1000, 850] {
+        browser.resize(width, 800);
+        let is_cut = "(() => { const line = document.querySelector('#status');
+           const [box, below] = [line, document.querySelector('main')].map(e => e.getBoundingClientRect());
+           return line.scrollWidth > line.clientWidth || box.top < 0 || box.bottom > below.top; })()";
+        assert_eq!(browser.run(is_cut), false, "{width}");
+    }
     browser.click("#adjust");
     browser.click("#edges");
     browser.click("#edges");
