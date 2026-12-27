@@ -3,7 +3,7 @@
 use crate::{
     Excerpt, Incidents, Tally,
     clock::{Position, SinceStart},
-    conflicts::{Verdict, only_lacks_line},
+    conflicts::{is_about_counts, is_about_one_recording, only_lacks_line},
     counters::{self, Readings},
     faults::{self, Doubt, Faults, Place},
     harmless::Meaning,
@@ -12,12 +12,12 @@ use crate::{
     problems::{Problems, shortened},
 };
 use cam_recorder_events::{
-    AcknowledgementPhase, AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId,
-    FaultEvidence, FrameLoss, HostNanos, LineProblem, LogReader, LoggedRecording, PerCamera,
-    Record, Request, SegmentRef, SessionEnd, ShutdownComplete, TransportCounters, Validity,
+    AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId, FaultEvidence, FrameLoss,
+    HostNanos, LineProblem, LogReader, PerCamera, Record, RecordingResult, Request, SegmentRef,
+    SessionEnd, ShutdownComplete, TransportCounters, UnknownEnd, Validity, recording_name,
 };
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap},
     fmt,
     io::BufRead,
     num::NonZeroU64,
@@ -41,16 +41,15 @@ pub(crate) struct History {
     pub(crate) incidents: Incidents,
     pub(crate) faults: Faults,
     pub(crate) readings: Readings,
-    /// The first acquisition that started and whose end has no event.
-    without_stop: Option<NonZeroU64>,
-    running: Option<NonZeroU64>,
     pub(crate) events: BTreeMap<&'static str, u64>,
     pub(crate) unknown_events: Tally,
     pub(crate) unreadable_lines: u64,
     pub(crate) first_ns: Option<HostNanos>,
     pub(crate) last_ns: Option<HostNanos>,
     pub(crate) shutdown: Option<ShutdownComplete>,
-    pub(crate) verdict: Verdict,
+    pub(crate) end: SessionEnd,
+    /// The first line that contradicts others about more than one recording.
+    pub(crate) contradiction: Option<u64>,
     /// Nothing in the log was read because it has this version, or none.
     pub(crate) other_version: Option<Option<String>>,
     /// Lines about recordings for which there was no room.
@@ -64,26 +63,22 @@ pub(crate) struct History {
 pub(crate) struct LoggedRequest {
     /// The first line about it, counted from 1.
     pub(crate) line: u64,
-    pub(crate) recording: LoggedRecording,
+    pub(crate) segment: SegmentRef,
+    /// What all events together prove.
+    pub(crate) result: Option<RecordingResult>,
+    /// What the line says that tells that it was stored.
+    pub(crate) called_valid: Option<bool>,
     /// Nothing if the line that accepts it is missing.
     pub(crate) acceptance: Option<Acceptance>,
     /// Why the recording was not stored, or not as valid.
     pub(crate) cause: Option<Excerpt>,
     /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
-    pub(crate) steps: Steps,
+    pub(crate) capacity_released: bool,
     /// When the acknowledgement output was switched on.
     acknowledged_ns: Option<[HostNanos; 2]>,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
-}
-
-/// The events that every stored recording has besides those with its result.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Steps {
-    pub(crate) acknowledged: bool,
-    pub(crate) writing_started: bool,
-    pub(crate) capacity_released: bool,
 }
 
 #[derive(Debug)]
@@ -99,7 +94,8 @@ pub(crate) struct Acceptance {
 #[derive(Debug)]
 pub(crate) struct LoggedConflict {
     pub(crate) line: u64,
-    pub(crate) conflict: Conflict,
+    /// The end of a sentence about the line.
+    pub(crate) what: String,
     /// The line needs another one before it that is missing. It says nothing
     /// that another line denies.
     pub(crate) only_lacks_line: bool,
@@ -107,14 +103,14 @@ pub(crate) struct LoggedConflict {
 
 impl LoggedRequest {
     pub(crate) fn id(&self) -> &EventId {
-        &self.recording.segment().event_id
+        &self.segment.event_id
     }
 
-    fn disagrees(&mut self, line: u64, conflict: Conflict, has_damage: bool) {
-        self.conflict.get_or_insert(LoggedConflict {
+    fn disagrees(&mut self, line: u64, what: &impl fmt::Display, only_lacks_line: bool) {
+        self.conflict.get_or_insert_with(|| LoggedConflict {
             line,
-            conflict,
-            only_lacks_line: only_lacks_line(conflict, has_damage),
+            what: what.to_string(),
+            only_lacks_line,
         });
     }
 }
@@ -129,10 +125,13 @@ impl History {
         let mut first = None;
         let mut last_version = None;
         let mut more = 0;
-        for entry in reader.by_ref() {
+        while let Some(entry) = reader.next() {
             let problem = match entry.content {
                 Ok(record) => {
                     history.observe(entry.line, &record, problems);
+                    if let Some(conflict) = reader.conflict() {
+                        history.conflicts(entry.line, &record, conflict, problems);
+                    }
                     continue;
                 }
                 Err(problem) => problem,
@@ -154,23 +153,15 @@ impl History {
                 problem => problems.error(damaged(entry.line, &problem)),
             }
         }
-        history.verdict = Verdict::of(&reader);
-        if let Some((line, conflict)) = history.verdict.contradiction() {
-            history.contradicts(line, &conflict, problems);
+        history.end = reader.session_end();
+        for (path, result) in reader.recordings() {
+            let id = EventId::new(path).ok();
+            if let Some(&index) = id.and_then(|id| history.by_id.get(&id)) {
+                history.requests[index].result = result;
+            }
         }
-        if let Some((revision, line)) = history.settings.never_told()
-            && history.is_whole()
-            && history.has_started()
-        {
-            let what = format!("has the settings revision {revision}, but no line tells of it");
-            history.contradicts(line, &what, problems);
-        }
-        let without_stop = history.without_stop.or(history.running);
-        if let (Some(index), SessionEnd::Stopped(_)) = (without_stop, history.verdict.end) {
-            problems.warning(format!(
-                "The log does not tell how acquisition {index} ended, so its faults and counts \
-                 are not all known"
-            ));
+        if let Some(trouble) = reader.reported_trouble() {
+            problems.warning(format!("The session was no success: {trouble}"));
         }
         if let Some((line, version)) = first {
             if history.has_no_event() {
@@ -202,15 +193,14 @@ impl History {
             incidents: Incidents::default(),
             faults: Faults::default(),
             readings: Readings::default(),
-            without_stop: None,
-            running: None,
             events: BTreeMap::new(),
             unknown_events: Tally::default(),
             unreadable_lines: 0,
             first_ns: None,
             last_ns: None,
             shutdown: None,
-            verdict: Verdict::not_read(),
+            end: SessionEnd::Unknown(UnknownEnd::NotRead),
+            contradiction: None,
             other_version: None,
             lines_left_out: 0,
             held_bytes: 0,
@@ -224,7 +214,7 @@ impl History {
 
     /// The log has one whole session without a contradiction.
     pub(crate) fn is_whole(&self) -> bool {
-        matches!(self.verdict.end, SessionEnd::Stopped(_)) && self.lines_left_out == 0
+        matches!(self.end, SessionEnd::Stopped(_)) && self.lines_left_out == 0
     }
 
     /// The request that reserved the name of a finished recording.
@@ -273,13 +263,7 @@ impl History {
         self.compare_names(line, record, problems);
         match body {
             EventBody::Request(request) => self.request(line, request),
-            EventBody::AcquisitionStopped(_) => {
-                self.running
-                    .take_if(|index| *index == record.acquisition_index);
-            }
             EventBody::Startup(startup) => {
-                let before = self.running.replace(record.acquisition_index);
-                self.without_stop = self.without_stop.or(before);
                 let path = &startup.effective_configuration_path;
                 self.saved(line, revision, path, problems);
             }
@@ -317,7 +301,7 @@ impl History {
             let what = "tells what happened to the images, but is older than such a line before it";
             self.contradicts(at.line, &what, problems);
         }
-        self.faults.lost_frame(at, record, body);
+        self.faults.lost_frame(record, body);
         if let EventBody::FrameLoss(FrameLoss::Observed(loss)) = body {
             let camera = std::slice::from_ref(&loss.camera_id);
             self.faults.blame(record, Place::Here, camera);
@@ -450,15 +434,8 @@ impl History {
             return;
         };
         if accepted.acceptance.is_some() {
-            // Nothing else is taken from a second acceptance.
-            if let Err(conflict) = accepted.recording.accept_again() {
-                accepted.disagrees(line, conflict, false);
-            }
+            // Nothing is taken from a second acceptance.
             return;
-        }
-        // Another event about it can come first in a damaged log.
-        if accepted.recording.segment() != segment {
-            accepted.disagrees(line, Conflict::Acceptance, false);
         }
         let acceptance = Acceptance {
             source: Excerpt::new(request.source.as_str()),
@@ -479,17 +456,9 @@ impl History {
         body: &EventBody,
         problems: &mut Problems,
     ) {
-        let has_damage = self.unreadable_lines > 0;
-        let cameras = self.settings.camera_count();
         let Some(request) = self.about(line, segment) else {
             return;
         };
-        if request.acceptance.is_none() {
-            request.disagrees(line, Conflict::NeverAccepted, has_damage);
-        }
-        if let Err(conflict) = request.recording.observe(body, cameras) {
-            request.disagrees(line, conflict, has_damage);
-        }
         let counts = match body {
             EventBody::CaptureComplete(complete) => Some(&complete.frame_counts),
             EventBody::SegmentIncomplete(incomplete) => Some(&incomplete.frame_counts),
@@ -498,11 +467,13 @@ impl History {
         if let Some(counts) = counts.and_then(plausible) {
             let first = request.frame_counts.get_or_insert_with(|| counts.clone());
             if *first != counts {
-                request.disagrees(line, Conflict::FrameCounts, has_damage);
+                let what = "has other frame counts than a line before it";
+                request.disagrees(line, &what, false);
             }
         }
         match body {
             EventBody::WriterComplete(complete) => {
+                request.called_valid = Some(complete.validity == Validity::Valid);
                 request.cause = match &complete.validity {
                     Validity::Valid => None,
                     Validity::Invalid { cause } => Some(Excerpt::new(cause)),
@@ -515,7 +486,7 @@ impl History {
             EventBody::CaptureComplete(_) => {}
             EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => {
                 // The one that it was accepted in, so that there is only one.
-                let acquisition = request.recording.segment().capture_acquisition_index;
+                let acquisition = request.segment.capture_acquisition_index;
                 let index = self.by_id[&segment.event_id];
                 if let Some(doubt) = self.faults.judged(index, acquisition) {
                     self.requests[index].doubt.get_or_insert(doubt);
@@ -523,7 +494,6 @@ impl History {
                 return;
             }
             EventBody::Acknowledgement(event) => {
-                request.steps.acknowledged |= event.phase == AcknowledgementPhase::Completed;
                 let times = [event.high_started_ns, event.high_completed_ns];
                 if *request.acknowledged_ns.get_or_insert(times) != times {
                     let what = "has another time of the acknowledgement than a line before it";
@@ -531,12 +501,8 @@ impl History {
                 }
                 return;
             }
-            EventBody::WriterStart(_) => {
-                request.steps.writing_started = true;
-                return;
-            }
             EventBody::CapacityReleased(_) => {
-                request.steps.capacity_released = true;
+                request.capacity_released = true;
                 return;
             }
             _ => return,
@@ -558,27 +524,53 @@ impl History {
         }
         self.held_bytes += 3 * id.as_str().len() + 2 * size_of::<LoggedRequest>();
         let index = self.requests.len();
-        let mut request = LoggedRequest {
+        self.requests.push(LoggedRequest {
             line,
-            recording: LoggedRecording::new(segment.clone()),
+            segment: segment.clone(),
+            result: None,
+            called_valid: None,
             acceptance: None,
             cause: None,
             frame_counts: None,
-            steps: Steps::default(),
+            capacity_released: false,
             acknowledged_ns: None,
             doubt: None,
             conflict: None,
-        };
+        });
         // Two requests can never have one file.
-        let name = LoggedRecording::reserved_name(id).map(|name| self.by_name.entry(name.into()));
-        if let Some(Entry::Vacant(entry)) = name {
-            entry.insert(index);
-        } else {
-            request.disagrees(line, Conflict::RecordingPath, false);
+        if let Some(name) = recording_name(id) {
+            self.by_name.entry(name.into()).or_insert(index);
         }
         self.by_id.insert(id.clone(), index);
-        self.requests.push(request);
         self.requests.last_mut()
+    }
+
+    /// Takes what a line contradicts by the rules that also `record` follows.
+    fn conflicts(
+        &mut self,
+        line: u64,
+        record: &Record,
+        conflict: Conflict,
+        problems: &mut Problems,
+    ) {
+        let only_lacks_line = only_lacks_line(conflict, self.unreadable_lines > 0);
+        let segment = match &record.body {
+            Decoded::Event(body) => body.segment(),
+            _ => None,
+        };
+        let is_explained = only_lacks_line
+            || is_about_counts(conflict) && self.requests.iter().any(|one| one.conflict.is_some());
+        let recording = segment.filter(|_| is_about_one_recording(conflict));
+        if let Some(segment) = recording {
+            // It has no entry if there was no room.
+            if let Some(&index) = self.by_id.get(&segment.event_id) {
+                self.requests[index].disagrees(line, &conflict, only_lacks_line);
+            }
+        } else if !is_explained && self.contradiction.is_none() {
+            // The lines after the first one often repeat it.
+            self.contradiction = Some(line);
+            self.contradicts(line, &conflict, problems);
+        }
     }
 
     /// Notes a line that contradicts others about more than one recording. Any of
@@ -611,9 +603,8 @@ impl History {
         }
     }
 
-    /// Every line has the settings revision and the cameras of the session.
+    /// Every line has the cameras of the session.
     fn compare_names(&mut self, line: u64, record: &Record, problems: &mut Problems) {
-        self.settings.mention(line, record.configuration_revision);
         if let Some(camera) = self.settings.stranger(&record.fields) {
             let what = format!(
                 "names camera {}, which the settings do not have",

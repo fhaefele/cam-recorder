@@ -171,6 +171,12 @@ impl LineQueue {
         Ok(Self { shared, limits })
     }
 
+    /// The longest line that would be accepted now, unless too many wait.
+    pub fn room(&self) -> usize {
+        let waiting = self.shared.lock().lines.bytes;
+        self.limits.bytes.saturating_sub(waiting)
+    }
+
     pub fn offer(&self, line: Vec<u8>) -> Result<(), Stop> {
         let mut state = self.shared.lock();
         state.offered += 1;

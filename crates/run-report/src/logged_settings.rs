@@ -9,8 +9,6 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
-const MAX_UNTOLD: usize = 64;
-
 /// The keys of the facts that a line has for each camera.
 const BY_CAMERA: [&str; 15] = [
     "camera_timing",
@@ -35,14 +33,13 @@ const BY_CAMERA: [&str; 15] = [
 /// The recorder writes most of it several times. One rule holds for all: a fact
 /// must have the same value everywhere, and a line that leaves it out says
 /// nothing about it. Tuning makes a new revision with values of its own.
+///
+/// The reader of the log already compares what a whole capture depends on: the
+/// cameras, the window and the revision that a line may have.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LoggedSettings {
     cameras: Option<BTreeSet<String>>,
-    camera_count: Option<u64>,
     revisions: BTreeMap<u64, SettingsRevision>,
-    /// Revisions that a line had before another one told their settings, with the
-    /// number of that line.
-    untold: BTreeMap<u64, u64>,
     /// The operator tunes the cameras. The recorder tries settings then that no
     /// line tells, and starts the cameras again without a line about it.
     is_tuning: bool,
@@ -101,11 +98,9 @@ impl SettingsRevision {
             sha256: Some(startup.configuration_sha256.clone()),
             requested_sha256: Some(startup.requested_configuration_sha256.clone()),
             frame_rate_hz: startup.frame_rate_hz,
-            pre_trigger_frames: Some(startup.pre_trigger_frames),
-            post_trigger_frames: Some(startup.post_trigger_frames),
             recording_capacity: Some(startup.capacity.recording_capacity.get()),
-            applied: None,
             requested: Some(SettingsHash::of(&startup.requested_configuration)),
+            ..Self::default()
         }
     }
 
@@ -168,11 +163,6 @@ impl LoggedSettings {
         self.cameras.as_ref()
     }
 
-    /// As the log tells it first, with or without the serial numbers.
-    pub(crate) fn camera_count(&self) -> Option<u64> {
-        self.camera_count
-    }
-
     pub(crate) fn revision(&self, revision: u64) -> Option<&SettingsRevision> {
         self.revisions.get(&revision)
     }
@@ -198,17 +188,13 @@ impl LoggedSettings {
         }
         match body {
             EventBody::Startup(startup) => {
-                let count = agrees(&mut self.camera_count, Some(startup.camera_count));
                 let told = SettingsRevision::of_startup(startup);
                 let settings = &startup.resolved_configuration;
-                self.take(revision, told, settings) && count && has_its_requests(startup)
+                self.take(revision, told, settings) && has_its_requests(startup)
             }
             EventBody::ConfigurationApplied(applied) => {
                 let told = SettingsRevision::of_applied(applied);
                 self.take(revision, told, &applied.resolved_configuration)
-            }
-            EventBody::HardwareConfiguration(hardware) => {
-                self.are_the_cameras(hardware.camera_ids.iter().cloned().collect())
             }
             EventBody::CameraTiming(timing) => self.have_the_rate(revision, &timing.cameras),
             EventBody::AcquisitionStopped(stopped) => {
@@ -216,12 +202,6 @@ impl LoggedSettings {
             }
             EventBody::SegmentIncomplete(incomplete) => {
                 self.have_the_rate(revision, &incomplete.camera_timing)
-            }
-            EventBody::RecoveryHistoryReady(ready) => {
-                self.is_the_pre_trigger_window(revision, ready.pre_trigger_frames)
-            }
-            EventBody::RecoveryComplete(complete) => {
-                self.is_the_pre_trigger_window(revision, complete.pre_trigger_frames)
             }
             EventBody::Request(request) => self.is_the_capacity(revision, &request.capacity),
             EventBody::TuningLocked(capacity) => self.is_the_capacity(revision, capacity),
@@ -234,22 +214,6 @@ impl LoggedSettings {
 
     pub(crate) fn is_tuning(&self) -> bool {
         self.is_tuning
-    }
-
-    /// Notes the revision of any line. While new settings are applied, a line of
-    /// another thread can come just before the one that tells them.
-    pub(crate) fn mention(&mut self, line: u64, revision: u64) {
-        if !self.revisions.contains_key(&revision) && self.untold.len() < MAX_UNTOLD {
-            self.untold.entry(revision).or_insert(line);
-        }
-    }
-
-    /// The first line with a revision whose settings are nowhere in the log.
-    pub(crate) fn never_told(&self) -> Option<(u64, u64)> {
-        let mut untold = self.untold.iter();
-        untold
-            .find(|(revision, _)| !self.revisions.contains_key(revision))
-            .map(|(&revision, &line)| (revision, line))
     }
 
     /// The first camera of a line that is not one of the session.
@@ -280,17 +244,14 @@ impl LoggedSettings {
             known.take(SettingsRevision::of_settings(settings)),
         ];
         self.held_bytes += known.held_bytes() - before;
-        let cameras: BTreeSet<_> = settings
-            .values()
-            .filter_map(|section| Some(section.get("hardware_id")?.as_str()?.to_owned()))
-            .collect();
-        let same_cameras = cameras.is_empty() || self.are_the_cameras(cameras);
-        agree == [true; 2] && same_cameras
-    }
-
-    fn are_the_cameras(&mut self, cameras: BTreeSet<String>) -> bool {
-        let count = agrees(&mut self.camera_count, Some(cameras.len() as u64));
-        agrees(&mut self.cameras, Some(cameras)) && count
+        if self.cameras.is_none() {
+            let sections = settings.values();
+            let cameras: BTreeSet<_> = sections
+                .filter_map(|section| Some(section.get("hardware_id")?.as_str()?.to_owned()))
+                .collect();
+            self.cameras = Some(cameras).filter(|cameras| !cameras.is_empty());
+        }
+        agree == [true; 2]
     }
 
     fn have_the_rate(&self, revision: u64, timings: &CameraTimings) -> bool {
@@ -307,13 +268,6 @@ impl LoggedSettings {
             .revision(revision)
             .and_then(|one| one.recording_capacity);
         known.is_none_or(|known| known == told.recording_capacity.get())
-    }
-
-    fn is_the_pre_trigger_window(&self, revision: u64, frames: u64) -> bool {
-        let known = self
-            .revision(revision)
-            .and_then(|one| one.pre_trigger_frames);
-        known.is_none_or(|known| known == frames)
     }
 }
 

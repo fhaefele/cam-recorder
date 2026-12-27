@@ -14,6 +14,14 @@ fn stalls(run: &mut Run, stalls: u64) {
     run.event("camera-timing", json!({"cameras": cameras}));
 }
 
+fn boundary_failed(run: &mut Run, number: u64) {
+    run.event(
+        "boundary-unavailable",
+        json!({"source": "keyboard", "stage": "capture-lock", "error_type": "timeout",
+            "message": format!("synthetic {number}")}),
+    );
+}
+
 fn cleanup_failure(run: &mut Run, message: &str) {
     run.event(
         "cleanup-failure",
@@ -44,13 +52,13 @@ fn an_early_stall_does_not_hide_a_later_failure() {
     let [stall] = of(&report, "camera-timing")[..] else {
         panic!("{}", report.text());
     };
-    assert_eq!((stall.line, stall.last_line, stall.count), (4, 103, 100));
+    assert_eq!((stall.line, stall.last_line, stall.count), (5, 104, 100));
     assert_eq!(stall.last_time.0 - stall.time.0, 99 * SECOND_NS);
     assert_eq!(stall.cameras, ["SYN-A"]);
     assert_eq!(of(&report, "cleanup-failure").len(), 1);
     assert_eq!(report.incidents().omitted().count(), 0);
     let text = report.text();
-    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 4 to 103, acquisition 1): \
+    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 5 to 104, acquisition 1): \
                     camera-timing: camera SYN-A has irregular frames: 1 stall\n";
     assert!(text.contains(sentence), "{text}");
     assert!(text.contains("the output stays high"), "{text}");
@@ -134,7 +142,7 @@ fn the_same_problem_in_other_lines_is_one_entry() {
     let entries: Vec<_> = entries
         .map(|one| (one.line, one.last_line, one.count))
         .collect();
-    assert_eq!(entries, [(4, 7, 3), (6, 6, 1)]);
+    assert_eq!(entries, [(5, 8, 3), (7, 7, 1)]);
 }
 
 /// The cameras were started again between them, so it came back.
@@ -160,7 +168,7 @@ fn the_same_problem_in_another_acquisition_is_another_entry() {
 fn no_kind_of_problem_displaces_another() {
     let mut run = Run::start();
     for number in 0..40 {
-        run.event("lifecycle", json!({"state": format!("unknown-{number}")}));
+        boundary_failed(&mut run, number);
         run.event("integrity-fault", correspondence(number));
         let facts = json!({"kind": "acquisition-error", "error_type": "timeout",
             "reason": format!("reason {number}")});
@@ -173,7 +181,7 @@ fn no_kind_of_problem_displaces_another() {
     run.shut_down();
     let report = run.report();
     for (event, count) in [
-        ("lifecycle", 32),
+        ("boundary-unavailable", 32),
         // The ones of the first kind say the same.
         ("integrity-fault", 1 + 32 + 32),
         ("failure", 1),
@@ -184,9 +192,9 @@ fn no_kind_of_problem_displaces_another() {
     assert_eq!(of(&report, "integrity-fault")[0].count, 40);
     let text = report.text();
     let rest = [
-        ("integrity-fault acquisition-error", 162, 1620),
-        ("integrity-fault of an unknown kind", 163, 1630),
-        ("lifecycle", 160, 1600),
+        ("integrity-fault acquisition-error", 163, 1630),
+        ("integrity-fault of an unknown kind", 164, 1640),
+        ("boundary-unavailable", 161, 1610),
     ];
     let omitted = &document(&report)["runtime"]["failures_omitted"];
     for (what, last_line, after_start) in rest {
@@ -207,14 +215,14 @@ fn no_kind_of_problem_displaces_another() {
 fn a_repeated_problem_that_is_not_shown_counts_once() {
     let mut run = Run::start();
     for number in (0..33).chain([32, 32]) {
-        run.event("lifecycle", json!({"state": format!("unknown-{number}")}));
+        boundary_failed(&mut run, number);
     }
     run.stop();
     let report = run.report();
     let omitted: Vec<_> = report.incidents().omitted().collect();
     assert_eq!(omitted.len(), 1);
     // The reader of the report still learns how long it went on.
-    assert_eq!((omitted[0].count, omitted[0].last_line), (1, 38));
+    assert_eq!((omitted[0].count, omitted[0].last_line), (1, 39));
 }
 
 /// Two cameras can have the same trouble, one of them all the time.
@@ -244,7 +252,7 @@ fn a_camera_does_not_displace_another_one() {
         assert_eq!((by("SYN-A"), by("SYN-C")), (32, 1), "{event}");
     }
     let text = report.text();
-    let sentence = "Not shown: 8 more camera-timing of camera SYN-A, the last at 1 h 0 min 0.000 s (line 45)\n";
+    let sentence = "Not shown: 8 more camera-timing of camera SYN-A, the last at 1 h 0 min 0.000 s (line 46)\n";
     assert!(text.contains(sentence), "{text}");
     let sentence = "Not shown: 8 more integrity-fault skipped-frame-triggers of camera SYN-A, ";
     assert!(text.contains(sentence), "{text}");

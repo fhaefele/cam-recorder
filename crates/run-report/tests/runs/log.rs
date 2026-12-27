@@ -48,8 +48,10 @@ fn a_log_that_is_cut_anywhere_never_has_a_known_outcome() {
 fn a_killed_recorder_leaves_an_unknown_outcome_without_an_error() {
     let mut run = run();
     run.accept("three");
+    run.capture("three", End::Valid);
     run.store("three", End::Incomplete);
     run.accept("four");
+    run.capture("four", End::Valid);
     run.store("four", End::Valid);
     run.accept("five");
     let report = run.report();
@@ -156,7 +158,7 @@ fn an_end_alone_does_not_make_a_log_whole() {
 
     // Nothing in it is wrong, but it goes on.
     let last = run.events.last().unwrap().clone();
-    run.event("lifecycle", json!({"state": "stopped"}));
+    run.event("shutdown-requested", json!({"reason": "ctrl-c"}));
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Unknown);
     assert_eq!(states(&report), [("one", Valid)]);
@@ -311,6 +313,7 @@ fn a_log_with_lines_of_two_versions_is_not_refused_as_a_whole() {
     // The settings were in one of the lines.
     assert_eq!(states(&report)[1], ("two", Unconfirmed));
     let errors = report.errors();
+    eprintln!("{errors:#?}");
     assert!(errors[0].starts_with("Line 1 of the log cannot be read: unsupported"));
     assert!(errors[1].starts_with("1 more lines"), "{errors:?}");
 }
@@ -342,7 +345,7 @@ fn a_log_that_contradicts_itself_proves_no_recording() {
 }
 
 #[test]
-fn a_result_with_another_path_still_counts_as_one() {
+fn a_result_with_another_path_is_none() {
     let mut run = run();
     let results = run.events.iter_mut();
     let mut results = results.filter(|event| event["event"] == "writer-complete");
@@ -351,7 +354,7 @@ fn a_result_with_another_path_still_counts_as_one() {
     let report = run.report();
     assert_eq!(states(&report), [("one", Contradictory), ("two", Invalid)]);
     let request = &document(&report)["requests"][0];
-    assert_eq!(request["logged_result"], "invalid");
+    assert_eq!(request["logged_result"], json!(null));
     let reason = request["reason"].as_str().unwrap();
     assert!(reason.contains("has a path that does not fit"), "{reason}");
 }

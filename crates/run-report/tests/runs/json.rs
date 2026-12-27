@@ -168,9 +168,10 @@ fn the_summary_counts_what_the_files_say_of_themselves() {
     run.record("one", End::Valid);
     run.record("two", End::Valid);
     run.record("three", End::Invalid);
+    skipped(&mut run, "SYN-C", 1);
+    run.recover();
     run.record("four", End::Incomplete);
     run.write("broken.h5", b"synthetic");
-    skipped(&mut run, "SYN-C", 1);
     run.stop();
     fs::hard_link(run.file("one.h5"), run.file("second.h5")).unwrap();
     let report = run.report();
@@ -190,7 +191,10 @@ fn a_failure_has_its_first_and_last_time() {
     let mut run = Run::start();
     for _ in 0..3 {
         run.wait(990);
-        run.event("lifecycle", json!({"state": "unknown"}));
+        run.event(
+            "failure",
+            json!({"error_type": "io", "message": "synthetic"}),
+        );
     }
     run.stop();
     let failure = &document(&run.report())["runtime"]["failures"][0];
@@ -203,7 +207,7 @@ fn a_failure_has_its_first_and_last_time() {
     ];
     assert_eq!(
         keys.map(|key| failure[key].as_u64().unwrap()),
-        [4, 2030, 6, 4030, 3]
+        [5, 2040, 7, 4040, 3]
     );
 }
 

@@ -81,7 +81,7 @@ fn a_reader_that_stops_reading_neither_blocks_the_recording_nor_gets_a_hole() {
     let log = fs::read(session.run_directory().join("runtime.jsonl")).unwrap();
     let logged = lines(&log);
     let streamed = |event: &&Value| {
-        let hidden = ["capture-complete", "writer-start"];
+        let hidden = ["acknowledgement", "capture-complete", "writer-start"];
         !hidden.iter().any(|name| event["event"] == *name)
             && !(event["event"] == "frame-loss" && event["valid"] == true)
     };
@@ -178,7 +178,7 @@ fn a_panic_is_a_failure_with_a_reason() {
     let report = "Internal error in thread worker at ";
     assert_eq!(errors.matches(report).count(), 10);
     assert!(errors.contains(": a synthetic\\n\\u{1b}[2Jfault\n"));
-    assert!(errors.ends_with("(2 lines left out here)\n"));
+    assert!(errors.ends_with("\n2 more internal errors\n"));
     assert_eq!(
         lines(&output.stdout).pop().unwrap()["stderr_incomplete"],
         Value::Null

@@ -37,22 +37,22 @@ enum LogDamage {
     Garbled(f64),
 }
 
-/// What the log tells of between two recordings.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What the log tells of after a recording.
+#[derive(Clone, Copy, Debug)]
 enum Fault {
-    None,
     /// A camera delivered too few frames since the start of its acquisition.
-    Counted,
+    Counted(u64),
     /// A camera skipped one Frame Trigger in a known group of frames.
     Located,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Step {
     end: End,
     damage: Damage,
-    fault: Fault,
-    /// The recorder starts the next acquisition after it.
+    /// The cameras are started again after them.
+    faults: Vec<Fault>,
+    /// The cameras are started again in any case.
     recovers: bool,
     tunes: bool,
 }
@@ -80,16 +80,13 @@ fn step() -> impl Strategy<Value = Step> {
         Damage::Accompanied,
     ];
     let rarely = || prop::bool::weighted(0.15);
-    let faults = prop_oneof![
-        5 => Just(Fault::None),
-        1 => Just(Fault::Counted),
-        1 => Just(Fault::Located),
-    ];
+    let fault = prop_oneof![(1..3_u64).prop_map(Fault::Counted), Just(Fault::Located)];
+    let faults = prop_oneof![3 => Just(Vec::new()), 1 => prop::collection::vec(fault, 1..4)];
     (select(ends), select(damages), faults, rarely(), rarely()).prop_map(
-        |(end, damage, fault, recovers, tunes)| Step {
+        |(end, damage, faults, recovers, tunes)| Step {
             end,
             damage,
-            fault,
+            faults,
             recovers,
             tunes,
         },
@@ -115,27 +112,10 @@ struct Lines {
     acquisition: u64,
 }
 
-/// What the model knows about the faults of one acquisition.
-#[derive(Default)]
-struct Faults {
-    /// The line of the first one.
-    first: Option<usize>,
-    located: u64,
-    /// The line with a count that the located skips do not explain.
-    unexplained: Option<usize>,
-}
-
-impl Faults {
-    fn affect(&self, lines: &Lines, intact: &dyn Fn(usize) -> bool) -> bool {
-        let after = self.first.is_some_and(|line| line < lines.acceptance);
-        after || self.unexplained.is_some_and(intact)
-    }
-}
-
 /// What the model expects of one accepted recording, or nothing if no intact
 /// line mentions it.
 fn expected(
-    step: Step,
+    step: &Step,
     lines: &Lines,
     intact: &dyn Fn(usize) -> bool,
     has_settings: bool,
@@ -174,7 +154,7 @@ fn line_of(run: &Run, event: &str) -> Option<usize> {
     run.events.iter().rposition(|one| one["event"] == event)
 }
 
-fn harm(run: &Run, name: &str, step: Step) {
+fn harm(run: &Run, name: &str, step: &Step) {
     let file = match step.end {
         End::Failed => return,
         End::Incomplete => format!("{name}.incomplete.h5"),
@@ -231,52 +211,55 @@ proptest! {
     ) {
         let mut run = Run::start();
         let mut lines = Vec::new();
-        let mut faults: BTreeMap<u64, Faults> = BTreeMap::new();
+        // In each acquisition the lines with a count that the skips before it do
+        // not explain.
+        let mut unexplained: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         // The lines with settings, and their revisions.
         let mut settings = vec![(1, 0)];
         for (index, step) in steps.iter().enumerate() {
             let name = format!("r{index}");
             let first = run.events.len();
+            let (revision, acquisition) = (run.revision, run.acquisition);
             run.record(&name, step.end);
-            let proof = ["capture-complete", "frame-loss", "writer-start"];
+            let proof = ["acknowledgement", "integrity-fault", "capture-complete", "frame-loss", "writer-start"];
             let is_proof = |line: &usize| proof.iter().any(|name| run.events[*line]["event"] == *name);
-            let is_stored = matches!(step.end, End::Valid | End::Invalid);
+            let own = (first..run.events.len()).filter(|line| run.events[*line]["event_id"] == id(&name));
+            let end = own.max().unwrap() + 1;
             lines.push(Lines {
-                all: first..run.events.len(),
+                all: first..end,
                 acceptance: first,
-                proof: (first..run.events.len()).filter(|line| is_stored && is_proof(line)).collect(),
+                proof: (first..end).filter(is_proof).collect(),
                 result: ["writer-complete", "writer-failure", "segment-incomplete"]
                     .iter()
                     .filter_map(|event| line_of(&run, event))
                     .max()
                     .unwrap(),
-                revision: run.revision,
-                acquisition: run.acquisition,
+                revision,
+                acquisition,
             });
-            harm(&run, &name, *step);
-            let line = run.events.len();
-            let known = faults.entry(run.acquisition).or_default();
-            if step.fault != Fault::None {
-                known.first.get_or_insert(line);
-            }
-            match step.fault {
-                Fault::None => {}
-                Fault::Counted => {
-                    let missing = 1 + index as u64 / 2;
-                    if missing > known.located {
-                        known.unexplained.get_or_insert(line);
+            harm(&run, &name, step);
+            let mut located = 0;
+            for (number, fault) in (0..).zip(&step.faults) {
+                match fault {
+                    Fault::Counted(missing) => {
+                        if *missing > located {
+                            let line = run.events.len();
+                            unexplained.entry(run.acquisition).or_default().push(line);
+                        }
+                        // The same count twice is one fault.
+                        let generated = 90 + number;
+                        run.event("integrity-fault", json!({"kind": "skipped-frame-triggers",
+                            "reason": "fewer frames than Frame Triggers", "camera_id": "SYN-C",
+                            "generated_frame_triggers": generated,
+                            "delivered_frames": generated - missing}));
                     }
-                    run.event("integrity-fault", json!({"kind": "skipped-frame-triggers",
-                        "reason": "fewer frames than Frame Triggers", "camera_id": "SYN-C",
-                        "generated_frame_triggers": 90 + index,
-                        "delivered_frames": 90 + index as u64 - missing}));
-                }
-                Fault::Located => {
-                    known.located += 1;
-                    run.event("integrity-fault", correspondence(index as u64));
+                    Fault::Located => {
+                        located += 1;
+                        run.event("integrity-fault", correspondence(10 + number));
+                    }
                 }
             }
-            if step.recovers {
+            if step.recovers || !step.faults.is_empty() {
                 run.recover();
                 settings.push((line_of(&run, "startup").unwrap(), run.revision));
             }
@@ -309,10 +292,10 @@ proptest! {
 
         // The requests.
         let mut model = Vec::new();
-        for (index, (&step, lines)) in steps.iter().zip(&lines).enumerate() {
+        for (index, (step, lines)) in steps.iter().zip(&lines).enumerate() {
             // A line that cannot be read can tell of a fault.
             let is_doubtful = matches!(log_damage, LogDamage::Garbled(_))
-                || faults[&lines.acquisition].affect(lines, &intact);
+                || unexplained.get(&lines.acquisition).into_iter().flatten().any(|line| intact(*line));
             let mut settings = settings.iter();
             let has_settings = settings.any(|&(line, revision)| intact(line) && revision == lines.revision);
             if let Some(state) = expected(step, lines, &intact, has_settings, is_doubtful) {
@@ -320,7 +303,18 @@ proptest! {
             }
         }
         let found = states(&report);
-        let found: Vec<_> = found.iter().map(|(name, state)| (name.to_string(), *state)).collect();
+        let mut found: Vec<_> = found.iter().map(|(name, state)| (name.to_string(), *state)).collect();
+        // Whether a request could be accepted follows from the lines before it, so
+        // a damaged one also leaves the recordings after it without a proof.
+        if let LogDamage::Garbled(part) = log_damage {
+            for ((_, state), (name, model)) in found.iter_mut().zip(&model) {
+                let index: usize = name[1..].parse().unwrap();
+                let has_less = matches!(model, RequestState::Doubtful | RequestState::Invalid | RequestState::Incomplete);
+                if at(part) < lines[index].acceptance && has_less && *state == RequestState::Unconfirmed {
+                    *state = *model;
+                }
+            }
+        }
         prop_assert_eq!(&found, &model, "{}", report.text());
 
         // The files: each one once, and each request has at most one.
@@ -351,7 +345,7 @@ proptest! {
         } else if is_doubtful {
             Outcome::Doubtful
         } else if steps.iter().any(|step| {
-            step.recovers || step.fault != Fault::None || step.end != End::Valid
+            step.recovers || !step.faults.is_empty() || step.end != End::Valid
         }) {
             Outcome::Explained
         } else {

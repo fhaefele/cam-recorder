@@ -37,7 +37,8 @@ pub use event::*;
 pub use json::document as json_document;
 pub use log::{
     Conflict, Decoded, Entry, LineProblem, LogFailure, LogReader, LogReport, LogStorage,
-    LoggedRecording, ReadLimits, Record, RecordingResult, SessionEnd, SessionLog, UnknownEnd,
+    ReadLimits, Record, RecordingResult, SessionEnd, SessionLog, UnknownEnd, incomplete_path,
+    recording_name,
 };
 pub use outcome::{Failure, Outcome, Severity, error_text};
 pub use report::{deliver_failure, deliver_report, write as write_text};

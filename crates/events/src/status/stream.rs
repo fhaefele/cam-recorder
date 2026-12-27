@@ -119,16 +119,20 @@ impl StatusStream {
         }
     }
 
-    /// Sends an event as one line, shortened if it is too long. `label` is
-    /// empty or the first part of its `message`, as for [`shorten`].
+    /// Sends an event as one line, shortened if it is too long for the stream or
+    /// for what is left of the room for waiting lines. `label` is empty or the first part of its `message`, as for [`shorten`].
     pub(super) fn send_json(&self, event: &impl Serialize, label: &str) {
+        let Ok(lines) = &self.lines else {
+            return;
+        };
         let line = json::line(event);
-        self.send_text(match self.line_limit {
-            // The line end is written too.
-            Some(limit) if line.len() >= limit => {
-                shorten(&json::fields(event), label, limit.saturating_sub(1))
-            }
-            _ => line,
+        // Only the writer thread changes the room meanwhile, and it makes more.
+        let limit = self.line_limit.unwrap_or(usize::MAX).min(lines.room());
+        // The line end is written too.
+        self.send_text(if line.len() < limit {
+            line
+        } else {
+            shorten(&json::fields(event), label, limit.saturating_sub(1))
         });
     }
 
@@ -307,4 +311,40 @@ fn atomic_line_limit(file: &File) -> Option<usize> {
 #[cfg(not(unix))]
 fn atomic_line_limit(_: &File) -> Option<usize> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{Read, Seek};
+
+    /// A regular file takes lines of any length, but the queue does not.
+    #[test]
+    fn a_final_event_of_any_length_reaches_a_file() {
+        let paths = vec!["x".repeat(2048); 8192];
+        for before in [0, 1] {
+            let mut file = tempfile::tempfile().unwrap();
+            let stream = StatusStream::new(file.try_clone().unwrap());
+            for _ in 0..before {
+                stream.send_text("y".repeat(MAX_WAITING_BYTES - 5000));
+            }
+            let summary = json!({"accepted": 8192, "saved_valid": 8192});
+            let event = json!({"event": "finished", "event_version": 2, "code": "ok",
+                "severity": "info", "exit_code": 0, "artifact_paths": paths, "summary": summary});
+            stream.send_json(&event, "");
+            // A slow disk is not what is tested here.
+            assert!(stream.wait(Duration::from_secs(60)));
+            assert_eq!(stream.close(), None);
+
+            let mut text = String::new();
+            file.rewind().unwrap();
+            file.read_to_string(&mut text).unwrap();
+            let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            assert_eq!(last["exit_code"], 0);
+            assert_eq!(last["summary"], summary);
+            assert_eq!(last["details_omitted"], true);
+            assert_eq!(last["artifact_paths"], Value::Null);
+        }
+    }
 }

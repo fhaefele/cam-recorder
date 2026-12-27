@@ -286,21 +286,8 @@ impl RunReport {
     /// Only a reading of the transport counters shows that none of them rose.
     fn check_readings(&mut self) {
         let history = &self.log.history;
-        if !history.is_whole() || !history.has_started() {
-            return;
-        }
-        let is_of_request = |file: &&RecordingReport| matches!(file.role, FileRole::OfRequest(_));
-        let files = self.recordings.iter().filter(is_of_request);
-        let mut cameras = serial_numbers(files);
-        cameras.extend(
-            history
-                .settings
-                .cameras()
-                .into_iter()
-                .flatten()
-                .map(String::as_str),
-        );
-        if let Some(problem) = history.readings.problem(&cameras) {
+        let cameras = history.settings.cameras().filter(|_| history.is_whole());
+        if let Some(problem) = cameras.and_then(|cameras| history.readings.problem(cameras)) {
             self.problems.warning(problem);
         }
     }
@@ -350,7 +337,6 @@ impl RunReport {
         } else if self.requests.iter().all(is_valid)
             && !history.incidents.are_serious()
             && !self.problems.has_doubt
-            && history.verdict.trouble.is_none()
         {
             Outcome::Complete
         } else {
@@ -412,7 +398,7 @@ impl RunReport {
 
     /// How the session ended, as far as the log proves it.
     pub fn session_end(&self) -> SessionEnd {
-        self.log.history.verdict.end
+        self.log.history.end
     }
 
     /// The first 256 sentences about what is damaged, missing or contradictory.
@@ -498,10 +484,11 @@ impl Log {
             ));
         } else {
             let is_open = history.shutdown.is_none();
-            match history.verdict.end {
+            match history.end {
                 // The line has a sentence of its own.
                 SessionEnd::Unknown(UnknownEnd::NoShutdown | UnknownEnd::Unreadable { .. }) => {}
-                SessionEnd::Unknown(_) if history.verdict.contradiction().is_some() => {}
+                SessionEnd::Unknown(UnknownEnd::Contradiction { line, .. })
+                    if history.contradiction == Some(line) => {}
                 SessionEnd::Unknown(UnknownEnd::Truncated) if is_open => {}
                 SessionEnd::Unknown(reason) => {
                     problems.error(format!("How the session ended is unknown: {reason}"));
@@ -645,6 +632,7 @@ fn full(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
     use std::fs;
 
     /// A whole session without a request.
@@ -675,33 +663,97 @@ mod tests {
         )
     }
 
-    const STARTUP: &str = concat!(
-        r#"{"event":"startup","event_version":2,"monotonic_ns":6,"#,
-        r#""acquisition_index":1,"configuration_revision":0,"#,
-        r#""configuration_path":"/etc/syn.toml","run_directory":"/data/syn","run_id":"0a","#,
-        r#""filename_template":"clip","configuration_sha256":"1","#,
-        r#""effective_configuration_path":"/data/syn/effective-session.toml","#,
-        r#""camera_count":1,"recording_capacity":2,"outstanding_segments":0,"#,
-        r#""frame_rate_hz":100.0,"pre_trigger_frames":2,"post_trigger_frames":3,"#,
-        r#""keyboard_binding":"Ctrl+R","front_gpio_enabled":false,"#,
-        r#""resolved_configuration":{},"requested_configuration":{},"#,
-        r#""requested_configuration_sha256":"2","#,
-        r#""machine":{"node":"syn-host","platform":"syn","cpu_count":8}}"#
-    );
+    fn line(name: &str, revision: u64, facts: Value) -> String {
+        let mut line = json!({"event": name, "event_version": 2, "monotonic_ns": 7,
+            "acquisition_index": 1, "configuration_revision": revision});
+        let Value::Object(facts) = facts else {
+            panic!("no facts");
+        };
+        line.as_object_mut().unwrap().extend(facts);
+        line.to_string()
+    }
 
-    const FAILED: &str = concat!(
-        r#"{"event":"writer-failure","event_version":2,"monotonic_ns":8,"#,
-        r#""acquisition_index":1,"configuration_revision":0,"#,
-        r#""event_id":"/data/syn/1.h5","capture_acquisition_index":1,"error":"disk full"}"#
-    );
+    fn settings() -> Value {
+        json!({"camera1": {"hardware_id": "SYN-A"},
+            "recording": {"pre_trigger_frames": 2, "post_trigger_frames": 3,
+                "keyboard_binding": "Ctrl+R"}})
+    }
+
+    /// Puts lines into the session, during which the cameras are open.
+    fn session_with(lines: Vec<String>, revision: u64, failures: u64) -> String {
+        let (start, _) = SESSION.split_once('\n').unwrap();
+        let mut log = vec![start.to_owned()];
+        log.push(line(
+            "startup",
+            0,
+            json!({"configuration_path": "/etc/syn.toml", "run_directory": "/data/syn",
+                "run_id": "0a", "filename_template": "clip", "configuration_sha256": "1",
+                "effective_configuration_path": "/data/syn/effective-session.toml",
+                "camera_count": 1, "recording_capacity": 2, "outstanding_segments": 0,
+                "frame_rate_hz": 100.0, "pre_trigger_frames": 2, "post_trigger_frames": 3,
+                "keyboard_binding": "Ctrl+R", "front_gpio_enabled": false,
+                "resolved_configuration": settings(), "requested_configuration": {},
+                "requested_configuration_sha256": "2",
+                "machine": {"node": "syn-host", "platform": "syn", "cpu_count": 8}}),
+        ));
+        log.extend(lines);
+        log.push(line(
+            "acquisition-stopped",
+            revision,
+            json!({"frame_triggers_stopped": true, "preallocated_image_bytes": 0,
+                "camera_timing": {}, "capture_timeout_ms": 1000, "frame_ids": {},
+                "frame_id_sources": {}, "trigger_eligible": false, "observed_counts": {},
+                "observation_losses": 0, "outstanding_segments": 0, "transport_counters": null,
+                "transport_counter_error": null, "integrity_faults": [],
+                "preview_failure_message": null, "ready_frame_counts": null,
+                "ready_frame_count_error": null, "processes": [], "resident_bytes": 0}),
+        ));
+        log.push(line(
+            "shutdown-complete",
+            revision,
+            json!({"summary": {"accepted": failures, "saved_valid": 0, "saved_invalid": 0,
+                    "incomplete": 0, "publication_failures": failures, "rejected": 0},
+                "acknowledgement_output": "low", "frame_triggers_stopped": true,
+                "outstanding_segments": 0}),
+        ));
+        log.join("\n") + "\n"
+    }
 
     /// A whole session with a recording that could not be written.
     fn failed_session() -> String {
-        let (start, end) = SESSION.trim_end().split_once('\n').unwrap();
-        let end = end
-            .replace(r#""accepted":0"#, r#""accepted":1"#)
-            .replace(r#""publication_failures":0"#, r#""publication_failures":1"#);
-        [start, STARTUP, &accepted(1), FAILED, &end].join("\n") + "\n"
+        let about = |name: &str, mut facts: Value| {
+            facts["event_id"] = json!("/data/syn/1.h5");
+            facts["capture_acquisition_index"] = json!(1);
+            line(name, 0, facts)
+        };
+        let acknowledged = |phase: &str| {
+            let facts = json!({"phase": phase, "failure": null, "repeated_failure": false,
+                "high_started_ns": 1, "high_completed_ns": 2, "low_started_ns": 3,
+                "low_completed_ns": 4});
+            about("acknowledgement", facts)
+        };
+        let lines = vec![
+            line(
+                "lifecycle",
+                0,
+                json!({"state": "armed", "request_gate": "open"}),
+            ),
+            accepted(1),
+            acknowledged("command-issued"),
+            about("capture-complete", json!({"frame_counts": {"SYN-A": 5}})),
+            acknowledged("completed"),
+            about(
+                "frame-loss",
+                json!({"phase": "segment-summary", "valid": true, "losses": [],
+                    "repeated_failure": false}),
+            ),
+            about(
+                "writer-start",
+                json!({"path": "/data/syn/1.h5", "outstanding_segments": 1}),
+            ),
+            about("writer-failure", json!({"error": "disk full"})),
+        ];
+        session_with(lines, 0, 1)
     }
 
     fn run() -> tempfile::TempDir {
@@ -899,7 +951,7 @@ mod tests {
     }
 
     fn are_states_final(report: &RunReport) -> bool {
-        let json: serde_json::Value = serde_json::from_str(&report.json(&())).unwrap();
+        let json: Value = serde_json::from_str(&report.json(&())).unwrap();
         json["summary"]["request_states_final"].as_bool().unwrap()
     }
 
@@ -979,22 +1031,12 @@ mod tests {
     #[test]
     fn settings_beyond_the_limit_make_the_outcome_unknown() {
         let applied = |revision: u64| {
-            format!(
-                concat!(
-                    r#"{{"event":"configuration-applied","event_version":2,"monotonic_ns":7,"#,
-                    r#""acquisition_index":1,"configuration_revision":{0},"#,
-                    r#""configuration_sha256":"{0}","resolved_configuration":{{}},"#,
-                    r#""requested_configuration":{{}},"snapshot":"/data/syn/{0}.toml"}}"#
-                ),
-                revision
-            )
+            let facts = json!({"configuration_sha256": "1", "resolved_configuration": settings(),
+                "requested_configuration": {},
+                "snapshot": format!("/data/syn/{revision}.toml")});
+            line("configuration-applied", revision, facts)
         };
-        let (start, end) = SESSION.trim_end().split_once('\n').unwrap();
-        let end = end.replace(
-            r#""configuration_revision":0"#,
-            r#""configuration_revision":2"#,
-        );
-        let log = [start.to_owned(), applied(1), applied(2), end].join("\n") + "\n";
+        let log = session_with(vec![applied(1), applied(2)], 2, 0);
         let run = tempfile::tempdir().unwrap();
         fs::write(run.path().join(LOG_NAME), log).unwrap();
         // The files with the settings are missing.

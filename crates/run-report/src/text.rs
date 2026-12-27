@@ -123,7 +123,7 @@ pub(crate) fn lines(report: &RunReport) -> Vec<String> {
     }
 
     line(1, "Runtime log:".into());
-    let ended = match (&report.log.absence, history.verdict.end) {
+    let ended = match (&report.log.absence, history.end) {
         (Some(_), _) => format!("there is no readable {LOG_NAME}"),
         (None, SessionEnd::Unknown(reason)) => format!("unknown, {reason}"),
         (None, SessionEnd::Stopped(_)) => "as the log says".into(),
@@ -274,7 +274,7 @@ fn advice(report: &RunReport) -> Vec<String> {
     }
     let requests = report.requests.iter().zip(&history.requests);
     let doubtful = requests.filter(|(request, _)| request.state == RequestState::Doubtful);
-    let segments = doubtful.map(|(_, logged)| logged.recording.segment());
+    let segments = doubtful.map(|(_, logged)| &logged.segment);
     let doubtful: BTreeSet<_> = segments
         .map(|segment| segment.capture_acquisition_index)
         .collect();

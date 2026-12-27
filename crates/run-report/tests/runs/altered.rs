@@ -141,14 +141,19 @@ fn session(steps: &[Step]) -> Run {
                 fault["after"]["overflow_count"] = json!(overflows);
                 run.event("integrity-fault", fault);
             }
-            Step::Recover => {
-                run.recover();
-                (overflows, last) = (0, None);
-            }
+            Step::Recover => {}
             Step::Tune => {
                 run.tune();
                 (overflows, last) = (0, None);
             }
+        }
+        // No request is accepted after a fault.
+        if matches!(
+            step,
+            Step::Late | Step::Counted | Step::Transport | Step::Recover
+        ) {
+            run.recover();
+            (overflows, last) = (0, None);
         }
     }
     run.stop();

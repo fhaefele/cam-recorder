@@ -3,8 +3,8 @@
 
 use cam_recorder_config::DeclaredSession;
 use cam_recorder_events::{
-    Decision, Event, EventBody, LogReader, Outcome as RecordOutcome, RecordStatus, SessionEnd,
-    StatusStream,
+    Decision, Event, EventBody, LogReader, Outcome as RecordOutcome, RecordStatus, RecordingResult,
+    SessionEnd, StatusStream,
 };
 use cam_recorder_run_report::{Outcome, RequestState, RunReport};
 use rust_hdf5::{DatatypeMessage, H5File, H5Group, types::HBool};
@@ -117,8 +117,17 @@ impl Run {
         let first = settings(0);
         run.write("effective-session.toml", first.toml.as_bytes());
         run.startup();
+        run.arm();
         run.read_counters();
         run
+    }
+
+    /// Requests are accepted from now on.
+    pub fn arm(&mut self) {
+        self.event(
+            "lifecycle",
+            json!({"state": "armed", "request_gate": "open"}),
+        );
     }
 
     /// The recorder reads all counters of all cameras.
@@ -235,9 +244,25 @@ impl Run {
         )
     }
 
-    /// A camera is started again without a fault, which only a damaged log says.
+    /// The cameras are started again after the first fault since the last start.
+    /// Without one, they had a fault that concerns no image.
     pub fn recover(&mut self) {
+        let is_open = |event: &&Value| event["event"] != "startup";
+        let since = self.events.iter().rev().take_while(is_open);
+        let fault = since
+            .filter(|event| event["event"] == "integrity-fault")
+            .last();
+        let fault = match fault.map(fault_of) {
+            Some(fault) => fault,
+            None => fault_of(self.event("integrity-fault", acquisition_error())),
+        };
+        self.event("recovery-started", json!({"fault": fault}));
         self.stop_acquisition();
+        self.event(
+            "recovery-acquisition-stopped",
+            json!({"acknowledgement_output": "low", "frame_triggers_stopped": true,
+                "outstanding_segments": 0}),
+        );
         let next = self.acquisition + 1;
         self.event(
             "recovery-restarting",
@@ -245,6 +270,15 @@ impl Run {
         );
         self.acquisition = next;
         self.startup();
+        let mut ready = json!({"pre_trigger_frames": 2, "outstanding_segments": 0});
+        self.event("recovery-history-ready", ready.clone());
+        change(
+            &mut ready,
+            &json!({"trigger_gate_open": true, "trigger_eligible": true, "fault": fault,
+                "episode_attempts": 1, "elapsed_ns": 9}),
+        );
+        self.event("recovery-complete", ready);
+        self.arm();
     }
 
     pub fn reject(&mut self, reason: &str) {
@@ -288,65 +322,81 @@ impl Run {
             End::Incomplete => "incomplete",
             End::Failed => "publication_failures",
         };
-        *self.counts.entry(counted).or_default() += 1;
-        for phase in ["command-issued", "completed"] {
-            self.about(
-                name,
-                "acknowledgement",
-                json!({"phase": phase, "failure": null, "repeated_failure": false,
-                    "high_started_ns": 1, "high_completed_ns": 2, "low_started_ns": 3,
-                    "low_completed_ns": 4}),
-            );
+        self.count(counted);
+        self.capture(name, end);
+        self.start_writing(name);
+        match end {
+            End::Incomplete => {
+                let path = path.replace(".h5", ".incomplete.h5");
+                self.about(
+                    name,
+                    "segment-incomplete",
+                    json!({"path": path, "failure_cause": "stopped by the operator",
+                        "frame_counts": {"SYN-A": 3, "SYN-C": 3}, "camera_timing": {}}),
+                );
+            }
+            End::Failed => {
+                let failure = json!({"error": "No space left on device"});
+                self.about(name, "writer-failure", failure);
+            }
+            End::Valid | End::Invalid => {
+                let valid = end == End::Valid;
+                self.about(
+                    name,
+                    "writer-complete",
+                    json!({"path": path, "valid": valid, "uncompressed_bytes": 99,
+                        "failure_cause": (!valid).then_some(DROPPED),
+                        "write_duration_seconds": 0.5}),
+                );
+            }
         }
+        self.release(name);
+        self.store(name, end);
         if end == End::Incomplete {
-            let path = path.replace(".h5", ".incomplete.h5");
-            self.about(
-                name,
-                "segment-incomplete",
-                json!({"path": path, "failure_cause": "stopped by the operator",
-                    "frame_counts": {"SYN-A": 3, "SYN-C": 3}, "camera_timing": {}}),
-            );
-            return self.store(name, end);
+            self.recover();
         }
-        let images = if end == End::Invalid { [5, 4] } else { [5, 5] };
+    }
+
+    /// Logs everything until the writer begins. The cameras can work for another
+    /// recording then, or have to be started again after an incomplete one.
+    pub fn capture(&mut self, name: &str, end: End) {
+        self.acknowledge(name, "command-issued");
+        if end == End::Incomplete {
+            self.about(name, "integrity-fault", acquisition_error());
+            return self.acknowledge(name, "completed");
+        }
+        let images = if end == End::Invalid { 4 } else { 5 };
         self.about(
             name,
             "capture-complete",
-            json!({"frame_counts": {"SYN-A": images[0], "SYN-C": images[1]}}),
+            json!({"frame_counts": {"SYN-A": 5, "SYN-C": images}}),
         );
-        let losses = if end == End::Invalid {
-            vec![DROPPED]
-        } else {
-            vec![]
-        };
+        self.acknowledge(name, "completed");
+        let losses: &[&str] = if end == End::Invalid { &[DROPPED] } else { &[] };
         self.about(
             name,
             "frame-loss",
-            json!({"phase": "segment-summary", "valid": end != End::Invalid, "losses": losses,
+            json!({"phase": "segment-summary", "valid": losses.is_empty(), "losses": losses,
                 "repeated_failure": false}),
         );
+    }
+
+    pub fn acknowledge(&mut self, name: &str, phase: &str) {
+        self.about(
+            name,
+            "acknowledgement",
+            json!({"phase": phase, "failure": null, "repeated_failure": false,
+                "high_started_ns": 1, "high_completed_ns": 2, "low_started_ns": 3,
+                "low_completed_ns": 4}),
+        );
+    }
+
+    fn start_writing(&mut self, name: &str) {
         self.about(
             name,
             "writer-start",
-            json!({"path": path, "outstanding_segments": 1}),
+            json!({"path": id(name), "outstanding_segments": 1}),
         );
-        if end == End::Failed {
-            self.about(
-                name,
-                "writer-failure",
-                json!({"error": "No space left on device"}),
-            );
-            self.release(name);
-            return;
-        }
-        self.about(
-            name,
-            "writer-complete",
-            json!({"path": path, "valid": end == End::Valid, "failure_cause": losses.first(),
-                "uncompressed_bytes": 99, "write_duration_seconds": 0.5}),
-        );
-        self.release(name);
-        self.store(name, end);
     }
 
     fn release(&mut self, name: &str) {
@@ -422,6 +472,14 @@ impl Run {
             assert!(is_stopped || recorded != RecordOutcome::Ok, "{log}");
             assert!(!is_complete || recorded == RecordOutcome::Ok, "{log}");
         }
+        let mut reader = LogReader::new(log.as_bytes());
+        reader.by_ref().for_each(drop);
+        let proven = reader.recordings();
+        for request in report.requests() {
+            let proof = (&*request.event_id, Some(RecordingResult::Valid));
+            let is_valid = request.state == RequestState::Valid;
+            assert!(!is_valid || proven.contains(&proof), "{log}");
+        }
         report
     }
 }
@@ -453,6 +511,17 @@ fn verdict_of_record(log: &str) -> Option<RecordOutcome> {
     }
     accepted.retain(|path| stored.contains(path));
     Some(status.finished(run_directory, &accepted))
+}
+
+/// A fault that concerns no image.
+pub fn acquisition_error() -> Value {
+    json!({"kind": "acquisition-error", "reason": "synthetic", "error_type": "TimeoutError"})
+}
+
+/// Sets some facts to other values.
+pub fn change(facts: &mut Value, changes: &Value) {
+    let changes = changes.as_object().unwrap().clone();
+    facts.as_object_mut().unwrap().extend(changes);
 }
 
 /// The facts of a fault without those of the event.

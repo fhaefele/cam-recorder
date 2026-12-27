@@ -153,6 +153,15 @@ Some cameras do not report an internal generator. See --verbose.
     );
 }
 
+/// Why a session cannot be recorded.
+fn reasons(document: &Value) -> Vec<String> {
+    let reasons = document["operations"]["record"]["reasons"].as_array();
+    let reasons = reasons.unwrap().iter();
+    reasons
+        .map(|reason| reason.as_str().unwrap().to_owned())
+        .collect()
+}
+
 fn check(session: &Session, scenario: &str) -> (Option<i32>, Value) {
     let output = run(scenario, &["check", "--json", "--config", &session.config]);
     let document = serde_json::from_slice(&output.stdout).unwrap();
@@ -227,13 +236,12 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     let (code, document) = check(&session, "camera-missing");
     assert_eq!(code, Some(3));
     assert_eq!(document["code"], "hardware_unavailable");
-    let reasons = &document["operations"]["record"]["reasons"];
     assert_eq!(
-        *reasons,
-        json!([
+        reasons(&document),
+        [
             "configured hardware or camera capabilities do not support this session",
             "acquisition buffer count unavailable for cam-right"
-        ])
+        ]
     );
     let resources = &document["recording_resources"];
     assert_eq!(resources["acquisition_buffer_bytes_complete"], false);
@@ -251,14 +259,6 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     let (code, document) = check(&session, "");
     assert_eq!(code, Some(1));
     assert_eq!(document["code"], "resources_unavailable");
-    let reasons = |document: &Value| {
-        let reasons = document["operations"]["record"]["reasons"].as_array();
-        let reasons = reasons
-            .unwrap()
-            .iter()
-            .map(|reason| reason.as_str().unwrap());
-        reasons.map(str::to_owned).collect::<Vec<_>>()
-    };
     let shortages = reasons(&document);
     assert!(shortages[0].starts_with("record estimate exceeds available memory ("));
     assert!(shortages[1].starts_with("record estimate exceeds free disk space ("));
@@ -299,15 +299,9 @@ fn a_check_without_a_driver_still_reports_everything_else() {
         (Some(3), &json!("discovery_failed"))
     );
     assert_eq!(document["error"], json!({"message": FAILURE}));
-    let reasons = document["operations"]["record"]["reasons"].as_array();
-    let reasons = reasons.unwrap();
+    let reasons = reasons(&document);
     assert_eq!(reasons.len(), 3, "{reasons:?}");
-    assert!(
-        reasons[0]
-            .as_str()
-            .unwrap()
-            .starts_with("Cannot measure free disk")
-    );
+    assert!(reasons[0].starts_with("Cannot measure free disk"));
     // Not also that nothing was compared.
     assert_eq!(reasons[1], FAILURE);
     assert_eq!(
@@ -342,6 +336,52 @@ fn a_check_without_a_driver_still_reports_everything_else() {
     );
 }
 
+#[test]
+fn settings_that_no_camera_can_use_still_get_a_whole_report() {
+    let session = Session::with("session.toml/below-a-file", 1);
+    session.change("[camera]", "[camera]\nexposure_time_us = 8000");
+    for scenario in ["camera-missing", "no-driver"] {
+        let (code, document) = check(&session, scenario);
+        assert_eq!(
+            (code, &document["code"]),
+            (Some(2), &json!("invalid_configuration"))
+        );
+        let checks = document["timing_checks"].as_array().unwrap();
+        let failed = checks.iter().filter(|check| check["passed"] == false);
+        let failed: Vec<_> = failed.map(|check| &check["name"]).collect();
+        let cameras = ["camera1", "camera2"].map(|name| format!("{name}.exposure_time_us"));
+        assert_eq!(failed, cameras.each_ref());
+        let reasons = reasons(&document);
+        let message = document["error"]["message"].as_str().unwrap();
+        for (reason, camera) in reasons.iter().zip(&cameras) {
+            assert!(reason.starts_with(camera), "{reasons:?}");
+            assert!(message.contains(reason), "{message}");
+        }
+        assert_eq!(
+            document["error"]["diagnostic"]["field"],
+            cameras[0].as_str()
+        );
+        assert!(
+            reasons
+                .last()
+                .unwrap()
+                .starts_with("Cannot access recording directory ")
+        );
+        let compared = document["hardware_comparisons"].as_array().unwrap();
+        let is_missing = |item: &&Value| item["passed"] == false;
+        assert_eq!(
+            compared.iter().filter(is_missing).count(),
+            usize::from(scenario == "camera-missing")
+        );
+    }
+
+    let output = run("", &["check", "--config", &session.config]);
+    assert_eq!(output.status.code(), Some(2));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("  Timing checks: 1/3 passed\n"), "{shown}");
+    assert!(shown.contains("\nTiming constraints\n"), "{shown}");
+}
+
 /// Without a handler for the signal, the first write would end the process.
 #[test]
 fn a_limit_for_the_size_of_files_is_a_reason_like_a_full_disk() {
@@ -355,6 +395,21 @@ fn a_limit_for_the_size_of_files_is_a_reason_like_a_full_disk() {
     assert_eq!(document["retained_probe_path"], Value::Null);
     // Only the session file and the log of this test.
     assert_eq!(fs::read_dir(session.directory.path()).unwrap().count(), 2);
+
+    // The small file of the probe fits, but no recording does.
+    let (output, _) = run_with_limit(&session, 1, &[], "", &check);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["output_access"]["status"], "ready");
+    assert_eq!(document["operations"]["record"]["status"], "failed");
+    let reasons = reasons(&document);
+    let expected = "record estimate exceeds the limit for the size of a file (";
+    let reason = reasons.iter().find(|reason| reason.starts_with(expected));
+    let reason = reason.unwrap_or_else(|| panic!("{reasons:?}"));
+    assert!(
+        reason.ends_with(" B required, 512 B available)"),
+        "{reason}"
+    );
 
     let full = [b'z'; 512];
     for arguments in [&["list"][..], &["--help"], &check] {

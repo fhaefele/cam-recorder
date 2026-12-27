@@ -110,14 +110,15 @@ struct Message {
 ///
 /// It has the message twice: where a reader of the stream looks for it, and
 /// where the other commands have it. Nothing is recorded yet, so it may wait
-/// for its reader and is not shortened.
-pub fn usage_error_event(failure: &Failure) -> String {
+/// for its reader and is not shortened. `is_told` says whether stderr took the
+/// message.
+pub fn usage_error_event(failure: &Failure, is_told: bool) -> String {
     let message = failure.to_string();
     let mut line = json::line(&FinalEvent {
         event: "error",
         event_version: Event::VERSION,
         outcome: failure.outcome,
-        stderr_incomplete: false,
+        stderr_incomplete: !is_told,
         details: FinalDetails::Error {
             message: message.clone(),
             diagnostic: failure.diagnostic.as_ref(),
@@ -397,6 +398,8 @@ impl RecordStatus {
     /// process. If nobody reads stderr, the process hangs there until somebody
     /// does, or until `SIGQUIT` or `SIGKILL` ends it.
     ///
+    /// After ten panics, only their number is told, at the end of the session.
+    ///
     /// The line has the place and the message. There is no backtrace, whatever
     /// `RUST_BACKTRACE` says.
     pub fn report_panics(&mut self) {
@@ -411,6 +414,7 @@ impl RecordStatus {
     /// Rust writes later panics itself again, so that none of them ends up in a
     /// stream that is closed.
     pub fn close(mut self) {
+        // From here on, Rust reports panics itself. Those before are told now.
         self.panics = None;
         if let Some(loss) = self.output.close() {
             let loss = bounded_line(&format!("The output is not complete, {loss}"));
@@ -431,6 +435,9 @@ impl RecordStatus {
     ) {
         if matches!(self.form, Form::Text(_)) {
             return;
+        }
+        if let Some(panics) = &self.panics {
+            panics.tell_rest();
         }
         let event = FinalEvent {
             event,

@@ -200,7 +200,7 @@ struct Request<'a> {
 impl<'a> Request<'a> {
     fn new(report: &'a RunReport, index: usize, request: &'a RequestReport) -> Self {
         let logged = &report.log.history.requests[index];
-        let segment = logged.recording.segment();
+        let segment = &logged.segment;
         let acceptance = logged.acceptance.as_ref();
         let file = request.file.map(|file| &report.recordings[file]);
         Self {
@@ -218,7 +218,7 @@ impl<'a> Request<'a> {
             detected_ns: acceptance.map(|acceptance| acceptance.detected_ns.0),
             capture_acquisition_index: segment.capture_acquisition_index.get(),
             configuration_revision: segment.configuration_revision,
-            logged_result: logged.recording.result().map(|result| match result {
+            logged_result: logged.result.map(|result| match result {
                 RecordingResult::Valid => "valid",
                 RecordingResult::Invalid => "invalid",
                 RecordingResult::Incomplete => "incomplete",
@@ -479,8 +479,8 @@ impl<'a> Runtime<'a> {
             available: log.absence.is_none(),
             size_bytes: log.state.as_ref().map(|state| state.bytes),
             unsupported_event_version: version.map(|version| version.as_deref().unwrap_or("none")),
-            session_end_known: matches!(history.verdict.end, SessionEnd::Stopped(_)),
-            session_end_unknown_reason: match history.verdict.end {
+            session_end_known: matches!(history.end, SessionEnd::Stopped(_)),
+            session_end_unknown_reason: match history.end {
                 SessionEnd::Unknown(reason) if log.absence.is_none() => Some(reason.to_string()),
                 _ => None,
             },

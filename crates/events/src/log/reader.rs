@@ -1,6 +1,6 @@
 use super::{
-    MAX_LINE_BYTES,
-    session::{Session, SessionEnd, UnknownEnd},
+    MAX_LINE_BYTES, RecordingResult,
+    session::{Conflict, Session, SessionEnd, UnknownEnd},
 };
 use crate::{
     Event, EventBody, HostNanos,
@@ -20,7 +20,7 @@ use std::{
 /// A damaged line and an unknown event are reported in their place and reading
 /// goes on. After a damaged line the end of the session is unknown, because the
 /// line can have said anything. Reading ends early only if the input fails, if
-/// it is larger than a limit in [`ReadLimits::total_bytes`], or if its first two events
+/// it is larger than [`ReadLimits::total_bytes`], or if its first two events
 /// have the same other version than [`Event::VERSION`], because then the whole
 /// log was written by another recorder version. A single one can be a damaged
 /// line.
@@ -198,6 +198,18 @@ impl<R: BufRead> LogReader<R> {
             Position::Truncated => SessionEnd::Unknown(UnknownEnd::Truncated),
             Position::End => self.session.end(),
         }
+    }
+
+    /// What the line that was read last says against the lines before it, also if
+    /// it is not the first such line.
+    pub fn conflict(&self) -> Option<Conflict> {
+        self.session.conflict
+    }
+
+    /// Every recording that the lines so far are about, by its path, and what
+    /// they prove about it. Nothing if they tell no result.
+    pub fn recordings(&self) -> Vec<(&str, Option<RecordingResult>)> {
+        self.session.recordings()
     }
 
     /// Why the session was no success, as far as its events say so themselves:

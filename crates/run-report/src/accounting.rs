@@ -6,7 +6,7 @@ use crate::{
     logged_settings::SettingsRevision,
     problems::{Problems, Severity, shortened},
 };
-use cam_recorder_events::{HostNanos, LoggedRecording, PerCamera, RecordingResult};
+use cam_recorder_events::{HostNanos, PerCamera, RecordingResult, incomplete_path, recording_name};
 use cam_recorder_recording::CompletionState;
 use std::collections::{BTreeSet, HashMap};
 
@@ -345,10 +345,10 @@ impl OwnFiles {
         files: &[Candidate],
         by_name: &HashMap<&str, usize>,
     ) -> Self {
-        let name = LoggedRecording::reserved_name(request.id());
+        let name = recording_name(request.id());
         // Of two requests with the same name only the first one has it.
         let name = name.filter(|name| history.request_named(name) == Some(index));
-        let unfinished = request.recording.incomplete_path();
+        let unfinished = incomplete_path(request.id());
         let unfinished = unfinished
             .rsplit_once('/')
             .map_or(&*unfinished, |(_, name)| name);
@@ -367,7 +367,7 @@ impl OwnFiles {
 
     /// The file that the state of the request is about.
     fn chosen(&self, request: &LoggedRequest) -> Option<usize> {
-        match request.recording.result() {
+        match request.result {
             Some(RecordingResult::Incomplete) => self.unfinished.or(self.published),
             _ => self.published.or(self.unfinished),
         }
@@ -401,7 +401,7 @@ impl Judge<'_> {
                 } else {
                     RequestState::Contradictory
                 };
-                let reason = format!("line {} of the log {}", found.line, found.conflict);
+                let reason = format!("line {} of the log {}", found.line, found.what);
                 (state, Some(reason))
             }
             _ => (state, reason),
@@ -414,7 +414,7 @@ impl Judge<'_> {
     }
 
     fn without_file(&self) -> (RequestState, Option<String>) {
-        let result = self.request.recording.result();
+        let result = self.request.result;
         let reason = match result {
             Some(RecordingResult::Failed) => {
                 let cause = self.request.cause.as_ref();
@@ -448,7 +448,7 @@ impl Judge<'_> {
         is_renamed: bool,
     ) -> (RequestState, Option<String>) {
         use RecordingResult::{Failed, Incomplete, Invalid, Valid};
-        let result = self.request.recording.result();
+        let result = self.request.result;
         // An identity can be read from a file with other damage.
         let id = Excerpt::new(self.request.id().as_str());
         let stored_id = file
@@ -519,6 +519,14 @@ impl Judge<'_> {
         }
         let state = match result {
             Some(Valid) => return self.valid(),
+            Some(Invalid) if self.request.called_valid == Some(true) => {
+                // The contradiction is in another line.
+                let reason = "the log calls it valid, but does not prove it";
+                return match self.valid() {
+                    (RequestState::Valid, _) => (RequestState::Unconfirmed, Some(reason.into())),
+                    doubtful => doubtful,
+                };
+            }
             Some(Invalid) => RequestState::Invalid,
             Some(Incomplete) => RequestState::Incomplete,
             None => {
@@ -539,7 +547,7 @@ impl Judge<'_> {
 
     /// The state if the log and the file call the recording valid.
     fn valid(&self) -> (RequestState, Option<String>) {
-        let segment = self.request.recording.segment();
+        let segment = &self.request.segment;
         let everywhere = self.history.faults.doubt(segment.capture_acquisition_index);
         let revision = segment.configuration_revision;
         let has_other_settings = self.changed_settings.contains(&revision);
@@ -563,24 +571,16 @@ impl Judge<'_> {
 
     /// What the log should say about a recording with a result, but does not.
     fn missing_event(&self) -> Option<String> {
-        let result = self.request.recording.result()?;
+        let result = self.request.result?;
         let is_stored = matches!(result, RecordingResult::Valid | RecordingResult::Invalid);
-        let revision = self.request.recording.segment().configuration_revision;
-        let steps = self.request.steps;
-        // The last events can still come if the log goes on.
+        // It can still come if the log goes on.
         let is_over = self.known.log_is_whole;
         let missing = if result == RecordingResult::Failed {
             return None;
-        } else if self.history.settings.revision(revision).is_none() {
-            format!("the settings of revision {revision}")
         } else if self.request.frame_counts.is_none() {
-            "how many images were captured".into()
-        } else if is_stored && !steps.writing_started {
-            "that writing it began".into()
-        } else if is_stored && is_over && !steps.acknowledged {
-            "that its request was acknowledged".into()
-        } else if is_stored && is_over && !steps.capacity_released {
-            "that its slot became free again".into()
+            "how many images were captured"
+        } else if is_stored && is_over && !self.request.capacity_released {
+            "that its slot became free again"
         } else {
             return None;
         };
@@ -591,7 +591,7 @@ impl Judge<'_> {
     /// in the file counts too, because then the file proves nothing.
     fn differences(&self, facts: &Facts) -> Vec<String> {
         let mut found = Differences(Vec::new());
-        let segment = self.request.recording.segment();
+        let segment = &self.request.segment;
         let id = Excerpt::new(segment.event_id.as_str());
         found.compare("event_id", facts.event_id.as_ref(), Some(&id));
         if let Some(acceptance) = &self.request.acceptance {
@@ -630,7 +630,7 @@ impl Judge<'_> {
             self.compare_settings(facts, settings, &mut found);
         }
         if let Some(name) = &facts.output_filename {
-            let reserved = LoggedRecording::reserved_name(&segment.event_id);
+            let reserved = recording_name(&segment.event_id);
             found.compare(
                 "output_filename",
                 Some(name),
@@ -695,7 +695,7 @@ impl Judge<'_> {
     }
 
     fn compare_result(&self, facts: &Facts, found: &mut Differences) {
-        let result = self.request.recording.result();
+        let result = self.request.result;
         let is_incomplete = result == Some(RecordingResult::Incomplete);
         let is_stored = matches!(
             result,
@@ -722,8 +722,8 @@ impl Judge<'_> {
             Some(&!is_incomplete),
         );
         if is_stored {
-            let valid = result == Some(RecordingResult::Valid);
-            found.compare("valid", facts.valid.as_ref(), Some(&valid));
+            let valid = self.request.called_valid.as_ref();
+            found.compare("valid", facts.valid.as_ref(), valid);
         } else if is_incomplete {
             found.compare("valid", facts.valid.as_ref(), Some(&false));
         }
@@ -750,7 +750,7 @@ impl Judge<'_> {
             }
             RequestState::Failed => Severity::Warning,
             RequestState::Missing => {
-                let was_stored = self.request.recording.result().is_some();
+                let was_stored = self.request.result.is_some();
                 if was_stored && self.known.files_are_complete || self.known.log_is_whole {
                     Severity::Error
                 } else {
@@ -767,7 +767,7 @@ impl Judge<'_> {
             }
             RequestState::Unconfirmed => {
                 // The recorder reports a failure if only the second name stayed.
-                let has_failed = self.request.recording.result() == Some(RecordingResult::Failed);
+                let has_failed = self.request.result == Some(RecordingResult::Failed);
                 if self.known.log_is_whole && !has_failed {
                     Severity::Error
                 } else {

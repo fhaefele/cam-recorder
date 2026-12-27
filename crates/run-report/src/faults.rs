@@ -43,9 +43,9 @@ pub(crate) enum Place {
 /// Why a single recording that is called valid can be wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Doubt {
-    /// It was judged after this fault of the same acquisition. All groups of
-    /// frames can be shifted from then on.
-    AfterFault(Position),
+    /// It was judged after a counter rose without a fault that tells of it, in the
+    /// same acquisition.
+    AfterRise(Position),
     /// A transport counter rose, and it was not read between the end of the
     /// recording and this line. The rise can be older than the recording.
     BeforeReading(Position),
@@ -59,10 +59,10 @@ pub(crate) enum Doubt {
 impl fmt::Display for Doubt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AfterFault(at) => write!(
+            Self::AfterRise(at) => write!(
                 f,
-                "it was called valid after the fault in {at}, and the cameras were not started \
-                 again between them"
+                "it was called valid after a transport counter rose ({at}), and the cameras were \
+                 not started again between them"
             ),
             Self::BeforeReading(at) => write!(
                 f,
@@ -100,6 +100,9 @@ pub(crate) struct Faults {
 struct Acquisition {
     /// Why no recording of the acquisition is beyond doubt.
     everywhere: Option<String>,
+    /// Where a counter rose for the first time. No request is accepted after a
+    /// fault, so only recordings before a fault can be valid, but the line of
+    /// this one can be missing.
     first: Option<Position>,
     /// The cameras that its faults name.
     blamed: BTreeSet<Camera>,
@@ -107,7 +110,7 @@ struct Acquisition {
     located: BTreeMap<Camera, Located>,
     /// The cameras that a count named, whether or not the skips are located.
     counted: BTreeSet<Camera>,
-    /// The recordings that were judged before the first fault, in this order.
+    /// The recordings that were judged before the first rise, in this order.
     judged: Vec<usize>,
     /// Where each of them is in `judged`.
     order: HashMap<usize, usize>,
@@ -216,7 +219,7 @@ impl Faults {
             place.insert(acquisition.judged.len());
             acquisition.judged.push(recording);
         }
-        acquisition.first.map(Doubt::AfterFault)
+        acquisition.first.map(Doubt::AfterRise)
     }
 
     /// Notes which counters were read. The recorder tells of a fault that it
@@ -355,11 +358,10 @@ impl Faults {
     }
 
     /// Notes a frame that did not arrive intact.
-    pub(crate) fn lost_frame(&mut self, at: Position, record: &Record, body: &EventBody) {
+    pub(crate) fn lost_frame(&mut self, record: &Record, body: &EventBody) {
         if matches!(body, EventBody::FrameLoss(FrameLoss::Observed(_)))
             && let Some(acquisition) = self.acquisition(record.acquisition_index)
         {
-            acquisition.first.get_or_insert(at);
             acquisition.has_loss = true;
         }
     }
@@ -387,7 +389,6 @@ impl Faults {
         let Some(acquisition) = self.acquisition(index) else {
             return (true, Vec::new());
         };
-        acquisition.first.get_or_insert(at);
         if place == Place::Acquisition {
             acquisition.everywhere.get_or_insert(hidden);
         }
@@ -576,6 +577,19 @@ mod tests {
     }
 
     /// A damaged log can repeat a line without end.
+    #[test]
+    fn more_acquisitions_than_can_be_compared_raise_doubt() {
+        let mut faults = Faults::default();
+        let mut judge = |acquisition| {
+            let acquisition = NonZeroU64::new(acquisition).unwrap();
+            faults.judged(0, acquisition);
+            faults.doubt(NonZeroU64::MIN).is_some()
+        };
+        assert!(!(1..=4096).any(&mut judge));
+        assert!(!judge(4096));
+        assert!(judge(4097));
+    }
+
     #[test]
     fn a_repeated_verdict_does_not_need_more_memory() {
         let mut faults = Faults::default();

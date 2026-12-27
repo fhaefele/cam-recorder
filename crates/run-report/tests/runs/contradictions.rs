@@ -213,7 +213,6 @@ fn both_lines_about_an_acknowledgement_have_its_times() {
 #[test]
 fn a_second_capture_cannot_replace_the_frame_counts() {
     let other = json!({"frame_counts": {"SYN-A": 5, "SYN-C": 4}});
-    let same = json!({"frame_counts": {"SYN-A": 5, "SYN-C": 5}});
     for is_first in [true, false] {
         let mut run = Run::start();
         run.accept("one");
@@ -237,13 +236,6 @@ fn a_second_capture_cannot_replace_the_frame_counts() {
         states(&run.report()),
         [("one", Contradictory), ("two", Valid)]
     );
-
-    let mut run = Run::start();
-    run.accept("one");
-    run.about("one", "capture-complete", same);
-    run.finish("one", End::Valid);
-    run.stop();
-    assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
 #[test]
@@ -294,6 +286,15 @@ fn a_counter_that_rises_between_two_lines_raises_doubt() {
         "{:?}",
         report.warnings()
     );
+
+    // Nobody could read the counters before the hand-over.
+    let mut run = handovers(None);
+    run.record("three", End::Valid);
+    let mut after = handed_over(&Value::Null, &json!(1));
+    after["transport_counters_before"] = Value::Null;
+    run.about("three", "publication-continuity", after);
+    run.stop();
+    assert_eq!(states(&run.report())[2], ("three", Doubtful));
 
     // Only the end of the acquisition tells of it.
     let mut run = handovers(None);
