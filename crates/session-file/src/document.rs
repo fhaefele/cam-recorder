@@ -195,14 +195,41 @@ impl<'a> Document<'a> {
     }
 
     /// Takes the key away.
-    ///
-    /// If somebody wrote a comment for it, a comment with the old line stays. Otherwise
-    /// the remark would seem to belong to the next key.
     pub(crate) fn remove(&mut self, table: &str, key: &str) {
         let Some(index) = self.entry(table, key) else {
             return;
         };
         let entry = &self.entries[index];
+        let line_end = self.line_end(entry.value.end);
+        let edit = match self.note(entry) {
+            Some(note) => (entry.key_start..line_end, note),
+            None => (
+                self.line_start(entry.key_start)..self.next_line(line_end),
+                String::new(),
+            ),
+        };
+        self.edits.push(edit);
+    }
+
+    /// Gives the key a value for which nobody wrote its comment.
+    pub(crate) fn replace(&mut self, table: &str, key: &str, value: &str) {
+        let own_line = self.entry(table, key).map(|index| &self.entries[index]);
+        let own_line = own_line.filter(|entry| entry.place != Place::Braces);
+        let Some((entry, note)) = own_line.and_then(|entry| Some((entry, self.note(entry)?)))
+        else {
+            self.set(table, key, value);
+            return;
+        };
+        let indent = &self.text[self.line_start(entry.key_start)..entry.key_start];
+        let name = &self.text[entry.key_start..entry.value.start];
+        let line = format!("{note}{}{indent}{name}{}", self.newline(), spaced(value));
+        let edit = (entry.key_start..self.line_end(entry.value.end), line);
+        self.edits.push(edit);
+    }
+
+    /// A comment with the old line, if somebody wrote a comment for its value. Otherwise
+    /// the remark would seem to belong to another value or to the next key.
+    fn note(&self, entry: &Entry) -> Option<String> {
         let line_start = self.line_start(entry.key_start);
         let line_end = self.line_end(entry.value.end);
         let behind = self.text[entry.value.end..line_end].trim();
@@ -218,27 +245,25 @@ impl<'a> Document<'a> {
                 && !is_last_edit(text)
                 && !(text.contains(" = ") && text.contains(MOVED))
         });
-        let edit = if comments.is_empty() && !is_explained {
-            (line_start..self.next_line(line_end), String::new())
+        if comments.is_empty() && !is_explained {
+            return None;
+        }
+        let name = self.text[entry.key_start..entry.value.start].trim_end();
+        let name = name.strip_suffix('=').unwrap_or(name).trim_end();
+        let value = if entry.items.is_empty() {
+            // A string can go over several lines, a comment cannot.
+            let words = self.text[entry.value.clone()].split_whitespace();
+            words.collect::<Vec<_>>().join(" ")
         } else {
-            let name = self.text[entry.key_start..entry.value.start].trim_end();
-            let name = name.strip_suffix('=').unwrap_or(name).trim_end();
-            let value = if entry.items.is_empty() {
-                // A string can go over several lines, a comment cannot.
-                let words = self.text[entry.value.clone()].split_whitespace();
-                words.collect::<Vec<_>>().join(" ")
-            } else {
-                let items = entry.items.iter().map(|item| &self.text[item.clone()]);
-                format!("[{}]", items.collect::<Vec<_>>().join(", "))
-            };
-            let mut line = format!("# {name} = {value}{MOVED}");
-            for comment in comments {
-                line += " ";
-                line += comment;
-            }
-            (entry.key_start..line_end, line)
+            let items = entry.items.iter().map(|item| &self.text[item.clone()]);
+            format!("[{}]", items.collect::<Vec<_>>().join(", "))
         };
-        self.edits.push(edit);
+        let mut note = format!("# {name} = {value}{MOVED}");
+        for comment in comments {
+            note += " ";
+            note += comment;
+        }
+        Some(note)
     }
 
     /// The comments that have a line of their own.

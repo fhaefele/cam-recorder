@@ -93,14 +93,14 @@ fn gain(values: &mut TunedValues, camera: CameraName, gain_db: f64) {
 fn only_changed_values_are_written() {
     let content = saved(SESSION, |values| {
         for camera in values.cameras.values_mut() {
-            camera.readout_region = [32, 32, 640, 600];
+            camera.readout_region = [32.0, 32.0, 640.0, 600.0];
         }
         gain(values, Camera1, 7.25);
         values
             .cameras
             .get_mut(&Camera4)
             .unwrap()
-            .orientation_degrees = 90;
+            .orientation_degrees = 90.0;
     });
     let expected = SESSION
         .replace(
@@ -209,6 +209,65 @@ fn a_comment_of_a_value_that_moves_still_says_what_it_is_about() {
     let after = with_gain(&with_tables(["", above, "gain_db = 1\n"]), Camera2, 6.0);
     let above = "# weak lamp\n# gain_db = 6 was here\nexposure_time_us = 900\n";
     assert_eq!(after, with_tables(["gain_db = 6\n", above, ""]));
+
+    // The time of the last save is no remark about the value below it.
+    let dotted = with_tables(["", "", "gain_db = 1\n"]).replace(
+        "[hardware]\n",
+        "camera4.hardware_id = \"cam-back\"
+# last edited: 2023-11-13T01:02:03+00:00
+camera4.gain_db = 6
+camera4.gamma = 1
+[hardware]
+",
+    );
+    let after = saved(&dotted.replace("gain_db = 1", "gain_db = 6"), |values| {
+        gain(values, Camera1, 6.0);
+    });
+    let edited = "# last edited: 2023-11-14T22:13:20+00:00\ncamera4.gamma = 1\n";
+    assert!(after.contains(edited), "{after}");
+}
+
+#[test]
+fn a_changed_setting_is_arranged_again_for_all_cameras() {
+    let three = |common: &str, gains: [&str; 3]| {
+        let [left, right, back] = gains;
+        with_tables([
+            common,
+            left,
+            &format!("{right}[camera4]\nhardware_id = \"cam-back\"\n{back}"),
+        ])
+    };
+    // Two cameras share a value now, so it becomes the common one.
+    let own = "gain_db = \"1 dB\"";
+    let gains = [
+        &format!("{own} # A\n"),
+        &format!("{own} # B\n"),
+        &format!("{own} # C\n"),
+    ];
+    let after = with_gain(&three("", gains.map(String::as_str)), Camera1, 2.0);
+    let note = |name| format!("# {own} was here # {name}\n");
+    let expected = ["gain_db = 2.0 # A\n", &note("B"), &note("C")];
+    assert_eq!(after, three(&format!("{own}\n"), expected));
+
+    // The comment stays with the value that it was written for.
+    let after = saved(&three("gain_db = 6 # lamps\n", [""; 3]), |values| {
+        gain(values, Camera2, 1.0);
+        gain(values, Camera4, 1.0);
+    });
+    let common = "# gain_db = 6 was here # lamps\ngain_db = 1.0\n";
+    let expected = three(common, ["gain_db = 6\n", "", ""]);
+    assert_eq!(after.split_once('\n').unwrap().1, expected);
+
+    // It stays in its line if no camera keeps the old value.
+    let after = saved(&three("gain_db = 6 # lamps\n", [""; 3]), |values| {
+        for camera in values.cameras.values_mut() {
+            camera.gain_db = 1.0;
+        }
+    });
+    assert_eq!(
+        after.split_once('\n').unwrap().1,
+        three("gain_db = 1.0 # lamps\n", [""; 3])
+    );
 }
 
 #[test]
@@ -217,7 +276,10 @@ fn a_value_without_a_majority_is_written_for_every_camera() {
         format!("hardware_id = \"cam-{camera}\"\nroi = [{x}, 32, 800, 600]\n")
     };
     let content = saved(SESSION, |values| {
-        for (x, camera) in [48, 64, 80].into_iter().zip(values.cameras.values_mut()) {
+        for (x, camera) in [48.0, 64.0, 80.0]
+            .into_iter()
+            .zip(values.cameras.values_mut())
+        {
             camera.readout_region[0] = x;
         }
     });
@@ -402,6 +464,59 @@ fn nothing_is_written_without_a_change() {
     assert_eq!(rig.content(), SESSION);
 }
 
+#[test]
+fn whether_a_file_has_the_settings_is_what_a_save_does() {
+    type Change = fn(&mut cam_recorder_config::Readback);
+    let content = SESSION.replace("\"125 fps\"", "59.94");
+    let applied = |file: &SessionFile, change: Change| {
+        let same = applied(file.session(), |_| ());
+        let cameras = same.settings().cameras.values().map(|camera| {
+            let settings = camera.settings.clone();
+            let pixel_format = same.settings().pixel_format;
+            let camera_readback = cam_recorder_config::CameraReadback {
+                pixel_format,
+                settings,
+            };
+            (camera.hardware_id.clone(), camera_readback)
+        });
+        let mut readback = cam_recorder_config::Readback {
+            frame_rate_hz: 59.94,
+            pulse_width_us: 12.0,
+            cameras: cameras.collect(),
+        };
+        change(&mut readback);
+        file.session().applied(&readback).unwrap()
+    };
+    let changes: [(Change, bool); 4] = [
+        (|_| (), true),
+        // The board calculates with binary numbers.
+        (|back| back.frame_rate_hz = 59.939_999_999_999_976, true),
+        (|back| back.frame_rate_hz = 59.9401, false),
+        (|back| back.pulse_width_us = 12.008, false),
+    ];
+    for (change, has) in changes {
+        let rig = Rig::new(&content);
+        let file = rig.file();
+        let applied = applied(&file, change);
+        assert_eq!(file.has(&applied), has);
+        let saved = save(&file, &applied);
+        assert_eq!(rig.content() == content, has);
+        assert!(saved.file.has(&applied) && rig.file().has(&applied));
+    }
+
+    // The rate keeps its text if something else changed.
+    let rig = Rig::new(&content);
+    let file = rig.file();
+    let applied = applied(&file, |back| {
+        back.frame_rate_hz = 59.939_999_999_999_976;
+        back.cameras.get_mut("cam-back").unwrap().settings.gain_db = 2.0;
+    });
+    save(&file, &applied);
+    assert!(rig.content().contains("frame_rate_hz = 59.94\n"));
+    assert!(rig.content().contains("pre_trigger_frames = \"0.32 s\"\n"));
+    assert!(rig.content().contains("gain_db = 2.0\n"));
+}
+
 /// Saves while `change` happens at once or just before the file is replaced, and
 /// expects that nothing else happens.
 fn refused(change: impl Fn(&Rig)) -> SaveProblem {
@@ -457,11 +572,6 @@ fn a_file_that_changed_since_it_was_read_is_not_replaced() {
         fs::write(&other, SESSION.replace("cold", "warm")).unwrap();
         fs::rename(other, &rig.path).unwrap();
     });
-    // The path leads to the same content, but in a file with another name.
-    changed(|rig| {
-        fs::rename(&rig.path, rig.root.join("moved")).unwrap();
-        symlink("moved", &rig.path).unwrap();
-    });
     changed(|rig| {
         fs::remove_file(&rig.path).unwrap();
         fs::create_dir(&rig.path).unwrap();
@@ -490,6 +600,14 @@ fn a_file_that_would_not_give_the_applied_settings_is_not_written() {
     let applied = applied(other.file().session(), |values| gain(values, Camera2, 4.5));
     let problem = rig.file().save(&applied, at()).unwrap_err().problem;
     assert!(matches!(problem, SaveProblem::Differs), "{problem:?}");
+    // One more or one less camera is no reason to end the program.
+    let four = SESSION.to_owned() + "\n[camera3]\nhardware_id = \"cam-top\"\n";
+    let other = Rig::new(&four);
+    for (file, session) in [(rig.file(), other.file()), (other.file(), rig.file())] {
+        let applied = support::applied(session.session(), |values| gain(values, Camera2, 4.5));
+        let problem = file.save(&applied, at()).unwrap_err().problem;
+        assert!(matches!(problem, SaveProblem::Differs), "{problem:?}");
+    }
     assert_eq!(rig.content(), SESSION);
     assert_eq!(names(&rig.root), ["session.toml"]);
 }
@@ -567,7 +685,7 @@ fn a_reload_refuses_what_a_running_session_cannot_change() {
         file.reload()
     };
     let fixed = |from: &str, to: &str| match reload(SESSION.replace(from, to)) {
-        Err(ReloadError::FixedSettings(keys)) => keys,
+        Err(ReloadError::FixedSettings { keys, .. }) => keys,
         other => panic!("{to}: {other:?}"),
     };
     assert_eq!(
@@ -576,7 +694,18 @@ fn a_reload_refuses_what_a_running_session_cannot_change() {
     );
     assert_eq!(fixed("cam-back", "cam-front"), ["camera4.hardware_id"]);
     assert_eq!(fixed("us = 12", "us = 13"), ["hardware.pulse_width_us"]);
-    assert_eq!(fixed("[camera4]", "[camera3]").len(), 2);
+    match reload(SESSION.replace("[camera4]", "[camera3]")) {
+        Err(ReloadError::FixedSettings {
+            keys,
+            added,
+            removed,
+            ..
+        }) => assert_eq!(
+            (keys.len(), added, removed),
+            (0, vec![Camera3], vec![Camera4])
+        ),
+        other => panic!("{other:?}"),
+    }
     for (line, key) in [
         ("[preview]\nport = 9123\n[recording]", "preview.port"),
         (
@@ -604,7 +733,7 @@ fn a_reload_refuses_what_a_running_session_cannot_change() {
         .replace("[camera]", "[camera]\npixel_format = \"Mono10\"");
     let session = reload(tuned).unwrap().session().clone();
     assert_eq!(session.tuned_values().frame_rate_hz, 100.0);
-    assert_eq!(session.tuned_values().pre_trigger_frames, 32);
+    assert_eq!(session.tuned_values().pre_trigger_frames, 32.0);
     assert_eq!(session.tuned_values().pixel_format, PixelFormat::Mono10);
 }
 
@@ -625,32 +754,249 @@ fn links_lead_to_the_new_content_and_a_second_name_keeps_the_old_one() {
     assert_eq!(fs::read_to_string(&second).unwrap(), SESSION);
 }
 
-#[test]
-fn a_reload_notices_that_the_link_leads_to_another_file() {
-    let rig = Rig::new(SESSION);
-    let link = rig.root.join("current.toml");
-    symlink("session.toml", &link).unwrap();
-    let file = SessionFile::read(&link).unwrap();
-    let saved = save(
-        &file,
-        &applied(file.session(), |values| gain(values, Camera2, 4.5)),
-    );
-    saved.file.reload().unwrap();
+/// Changes the link `current.toml`, which leads to the session file.
+type Relink = fn(&Path);
 
-    fs::remove_file(&link).unwrap();
-    symlink("other.toml", &link).unwrap();
-    // A link that leads nowhere is no reason to read the old file either.
-    let missing = saved.file.reload().unwrap_err();
-    assert!(matches!(missing, ReloadError::Load(_)), "{missing:?}");
-    for other in [SESSION, "no session"] {
-        fs::write(rig.root.join("other.toml"), other).unwrap();
-        for file in [&file, &saved.file] {
-            match file.reload() {
-                Err(ReloadError::OtherFile(path)) => assert_eq!(path, rig.root.join("other.toml")),
+#[test]
+fn nothing_is_saved_or_reloaded_if_the_path_leads_elsewhere() {
+    let relinks: [(Relink, Option<&str>); 5] = [
+        (
+            |root| symlink("b/other.toml", root.join("current.toml")).unwrap(),
+            Some("b/other.toml"),
+        ),
+        (
+            |root| symlink("missing.toml", root.join("current.toml")).unwrap(),
+            None,
+        ),
+        (|_| (), None),
+        // An editor that replaces the link by a file.
+        (
+            |root| fs::write(root.join("current.toml"), SESSION).unwrap(),
+            Some("current.toml"),
+        ),
+        (
+            |root| {
+                fs::rename(root.join("a"), root.join("c")).unwrap();
+                symlink("b", root.join("a")).unwrap();
+                symlink("a/session.toml", root.join("current.toml")).unwrap();
+            },
+            Some("b/session.toml"),
+        ),
+    ];
+    for (relink, now) in relinks {
+        for late in [false, true] {
+            let rig = Rig::new("");
+            let root = &rig.root;
+            for directory in ["a", "b"] {
+                fs::create_dir(root.join(directory)).unwrap();
+            }
+            for path in ["a/session.toml", "b/session.toml", "b/other.toml"] {
+                fs::write(root.join(path), SESSION).unwrap();
+            }
+            let link = root.join("current.toml");
+            symlink("a/session.toml", &link).unwrap();
+            let file = SessionFile::read(&link).unwrap();
+            let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+            let change = || {
+                fs::remove_file(&link).unwrap();
+                relink(root);
+            };
+            if !late {
+                change();
+            }
+            let result = file.save_then(&applied, at(), || {
+                if late {
+                    change()
+                }
+            });
+            let error = result.unwrap_err();
+            // The directory of the file is gone in the last case.
+            let expected = now.map(|now| root.join(now));
+            match (&error.problem, file.reload().unwrap_err()) {
+                (SaveProblem::OtherFile(saved), ReloadError::OtherFile { now, opened }) => {
+                    assert_eq!((saved, &now), (&expected, &expected));
+                    assert_eq!((&error.path, &opened), (&link, &link));
+                }
                 other => panic!("{other:?}"),
             }
+            for path in [
+                "a/session.toml",
+                "b/session.toml",
+                "b/other.toml",
+                "c/session.toml",
+            ] {
+                let content = fs::read_to_string(root.join(path));
+                assert!(content.is_err() || content.unwrap() == SESSION);
+            }
+            if root.join("c").exists() {
+                fs::remove_file(root.join("a")).unwrap();
+                fs::rename(root.join("c"), root.join("a")).unwrap();
+            }
+            let _ = fs::remove_file(&link);
+            symlink("a/session.toml", &link).unwrap();
+            file.reload().unwrap();
+            save(&file, &applied);
+            assert!(fs::read_to_string(&link).unwrap().contains("4.5"));
         }
     }
+
+    // Without a link, the file itself can become one.
+    let problem = refused(|rig| {
+        fs::rename(&rig.path, rig.root.join("moved")).unwrap();
+        symlink("moved", &rig.path).unwrap();
+    });
+    assert!(
+        matches!(problem, SaveProblem::OtherFile(Some(_))),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn every_message_says_what_happened_and_what_to_do() {
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let wrong = || {
+        let text = SESSION.replace("us = 12", "us = 0");
+        cam_recorder_config::DeclaredSession::parse(text.as_bytes()).unwrap_err()
+    };
+    let other = || Some(PathBuf::from("/b/other.toml"));
+    for (problem, expected) in [
+        (
+            SaveProblem::Gone,
+            "the file is gone. The recorder did not change the file. Put it back and save again, \
+             or use Export",
+        ),
+        (
+            SaveProblem::OtherFile(other()),
+            "this path does not lead to the file from the start of the session any more, but to \
+             /b/other.toml. The recorder did not change the file. Put the file or the link back \
+             and save again, or use Export",
+        ),
+        (
+            SaveProblem::OtherFile(None),
+            "this path does not lead to the file from the start of the session any more, but \
+             nowhere. The recorder did not change the file. Put the file or the link back and \
+             save again, or use Export",
+        ),
+        (
+            SaveProblem::Changed,
+            "another program changed the file or its rights. The recorder did not change the \
+             file. Reload it, or undo that change and save again, or use Export",
+        ),
+        (
+            SaveProblem::ReadOnly,
+            "the recorder must not write the file. The recorder did not change the file. Allow \
+             it and save again, or use Export",
+        ),
+        (
+            SaveProblem::Rights(denied()),
+            "a new version could not keep the owner, rights and attributes: permission denied. \
+             The recorder did not change the file. Use Export",
+        ),
+        (
+            SaveProblem::Read(denied()),
+            "the file cannot be read: permission denied. The recorder did not change the file. \
+             Correct that and save again, or use Export",
+        ),
+        (
+            SaveProblem::Write(denied()),
+            "a new version cannot be written next to the file: permission denied. The recorder \
+             did not change the file. Correct that and save again, or use Export",
+        ),
+        (
+            SaveProblem::TooLong,
+            "the file would have more than 4 MiB. The recorder did not change the file. Shorten \
+             its comments and reload it, or use Export",
+        ),
+        (
+            SaveProblem::ReadAgain(denied()),
+            "the new version cannot be read again: permission denied. The recorder did not \
+             change the file. Save again, or use Export",
+        ),
+        (
+            SaveProblem::Unreadable(wrong()),
+            "the new version would have a mistake: hardware.pulse_width_us must be a finite \
+             positive number (got 0 us). The recorder did not change the file. This is a fault of the \
+             recorder. Use Export",
+        ),
+        (
+            SaveProblem::Differs,
+            "the new version would not give the applied settings. The recorder did not change \
+             the file. This is a fault of the recorder. Use Export",
+        ),
+    ] {
+        let path = PathBuf::from("/a/session.toml");
+        let error = crate::SaveError { path, problem };
+        assert_eq!(error.to_string(), format!("/a/session.toml: {expected}"));
+    }
+    let path = || PathBuf::from("/a/session.toml");
+    for (error, expected) in [
+        (
+            ReloadError::Load(cam_recorder_config::LoadError {
+                path: path(),
+                problem: cam_recorder_config::LoadProblem::Config(wrong()),
+            }),
+            "hardware.pulse_width_us must be a finite positive number (got 0 us). No setting was \
+             changed. Correct that and reload again, or use Export to keep the settings",
+        ),
+        (
+            ReloadError::OtherFile {
+                opened: path(),
+                now: other(),
+            },
+            "this path does not lead to the file from the start of the session any more, but to \
+             /b/other.toml. No setting was changed. Put the file or the link back and reload \
+             again, or start a new session",
+        ),
+        (
+            ReloadError::FixedSettings {
+                path: path(),
+                keys: vec!["hardware.pulse_width_us".into(), "preview.port".into()],
+                added: vec![Camera3],
+                removed: vec![Camera4],
+            },
+            "the file changes what stays fixed while a session runs: camera3 was added, camera4 \
+             was removed, hardware.pulse_width_us, preview.port. No setting was changed. Undo \
+             that in the file and reload again, or start a new session with it",
+        ),
+    ] {
+        assert_eq!(error.to_string(), format!("/a/session.toml: {expected}"));
+    }
+    let not_synced = crate::NotSynced {
+        path: path(),
+        error: denied(),
+    };
+    assert_eq!(
+        not_synced.to_string(),
+        "/a/session.toml: the settings are saved, but the disk did not confirm it: permission \
+         denied. After a power failure the file could be the old one again. Check it then, or \
+         use Export for a second copy"
+    );
+}
+
+#[test]
+fn a_directory_without_the_right_to_write_is_named_without_a_temporary_file() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    fs::set_permissions(&rig.root, Permissions::from_mode(0o555)).unwrap();
+    let result = file.save(&applied, at());
+    fs::set_permissions(&rig.root, Permissions::from_mode(0o755)).unwrap();
+    // Root can write everywhere.
+    let Err(error) = result else { return };
+    assert!(matches!(error.problem, SaveProblem::Write(_)), "{error:?}");
+    assert!(!error.to_string().contains(".session.toml."), "{error}");
+}
+
+#[test]
+fn a_file_that_would_become_too_long_is_not_written() {
+    let limit = cam_recorder_config::MAX_DOCUMENT_BYTES;
+    let long = format!("{SESSION}#{}", "x".repeat(limit - SESSION.len() - 1));
+    let rig = Rig::new(&long);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    let problem = file.save(&applied, at()).unwrap_err().problem;
+    assert!(matches!(problem, SaveProblem::TooLong), "{problem:?}");
+    assert!(rig.content() == long);
 }
 
 #[test]

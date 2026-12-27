@@ -5,7 +5,7 @@ use std::{
     time::SystemTime,
 };
 
-use cam_recorder_config::{AppliedSession, Session, Tables};
+use cam_recorder_config::{AppliedSession, Session, Tables, is_same_frame_rate};
 use cam_recorder_model::UtcTime;
 
 use crate::document::Document;
@@ -13,19 +13,23 @@ use crate::document::Document;
 const COMMON: &str = "camera";
 const FORMAT: &str = "pixel_format";
 
-/// The file `text`, which means `before`, changed so that it means `applied`.
+/// The file `text`, which means `session`, changed so that it means `applied`.
 ///
 /// Values that stay the same keep their spelling, such as `"4 ms"`.
 pub(crate) fn updated(
     text: &str,
-    before: &Session,
+    session: &Session,
     applied: &AppliedSession,
     at: SystemTime,
 ) -> String {
     let mut document = Document::new(text);
-    let before = before.tables();
+    let before = session.tables();
     camera_tables(&mut document, &before, applied);
 
+    let rates = (
+        session.settings().hardware.frame_rate_hz,
+        applied.settings().hardware.frame_rate_hz,
+    );
     let applied = applied.tables();
     let mut rate_changed = false;
     for (table, key) in [
@@ -35,8 +39,11 @@ pub(crate) fn updated(
         ("recording", "post_trigger_frames"),
     ] {
         let value = &applied[table][key];
-        let changed = before[table][key] != *value;
-        rate_changed |= changed && key == "frame_rate_hz";
+        let mut changed = before[table][key] != *value;
+        if key == "frame_rate_hz" {
+            changed = !is_same_frame_rate(rates.0, rates.1);
+            rate_changed = changed;
+        }
         // A duration is another number of frames at another rate.
         let duration = key.ends_with("_frames")
             && document
@@ -98,8 +105,13 @@ fn camera_tables(document: &mut Document<'_>, before: &Tables, applied: &Applied
         let shared = compact[COMMON].get(key);
         let inherited = match shared {
             Some(value) => {
-                if inherited != Some(value) {
-                    document.set(COMMON, key, &spelled(value));
+                let is_kept = |old: &String| cameras.iter().any(|camera| all[camera][key] == *old);
+                match inherited {
+                    Some(old) if old == value => {}
+                    // Its comment describes the setting, whose old value nobody has now.
+                    Some(old) if !is_kept(old) => document.set(COMMON, key, &spelled(value)),
+                    // It was written for a value that a camera keeps or nobody used.
+                    _ => document.replace(COMMON, key, &spelled(value)),
                 }
                 shared
             }
