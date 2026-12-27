@@ -32,6 +32,23 @@ fn states(contents: &Contents) -> (Option<CompletionState>, Option<bool>, Option
 }
 
 #[test]
+fn one_buffer_reads_different_cameras_and_recovers_after_a_failed_read() {
+    let recording = Recording::open(&fixture("valid.h5")).unwrap();
+    let mut buffer = cam_recorder_recording::ImageBuffer::default();
+    for frame in [0, 4, 2] {
+        assert_eq!(
+            recording.read_image_into(1, frame, &mut buffer).unwrap(),
+            &second_camera(frame as usize)
+        );
+        assert!(recording.read_image_into(0, 5, &mut buffer).is_err());
+        assert_eq!(
+            recording.read_image_into(0, frame, &mut buffer).unwrap(),
+            &first_camera(frame as usize)
+        );
+    }
+}
+
+#[test]
 fn every_image_of_a_valid_recording_is_at_its_position() {
     assert_is_valid(&Recording::open(&fixture("valid.h5")).unwrap());
 }
