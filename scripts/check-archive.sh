@@ -39,7 +39,8 @@ find_text() {
 }
 printf 'program\000 /home/somebody/\n' >"$work/sample"
 find_text /home/ "$work/sample" >/dev/null || fail "grep cannot search programs here"
-if find_text -i -e fglib5 -e siso_genicam "$release" || find_text Fg_Init "$release"; then
+if find_text -i -e fglib5 -e siso_genicam "$work/old" "$work/new" ||
+    find_text Fg_Init "$work/old" "$work/new"; then
     fail "these files use the camera SDK"
 fi
 # The home directory of this computer, and those of the usual build computers. In
