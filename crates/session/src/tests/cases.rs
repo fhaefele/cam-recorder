@@ -1184,6 +1184,26 @@ fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
 }
 
 #[test]
+fn connectors_and_dma_channels_are_independent_but_each_must_be_unique() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let applied = requested.applied(&readback).unwrap();
+    let revision = Revision::new(0, requested, applied).unwrap();
+    let mut group = opened(&names, readback);
+    group.cameras.get_mut(&names[0]).unwrap().channel = 1;
+    group.cameras.get_mut(&names[1]).unwrap().channel = 0;
+    assert!(Cameras::new(&revision, &group).is_ok());
+    for (connector, channel) in [(1, 0), (2, 1), (0, 0)] {
+        let second = group.cameras.get_mut(&names[1]).unwrap();
+        second.connector = connector;
+        second.channel = channel;
+        assert!(
+            matches!(Cameras::new(&revision, &group), Err(PlanError::CameraRoute(name)) if name == names[1])
+        );
+    }
+}
+
+#[test]
 fn each_opening_must_fit_the_reported_board_rate() {
     let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
     let names: Vec<_> = requested.settings().cameras.keys().copied().collect();

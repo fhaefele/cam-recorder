@@ -207,6 +207,15 @@ impl Cameras {
                     planned: camera.hardware_id.clone(),
                 });
             }
+            // Connector and DMA numbering are independent. Each must still
+            // identify exactly one camera in this opening.
+            if facts.connector == 0
+                || opened.cameras.range(..name).any(|(_, prior)| {
+                    prior.channel == facts.channel || prior.connector == facts.connector
+                })
+            {
+                return Err(PlanError::CameraRoute(name));
+            }
             let exposure_us = camera.settings.exposure_time_us;
             let timing = CameraTiming::new(exposure_us, facts.sensor_readout_us)?;
             cameras.names.push(name);
@@ -250,6 +259,8 @@ pub enum PlanError {
     NotRecovering,
     /// The settings and the open cameras do not both have this one.
     OtherCameras(CameraName),
+    /// A camera must have its own connector and DMA channel.
+    CameraRoute(CameraName),
     /// The images of this camera would be stored under the hardware ID of another one.
     OtherHardware {
         camera: CameraName,
@@ -274,6 +285,10 @@ impl std::fmt::Display for PlanError {
             }
             Self::NotRecovering => f.write_str("the session cannot start another acquisition"),
             Self::Timing(error) => error.fmt(f),
+            Self::CameraRoute(camera) => write!(
+                f,
+                "{camera} does not have a distinct connector and DMA channel"
+            ),
             Self::OtherCameras(camera) => {
                 write!(f, "{camera} is not both in the settings and open")
             }
