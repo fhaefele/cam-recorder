@@ -617,6 +617,7 @@ fn a_file_that_changed_since_it_was_read_is_not_replaced() {
     let changed = |change: fn(&Rig)| {
         let problem = refused(change);
         assert!(matches!(problem, SaveProblem::Changed), "{problem:?}");
+        assert!(!problem.is_file_as_known());
     };
     changed(|rig| fs::write(&rig.path, SESSION.replace("12", "13")).unwrap());
     changed(|rig| fs::write(&rig.path, "").unwrap());
@@ -1004,6 +1005,7 @@ fn a_file_that_is_replaced_despite_an_error_is_saved() {
     let (rig, result) = save_with_rename(|_, _| lost());
     let problem = result.unwrap_err();
     assert!(matches!(problem, SaveProblem::Write(_)), "{problem:?}");
+    assert!(problem.is_file_as_known());
     assert_eq!(rig.content(), SESSION);
 
     // Neither the old nor the new content is there, or nothing can be read.
@@ -1022,6 +1024,7 @@ fn a_file_that_is_replaced_despite_an_error_is_saved() {
         });
         let problem = result.unwrap_err();
         assert!(matches!(problem, SaveProblem::Uncertain(_)), "{problem:?}");
+        assert!(!problem.is_file_as_known());
     }
 }
 
@@ -1152,8 +1155,8 @@ fn every_message_says_what_happened_and_what_to_do() {
     assert_eq!(
         not_synced.to_string(),
         "/a/session.toml: the settings are saved, but the disk did not confirm it: permission \
-         denied. After a power failure the file could be the old one again. Check it then, or \
-         use Export for a second copy"
+         denied. After a power failure the file could be the old one again. Save again, or use \
+         Export for a second copy"
     );
 }
 
@@ -1169,6 +1172,29 @@ fn a_directory_without_the_right_to_write_is_named_without_a_temporary_file() {
     let Err(error) = result else { return };
     assert!(matches!(error.problem, SaveProblem::Write(_)), "{error:?}");
     assert!(!error.to_string().contains(".session.toml."), "{error}");
+}
+
+#[test]
+fn a_save_without_a_change_asks_the_disk_again() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
+    // Without the right to read it, the directory can take a file but cannot be synced.
+    fs::set_permissions(&rig.root, Permissions::from_mode(0o333)).unwrap();
+    let results = file.save(&applied, at()).and_then(|first| {
+        let again = first.file.save(&applied, at())?;
+        Ok((first, again))
+    });
+    fs::set_permissions(&rig.root, Permissions::from_mode(0o755)).unwrap();
+    let (first, again) = results.unwrap();
+    // Root can read everywhere.
+    if first.not_synced.is_none() {
+        return;
+    }
+    assert_eq!(again.file, first.file);
+    assert_eq!(again.not_synced.unwrap().path, rig.path);
+    assert!(save(&again.file, &applied).not_synced.is_none());
+    assert!(rig.content().contains("gain_db = 4.5"));
 }
 
 #[test]
