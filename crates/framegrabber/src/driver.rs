@@ -406,7 +406,7 @@ fn slow_link(name: CameraName, facts: &CameraFacts) -> Option<String> {
 /// Puts the outputs to ground and gives the board back. Tries every step. Only [`judged`] says
 /// whether ground is low.
 fn give_back(grabber: impl FrameGrabber, channels: &Channels) -> ReleaseReport {
-    let triggers_stopped = stop_generators(&grabber).and(ground_trigger_output(&grabber));
+    let triggers_stopped = stop_generators(&grabber, None).and(ground_trigger_output(&grabber));
     let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
@@ -429,10 +429,17 @@ fn judged(report: ReleaseReport, bank: Result<(), CameraError>) -> ReleaseReport
 
 /// Stops the generators of all cameras, also after an error, and returns the first
 /// one. A camera can listen to the generator of any other.
-pub fn stop_generators(grabber: &impl FrameGrabber) -> Result<(), Error> {
-    let cameras = grabber.cameras();
-    let stop = |camera: Camera| grabber.write(camera.dma, TRIGGER_STATE, TriggerState::SyncStop);
-    cameras.into_iter().map(stop).fold(Ok(()), Result::and)
+pub fn stop_generators(grabber: &impl FrameGrabber, active: Option<u32>) -> Result<(), Error> {
+    // A call on an idle channel can hang. Stop the source of the pulses first.
+    let stop = |channel| grabber.write(channel, TRIGGER_STATE, TriggerState::SyncStop);
+    let first = active.map_or(Ok(()), stop);
+    grabber
+        .cameras()
+        .into_iter()
+        .map(|camera| camera.dma)
+        .filter(|&channel| Some(channel) != active)
+        .map(stop)
+        .fold(first, Result::and)
 }
 
 /// The library does this as well when it gives the board back, but its error does not say
