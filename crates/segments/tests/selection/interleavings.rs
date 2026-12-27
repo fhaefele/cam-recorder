@@ -511,8 +511,15 @@ fn nothing_opens_again_while_the_output_is_stuck() {
         let now = rig.now();
         assert_eq!(rig.selector.reopen(now), answer);
     }
-    // The recovery only leads back to tuning.
+    // The recovery only leads back to tuning, in which settings can change once more.
     assert_eq!(rig.selector.state(), State::Tuning);
+    rig.groups(1);
+    assert_eq!(rig.ledger.groups(), 0);
+    let now = rig.now();
+    assert_eq!(rig.selector.reopen(now), Err(NotReady::NotRestarted));
+    assert!(!rig.end());
+    rig.restart(window(1, 1)).unwrap();
+    rig.settle();
     rig.groups(1);
     let now = rig.now();
     rig.selector.reopen(now).unwrap();

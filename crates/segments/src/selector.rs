@@ -720,11 +720,17 @@ impl<H> Selector<H> {
         if self.phase != Phase::Open {
             return Err(NotRecording);
         }
+        self.drain_for_tuning();
+        Ok(())
+    }
+
+    /// From here on the cameras may get other settings, so only a new start can serve
+    /// requests again.
+    fn drain_for_tuning(&mut self) {
         self.phase = Phase::Draining;
         self.acquisition.outdated = true;
         self.release_history();
         self.finish_draining();
-        Ok(())
     }
 
     fn finish_draining(&mut self) {
@@ -778,16 +784,19 @@ impl<H> Selector<H> {
 
     /// Ends a recovery or camera tuning. It needs a [`restart`](Self::restart) after the last
     /// change of a setting, and also if none has changed. Requests that were detected before
-    /// `now` are still refused. If tuning was interrupted by the recovery, it
-    /// goes on instead.
+    /// `now` are still refused.
+    ///
+    /// If tuning was interrupted by the recovery, it goes on instead. To end it, start
+    /// again and call this a second time, because the settings may change until then.
     ///
     /// If the acknowledgement output could not be switched back, only a recovery
     /// helps, because it proves again that the output is low.
     pub fn reopen(&mut self, now: HostNanos) -> Result<(), NotReady> {
-        let (phase, reason) = match self.phase {
-            Phase::Recovering { tuning: true } => (Phase::Draining, None),
-            Phase::Recovering { tuning: false } => (Phase::Open, Some(RejectionReason::NotArmed)),
-            Phase::Tuning => (Phase::Open, Some(RejectionReason::Tuning)),
+        // The answer to older requests, or nothing if tuning goes on.
+        let reason = match self.phase {
+            Phase::Recovering { tuning: true } => None,
+            Phase::Recovering { tuning: false } => Some(RejectionReason::NotArmed),
+            Phase::Tuning => Some(RejectionReason::Tuning),
             Phase::Open | Phase::Draining | Phase::Stopping => return Err(NotReady::NotClosed),
         };
         if self.deciding {
@@ -805,12 +814,12 @@ impl<H> Selector<H> {
         if !self.has_free_slot() {
             return Err(NotReady::NoFreeSlot);
         }
-        self.phase = phase;
         if let Some(reason) = reason {
+            self.phase = Phase::Open;
             self.opened = (now, reason);
+        } else {
+            self.drain_for_tuning();
         }
-        self.release_history();
-        self.finish_draining();
         Ok(())
     }
 }
