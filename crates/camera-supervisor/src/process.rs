@@ -948,8 +948,6 @@ fn read(connection: &Connection, arrivals: &Sender) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use cam_recorder_camera_protocol::Role;
 
     use super::*;
@@ -964,8 +962,9 @@ mod tests {
             arguments: ["-c", "exec sleep 60"].map(Into::into).into(),
             environment: Vec::new(),
         };
-        let mut supervisor =
-            Supervisor::new(program, Path::new("/dev/null"), Limits::default()).unwrap();
+        // The supervisor locks it.
+        let device = tempfile::NamedTempFile::new().unwrap();
+        let mut supervisor = Supervisor::new(program, device.path(), Limits::default()).unwrap();
         let (child, _) =
             Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
         let (socket, theirs) = UnixStream::pair().unwrap();
