@@ -275,14 +275,7 @@ fn the_session_can_invalidate_a_valid_file_before_or_after_publication() {
     }
 }
 
-#[test]
-#[ignore = "needs a Chromium"]
-fn the_first_selection_retries_a_long_pause_then_shows_a_late_fault() {
-    let (player, mut feed) = Player::embedded();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("first.h5");
-    let recording = Recording::simple(4);
-    recording.write(&path);
+fn open_player(player: Player, stall_poll: bool) -> (Chromium, cam_recorder_web::RunningServer) {
     let server = Server::bind(0).unwrap();
     let url = format!("{}player", server.url());
     let running = server
@@ -292,6 +285,7 @@ fn the_first_selection_retries_a_long_pause_then_shows_a_late_fault() {
                 "player_id": player.collection_id(),
                 "status": {"state":"armed", "warnings":[]}
             })),
+            "/api/publication" if stall_poll => Response::error(503, "busy"),
             _ => player
                 .answer(req)
                 .unwrap_or_else(|| Response::error(404, "not found")),
@@ -299,6 +293,18 @@ fn the_first_selection_retries_a_long_pause_then_shows_a_late_fault() {
         .unwrap();
     let mut browser = Chromium::start();
     browser.open(&url);
+    (browser, running)
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_first_selection_retries_a_long_pause_then_shows_a_late_fault() {
+    let (player, mut feed) = Player::embedded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("first.h5");
+    let recording = Recording::simple(4);
+    recording.write(&path);
+    let (mut browser, running) = open_player(player, false);
     feed.pause(true);
     published(&mut feed, &recording, &path);
     browser
@@ -312,6 +318,56 @@ fn the_first_selection_retries_a_long_pause_then_shows_a_late_fault() {
         "document.querySelector('#session-verdict').textContent.includes('synthetic mismatch')",
     );
     browser.wait_for("document.querySelector('#status').textContent.includes('Invalid recording')");
+    assert!(running.stop(Duration::from_secs(1)));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_alignment_retry_shows_invalidation_even_when_the_publication_poll_stalls() {
+    let (player, mut feed) = Player::embedded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("diagnostic.h5");
+    let recording = Recording::simple(4);
+    recording.write(&path);
+    let [mut hardware, request] = events(&recording, &path);
+    let EventBody::HardwareConfiguration(report) = &mut hardware.body else {
+        unreachable!()
+    };
+    for facts in report.cameras.values_mut() {
+        facts["camera"]["sensor_readout_time_us"] = json!(null);
+    }
+    feed.observe(&hardware);
+    feed.observe(&request);
+    feed.observe(&completed(&request, &path));
+    feed.published(
+        &path,
+        &path.metadata().unwrap(),
+        request.body.segment().unwrap(),
+    );
+
+    let (mut browser, running) = open_player(player, true);
+    browser.wait_for("document.title === 'diagnostic.h5 · Player'");
+    browser.click("#show-recorded");
+    browser.wait_for("document.querySelector('#status').textContent.includes('Paused')");
+    browser.click("#about");
+    browser
+        .wait_for("document.querySelector('#session-verdict').textContent.includes('no answer before the time limit')");
+    feed.observe(&invalidation(&request));
+    browser.click("#align-again");
+    browser.wait_for(
+        "!document.querySelector('#session-verdict').hidden &&
+         document.querySelector('#session-verdict').textContent.includes('synthetic mismatch')",
+    );
+    // The failed retry temporarily reports the alignment error in the
+    // transport bar. The verdict must outlast it and the next position.
+    browser
+        .wait_for("document.querySelector('#validity').textContent.includes('synthetic mismatch')");
+    browser.press("ArrowRight");
+    browser.wait_for("document.querySelector('#status').textContent.includes('Invalid recording')");
+    assert_eq!(
+        browser.run("document.querySelector('#session-verdict').hidden"),
+        false
+    );
     assert!(running.stop(Duration::from_secs(1)));
 }
 

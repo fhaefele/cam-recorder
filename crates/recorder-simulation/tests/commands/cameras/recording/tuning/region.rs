@@ -139,6 +139,76 @@ fn history(rig: &Rig, log: &[Value]) {
 }
 
 #[test]
+#[ignore = "needs a Chromium"]
+fn live_sidebar_stages_a_full_sensor_crop_and_restores_without_applying() {
+    let rig = cropped(vec![]);
+    let mut tab = crate::chromium::Chromium::start();
+    let (_screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
+    let port = live::port(&rig);
+    tab.open(&format!("http://127.0.0.1:{port}/#settings"));
+    tab.run(
+        "window.button = id => document.getElementById(id);
+         window.widthField = () => document.getElementsByName('camera1.roi.width')[0]; 0",
+    );
+    let click = |tab: &mut crate::chromium::Chromium, id: &str| {
+        tab.wait_for(&format!(
+            "!button('{id}').hidden && !button('{id}').disabled"
+        ));
+        tab.run(&format!("button('{id}').click()"));
+    };
+    tab.wait_for("button('phase').textContent === 'Locked'");
+    click(&mut tab, "claim");
+    click(&mut tab, "unlock");
+    click(&mut tab, "edit-region");
+    rig.wait_for_event(recorder.child(), "tuning-roi-context", 1);
+    tab.wait_for(
+        "button('verification').textContent.includes('Previewing camera1')
+         && button('region').hasAttribute('data-editable')",
+    );
+    assert_eq!(tab.run("widthField().value"), "80");
+    let area = tab.run(
+        "(() => {
+            const canvas = button('region');
+            canvas.scrollIntoView({block:'center'});
+            const {x,y,width,height} = canvas.getBoundingClientRect();
+            return [x,y,width,height];
+         })()",
+    );
+    let [x, y, width, height] = [0, 1, 2, 3].map(|i: usize| area[i].as_f64().unwrap());
+    tab.drag(
+        [x + 0.2 * width, y + 0.2 * height],
+        [x + 0.8 * width, y + 0.8 * height],
+    );
+    assert_eq!(tab.run("widthField().value"), "96");
+    click(&mut tab, "stage-edits");
+    tab.wait_for("!button('end-region-edit').disabled");
+    assert_eq!(
+        tab.run("button('apply').disabled && button('lock').disabled"),
+        true
+    );
+    click(&mut tab, "end-region-edit");
+    rig.wait_for_event(recorder.child(), "startup", 2);
+    tab.wait_for(
+        "button('verification').textContent.includes('Revision 0 · Verified')
+         && !button('apply').disabled && button('region').hasAttribute('data-editable')",
+    );
+    assert_eq!(tab.run("widthField().value"), "96");
+    assert_eq!(tab.run("button('lock').disabled"), true);
+    let status = page::get(port, "/api/tuning").json();
+    assert_eq!(
+        status["applied"]["cameras"]["camera1"]["roi"],
+        json!([16.0, 32.0, 80.0, 60.0])
+    );
+    assert_eq!(status["draft"]["cameras"]["camera1"]["roi"][2], 96.0);
+    signal(recorder.child(), Signal::INT);
+    let last = rig.finish(recorder.into_child(), 0);
+    assert_eq!(last["summary"]["accepted"], 0);
+    let log = rig.log();
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert!(events(&log, "tuning-locked").is_empty());
+}
+
+#[test]
 fn ending_region_edit_restores_the_crop_and_lock_starts_a_fresh_recording() {
     let rig = cropped(vec![]);
     let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);

@@ -165,6 +165,12 @@ async function tryAgain() {
   try {
     const again = about(bound, await getJson('/api/recording', bound, {signal}));
     if (signal.aborted) return;
+    // The publication poll can learn about a fault while this answer is
+    // in flight. A retry of the same recording cannot undo that verdict.
+    if (embedded && recording?.invalidation) {
+      again.invalidation = recording.invalidation;
+      again.valid = false;
+    }
     if (playhead.source === null) {
       openRecording(again);
       collection.opened(again);
@@ -172,6 +178,7 @@ async function tryAgain() {
       // The recorded positions stay as they are until there is something better.
       recording = again;
       showRecording();
+      if (embedded) showVerdict(again, again.invalidation);
       if (again.timestamps.error) alignmentFailed(`Timestamp alignment unavailable: ${again.timestamps.error}`);
       else changeOrder('timestamps');
     }

@@ -47,9 +47,10 @@ export class Commands {
 
   // Called on Live updates and at least every 200 ms. Probe once even when
   // closed, then keep reading only while somebody can see the panel.
-  update(session, visible) {
+  update(session, visible, generation) {
     const active = Boolean(session && this.available !== false && (visible || this.available === null));
-    if (active !== this.active) {
+    if (active !== this.active || generation !== this.generation) {
+      this.generation = generation;
       this.active = active;
       this.visit++;
       this.fresh = false;
@@ -68,14 +69,20 @@ export class Commands {
       const query = before ? '?' + new URLSearchParams({client: this.client, id: before.id}) : '';
       const state = await read(endpoint + query);
       if (!valid(state.version)) throw Error('The settings version is missing.');
-      if (!this.version) {
-        // Live and Settings have separate identifiers. Bracket this first
-        // answer with two observations of the same Live session.
-        if ((await read('/api/state')).session !== session) throw Error('The session changed. Reload the page.');
+      // Settings identifies a run but not the Live generation. Check both
+      // sides of changes in geometry or control before using any pixels.
+      const checkView = !this.fresh || state.controller !== this.status?.controller
+        || state.revision !== this.status?.revision || state.cameras.state !== this.status?.cameras.state
+        || state.cameras.camera !== this.status?.cameras.camera;
+      if (checkView) {
+        const live = await read('/api/state');
+        if (live.session !== session) throw Error('The session changed. Reload the page.');
+        if (live.generation !== this.generation) throw Error('Waiting for the new camera view…');
       }
       // A receipt can overtake a read already in flight.
       if (before !== this.operation || this.sending || visit !== this.visit) return;
       this.observe(state.version);
+      if (checkView) this.confirmedAt = performance.now();
       this.available = true;
       this.status = state;
       this.issue = '';

@@ -53,7 +53,12 @@ export class SettingsPanel {
   constructor(stage) {
     this.stage = stage;
     this.commands = new Commands(() => this.render(), () => this.fields.undo());
-    this.region = new Region($('region'), $('region-hint'), rect => this.fields.edit(rect));
+    this.region = new Region($('region'), $('region-hint'), rect => this.fields.edit(rect), () => this.draw());
+    $('edit-region').addEventListener('click', () => {
+      this.draw();
+      if (!$('edit-region').disabled) this.commands.send({'edit-region': this.fields.selected});
+    });
+    $('end-region-edit').addEventListener('click', () => this.commands.send('end-region-edit'));
     for (const action of ['claim', 'take-over', 'release', 'unlock', 'discard', 'apply', 'lock', 'save', 'reload']) {
       $(action).addEventListener('click', () => this.commands.send(action));
     }
@@ -78,8 +83,8 @@ export class SettingsPanel {
     });
   }
 
-  update(session) {
-    this.commands.update(document.hidden ? null : session, !$('settings').hidden);
+  update(session, generation) {
+    this.commands.update(document.hidden ? null : session, !$('settings').hidden, generation);
     if ($('settings').hidden || !this.fields) return;
     this.fields.select(this.stage.selected);
     this.draw();
@@ -92,7 +97,10 @@ export class SettingsPanel {
   }
 
   draw() {
-    this.region.update(this.commands.fresh ? this.stage.selectedCard : null, this.commands.status, this.fields, this.editable);
+    const {fresh, status, confirmedAt} = this.commands;
+    const card = fresh && !$('settings').hidden && !document.hidden ? this.stage.selectedCard : null;
+    this.region.update(card, status, this.fields, this.editable, confirmedAt);
+    $('edit-region').disabled = !this.region.enabled || this.fields.dirty || status.cameras.state !== 'Verified';
   }
 
   render() {
@@ -121,10 +129,19 @@ export class SettingsPanel {
     const settled = unlocked && !fields.dirty && !unapplied;
     this.editable = unlocked && !fields.stale;
     fields.enable(this.editable);
-    if (!$('settings').hidden) this.draw();
+    this.draw();
+    const previewing = status.cameras.state === 'Previewing';
+    const target = status.cameras.camera;
+    $('edit-region').hidden = previewing;
+    $('end-region-edit').hidden = !previewing;
+    $('end-region-edit').disabled = !previewing || !unlocked || fields.dirty;
+    say('region-status', previewing
+      ? `Full sensor · ${target}. Stage or undo local edits, then restore the applied view. The draft stays unchanged on restore.`
+      : 'Showing the full sensor restarts the cameras for framing. Lock resumes recording after you restore the applied view.');
 
     say('phase', commands.fresh ? phase(status) : 'Checking recording state…');
-    say('verification', [`Revision ${status.revision}`, commands.fresh ? status.cameras.state : 'Camera state unknown', status.cameras.message]
+    const cameraState = previewing ? `Previewing ${target} · full sensor` : status.cameras.state;
+    say('verification', [`Revision ${status.revision}`, commands.fresh ? cameraState : 'Camera state unknown', status.cameras.message]
       .filter(Boolean).join(' · '));
     $('verification').toggleAttribute('data-warning', !verified || !commands.fresh);
     say('pending-changes', unapplied ? 'Draft changes are not applied.' : 'No staged changes.');
