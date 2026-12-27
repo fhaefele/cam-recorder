@@ -246,3 +246,18 @@ fn a_long_request_is_refused_wherever_it_is_split() {
         assert!(answer.starts_with("HTTP/1.1 431 "), "{split}: {answer}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn tuning_reads_the_exact_body_and_gives_up_on_an_incomplete_one() {
+    let server = Server::bind(0).unwrap();
+    let port = server.port();
+    let running = server.start(|r| Response::json(&r.body.len())).unwrap();
+    let head = "POST /api/tuning HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 32768\r\n\r\n{";
+    let mut stream = send(port, head);
+    stream.write_all(&[b' '; 32766]).unwrap();
+    stream.write_all(b"}").unwrap();
+    assert!(answer(stream).ends_with("\r\n\r\n32768"));
+    assert!(answer(send(port, head)).is_empty());
+    assert!(running.stop(Duration::from_secs(2)));
+}
