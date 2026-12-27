@@ -9,8 +9,8 @@ export async function getJson(path, fields = {}, options = {}) {
 }
 
 /**
- * All images of one position, decoded. Fails unless the answer is about exactly
- * what was asked for.
+ * All images of one position, decoded, and which ones could not be read. Fails
+ * unless the answer is about exactly what was asked for.
  */
 export async function getFrame(fields, signal) {
   const response = await request('/api/frame', fields, {signal});
@@ -28,6 +28,7 @@ export async function getFrame(fields, signal) {
     position: header.position,
     triggerRelative: header.trigger_relative,
     cameras: header.cameras.map(({state}, index) => ({state, bitmap: decoded[index].value ?? null})),
+    problem: header.cameras.filter(({error}) => error).map(({name, error}) => `${name}: ${error}`).join('; '),
   };
   const failed = decoded.find(({status}) => status === 'rejected');
   if (failed || signal?.aborted) {

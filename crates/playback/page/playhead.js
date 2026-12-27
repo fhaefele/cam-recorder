@@ -6,16 +6,17 @@ import {release} from './api.js';
 const MAX_LOADING = 3;
 
 /**
- * Moves through a source: `{count, load(position, signal)}`. All positions that
- * were asked for are drawn in this order, so that nothing older follows
- * something newer. While all requests are in use, only the newest wish is kept.
+ * Moves through a source: `{count, load(position, signal)}`. A frame has its
+ * `position` and a `problem`, which is empty if nothing is wrong with it. All
+ * positions that were asked for are drawn in this order, so that nothing older
+ * follows something newer. While all requests are in use, only the newest wish
+ * is kept.
  */
 export class Playhead {
   /** `draw(frame)` puts a frame on the screen. */
-  constructor({draw, changed, failed}) {
+  constructor({draw, changed}) {
     this.draw = draw;
     this.changed = changed;
-    this.failed = failed;
     this.rate = 30;
     this.close();
   }
@@ -27,8 +28,11 @@ export class Playhead {
     this.stop = new AbortController();
     this.source = null;
     this.shown = null;
+    /** What is wrong with the frame that is shown. */
+    this.problem = '';
+    /** `{position, message}` if the wanted position could not be loaded. */
+    this.failure = null;
     this.wanted = 0;
-    this.isUnreadable = false;
     this.requested = null;
     this.look = 0;
     this.shownLook = null;
@@ -60,7 +64,7 @@ export class Playhead {
     this.request();
   }
 
-  /** From a position that cannot be read, the steps go on. */
+  /** From a position that could not be loaded, the steps go on. */
   step(count) {
     this.pause();
     this.seek(this.wanted + count);
@@ -70,7 +74,7 @@ export class Playhead {
   refresh() {
     if (!this.source) return;
     this.look += 1;
-    if (this.isUnreadable && this.shown !== null) this.wanted = this.shown;
+    if (this.failure && this.shown !== null) this.wanted = this.shown;
     this.requested = null;
     this.request();
   }
@@ -88,9 +92,9 @@ export class Playhead {
   }
 
   play() {
-    if (!this.source || this.isPlaying) return;
+    if (!this.source || this.isPlaying || this.source.count < 2) return;
     const last = this.source.count - 1;
-    let from = this.wanted + (this.isUnreadable ? 1 : 0);
+    let from = this.wanted + (this.failure ? 1 : 0);
     if (from > last || (from === last && this.shown === last)) from = 0;
     this.clock = {from, since: performance.now(), timer: null};
     this.wanted = from;
@@ -130,7 +134,7 @@ export class Playhead {
     if (this.requested === this.wanted || this.loading === MAX_LOADING) return;
     const {look, stop: {signal}} = this;
     const position = this.requested = this.wanted;
-    this.isUnreadable = false;
+    this.failure = null;
     this.loading += 1;
     const frame = this.source.load(position, signal);
     // Whoever comes first may have to wait, and that is no unhandled failure.
@@ -146,7 +150,7 @@ export class Playhead {
       signal.throwIfAborted();
       this.commit(frame, look);
       this.loading -= 1;
-      if (this.isPlaying && position === this.source.count - 1) this.pause();
+      if (this.isPlaying && (frame.problem || position === this.source.count - 1)) this.pause();
     } catch (problem) {
       if (signal.aborted) return;
       this.loading -= 1;
@@ -161,13 +165,14 @@ export class Playhead {
   fail(position, problem) {
     this.pause();
     this.wanted = this.requested = position;
-    this.isUnreadable = true;
-    this.failed(position, problem);
+    this.failure = {position, message: problem.message};
+    this.changed();
   }
 
   commit(frame, look) {
     this.draw(frame);
     this.shown = frame.position;
+    this.problem = frame.problem;
     this.shownLook = look;
     this.changed();
   }

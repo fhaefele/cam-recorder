@@ -214,7 +214,7 @@ fn without_an_alignment_the_reason_is_shown_and_the_recorded_order_is_a_choice()
 
 #[test]
 #[ignore = "needs a Chromium"]
-fn a_damaged_image_leaves_the_one_before_and_can_be_stepped_over() {
+fn a_damaged_image_is_named_and_the_other_cameras_are_shown() {
     let recording = Recording::simple(5);
     let directory = tempfile::tempdir().unwrap();
     let sources = write(directory.path(), std::slice::from_ref(&recording));
@@ -222,26 +222,78 @@ fn a_damaged_image_leaves_the_one_before_and_can_be_stepped_over() {
     let mut browser = Chromium::start();
     browser.open(&serve(sources));
     let shown = |frame| json!([0, 1].map(|camera| image(&recording.cameras[camera], 5, frame)));
-    let failed = "document.querySelector('#status').textContent\
-                  .startsWith('Cannot display position 5: corrupt or unreadable frame: camera2')";
+    let named = "document.querySelector('#status').textContent.startsWith('Paused · position 5 · \
+                 trigger-relative 2 · camera2: stored image 4, counted from 0, cannot be read')";
+    let damaged = json!([
+        image(&recording.cameras[0], 5, 4),
+        "Frame unavailable · unreadable"
+    ]);
 
     // Playback stops there and shows nothing that comes after it.
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
     browser.press(" ");
-    browser.wait_for(failed);
-    assert_eq!(browser.run(SHOWN), shown(3));
-    assert_eq!(text(&mut browser, "counter"), "4 / 10");
+    browser.wait_for(named);
+    assert_eq!(browser.run(SHOWN), damaged);
+    assert_eq!(text(&mut browser, "counter"), "5 / 10");
+    browser.click("#adjust");
+    browser.click("#edges");
+    browser.click("#edges");
+    browser.press("Escape");
     browser.press("ArrowRight");
     status(&mut browser, "Paused · position 6 · trigger-relative 3");
     assert_eq!(browser.run(SHOWN), shown(5));
     browser.press("ArrowLeft");
-    browser.wait_for(failed);
-    assert_eq!(browser.run(SHOWN), shown(5));
-    let handle = "document.querySelector('#timeline').valueAsNumber";
-    assert_eq!(browser.run(handle), 5);
-    browser.press("ArrowLeft");
-    status(&mut browser, "Paused · position 4 · trigger-relative 1");
-    assert_eq!(browser.run(handle), 3);
+    browser.wait_for(named);
+    // From here playback goes on.
+    browser.click(".view");
+    browser.press(" ");
+    status(&mut browser, "Paused · position 10 · trigger-relative 7");
+}
+
+/// The images look different by now, so the last one that could be shown is
+/// loaded again. That must not cover the reason.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_failure_stays_on_the_screen_if_an_adjustment_was_changed_just_before() {
+    let recording = Recording::new(vec![Camera::new(1, 0..40)]);
+    let directory = tempfile::tempdir().unwrap();
+    let mut browser = Chromium::start();
+    browser.prepare(
+        "const load = window.fetch;
+         window.fetch = async (url, options) => {
+           if (!url.startsWith('/api/frame') || Number(new URLSearchParams(url.split('?')[1]).get('position')) < 20) {
+             return load(url, options);
+           }
+           await new Promise(done => setTimeout(done, 200));
+           if (!document.querySelector('#hdr').checked) document.querySelector('#hdr').click();
+           return new Response('{\"error\": \"the file is gone\"}', {status: 422});
+         };",
+    );
+    browser.open(&serve(write(directory.path(), &[recording])));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.press(" ");
+    let reason = "/^Cannot display position \\d+: the file is gone$/
+                  .test(document.querySelector('#status').textContent)";
+    browser.wait_for(reason);
+    thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        browser.run(reason),
+        true,
+        "{}",
+        text(&mut browser, "status")
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_single_image_is_not_played() {
+    let mut recording = Recording::new(vec![Camera::new(1, 0..1)]);
+    recording.pre = 0;
+    let (_directory, mut browser) = open(&[recording]);
+    status(&mut browser, "Paused · position 1 · trigger-relative 0");
+    browser.press(" ");
+    browser.run("new Promise(requestAnimationFrame).then(() => 0)");
+    status(&mut browser, "Paused · position 1 · trigger-relative 0");
 }
 
 /// Only the newest of many wishes has to be fulfilled, and the last one is.

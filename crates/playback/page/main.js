@@ -32,10 +32,6 @@ const stage = new Stage($('stage'), () => {
 const playhead = new Playhead({
   draw: frame => stage.draw(frame, playhead.source.order),
   changed: showPosition,
-  failed: (position, problem) => {
-    $('timeline').value = playhead.shown ?? 0;
-    complain(`Cannot display position ${position + 1}: ${problem.message}`);
-  },
 });
 const collection = new Collection({
   previous: $('previous-recording'),
@@ -173,18 +169,22 @@ function showList(list, texts) {
 }
 
 function showPosition() {
-  const {source, shown, isPlaying} = playhead;
+  const {source, shown, problem, failure, isPlaying} = playhead;
   $('play').ariaLabel = isPlaying ? 'Pause' : 'Play';
   // Nobody wants to hear thirty numbers per second.
   $('status').ariaLive = isPlaying ? 'off' : 'polite';
   $('counter').textContent = shown === null ? '' : `${shown + 1} / ${source.count}`;
   // Images on their way must not pull the handle back while somebody moves it.
-  $('timeline').value = isPlaying ? shown ?? 0 : playhead.wanted;
+  $('timeline').value = isPlaying || failure ? shown ?? 0 : playhead.wanted;
+  if (failure) {
+    complain(`Cannot display position ${failure.position + 1}: ${failure.message}`);
+    return;
+  }
   const validity = {true: '', false: ' · Invalid recording'}[recording.valid] ?? ' · Validity unknown';
-  say((source === null ? 'Nothing is shown'
+  (problem ? complain : say)((source === null ? 'Nothing is shown'
     : shown === null ? 'Opening recording…'
     : `${isPlaying ? 'Playing' : 'Paused'} · position ${shown + 1} · trigger-relative ${source.first === null ? 'unknown' : source.first + shown}`)
-    + validity);
+    + (problem && ` · ${problem}`) + validity);
 }
 
 function say(text) {
