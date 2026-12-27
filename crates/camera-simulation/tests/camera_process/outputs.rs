@@ -164,6 +164,58 @@ fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
     assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
+/// On a busy computer the thread that takes the images can be held up. The call begins while the
+/// pulses are counted for the last time, and returns after that.
+#[test]
+fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
+    let ms = Duration::from_millis;
+    let camera = Camera1;
+    // The fourth reading is the last one before the pulses.
+    let slow_count = PlannedFault::new(Step::ReadPulseCount, Fault::Slow(ms(500)));
+    let slow_count = slow_count.after(3).times(1);
+    // Each of these calls takes 5 ms.
+    let wait = |time| {
+        let step = Step::WaitImage { camera, taken: 0 };
+        PlannedFault::new(step, Fault::Slow(time))
+            .after(60)
+            .times(1)
+    };
+    let take = Step::TakeImage { camera, pulse: 0 };
+    let take = PlannedFault::new(take, Fault::Slow(ms(700)));
+    let stray = Incident::StrayImage {
+        camera,
+        after: ms(350),
+    };
+    let arrives = "images or pulses arrive although the generator is stopped";
+    let unknown = "it is not known whether images still arrive before the pulses, because a call \
+                   to the cameras did not return in time";
+    for (incidents, late, expected) in [
+        (vec![], wait(ms(700)), None),
+        (vec![stray], take, Some(arrives)),
+        (vec![], wait(ms(2500)), Some(unknown)),
+    ] {
+        let bench = Bench::new();
+        let mut recorder = Recorder::start(Script {
+            incidents,
+            faults: vec![slow_count.clone(), late],
+            ..bench.script()
+        });
+        let _pool = recorder.default_capture(&request(2));
+        let error = loop {
+            match recorder.next() {
+                FromCameras::Started(started) => break started.err(),
+                FromCameras::Group(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let error = error.map(|error| error.to_string());
+        assert_eq!(error.as_deref(), expected);
+        let has_pulses = bench.board().log.contains(&"pulses on".to_owned());
+        assert_eq!(has_pulses, expected.is_none());
+        close(recorder);
+    }
+}
+
 /// The board was opened, so what an earlier process left on is off.
 #[test]
 fn a_missing_camera_does_not_leave_the_outputs_on() {

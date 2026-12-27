@@ -33,6 +33,9 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// the note of it.
 const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
+/// Why the pulses do not start if the cameras are too slow to tell that no image comes.
+pub const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive before the pulses, \
+     because a call to the cameras did not return in time";
 /// How long a start waits at most for the first images.
 const FIRST_IMAGES_LIMIT: Duration = Duration::from_secs(1);
 /// How long the threads of a capture have at least to end. They notice it within
@@ -286,16 +289,28 @@ impl<C: Cameras> Capture<C> {
         self.context.read_counts(false, || self.has_call_returned())
     }
 
-    /// Whether an image has come, also if a call only may have one. The boundaries read the
-    /// pulses last, which can take long, and do not have an image that comes meanwhile.
-    pub fn may_have_image(&self) -> Result<bool, CameraError> {
-        let images = self.context.read_images(false, || self.has_call_returned());
-        let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
-        let mut any = !images.has_all || images.taken.values().any(is_taken);
-        for waiting in images.waiting.into_values() {
-            any |= waiting? > 0;
+    /// Whether an image has come. The boundaries read the pulses last, which can take long, and
+    /// do not have an image that comes meanwhile.
+    ///
+    /// A call that has not returned yet may have one. That proves nothing on a busy computer,
+    /// so this asks again until it is known, and fails only after `limit`.
+    pub fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
+        let give_up = Instant::now() + limit;
+        loop {
+            self.check()?;
+            let images = self.context.read_images(false, || self.has_call_returned());
+            let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
+            let mut has_come = images.taken.values().any(is_taken);
+            for waiting in images.waiting.into_values() {
+                has_come |= waiting? > 0;
+            }
+            if has_come || images.has_all {
+                return Ok(has_come);
+            }
+            if self.context.ending() || Instant::now() >= give_up {
+                return Err(CameraError::failed(IMAGES_UNKNOWN));
+            }
         }
-        Ok(any)
     }
 
     /// Waits until the call that was looking for an image has returned, but not for long.
