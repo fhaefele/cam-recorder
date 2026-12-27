@@ -224,6 +224,28 @@ fn unlocked_stops_cannot_claim_eligibility_or_outstanding_work() {
 }
 
 #[test]
+fn unlocked_recovery_stays_drained_even_when_the_next_fault_arrives_first() {
+    for concurrent in [false, true] {
+        let mut run = unlocked();
+        recover_unlocked(&mut run);
+        if concurrent {
+            let history = run.place("recovery-history-ready");
+            recover_unlocked(&mut run);
+            let fault = run.events.remove(run.place("integrity-fault"));
+            run.events.insert(history, fault);
+        }
+        let run = run.stop();
+        verify(&run.events, Some(Outcome::Ok));
+        for name in ["recovery-history-ready", "recovery-complete"] {
+            let mut lines = run.events.clone();
+            let first = lines.iter_mut().find(|line| line["event"] == name).unwrap();
+            first["outstanding_segments"] = json!(1);
+            verify(&lines, None);
+        }
+    }
+}
+
+#[test]
 fn a_locked_recovery_can_still_finish_a_writer_without_new_route_reports() {
     for explicit in [false, true] {
         let mut run = if explicit {
@@ -244,10 +266,13 @@ fn a_locked_recovery_can_still_finish_a_writer_without_new_route_reports() {
         for name in ["acquisition-stopped", "recovery-acquisition-stopped"] {
             assert_eq!(run.last(name)["outstanding_segments"], 1);
         }
-        run.finish(None);
         run.emit_startup();
-        run.emit("recovery-history-ready", run.history());
-        run.emit("recovery-complete", run.history());
+        run.events.last_mut().unwrap()["outstanding_segments"] = json!(1);
+        let mut history = run.history();
+        history["outstanding_segments"] = json!(1);
+        run.emit("recovery-history-ready", history.clone());
+        run.emit("recovery-complete", history);
+        run.finish(None);
         verify(&run.stop().events, Some(Outcome::Ok));
     }
 }

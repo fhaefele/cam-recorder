@@ -253,8 +253,8 @@ impl Tuning {
         Ok(())
     }
 
-    pub fn recovery_ready(&self) -> bool {
-        !self.unlocked() || self.phase == Phase::Drained
+    pub fn recovery_ready(&self, outstanding: u64) -> bool {
+        !self.unlocked() || (self.phase == Phase::Drained && outstanding == 0)
     }
 
     pub fn can_end(&self) -> bool {

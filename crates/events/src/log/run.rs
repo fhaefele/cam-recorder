@@ -322,8 +322,8 @@ impl Run {
                 fits(self.is_recovering)
             }
             EventBody::RecoveryHistoryReady(ready) => {
-                let has_history =
-                    self.has_history(ready.pre_trigger_frames) && self.tuning.recovery_ready();
+                let has_history = self.has_history(ready.pre_trigger_frames)
+                    && self.tuning.recovery_ready(ready.outstanding_segments);
                 // Another thread can report the next fault before it.
                 if self.recovery == Recovery::Fault {
                     return fits(has_history);
@@ -332,7 +332,10 @@ impl Run {
                 self.recover(is_due, Recovery::Ready, ENDLESS)
             }
             EventBody::RecoveryComplete(complete) => {
-                fits(self.has_history(complete.pre_trigger_frames))?;
+                fits(
+                    self.has_history(complete.pre_trigger_frames)
+                        && self.tuning.recovery_ready(complete.outstanding_segments),
+                )?;
                 if self.tuning.unlocked() {
                     fits(!complete.trigger_gate_open && !complete.trigger_eligible)?;
                 }
