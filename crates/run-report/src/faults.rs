@@ -333,7 +333,7 @@ impl Faults {
     }
 
     /// Takes the values of a camera that a line tells. Whatever the line is about,
-    /// a rise is only explained if it gives the increment of this very counter.
+    /// a rise is only explained if it names this very counter as having risen.
     /// `end` is that of the recording that the values are about, with its
     /// acquisition. Without it they are from now. A reading at a later time says
     /// nothing about them, even if its line comes first.
@@ -374,9 +374,8 @@ impl Faults {
                 let read = level.read.filter(is_earlier);
                 let value = counter.of(values);
                 let found = value.and_then(|value| level.take(counter, value, from));
-                let by = told.increments.and_then(|all| all.get(counter.name()));
-                // An increment of another size than the rise contradicts the line itself.
-                if by.is_some_and(|by| *by > 0) {
+                // Even an overflow with no numeric value can invalidate a recording.
+                if told.rose(counter) {
                     affected.extend(acquisition.rose(at, read, Doubt::BeforeReading(at)));
                 } else if let Some((known, reading)) = found.filter(|_| counter.proves_loss()) {
                     affected.extend(acquisition.rose(at, reading, Doubt::Untold(at)));
@@ -389,8 +388,7 @@ impl Faults {
                 }
             }
         }
-        let mut names = told.increments.into_iter().flat_map(BTreeMap::keys);
-        let is_unknown = names.any(|name| Counter::named(name).is_none());
+        let is_unknown = told.has_unrecognized_counter();
         if let Some(acquisition) = self.acquisition(now) {
             if !unexplained.is_empty() {
                 acquisition.blamed.insert(camera);

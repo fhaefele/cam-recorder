@@ -440,12 +440,11 @@ impl Described {
             facts: (!facts.is_empty()).then_some(facts),
         };
         match evidence {
-            FaultEvidence::Transport(fault) => {
-                let increments = fault.increments.iter();
-                let increments = increments.map(|(counter, more)| format!("{counter} +{more}"));
-                let facts = increments.collect::<Vec<_>>().join(", ");
-                described("transport", vec![fault.camera_id.clone()], facts)
-            }
+            FaultEvidence::Transport(fault) => described(
+                "transport",
+                vec![fault.camera_id.clone()],
+                fault.describe_increments(),
+            ),
             FaultEvidence::FailedObservation(fault)
             | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
                 let kind = match evidence {
