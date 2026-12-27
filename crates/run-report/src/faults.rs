@@ -279,7 +279,8 @@ impl Faults {
     /// Takes the values of a camera that a line tells. Whatever the line is about,
     /// a rise is only explained if it gives the increment of this very counter.
     /// `end` is that of the recording that the values are about, with its
-    /// acquisition. Without it they are from now.
+    /// acquisition. Without it they are from now. A reading at a later time says
+    /// nothing about them, even if its line comes first.
     ///
     /// Returns the rises that no line explains, and the recordings that ended
     /// after the last time when a counter that rose was certainly the same.
@@ -297,8 +298,9 @@ impl Faults {
         let Some(camera) = self.camera(name) else {
             return (unexplained, affected);
         };
+        let is_earlier = |reading: &HostNanos| Some(*reading) < time;
         if let Some(acquisition) = self.acquisition(index) {
-            let reading = acquisition.reading;
+            let reading = acquisition.reading.filter(is_earlier);
             let latest = time;
             let mut from = end.map_or(
                 Moment {
@@ -313,20 +315,29 @@ impl Faults {
             }
             for counter in Counter::all() {
                 let level = acquisition.levels.entry((camera, counter)).or_default();
-                let read = level.read;
+                let read = level.read.filter(is_earlier);
                 let value = counter.of(values);
                 let found = value.and_then(|value| level.take(counter, value, from));
                 let by = told.increments.and_then(|all| all.get(counter.name()));
-                if by.is_some_and(|by| *by > 0) {
-                    affected.extend(acquisition.rose(at, read, Doubt::BeforeReading(at)));
-                } else if let Some((known, reading)) = found {
-                    affected.extend(acquisition.rose(at, reading, Doubt::Untold(at)));
-                    unexplained.push(format!(
-                        "the value {} for {} of camera {name}, but no line before it tells of a \
-                         change from {known}",
-                        value.unwrap_or_default(),
-                        counter.name()
-                    ));
+                let by = by.copied().filter(|by| *by > 0);
+                let is_whole_rise = |known| {
+                    let rise = by.zip(value);
+                    rise.is_some_and(|(by, value)| counter.is_increment(by, known, value))
+                };
+                match found {
+                    Some((known, reading)) if !is_whole_rise(known) => {
+                        affected.extend(acquisition.rose(at, reading, Doubt::Untold(at)));
+                        unexplained.push(format!(
+                            "the value {} for {} of camera {name}, but no line before it tells of \
+                             a change from {known}",
+                            value.unwrap_or_default(),
+                            counter.name()
+                        ));
+                    }
+                    _ if by.is_some() => {
+                        affected.extend(acquisition.rose(at, read, Doubt::BeforeReading(at)));
+                    }
+                    _ => {}
                 }
             }
         }

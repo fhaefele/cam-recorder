@@ -102,7 +102,7 @@ impl Counter {
 
     /// Whether a fault says by how much it rose. The recorder calculates with 16
     /// bits.
-    fn is_increment(self, told: u64, before: u64, after: u64) -> bool {
+    pub(crate) fn is_increment(self, told: u64, before: u64, after: u64) -> bool {
         if self.can_fall() {
             return told == after.saturating_sub(before);
         }
@@ -111,12 +111,15 @@ impl Counter {
     }
 }
 
-/// The counter whose increment in a fault is another one than its values show.
+/// The counter whose increment in a fault is another one than its values show. The
+/// recorder calculates it from two values.
 pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
     let is_wrong = |counter: &Counter| {
         let values = counter.of(&fault.before).zip(counter.of(&fault.after));
         let told = fault.increments.get(counter.name()).copied().unwrap_or(0);
-        values.is_some_and(|(before, after)| !counter.is_increment(told, before, after))
+        values.map_or(told > 0, |(before, after)| {
+            !counter.is_increment(told, before, after)
+        })
     };
     Counter::all().find(is_wrong).map(Counter::name)
 }

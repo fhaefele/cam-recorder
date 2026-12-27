@@ -264,8 +264,11 @@ impl Session {
             for recording in &mut self.recordings {
                 let of_this = recording.acquisition == self.run.acquisition;
                 let mut own = shown.iter().filter(|one| **one / COUNTERS.len() == index);
-                let is_after =
-                    own.any(|one| self.read[*one].is_none_or(|read| recording.ended > read));
+                // A reading with a later time does not tell what was before the fault.
+                let is_after = own.any(|one| {
+                    let read = self.read[*one].filter(|read| *read < time);
+                    read.is_none_or(|read| recording.ended > read)
+                });
                 recording.is_doubtful |= of_this && is_after || recording.ended > time;
             }
         }

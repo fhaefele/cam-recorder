@@ -644,3 +644,39 @@ fn a_request_has_the_route_of_its_acquisition() {
     event(&mut run, "request")["acknowledgement_route_startup"] = route;
     assert_eq!(run.report().outcome(), Outcome::Complete);
 }
+
+/// The time of a reading counts, not the place of its line.
+#[test]
+fn a_reading_after_a_fault_spares_no_recording() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", transport(1));
+    run.read_counters();
+    let count = run.events.len();
+    run.events.swap(count - 2, count - 1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
+#[test]
+fn an_increment_only_explains_a_rise_of_the_same_size() {
+    for (before, increment) in [(Value::Null, 1), (Value::Null, 5), (json!(0), 1)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.about(
+            "one",
+            "publication-continuity",
+            handed_over(&json!(0), &json!(0)),
+        );
+        run.read_counters();
+        let mut fault = transport(increment);
+        fault["camera_id"] = json!("SYN-C");
+        fault["before"]["overflow_count"] = before.clone();
+        fault["after"]["overflow_count"] = json!(5);
+        run.event("integrity-fault", fault);
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)], "{before} {increment}");
+        assert!(report.has_errors(), "{before} {increment}");
+    }
+}
