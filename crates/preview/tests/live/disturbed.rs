@@ -302,6 +302,8 @@ fn images_without_the_last_display_settings_are_named() {
     let progress = "document.querySelector('#display-progress').textContent";
     for is_on in [true, false] {
         recorder.stall(true);
+        // The last group can still be in work, and would get the new settings.
+        browser.wait_for("document.querySelectorAll('[data-stale]').length === 2");
         let target = format!(
             "/api/display?session={session}&camera=camera1&settings={{%22hdrEnabled%22:{is_on}}}"
         );
