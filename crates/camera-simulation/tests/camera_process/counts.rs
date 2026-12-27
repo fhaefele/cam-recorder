@@ -291,6 +291,37 @@ fn images_that_are_still_on_their_way_are_not_lost() {
     }
 }
 
+/// An image that comes while the counts are being read is not among them. The time for it is
+/// over only for a reading that began after that.
+#[test]
+fn an_image_that_comes_during_the_last_reading_is_not_overlooked() {
+    let late = [Camera1, Camera2].map(|camera| Incident::LateImage {
+        camera,
+        pulse: 1,
+        by: Duration::from_millis(450),
+    });
+    let bench = Bench::new();
+    // The last reading begins about 370 ms after the stop and takes 175 ms.
+    let slow = Fault::Slow(Duration::from_millis(175));
+    let step = Step::ReadLostImages { camera: Camera1 };
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: late.into(),
+        faults: vec![PlannedFault::new(step, slow)],
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 100, START);
+    bench.wait_for_board("pulses", |board| board.pulses_running);
+    std::thread::sleep(Duration::from_millis(20));
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = stopped(&mut recorder, &pool);
+    let received = end.boundaries.later.cameras[&Camera1].received;
+    assert!(
+        !end.boundaries.settled() || received == pulses(&end),
+        "{end:?}"
+    );
+}
+
 /// A camera that skips pulses makes each stop a little longer, but the counts are final
 /// long before the limit. An image that the driver lost has answered its pulse.
 #[test]

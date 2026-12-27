@@ -252,7 +252,7 @@ pub struct QuietBoundaries {
     pub is_complete: bool,
     /// Whether each camera has as many images as pulses were counted since the start, with
     /// those that cannot be used and those that the driver lost, or
-    /// [`Self::LATEST_IMAGE`] has passed since the pulses were stopped.
+    /// [`Self::LATEST_IMAGE`] had passed since the pulses were stopped when the reading began.
     pub is_none_on_its_way: bool,
 }
 

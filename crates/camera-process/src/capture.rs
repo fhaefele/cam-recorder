@@ -123,6 +123,8 @@ impl Delivered {
 /// One reading of all counts.
 #[derive(Debug)]
 struct Counts {
+    /// Before the first camera was asked. An image that came later can be missing here.
+    began: Instant,
     reading: BoundaryReading,
     /// Whether each camera has made as many images as pulses came.
     all_answered: bool,
@@ -374,7 +376,8 @@ impl Counts {
     /// Whether no image can come any more after the pulses have `stopped`. Nothing shows an
     /// image that is being transferred, so a missing one has some time to come.
     fn is_none_on_its_way(&self, stopped: Instant) -> bool {
-        self.all_answered || stopped.elapsed() >= QuietBoundaries::LATEST_IMAGE
+        let waited = self.began.saturating_duration_since(stopped);
+        self.all_answered || waited >= QuietBoundaries::LATEST_IMAGE
     }
 }
 
@@ -435,6 +438,7 @@ impl<C: Cameras> Context<C> {
     fn read_counts(&self, is_last: bool) -> Counts {
         // Images only move from the driver to this process, so reading in this
         // order can count one twice but cannot leave one out.
+        let began = Instant::now();
         let cameras = self.names.iter();
         let waiting = cameras.map(|&camera| (camera, self.cameras.waiting_images(camera)));
         let waiting: Vec<_> = waiting.collect();
@@ -469,6 +473,7 @@ impl<C: Cameras> Context<C> {
             pulse_count,
         };
         Counts {
+            began,
             reading,
             all_answered,
             is_uncertain,
