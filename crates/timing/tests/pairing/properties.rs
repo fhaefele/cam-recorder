@@ -458,7 +458,10 @@ proptest! {
                 break;
             }
         }
+        let shown = run.compared_groups();
+        let has_fault = run.fault().is_some();
         rig.stop(&mut run);
+        prop_assert!(!has_fault || run.compared_groups() == shown);
         for group in limits(rig.rate_hz).start..run.received_groups() as usize {
             let proof = run.judge(group as u64..group as u64 + 1);
             prop_assert!(proof != Ok(SegmentProof::Proven) || !rig.is_torn(group));

@@ -1037,6 +1037,27 @@ fn a_generator_faster_than_its_rate_is_reported_with_a_camera_and_a_group() {
     );
 }
 
+#[test]
+fn a_reading_after_a_fault_proves_nothing_more() {
+    let mut camera = Camera::steady(START + 9);
+    (camera.exposure_us, camera.readout_us) = (1000.0, 500.0);
+    let rig = without_readings(Rig::at(200.0, vec![camera; 2]));
+    let mut groups = rig.groups();
+    groups[20][1].as_mut().unwrap().number += 1;
+    let mut run = rig.begin();
+    let before = |pulse: usize| Reading::at(pulse as i64 * 5 * MS - 1000);
+    for group in &groups[..20] {
+        run.observe(group).unwrap();
+    }
+    run.read(&before(20), 20);
+    let _ = run.observe(&groups[20]).unwrap_err();
+    let proof = judge(START..20, &run);
+    let compared = run.compared_groups();
+    run.read(&before(21), 21);
+    assert_eq!(judge(START..20, &run), proof);
+    assert_eq!(run.compared_groups(), compared);
+}
+
 /// Reads just before every pulse and once this long after the pulse that would have
 /// followed the last one. The program has the last frames 20 ms late, so that it gets
 /// this reading before the last group, or it has them at once and stops before.

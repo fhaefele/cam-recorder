@@ -376,7 +376,7 @@ impl PulseRun {
     /// were received later have already been observed.
     ///
     /// Readings that began after the program told the generator to stop only follow the
-    /// counter and are not compared. Pass all readings
+    /// counter and are not compared, and neither are those after a fault. Pass all readings
     /// on before [`StoppedRun::stop`]: after its counts an older value cannot be true.
     ///
     /// A value that cannot be true is an error and proves nothing, and the next one that can
@@ -397,7 +397,8 @@ impl PulseRun {
         let pulses = self.pulses.sample(pulse_count, began, ended);
         let pulses = pulses.map_err(Refused::Failed)?;
         let is_running = self.stopped.is_none_or(|stopped| began < stopped);
-        if is_running {
+        // So a segment that a fault has refuted stays refuted.
+        if is_running && self.pairing.fault().is_none() {
             self.running.read(pulses, began, ended);
         }
         Ok(CountedPulses {
