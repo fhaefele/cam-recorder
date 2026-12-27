@@ -47,6 +47,10 @@ const TOOLS: &str = "{
   };
 }";
 
+/// All states of the connection that the page shows from now on.
+const NOTE_LINKS: &str = "window.links = new Set();
+  setInterval(() => window.links.add(document.querySelector('#connection').dataset.state), 20)";
+
 fn start(recorder: &Recorder, query: &str) -> Chromium {
     let mut browser = Chromium::start();
     browser.prepare(TOOLS);
@@ -111,9 +115,10 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
 fn a_decoder_that_is_stuck_is_named_and_everything_else_goes_on() {
     let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "");
+    browser.run(NOTE_LINKS);
     browser.run("window.stuck = []; 0");
     browser.wait_for(&all_gaps_have("does not decode the images"));
-    assert_eq!(browser.run(&link("connected")), true);
+    assert_eq!(browser.run("[...window.links]"), json!(["connected"]));
     recorder
         .reporter
         .report(crate::recorder::status("disarmed"));
@@ -168,11 +173,10 @@ fn images_that_cannot_be_drawn_leave_the_group_before_in_place() {
 fn an_answer_that_stops_is_given_up_and_a_slow_one_is_not() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "");
+    browser.run(NOTE_LINKS);
     // Every answer takes 2.4 seconds, but something of it comes all the time.
     browser.run(
-        "window.links = new Set();
-         setInterval(() => window.links.add(document.querySelector('#connection').dataset.state), 20);
-         window.slow = 0;
+        "window.slow = 0;
          window.answer = async (url, next) => {
            const bytes = new Uint8Array(await (await next()).arrayBuffer());
            const size = Math.ceil(bytes.length / 8);
@@ -195,11 +199,14 @@ fn an_answer_that_stops_is_given_up_and_a_slow_one_is_not() {
         "window.ended = 0;
          window.answer = async (url, next, {signal}) => new Response(new ReadableStream({start(stream) {
            stream.enqueue(new Uint8Array(9));
-           signal.addEventListener('abort', () => { window.ended += 1; stream.error(signal.reason); });
+           const start = performance.now();
+           signal.addEventListener('abort', () => { window.ended ||= performance.now() - start; stream.error(signal.reason); });
          }})); 0",
     );
     browser.wait_for(&link("lost"));
     browser.wait_for("window.ended > 0");
+    let ended = browser.run("window.ended").as_f64().unwrap();
+    assert!((2500.0..6000.0).contains(&ended), "after {ended} ms");
     browser.run("window.answer = null");
     wait_for_images(&mut browser);
     browser.wait_for(&link("connected"));
