@@ -6,7 +6,8 @@
 //!    the file with the images in memory. This takes seconds.
 //! 2. [`Written::publish`] gives the file its final name and releases the images.
 //!    It needs the clearance of the [`Selector`], because a segment can turn out
-//!    to be invalid until then. This is a single system call.
+//!    to be invalid until then. This only links the file and does not wait for
+//!    its data.
 //! 3. [`Published::finish`] waits until the name is safe on the disk and tells
 //!    what to report.
 //!

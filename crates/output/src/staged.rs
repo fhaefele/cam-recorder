@@ -233,8 +233,8 @@ impl Staged {
             .inspect_err(|_| self.sync_failed = true)
     }
 
-    /// Gives the file its final name. This is one system call and does not wait
-    /// for the data.
+    /// Gives the file its final name and opens it there. This does not wait for
+    /// the data.
     pub fn link(&mut self) -> Result<(), Failure> {
         // From here on nobody may write to the file, whatever happens. A server
         // can create the link, lose the answer and refuse the repeated request,

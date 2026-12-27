@@ -369,7 +369,7 @@ impl fmt::Debug for SegmentFile {
 pub struct SyncedSegment(SegmentFile);
 
 impl SyncedSegment {
-    /// Gives the file its final name with a single system call. A failure is
+    /// Gives the file its final name without waiting for its data. A failure is
     /// reported by [`NamedSegment::finish`].
     ///
     /// Whether a recording may be published can depend on something that changes
