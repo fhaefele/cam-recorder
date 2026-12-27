@@ -231,6 +231,7 @@ mod installed {
 
     const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
     const FILE: &str = "cam-recorder-linux-x86_64.tar.gz";
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
 
     /// A computer on which nothing is installed yet, with a directory in the place
     /// of GitHub.
@@ -356,12 +357,16 @@ mod installed {
         for shell in ["sh", "bash"] {
             let computer = NewComputer::new();
             computer.publish("latest/download", "a");
-            computer.publish("download/v0.9.0", "b");
+            computer.publish(&format!("download/v{VERSION}"), "b");
             computer.build("c");
             for (arguments, commit, channel) in [
                 (&["--completion", "bash"][..], "a", "stable"),
-                (&["--version", "0.9.0"], "b", "stable"),
-                (&["--version=v0.9.0", "--channel=stable"], "b", "stable"),
+                (&["--version", VERSION], "b", "stable"),
+                (
+                    &[&format!("--version=v{VERSION}"), "--channel=stable"],
+                    "b",
+                    "stable",
+                ),
                 (&["--channel", "main"], "c", "main"),
             ] {
                 let done = computer.run(shell, arguments);
@@ -380,7 +385,7 @@ mod installed {
     fn the_same_command_again_keeps_the_channel_and_a_newer_version() {
         let computer = NewComputer::new();
         computer.publish("latest/download", "a");
-        computer.publish("download/v0.9.0", "d");
+        computer.publish(&format!("download/v{VERSION}"), "d");
         computer.build("b");
         let says = |arguments: &[&str], commit: &str, note: &str| {
             let done = text(&computer.run("sh", arguments));
@@ -408,7 +413,7 @@ mod installed {
             "older than the installed version",
         );
         assert!(!computer.settings().contains(main));
-        says(&["--version", "0.9.0"], "d", "");
+        says(&["--version", VERSION], "d", "");
         // Also if only the settings are left.
         says(
             &["--channel", "main"],
@@ -420,6 +425,28 @@ mod installed {
         fs::remove_file(root.join("current")).unwrap();
         says(&[], "c", "");
         assert!(computer.settings().contains(main));
+    }
+
+    /// The file and its checksum fit together, but they are those of another release.
+    #[test]
+    fn the_script_installs_no_other_release_than_the_named_one() {
+        let computer = NewComputer::new();
+        computer.publish("download/v0.9.0", "b");
+        let refused = || {
+            let error = error(&computer.run("sh", &["--version", "0.9.0"]));
+            let expected = format!("the files are version {VERSION} and not 0.9.0");
+            assert!(error.contains(&expected), "{error}");
+        };
+        refused();
+        assert!(computer.names_in_home().is_empty());
+        computer.publish("latest/download", "a");
+        text(&computer.run("sh", &[]));
+        let before = computer.settings();
+        refused();
+        let command = computer.path("home/.local/bin/cam-recorder-install");
+        let version = Command::new(command).arg("--version").output().unwrap();
+        assert!(text(&version).contains(&"a".repeat(40)));
+        assert_eq!(computer.settings(), before);
     }
 
     /// As after a download that broke off.

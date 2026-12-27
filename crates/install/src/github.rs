@@ -148,6 +148,13 @@ impl GitHub<'_> {
             }));
         };
         let tag = release.tag_name;
+        if let Some(version) = version
+            && tag != format!("v{version}")
+        {
+            return Err(online(format!(
+                "GitHub gave release {tag} instead of v{version}"
+            )));
+        }
         let commit = self
             .commit(&tag)?
             .ok_or_else(|| online(format!("GitHub does not know the commit of {tag}")))?;

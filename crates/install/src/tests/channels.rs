@@ -236,6 +236,25 @@ fn an_earlier_release_is_installed_only_by_its_name() {
 }
 
 #[test]
+fn another_release_than_the_named_one_is_refused() {
+    let online = Online::new();
+    online.publish_newest(OLD);
+    let options = from(Channel::Stable);
+    let install = |version: &str| {
+        let version = Some(version.to_owned());
+        online.installation().install_from_channel(version, &options)
+    };
+    let wrong = online.publish(OLD).to_string();
+    let tag = format!("releases/tags/v{NEW}");
+    online.server.set(&tag, 200, wrong);
+    assert_says(install(NEW), "instead of");
+    assert!(!online.scene.root().exists());
+    install(OLD).unwrap();
+    assert_says(install(NEW), "instead of");
+    online.scene.assert_runs(OLD);
+}
+
+#[test]
 fn the_main_branch_is_followed_only_forwards() {
     let online = Online::new();
     let installation = online.installation();

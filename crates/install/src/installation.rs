@@ -364,6 +364,19 @@ impl Installation {
         Ok(check_recorder(Release::open(release)?.manifest()).is_ok())
     }
 
+    /// Refuses a release that is not the one that was asked for.
+    pub fn check_version(release: &Path, wanted: &str) -> Result<(), Error> {
+        let release = Release::open(release)?;
+        let found = &release.manifest().version;
+        if found == number(wanted) {
+            Ok(())
+        } else {
+            Err(Error::Choice(format!(
+                "the files are version {found} and not {wanted}, which was asked for"
+            )))
+        }
+    }
+
     pub fn sdk(&self) -> Option<Sdk> {
         Sdk::find(&self.computer)
     }
@@ -1176,6 +1189,11 @@ impl Installation {
             }
         }
     }
+}
+
+/// The version that a person means, who can also give the name of its tag.
+fn number(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
 }
 
 /// Says that later updates come from another place than before.

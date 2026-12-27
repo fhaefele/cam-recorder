@@ -104,8 +104,13 @@ main() {
         [ -n "$version" ] || channel=$(saved_channel)
         channel=${channel:-stable}
     fi
-    # Without a version, the installer keeps an installed one that is newer.
-    [ -n "$version" ] || set -- --loaded "$@"
+    # The installer compares the version. Without one, it keeps an installed one that
+    # is newer.
+    if [ -n "$version" ]; then
+        set -- --version "$version" "$@"
+    else
+        set -- --loaded "$@"
+    fi
     file=cam-recorder-linux-x86_64.tar.gz
     need tar ""
     need sha256sum ""

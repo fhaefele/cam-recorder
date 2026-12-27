@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use semver::Version as Semver;
 
-use super::{Cameras, Installation, Options, PATIENCE, SHORT_PATIENCE, Update};
+use super::{Cameras, Installation, Options, PATIENCE, SHORT_PATIENCE, Update, number};
 use crate::{
     BlockState, Channel, Error, ShellSetup,
     github::{Build, GitHub, Order},
@@ -145,7 +145,7 @@ impl Installation {
             (Wanted::Loaded(path), _) => {
                 Build::local(channel, Release::open(path)?.manifest(), path)
             }
-            (Wanted::Version(name), _) => github.release(Some(name.trim_start_matches('v')))?,
+            (Wanted::Version(name), _) => github.release(Some(number(name)))?,
             (Wanted::Newest, Channel::Stable) => github.release(None)?,
             (Wanted::Newest, Channel::Main) => {
                 github.main_build(None, installed.map(|(_, commit)| commit))?

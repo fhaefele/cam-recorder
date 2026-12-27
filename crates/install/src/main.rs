@@ -79,10 +79,12 @@ mod linux {
         #[arg(long, value_enum)]
         channel: Option<Channel>,
         /// Install this release instead of the newest one
-        #[arg(long, value_name = "VERSION", conflicts_with = "release")]
+        ///
+        /// An archive or directory that is given must have this version.
+        #[arg(long, value_name = "VERSION")]
         version: Option<String>,
         /// The release is the newest one of the channel, which install.sh has loaded.
-        #[arg(long, hide = true, requires = "release")]
+        #[arg(long, hide = true, requires = "release", conflicts_with = "version")]
         loaded: bool,
         #[command(flatten)]
         cameras: CameraArguments,
@@ -122,6 +124,9 @@ mod linux {
     }
 
     fn install(arguments: Install) -> Report {
+        if let (Some(release), Some(version)) = (&arguments.release, &arguments.version) {
+            Installation::check_version(release, version)?;
+        }
         let installation = Installation::of_this_user()?;
         let is_first = installation.is_empty()?;
         let source = match arguments.release {
