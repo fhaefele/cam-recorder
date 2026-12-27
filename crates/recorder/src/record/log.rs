@@ -5,8 +5,9 @@ use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos};
 use cam_recorder_camera_supervisor::{End, Exit, Outputs};
 use cam_recorder_events::{
-    AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, HostNanos,
-    LifecycleState, LogStorage, Notice, RecordStatus, SessionFailure, SessionLog, ShutdownComplete,
+    AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
+    HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SessionFailure, SessionLog,
+    ShutdownComplete,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
@@ -130,7 +131,7 @@ impl<'a> Log<'a> {
 
     pub fn failed(&mut self, error: &RecordError) {
         let error_type = match error.problem {
-            RecordProblem::Interrupted => return,
+            RecordProblem::Interrupted => ErrorType::Interrupted,
             RecordProblem::Hardware | RecordProblem::HardwareFault => ErrorType::Hardware,
             RecordProblem::Configuration => ErrorType::Configuration,
             RecordProblem::Resources => ErrorType::Resources,
@@ -139,9 +140,15 @@ impl<'a> Log<'a> {
             RecordProblem::Discovery => ErrorType::Discovery,
             RecordProblem::Other => ErrorType::Internal,
         };
+        // For an interruption the reason alone says only what went wrong during cleanup.
+        let message = if error.problem == RecordProblem::Interrupted {
+            Failure::from(error.clone()).to_string()
+        } else {
+            error.reason.clone()
+        };
         self.emit(EventBody::Failure(SessionFailure {
             error_type,
-            message: error.reason.clone(),
+            message,
             diagnostic: error.diagnostic.clone(),
         }));
     }

@@ -902,6 +902,16 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
         signal(&child, Signal::INT);
         assert_eq!(end_of(child).code(), Some(130));
         let log = rig.log();
+        let failure = one(&log, "failure");
+        assert_eq!(failure["error_type"], "interrupted");
+        let report = rig.inspect();
+        assert_eq!(report["outcome"], "explained", "{report}");
+        let warnings = report["warnings"].to_string();
+        assert!(
+            warnings.contains("interrupted before startup completed"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("never opened"), "{warnings}");
         let end = one(&log, "shutdown-complete");
         if fail {
             assert_eq!(end["acknowledgement_output"], "unknown");
@@ -911,7 +921,7 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
                     .to_string()
                     .contains("cleanup failed")
             );
-            assert_ne!(rig.inspect()["outcome"], "complete");
+            assert!(warnings.contains("cleanup failed"), "{warnings}");
         } else {
             assert_eq!(end["acknowledgement_output"], "low");
             assert_eq!(end["frame_triggers_stopped"], true);
