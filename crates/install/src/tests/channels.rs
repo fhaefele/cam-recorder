@@ -160,6 +160,15 @@ fn assert_says(result: Result<Change, Error>, problem: &str) {
     assert!(error.to_string().contains(problem), "{error}");
 }
 
+/// The checks and a release store the file under the name that is asked for.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn the_workflows_name_the_file_that_the_installer_wants() {
+    let workflow = include_str!("../../../../.github/workflows/archive.yml");
+    let expected = format!("file: {}\n", asset());
+    assert!(workflow.contains(&expected), "{expected}");
+}
+
 #[test]
 fn releases_are_followed() {
     let online = Online::new();
