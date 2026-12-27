@@ -15,7 +15,7 @@ use cam_recorder_segments::{
 };
 use cam_recorder_writer::{Publication, SessionRecord};
 
-use super::{Core, Effect};
+use super::{Core, Disposition, Effect};
 use crate::{
     permission::Permission,
     writers::{WriteJob, WriterAnswer, WriterOrder},
@@ -29,14 +29,13 @@ pub(crate) struct Recording {
     /// When its newest image was received.
     pub last_received: HostNanos,
     /// Names it once it has left the selector.
-    pub handoff: Option<HandoffId>,
+    pub handoff: Option<(HandoffId, HandoffFacts)>,
     /// Whether something speaks against it. This never changes back.
     pub is_spoiled: bool,
     pub stage: Stage,
     record: Arc<SessionRecord>,
     is_capture_logged: bool,
-    /// For the log, once it is published.
-    published: Option<HandoffFacts>,
+    published: bool,
 }
 
 /// Where a recording is, and who has its slot.
@@ -91,7 +90,7 @@ impl Recording {
             stage: Stage::Captured(name),
             record,
             is_capture_logged: false,
-            published: None,
+            published: false,
         }
     }
 
@@ -104,7 +103,7 @@ impl Recording {
     }
 
     pub fn is_published(&self) -> bool {
-        self.published.is_some()
+        self.published
     }
 
     /// The temporary path of a recording that has no result at the end of the session. If its
@@ -121,7 +120,7 @@ impl Recording {
 
     pub fn into_published(self) -> Option<PublishedHandoff> {
         let segment = self.segment;
-        let facts = self.published?;
+        let (_, facts) = self.handoff.filter(|_| self.published)?;
         Some(PublishedHandoff { segment, facts })
     }
 }
@@ -170,11 +169,12 @@ impl Core {
                 let images = cameras.map(|camera| camera.frames.iter().flatten().count() as u64);
                 self.log_complete_capture(index, images.collect());
             }
+            let facts = self.handoff_facts();
             let recording = &mut self.recordings[index];
             let Stage::Captured(reservation) = recording.take_stage() else {
                 continue;
             };
-            recording.handoff = Some(handoff.segment.handoff_id());
+            recording.handoff = Some((handoff.segment.handoff_id(), facts));
             recording.is_spoiled |= !outcome.is_valid();
             recording.stage = Stage::Writing(handoff.slot, outcome.clone());
             let record = Arc::clone(&recording.record);
@@ -251,9 +251,8 @@ impl Core {
                     Validity::Valid => self.summary.saved_valid += 1,
                     Validity::Invalid { .. } => self.summary.saved_invalid += 1,
                 }
-                let facts = self.handoff_facts();
                 let recording = &mut self.recordings[index];
-                recording.published = Some(facts);
+                recording.published = true;
                 self.stored.push((recording.number, event.path.clone()));
                 let segment = recording.segment.clone();
                 self.log(EventBody::FrameLoss(FrameLoss::SegmentSummary(losses(
@@ -293,7 +292,8 @@ impl Core {
                     },
                 };
             }
-            let is_settled = self.closed.is_some()
+            let is_settled = recording.segment.capture_acquisition_index != self.acquisition
+                || self.closed.is_some()
                 || !self.capture.is_lost() && self.capture.is_settled(recording.last_received);
             if !is_settled || !matches!(recording.stage, Stage::Stored(..)) {
                 continue;
@@ -353,10 +353,14 @@ impl Core {
                 Ok(clearance) if recording.is_published() && !recording.is_spoiled => {
                     return match selector.release(clearance) {
                         Ok(()) => {
-                            self.kept.extend(recording.handoff.clone().map(|handoff| {
-                                let segment = recording.segment.clone();
-                                KeptRecording { segment, handoff }
-                            }));
+                            if recording.segment.capture_acquisition_index == self.acquisition
+                                && let Some((handoff, _)) = &recording.handoff
+                            {
+                                self.kept.push(KeptRecording {
+                                    segment: recording.segment.clone(),
+                                    handoff: handoff.clone(),
+                                });
+                            }
                             true
                         }
                         Err(NotReleased::Unknown(_)) => true,
@@ -415,22 +419,33 @@ impl Core {
         if self.handoffs.is_empty() {
             return;
         }
-        if self.is_stopping() {
-            let reason = if self.writer_failed {
+        let draining = self.gate_closed();
+        let drained: Vec<_> = self
+            .handoffs
+            .extract_if(.., |one| {
+                draining || one.segment.capture_acquisition_index != self.acquisition
+            })
+            .collect();
+        for PublishedHandoff { segment, facts } in drained {
+            let reason = if segment.capture_acquisition_index != self.acquisition
+                || self.disposition == Disposition::Recovering
+            {
+                DrainReason::Recovery
+            } else if self.writer_failed {
                 DrainReason::WriterFailure
             } else {
                 DrainReason::Shutdown
             };
-            for PublishedHandoff { segment, facts } in std::mem::take(&mut self.handoffs) {
-                self.log(EventBody::PublicationDrained(Box::new(
-                    PublicationDrained {
-                        segment,
-                        handoff: facts,
-                        reason: reason.clone(),
-                        rearm_expected: false,
-                    },
-                )));
-            }
+            self.log(EventBody::PublicationDrained(Box::new(
+                PublicationDrained {
+                    segment,
+                    handoff: facts,
+                    reason,
+                    rearm_expected: false,
+                },
+            )));
+        }
+        if self.handoffs.is_empty() {
             return;
         }
         let selector = self.selector.as_ref();
@@ -439,15 +454,14 @@ impl Core {
         }
         let ids = self.frame_ids();
         let after = self.capture.counters.last(&self.cameras);
-        let (ready, waiting) = std::mem::take(&mut self.handoffs).into_iter().partition(
-            |handoff: &PublishedHandoff| {
+        let ready: Vec<_> = self
+            .handoffs
+            .extract_if(.., |handoff| {
                 // Every camera has to have delivered since then.
                 let mut before = handoff.facts.frame_ids_before.iter();
                 before.all(|(id, before)| ids.get(id).is_some_and(|after| after > before))
-            },
-        );
-        self.handoffs = waiting;
-        let ready: Vec<PublishedHandoff> = ready;
+            })
+            .collect();
         for PublishedHandoff { segment, facts } in ready {
             self.log(EventBody::PublicationContinuity(Box::new(
                 PublicationContinuity {

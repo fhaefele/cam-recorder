@@ -832,3 +832,31 @@ fn process_loss_cancels_the_ticket_before_drain() {
         assert_eq!(done.count("acknowledgement"), 0);
     }
 }
+
+#[test]
+fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        disk: vec![
+            DiskTurn::PROMPT,
+            DiskTurn {
+                before_ms: 900,
+                ..DiskTurn::PROMPT
+            },
+        ],
+        ..Story::default()
+    });
+    let facts = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::PublicationDrained(drained) => Some(&drained.handoff),
+            _ => None,
+        })
+        .unwrap();
+    // At 200 Hz, fewer than 150 groups at handoff, nearly 200 at shutdown.
+    assert!(
+        (80..150).contains(&facts.frame_ids_before["SYN-0"]),
+        "{facts:?}"
+    );
+}

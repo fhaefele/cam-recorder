@@ -214,7 +214,10 @@ impl Core {
     /// Whether the comparison with the pulses has shown that a recording is right. This only
     /// means something once the acquisition has ended.
     fn has_proven_recording(&self) -> bool {
-        !self.kept.is_empty() || self.recordings.iter().any(|one| !one.is_spoiled)
+        !self.kept.is_empty()
+            || self.recordings.iter().any(|one| {
+                one.segment.capture_acquisition_index == self.acquisition && !one.is_spoiled
+            })
     }
 
     /// The recordings against which nothing spoke before. Whoever was about to publish one of
@@ -225,9 +228,13 @@ impl Core {
             return Vec::new();
         };
         let mut spoiled = Vec::new();
+        let before = self.notices.len();
         for recording in &mut self.recordings {
+            if recording.segment.capture_acquisition_index != self.acquisition {
+                continue;
+            }
             let outcome = recording.handoff.as_ref();
-            let outcome = outcome.and_then(|id| selector.outcome_of(id));
+            let outcome = outcome.and_then(|(id, _)| selector.outcome_of(id));
             let mut is_final =
                 matches!(recording.stage, Stage::Published(_)) && recording.is_published();
             let is_refuted = match &outcome {
@@ -266,6 +273,14 @@ impl Core {
             }
             !is_refuted
         });
+        if self.disposition == Disposition::Recovering
+            && let Some(message) = self.notices.get(before)
+        {
+            self.problem.get_or_insert(Problem {
+                kind: ErrorType::Acquisition,
+                message: message.clone(),
+            });
+        }
         spoiled
     }
 
