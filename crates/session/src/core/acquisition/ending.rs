@@ -12,7 +12,7 @@ use cam_recorder_timing::{CaptureId, QuietBoundary};
 
 use super::{Capture, Phase, acquisition_error, lost_images};
 use crate::{
-    core::{Closed, Core, faults::Found},
+    core::{Closed, Core, Problem, faults::Found},
     counters::events_since,
     resources,
 };
@@ -227,7 +227,25 @@ impl Core {
         self.refuse_pending();
         self.end_pulse();
         self.log_acquisition_stopped(&closed);
+        if !closed.is_safe() {
+            self.outputs_unsafe();
+        }
         self.closed = Some(closed);
+    }
+
+    /// This comes before any other problem, because somebody has to look at the hardware.
+    fn outputs_unsafe(&mut self) {
+        let mut message = "Nobody knows whether the outputs of the board are off. The Frame \
+                           Triggers can still run, and the acknowledgement output can still be \
+                           high. Check them before you go on."
+            .to_owned();
+        if let Some(earlier) = &self.problem {
+            message += &format!(" This happened before: {}", earlier.message);
+        }
+        let kind = ErrorType::Hardware;
+        self.problem = Some(Problem { kind, message });
+        // No advice about lost images takes its place.
+        self.has_advice = true;
     }
 
     fn log_acquisition_stopped(&mut self, closed: &Closed) {

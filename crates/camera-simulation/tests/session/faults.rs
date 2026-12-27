@@ -214,6 +214,54 @@ fn a_front_input_that_nobody_looks_at_makes_no_session_eligible() {
     );
 }
 
+/// Somebody has to look at the hardware, whatever else went wrong.
+#[test]
+fn outputs_that_may_be_switched_on_are_the_first_problem() {
+    let fail = |step| PlannedFault::new(step, Fault::Fail("synthetic refusal".into()));
+    let damaged = Incident::CorruptImage {
+        camera: Camera1,
+        pulse: 60,
+    };
+    let clean_up = Step::CleanUp;
+    for (step, incidents, earlier) in [
+        (Step::GroundTriggerOutput, vec![], None),
+        (
+            Step::GroundTriggerOutput,
+            vec![damaged],
+            Some("frame observation"),
+        ),
+        (Step::LowerAcknowledgement, vec![], None),
+    ] {
+        let mut faults = vec![fail(step), fail(clean_up.clone())];
+        if earlier.is_none() {
+            faults.push(fail(Step::MakeSafe).after(1));
+        }
+        let done = Setup {
+            faults,
+            incidents,
+            ..Setup::default()
+        }
+        .run(|operator| {
+            operator.wait_until_armed();
+            operator.press();
+            operator.wait_for("request");
+            std::thread::sleep(Duration::from_millis(600));
+            operator.stop(StopCause::CtrlC);
+        });
+        done.assert_sound();
+        let problem = done.outcome.problem.as_ref().unwrap();
+        assert_eq!(problem.kind.as_str(), "hardware", "{problem:?}");
+        assert!(problem.message.contains("outputs"), "{}", problem.message);
+        if let Some(earlier) = earlier {
+            assert!(problem.message.contains(earlier), "{}", problem.message);
+        }
+        let is_logged = done.events.iter().any(|event| {
+            matches!(&event.body, EventBody::Failure(failure) if failure.message == problem.message)
+        });
+        assert!(is_logged, "{}", done.log());
+    }
+}
+
 /// Case a of the second review of #41, for the camera process.
 #[test]
 fn a_camera_process_that_ends_or_hangs_leaves_a_fault_in_the_log_and_the_outputs_safe() {
