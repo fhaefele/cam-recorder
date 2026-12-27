@@ -37,7 +37,10 @@
 //!   just being started through the old link may not be found.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod choices;
 pub mod manifest;
+
+pub use choices::{Channel, Shell};
 
 #[cfg(target_os = "linux")]
 mod commands;
@@ -49,6 +52,8 @@ mod error;
 mod installation;
 #[cfg(target_os = "linux")]
 mod probe;
+#[cfg(target_os = "linux")]
+mod process;
 #[cfg(target_os = "linux")]
 mod release;
 #[cfg(target_os = "linux")]
