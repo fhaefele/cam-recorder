@@ -90,14 +90,12 @@ impl Run {
     }
 
     pub(super) fn lock(&mut self, locked: &TuningLocked) -> Result<(), Conflict> {
-        if matches!(self.tuning.phase, Phase::Initial | Phase::Legacy) {
+        let Some(frames) = locked.pre_trigger_frames else {
             return self.tuning.legacy();
-        }
+        };
         fits(
             self.tuning.phase == Phase::Confirmed
-                && locked
-                    .pre_trigger_frames
-                    .is_some_and(|frames| self.has_history(frames))
+                && self.has_history(frames)
                 && self.recovery == Recovery::None
                 && locked.capacity.outstanding_segments == 0,
         )?;

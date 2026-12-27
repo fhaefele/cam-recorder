@@ -406,6 +406,28 @@ fn an_apply_cannot_double_as_the_restart_for_lock() {
 }
 
 #[test]
+fn a_lock_with_fresh_history_needs_an_explicit_restart() {
+    for legacy_unlock in [false, true] {
+        let mut run = Recorder::new();
+        run.open();
+        if legacy_unlock {
+            run.emit("tuning-unlocked", json!({}));
+        }
+        run.emit("tuning-locked", run.history());
+        run.accept();
+        let mut run = run.stop();
+        verify(&run.events, None);
+
+        let lock = run.place("tuning-locked");
+        run.events[lock]
+            .as_object_mut()
+            .unwrap()
+            .remove("pre_trigger_frames");
+        verify(&run.events, Some(Outcome::Ok));
+    }
+}
+
+#[test]
 fn explicit_lock_reports_the_full_fresh_window_even_when_it_is_empty() {
     let run = tuned();
     for count in [None, Some(0), Some(2), Some(4)] {
