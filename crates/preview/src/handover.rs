@@ -21,7 +21,7 @@
 
 use crate::Generation;
 use cam_recorder_events::PreviewFailure;
-use cam_recorder_images::ImageLease;
+use cam_recorder_images::{ImageLease, LeaseIdentity};
 use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
@@ -66,6 +66,7 @@ struct Offered {
     generation: Generation,
     images: ImageLease,
     since: Instant,
+    capture_rate_hz: Option<f64>,
 }
 
 /// `None` if the other end uses it at this moment.
@@ -102,6 +103,7 @@ pub(crate) fn channel(period: Duration) -> (Feed, Arc<Handover>) {
     let feed = Feed {
         handover: Arc::clone(&handover),
         exchange,
+        capture: None,
         is_lent: false,
         pace: Pace::new(period),
         dropping: Pace::new(period),
@@ -132,6 +134,7 @@ impl Handover {
             if let Some(Offered {
                 images,
                 since,
+                capture_rate_hz,
                 generation,
             }) = offered
             {
@@ -141,6 +144,7 @@ impl Handover {
                     generation,
                     images: Some(images),
                     since,
+                    capture_rate_hz,
                 });
             }
             thread::sleep(LOOK_INTERVAL);
@@ -173,6 +177,7 @@ pub(crate) struct Borrowed<'a> {
     images: Option<ImageLease>,
     /// When the camera process finished copying it.
     pub(crate) since: Instant,
+    pub(crate) capture_rate_hz: Option<f64>,
     pub(crate) generation: Generation,
 }
 
@@ -195,6 +200,18 @@ impl Drop for Borrowed<'_> {
     }
 }
 
+/// Completed camera groups per second, measured between copy timestamps.
+/// Use half-second windows to smooth jitter. At least two intervals must
+/// fit in a second. Only the identity of the last group survives an offer.
+struct Capture {
+    generation: Generation,
+    last: LeaseIdentity,
+    latest: Instant,
+    start: Instant,
+    intervals: u64,
+    rate: Option<f64>,
+}
+
 /// The recorder's end of the preview, for the thread that receives the images.
 ///
 /// No call waits, wakes a thread, allocates memory or copies an image, whatever the preview and
@@ -202,6 +219,7 @@ impl Drop for Borrowed<'_> {
 pub struct Feed {
     handover: Arc<Handover>,
     exchange: Arc<Mutex<Exchange>>,
+    capture: Option<Capture>,
     /// A group was offered and did not certainly come back since.
     is_lent: bool,
     pace: Pace,
@@ -227,12 +245,15 @@ impl Feed {
     }
 
     /// Use the generation and copy time of the acquisition that produced these images.
+    /// Offer groups in order, preserving the original timestamp on repeated offers.
     pub fn offer_for(&mut self, generation: Generation, images: &ImageLease, since: Instant) {
         if generation.0 != self.handover.generation.load(Ordering::Relaxed) {
             // An old offer can collect a return but must not withdraw a newer offer.
             self.collect_returned();
             return;
         }
+        // The source rate includes groups nobody requested or had time to see.
+        let capture_rate_hz = self.measure(generation, images, since);
         let wish = self.handover.wish.load(Ordering::Relaxed);
         if wish == NOTHING {
             if self.is_lent {
@@ -243,7 +264,7 @@ impl Feed {
         let now = Instant::now();
         let due = self.pace.is_due(now);
         if due && wish == WANTED {
-            if self.hand_over(generation, images, since) {
+            if self.hand_over(generation, images, since, capture_rate_hz) {
                 self.is_lent = true;
                 self.pace.advance(now);
                 return;
@@ -257,7 +278,55 @@ impl Feed {
         }
     }
 
-    fn hand_over(&self, generation: Generation, images: &ImageLease, since: Instant) -> bool {
+    fn measure(
+        &mut self,
+        generation: Generation,
+        images: &ImageLease,
+        since: Instant,
+    ) -> Option<f64> {
+        let identity = images.identity();
+        if let Some(window) = &mut self.capture
+            && generation == window.generation
+        {
+            // A re-offer for another view is not a new group. This also
+            // excludes older images after a more recent copy has arrived.
+            if identity == window.last || since <= window.latest {
+                return None;
+            }
+            let span = since - window.start;
+            if span <= Duration::from_secs(1) {
+                window.last = identity;
+                window.latest = since;
+                window.intervals += 1;
+                if window.intervals == 1 && span > Duration::from_millis(500) {
+                    // A long gap cannot carry the previous, possibly much faster rate.
+                    window.rate = None;
+                } else if window.intervals >= 2 && span >= Duration::from_millis(500) {
+                    window.rate = Some(window.intervals as f64 / span.as_secs_f64());
+                    window.start = since;
+                    window.intervals = 0;
+                }
+                return window.rate;
+            }
+        }
+        self.capture = Some(Capture {
+            generation,
+            last: identity,
+            latest: since,
+            start: since,
+            intervals: 0,
+            rate: None,
+        });
+        None
+    }
+
+    fn hand_over(
+        &self,
+        generation: Generation,
+        images: &ImageLease,
+        since: Instant,
+        capture_rate_hz: Option<f64>,
+    ) -> bool {
         let Some(mut exchange) = try_lock(&self.exchange) else {
             return false;
         };
@@ -272,6 +341,7 @@ impl Feed {
             generation,
             images: images.clone(),
             since,
+            capture_rate_hz,
         });
         drop(exchange);
         drop(returned);
@@ -356,6 +426,68 @@ mod tests {
     fn cameras(slots: u32) -> Cameras {
         let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         Cameras::new(&settings, slots)
+    }
+
+    #[test]
+    fn capture_rate_counts_new_groups_before_demand_and_preview_throttling() {
+        let source = cameras(3);
+        let (mut feed, handover) = channel(Duration::from_secs(10));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let fresh = || source.group(|_, _, _| 7).unwrap();
+        // No viewer for the first half, then a preview busy with another image.
+        for n in 0..50 {
+            if n == 25 {
+                handover.wish.store(BUSY, Ordering::Relaxed);
+            }
+            let images = fresh();
+            feed.offer_since(&images, at(10 * n));
+            feed.offer_since(&images.clone(), at(10 * n + 4));
+            feed.offer_since(&fresh(), at(10 * n));
+        }
+        assert_eq!(source.pool.usage().retained, 0);
+        handover.wish.store(WANTED, Ordering::Relaxed);
+        feed.offer_since(&fresh(), at(500));
+        assert_eq!(
+            handover.take(|| false).unwrap().capture_rate_hz,
+            Some(100.0)
+        );
+        // Not yet due for the preview. Copy times still determine the next rate.
+        for n in 1..=25 {
+            feed.offer_since(&fresh(), at(500 + n * 20));
+        }
+        assert_eq!(feed.capture.as_ref().unwrap().rate, Some(50.0));
+    }
+
+    #[test]
+    fn capture_rate_needs_recent_evidence_from_this_generation() {
+        let source = cameras(2);
+        let (mut feed, handover) = channel(Duration::ZERO);
+        let start = Instant::now();
+        let fresh = || source.group(|_, _, _| 7).unwrap();
+        let mut offer = |generation, images: ImageLease, ms| {
+            handover.wish.store(WANTED, Ordering::Relaxed);
+            feed.offer_for(generation, &images, start + Duration::from_millis(ms));
+            handover.take(|| false).unwrap().capture_rate_hz
+        };
+        let first = Generation::INITIAL;
+        let same = fresh();
+        for ms in [0, 300, 600] {
+            assert_eq!(offer(first, same.clone(), ms), None);
+        }
+        drop(same);
+        assert_eq!(offer(first, fresh(), 750), None);
+        assert_eq!(offer(first, fresh(), 1000), Some(2.0));
+        assert_eq!(offer(first, fresh(), 900), None);
+        assert_eq!(offer(first, fresh(), 1800), None);
+        assert_eq!(offer(first, fresh(), 2100), None);
+        assert_eq!(offer(first, fresh(), 2400), None);
+        assert_eq!(offer(first, fresh(), 2600), Some(4.0));
+        let next = Generation(2);
+        handover.switch_to(next);
+        assert_eq!(offer(next, fresh(), 2700), None);
+        assert_eq!(offer(next, fresh(), 3400), None);
+        assert_eq!(offer(next, fresh(), 4100), None);
     }
 
     #[test]

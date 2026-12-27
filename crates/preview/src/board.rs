@@ -35,6 +35,7 @@ pub(crate) struct Frame {
     pub(crate) generation: Generation,
     /// When the camera process finished copying them.
     pub(crate) since: Instant,
+    pub(crate) capture_rate_hz: Option<f64>,
     /// The version of the state whose display settings the pictures have.
     pub(crate) display_version: u64,
     pub(crate) cameras: BTreeMap<CameraName, Sent>,
@@ -653,6 +654,7 @@ mod tests {
         Frame {
             generation: Generation::INITIAL,
             since: Instant::now(),
+            capture_rate_hz: None,
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,

@@ -199,6 +199,10 @@ impl Routes {
                 .frame
                 .as_ref()
                 .map(|(_, frame)| frame.display_version),
+            capture_rate_hz: update
+                .frame
+                .as_ref()
+                .and_then(|(_, frame)| frame.capture_rate_hz),
             waited_ms: update.waited.as_secs_f64() * 1000.0,
             dropped: self.handover.dropped(),
             cameras,
@@ -338,6 +342,8 @@ struct UpdateDocument<'a> {
     number: Option<u64>,
     /// The version of the state whose display settings the images have.
     display_version: Option<u64>,
+    /// Camera groups per second, before the preview samples them.
+    capture_rate_hz: Option<f64>,
     /// How long the request waited for them.
     waited_ms: f64,
     /// Images that the preview was too slow for.

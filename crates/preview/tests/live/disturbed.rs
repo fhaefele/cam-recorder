@@ -77,6 +77,7 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
         browser.run("window.answer = withHeader(header => header.cameras.shift()); 0");
         browser.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
         assert_eq!(browser.run(&format!("{GAPS}[1]")), "");
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         // The other camera keeps replacing its canvas during the gap.
         browser.run("window.other = document.querySelectorAll('.card canvas')[1]; 0");
         browser.wait_for("!window.other.isConnected");
@@ -106,6 +107,7 @@ fn the_viewing_rate_starts_over_after_a_stale_image() {
     // Keep delivering distinct groups, but the first camera's image is already old.
     browser.run("window.answer = withHeader(header => header.cameras[0].age_ms = 2000); 0");
     browser.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
     assert_eq!(
         browser.run(&format!("{automatic}.every(button => button.disabled)")),
         true
@@ -159,6 +161,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
             "window.answer = withHeader(header => {{ {change}; }}); 0"
         ));
         browser.wait_for(&all_gaps_have(problem));
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         assert_eq!(browser.run(&link("connected")), true, "{change}");
         assert_eq!(browser.run(SHOWN), shown, "{change}");
         browser.run("window.answer = null");
@@ -170,6 +173,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
             "window.answer = withHeader(header => {{ {change}; }}); 0"
         ));
         browser.wait_for(&link("lost"));
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         browser.run("window.answer = null");
         wait_for_images(&mut browser);
     }
