@@ -1,6 +1,6 @@
 //! The boundary between the commands and the work with cameras.
 
-use crate::{HardwareFindings, Inventory};
+use crate::{HardwareFindings, Inventory, hardware::UNKNOWN_OUTPUTS};
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{Diagnostic, Failure, Outcome, RecordStatus, error_text};
 use cam_recorder_requests::{Input, StopSignals};
@@ -144,7 +144,10 @@ impl<T> Searched<T> {
 }
 
 fn no_signals(error: &io::Error) -> Failure {
-    let reason = format!("could not receive signals: {}", error_text(error));
+    let reason = format!(
+        "could not receive signals: {}; {UNKNOWN_OUTPUTS}",
+        error_text(error)
+    );
     DiscoveryError::Failed(reason).into_failure("")
 }
 

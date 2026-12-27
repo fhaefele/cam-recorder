@@ -20,7 +20,7 @@ const BOARD: &str = "/dev/menable0";
 /// Names the camera program for a recorder that was not installed.
 const DEVELOPMENT_PROGRAM: &str = "CAM_RECORDER_CAMERA_PROGRAM";
 
-const UNKNOWN_OUTPUTS: &str = "nothing has checked the outputs of the frame grabber, so they may \
+pub(crate) const UNKNOWN_OUTPUTS: &str = "nothing has checked the outputs of the frame grabber, so they may \
                                still be on until a search succeeds";
 const UNSAFE_OUTPUTS: &str = "Switch off what they control, solve the problem and run `cam-recorder \
                               list` until it no longer reports this";
