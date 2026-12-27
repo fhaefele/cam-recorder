@@ -49,6 +49,11 @@ load_release() {
     checksum=$(cut -c 1-64 "$work/checksum")
 }
 
+release_unavailable() {
+    cat "$work/errors" >&2
+    fail "there is no such release, or it cannot be reached. --channel main installs the newest state of the main branch"
+}
+
 # Loads the newest build of the main branch that passed all checks. GitHub gives
 # it only to users that it knows.
 load_main() {
@@ -140,21 +145,21 @@ main() {
     if [ -z "$channel" ] && { [ -n "$version" ] || [ ! -e "$data/cam-recorder-install/settings.json" ]; }; then
         channel=stable
     fi
-    unavailable="there is no such release, or it cannot be reached. --channel main installs the newest state of the main branch"
     case $channel in
     "" | stable)
         if load_release 2>"$work/errors"; then
             unpack stable
             [ -n "$channel" ] || channel=$("$installer" saved-channel)
         elif [ -z "$channel" ]; then
-            # There may not be a stable release yet.
-            load_main
+            # Until an installer can read the channel, a failure to load main
+            # is no reason to tell a stable user to install gh.
+            (load_main && echo "$commit $checksum" >"$work/build") 2>/dev/null || release_unavailable
+            read -r commit checksum <"$work/build"
             unpack main
             channel=$("$installer" saved-channel)
-            [ "$channel" = main ] || fail "$unavailable"
+            [ "$channel" = main ] || release_unavailable
         else
-            cat "$work/errors" >&2
-            fail "$unavailable"
+            release_unavailable
         fi
         ;;
     main) ;;

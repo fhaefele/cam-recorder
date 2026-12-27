@@ -412,6 +412,20 @@ mod installed {
     }
 
     #[test]
+    fn an_unreachable_release_on_stable_does_not_call_for_gh() {
+        let computer = NewComputer::offline();
+        computer.publish("latest/download", "a");
+        text(&computer.run("sh", &[]));
+        let before = computer.settings();
+        fs::rename(computer.path("fhaefele"), computer.path("unavailable")).unwrap();
+        computer.gh("#!/bin/sh\nexit 1\n");
+        let refused = error(&computer.run("sh", &[]));
+        assert!(refused.contains("cannot be reached"), "{refused}");
+        assert!(!refused.contains("gh "), "{refused}");
+        assert_eq!(computer.settings(), before);
+    }
+
+    #[test]
     fn the_script_lets_the_installer_read_the_channel() {
         let computer = NewComputer::offline();
         computer.publish("latest/download", "a");
