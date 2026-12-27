@@ -1,8 +1,10 @@
 use std::{
     fmt,
     ops::{Deref, DerefMut},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use cam_recorder_events::HostNanos;
 
 use crate::{
     AuditDecision, CameraTiming, CaptureGroups, CaptureId, Delivery, FrameRate, GroupStatus,
@@ -60,9 +62,9 @@ pub struct PulseReading {
     /// Raw pulse count of the camera that owns the generator.
     pub pulse_count: u64,
     /// A time before the counter was read.
-    pub began: Instant,
+    pub began: HostNanos,
     /// A time after the counter was read.
-    pub ended: Instant,
+    pub ended: HostNanos,
 }
 
 /// The counts cannot be those of this run. They were refused and have changed nothing.
@@ -229,11 +231,11 @@ pub struct ReceivedGroup {
 ///
 /// ```compile_fail,E0382
 /// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary, StoppedRun};
-/// # use std::time::Instant;
-/// # fn reuse(rate: FrameRate, cameras: &[CameraTiming], mut run: StoppedRun, end: QuietBoundary) {
-/// run.stop(Ok(end), Instant::now());
+/// # use cam_recorder_events::HostNanos;
+/// # fn reuse(rate: FrameRate, cameras: &[CameraTiming], mut run: StoppedRun, end: QuietBoundary, now: HostNanos) {
+/// run.stop(Ok(end), now);
 /// // The previous end does not know the pulses that were generated since.
-/// let next = PulseRun::begin(CaptureId(2), rate, cameras, end, Instant::now());
+/// let next = PulseRun::begin(CaptureId(2), rate, cameras, end, now);
 /// # }
 /// ```
 pub struct PulseRun {
@@ -243,7 +245,7 @@ pub struct PulseRun {
     audit: Option<AuditDecision>,
     running: RunningComparison,
     /// Before the generator was told to stop.
-    stopped: Option<Instant>,
+    stopped: Option<HostNanos>,
     /// Groups that were passed on, also after a fault.
     received: u64,
     /// Frames of each camera in them.
@@ -263,7 +265,7 @@ impl PulseRun {
         rate: FrameRate,
         cameras: &[CameraTiming],
         baseline: QuietBoundary,
-        read: Instant,
+        read: HostNanos,
     ) -> Result<Self, WrongBoundary> {
         WrongBoundary::check(&baseline, capture, cameras.len())?;
         Ok(Self {
@@ -294,7 +296,7 @@ impl PulseRun {
         &mut self,
         capture: CaptureId,
         deliveries: &[Option<Delivery>],
-        received: Instant,
+        received: HostNanos,
     ) -> Result<ReceivedGroup, OtherCapture> {
         self.capture.accept(capture)?;
         let group = CaptureGroups::one(self.capture, self.received);
@@ -374,13 +376,13 @@ impl PulseRun {
     }
 
     /// Stops the generator with `command`, whose result it returns too. `began` is a time
-    /// before the command: pass `Instant::now()` here.
+    /// before the command, so read the clock directly before this call.
     ///
     /// Frames and readings from before the command may still arrive. Pass them to the
     /// [`StoppedRun`].
     pub fn stop_generator<T>(
         mut self,
-        began: Instant,
+        began: HostNanos,
         command: impl FnOnce() -> T,
     ) -> (StoppedRun, T) {
         self.stopped = Some(began);
@@ -487,7 +489,7 @@ impl StoppedRun {
     pub fn stop(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
-        read: Instant,
+        read: HostNanos,
     ) -> Result<&AuditDecision, WrongBoundary> {
         match &end {
             Ok(end) => WrongBoundary::check(end, self.0.capture, self.0.observed.len())?,

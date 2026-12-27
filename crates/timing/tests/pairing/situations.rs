@@ -1,7 +1,8 @@
 //! Named situations. The bounds are covered by the property tests.
 
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
 
+use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
     GroupStatus, Inconclusive, InvalidSegment, OtherCapture, PairingFault, PairingFaultCause,
@@ -1070,7 +1071,7 @@ fn a_baseline_of_other_cameras_or_another_capture_is_refused() {
     let rate = FrameRate::from_hz(200.0).unwrap();
     let begin = |cameras: &[CameraTiming], capture| {
         let baseline = settled(capture, capture).unwrap();
-        PulseRun::begin(own, rate, cameras, baseline, Instant::now()).err()
+        PulseRun::begin(own, rate, cameras, baseline, HostNanos(1_000_000_000)).err()
     };
     assert_eq!(begin(&[timing], own), None);
     let error = begin(&[timing; 2], own).unwrap();

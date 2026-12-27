@@ -1,8 +1,8 @@
 //! What the counts at the stop say about pulses and frames, with readings that come after any
 //! pause or cannot be true.
 
-use std::time::{Duration, Instant};
 
+use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CaptureId, PulseReading, PulseRun,
     QuietBoundary,
@@ -42,18 +42,18 @@ proptest! {
     ) {
         let rig = Rig::at(RATE_HZ, vec![Camera::steady(1); before.len()]);
         let timings: Vec<_> = rig.cameras.iter().map(Camera::timing).collect();
-        let mut now = Instant::now();
+        let mut now = HostNanos(1_000_000_000);
         let first = boundary(baseline, &before);
         let mut run = PulseRun::begin(OWN, rig.rate(), &timings, first, now).unwrap();
         let (last, samples) = readings.split_last().unwrap();
-        let time = |pulses: u64| Duration::from_secs_f64(pulses as f64 / RATE_HZ);
+        let time = |pulses: u64| (pulses as f64 * 1e9 / RATE_HZ) as u64;
         // Twice the rate and two pulses more are possible in a pause. The pulses since the
         // last value that can be true decide.
         let (mut pulses, mut pause, mut is_known) = (0, 0, true);
         for &(more, is_wrong) in samples {
             pulses += more;
             pause += more;
-            now += time(more);
+            now.0 += time(more);
             is_known &= 2 * pause + 3 < WRAP;
             let shown = (baseline + pulses) % WRAP;
             let counted = run.read_pulses(PulseReading {
@@ -68,7 +68,7 @@ proptest! {
             }
         }
         pulses += last.0;
-        now += time(last.0);
+        now.0 += time(last.0);
         is_known &= 2 * (pause + last.0) + 3 < WRAP;
         let (mut run, ()) = run.stop_generator(now, || ());
         let frames = before.iter().zip(&missing);

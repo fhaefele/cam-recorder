@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use cam_recorder_events::HostNanos;
 
 use crate::{CameraTiming, FrameRate};
 
@@ -56,7 +58,7 @@ struct Transfers {
     group: u64,
     ended_ns: Vec<u64>,
     /// When the program had all frames.
-    received: Instant,
+    received: HostNanos,
 }
 
 /// A pulse that had not come yet at a time on the clock of the transfers.
@@ -70,7 +72,7 @@ struct NextPulse {
 struct LastReading {
     next_pulse: NextPulse,
     /// The end of the first reading that found this count.
-    ended: Instant,
+    ended: HostNanos,
 }
 
 impl NextPulse {
@@ -121,7 +123,7 @@ impl RunningComparison {
     }
 
     /// Adds a group without a fault. `ended_ns` holds the transfer timestamps.
-    pub fn observe(&mut self, group: u64, ended_ns: Vec<u64>, received: Instant) {
+    pub fn observe(&mut self, group: u64, ended_ns: Vec<u64>, received: HostNanos) {
         self.latest = Some(Transfers {
             group,
             ended_ns,
@@ -132,7 +134,7 @@ impl RunningComparison {
 
     /// Adds a reading that took place between `began` and `ended` and found that many
     /// `pulses`.
-    pub fn read(&mut self, pulses: u64, began: Instant, ended: Instant) {
+    pub fn read(&mut self, pulses: u64, began: HostNanos, ended: HostNanos) {
         let Some(latest) = &self.latest else {
             return;
         };
@@ -215,9 +217,8 @@ const fn at_least(host_ns: i128) -> i128 {
     host_ns - host_ns.abs() / HOST_CLOCK_TOLERANCE - 2
 }
 
-fn signed_ns(time: Instant, reference: Instant) -> i128 {
-    let ns = |later: Instant, earlier| later.saturating_duration_since(earlier).as_nanos() as i128;
-    ns(time, reference) - ns(reference, time)
+fn signed_ns(time: HostNanos, reference: HostNanos) -> i128 {
+    i128::from(time.0) - i128::from(reference.0)
 }
 
 #[cfg(test)]
@@ -230,8 +231,7 @@ mod tests {
         let rate = FrameRate::from_hz(200.0).unwrap();
         let camera = CameraTiming::new(1000.0, 1000.0).unwrap();
         let mut comparison = RunningComparison::new(rate, &[camera]);
-        let start = Instant::now();
-        let host = |ns| start + Duration::from_nanos(ns);
+        let host = HostNanos;
         // Pulse 10 comes 20 ms late, and all later ones follow it regularly.
         let pulse_ns = |pulse: u64| (pulse * 5 + if pulse < 10 { 0 } else { 20 }) * MS;
         let mut shown = Vec::new();

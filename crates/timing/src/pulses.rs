@@ -1,7 +1,6 @@
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+use std::{fmt, time::Duration};
+
+use cam_recorder_events::HostNanos;
 
 use crate::{CaptureId, FrameRate, OtherCapture};
 
@@ -46,7 +45,7 @@ impl std::error::Error for PulseCountError {}
 struct PulseCounter {
     rate: FrameRate,
     /// The last value that can be true, and a time before it was read.
-    last: Option<(u64, Instant)>,
+    last: Option<(u64, HostNanos)>,
     /// Pulses since the baseline, at least.
     pulses: u64,
     /// Why there may have been more pulses, which no later value can tell.
@@ -54,7 +53,7 @@ struct PulseCounter {
 }
 
 impl PulseCounter {
-    fn new(rate: FrameRate, baseline: u64, began: Instant) -> Self {
+    fn new(rate: FrameRate, baseline: u64, began: HostNanos) -> Self {
         let baseline = in_range(baseline);
         Self {
             rate,
@@ -68,14 +67,14 @@ impl PulseCounter {
     fn advance(
         &mut self,
         value: u64,
-        began: Instant,
-        ended: Instant,
+        began: HostNanos,
+        ended: HostNanos,
     ) -> Result<u64, PulseCountError> {
         // A value that cannot be true changes nothing, so the next one is compared with the
         // last one that can.
         let value = in_range(value)?;
         let (last, last_began) = *self.last.get_or_insert((value, began));
-        let elapsed = ended.saturating_duration_since(last_began);
+        let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
         // Twice the applied rate leaves room for the time a read itself takes.
         let possible = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
@@ -328,7 +327,7 @@ pub enum CountVerdict {
 
 impl PulseAudit {
     /// `began` is a time before the baseline was read.
-    pub fn begin(rate: FrameRate, baseline: QuietBoundary, began: Instant) -> Self {
+    pub fn begin(rate: FrameRate, baseline: QuietBoundary, began: HostNanos) -> Self {
         Self {
             pulses: PulseCounter::new(rate, baseline.0.pulse_count, began),
             baseline,
@@ -344,8 +343,8 @@ impl PulseAudit {
     pub fn sample(
         &mut self,
         pulse_count: u64,
-        began: Instant,
-        ended: Instant,
+        began: HostNanos,
+        ended: HostNanos,
     ) -> Result<u64, PulseCountError> {
         self.pulses.advance(pulse_count, began, ended)
     }
@@ -355,7 +354,7 @@ impl PulseAudit {
     pub fn finish(
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
-        read: Instant,
+        read: HostNanos,
     ) -> AuditDecision {
         let QuietBoundary(end) = match end {
             Ok(end) => end,
@@ -447,18 +446,18 @@ mod tests {
     /// An audit whose counts are read some time after each other.
     struct Timed {
         audit: PulseAudit,
-        now: Instant,
+        now: HostNanos,
     }
 
     fn begin(hz: f64, baseline: QuietBoundary) -> Timed {
-        let now = Instant::now();
+        let now = HostNanos(1_000_000_000);
         let audit = PulseAudit::begin(rate(hz), baseline, now);
         Timed { audit, now }
     }
 
     impl Timed {
         fn sample(&mut self, pulse_count: u64, later: Duration) -> Result<u64, PulseCountError> {
-            self.now += later;
+            self.now.0 += later.as_nanos() as u64;
             self.audit.sample(pulse_count, self.now, self.now)
         }
 
@@ -467,7 +466,7 @@ mod tests {
             end: Result<QuietBoundary, Unsettled>,
             later: Duration,
         ) -> AuditDecision {
-            self.now += later;
+            self.now.0 += later.as_nanos() as u64;
             self.audit.finish(end, self.now)
         }
 

@@ -4,9 +4,9 @@ use std::{
     collections::{BTreeSet, VecDeque},
     ops::{Deref, DerefMut, Range},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
 };
 
+use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId,
     Delivery, FrameRate, GroupStatus, InvalidSegment, PairingFault, PulseReading, PulseRun,
@@ -124,7 +124,7 @@ pub struct Run {
     stopped: Option<StoppedRun>,
     fast_ppm: i64,
     /// The host clock at the first pulse.
-    first_pulse: Instant,
+    first_pulse: HostNanos,
     latencies_ns: Vec<i64>,
     /// With the number of pulses.
     readings: VecDeque<(Reading, usize)>,
@@ -267,7 +267,7 @@ impl Run {
     }
 
     /// Returns a time after which the program has every reading.
-    pub fn stop_generator(&mut self) -> Instant {
+    pub fn stop_generator(&mut self) -> HostNanos {
         let began = self.host_time(self.now);
         if let Some(run) = self.running.take() {
             self.stopped = Some(run.stop_generator(began, || ()).0);
@@ -279,7 +279,7 @@ impl Run {
         self.stopped.as_mut().unwrap()
     }
 
-    fn wait(&mut self, periods: f64) -> Instant {
+    fn wait(&mut self, periods: f64) -> HostNanos {
         self.now += (periods * 1e9 / self.rate_hz) as i64;
         self.pass_readings();
         self.host_time(self.now)
@@ -305,15 +305,10 @@ impl Run {
         self.read_pulses(reading).unwrap();
     }
 
-    fn host_time(&self, ns: i64) -> Instant {
+    fn host_time(&self, ns: i64) -> HostNanos {
         let ns = i128::from(ns) * i128::from(1_000_000 + self.fast_ppm);
         let ns = ns.div_euclid(1_000_000) as i64;
-        let distance = Duration::from_nanos(ns.unsigned_abs());
-        if ns < 0 {
-            self.first_pulse - distance
-        } else {
-            self.first_pulse + distance
-        }
+        HostNanos(self.first_pulse.0.saturating_add_signed(ns))
     }
 }
 
@@ -344,8 +339,9 @@ impl Rig {
             pulses
         });
         let count = |reading: &Reading| pulses.partition_point(|&pulse| pulse <= reading.counted);
-        let first_pulse = Instant::now() + Duration::from_secs(1);
-        let before = first_pulse - Duration::from_millis(1);
+        // More than any time before the first pulse.
+        let first_pulse = HostNanos(1 << 60);
+        let before = HostNanos(first_pulse.0 - 1_000_000);
         let baseline = boundary(self.capture, 0, &nothing);
         Run {
             capture: self.capture,
