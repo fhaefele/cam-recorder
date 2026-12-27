@@ -207,6 +207,85 @@ fn a_held_native_drag_cannot_pan_in_a_new_control_epoch() {
     );
 }
 
+/// Drive a second stage so the test decides exactly when a frame finishes
+/// decoding. As on a standalone Live page there is no shared viewport.
+fn standalone_zoom() -> (Recorder, Chromium) {
+    let cameras = [(1, 32, 32, 0), (2, 32, 32, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = open(&recorder, "");
+    tab.run(
+        "import('/live/stage.js').then(({LiveStage, SharedView}) => {
+           const root = document.body.appendChild(document.createElement('div'));
+           root.style.cssText = 'display:grid; position:fixed; left:300px; top:200px; width:384px; height:304px; z-index:100';
+           const stage = new LiveStage(root, () => {});
+           new SharedView(stage, () => { throw Error('unexpected shared edit'); });
+           const name = 'camera1';
+           const whole = {x: 0, y: 0, width: 1024, height: 768};
+           stage.open([{name, ...whole, turn_clockwise: 0}]);
+           stage.setLayout({isNative: true, scale: 2});
+           const card = stage.selectedCard;
+           const frame = (region, level) => {
+             const bitmap = new OffscreenCanvas(region.width, region.height);
+             const ctx = bitmap.getContext('2d');
+             ctx.fillStyle = `rgb(${level}, 0, 0)`;
+             ctx.fillRect(0, 0, region.width, region.height);
+             return [{name, bitmap, region, step: 1, taken: performance.now()}];
+           };
+           if (!stage.draw(frame(whole, 80))) throw Error('no initial image');
+           card.view.scrollTo(800, 600);
+           window.scene = {stage, card, view: card.view, frame, whole};
+         })",
+    );
+    (recorder, tab)
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn live_zoom_stops_a_held_native_pan_when_the_scale_changes() {
+    let (_recorder, mut tab) = standalone_zoom();
+    let center = tab.run(
+        "(() => {
+           const {view, card} = scene;
+           view.addEventListener('pointerdown', event => {
+             if (event.target !== card.canvas || !view.hasPointerCapture(event.pointerId)) return;
+             view.dispatchEvent(new KeyboardEvent('keydown', {key: '+', bubbles: true, cancelable: true}));
+             scene.afterZoom = view.scrollLeft;
+           }, {once: true});
+           const box = view.getBoundingClientRect();
+           return [box.x + box.width / 2, box.y + box.height / 2];
+         })()",
+    );
+    let [x, y] = [0, 1].map(|i: usize| center[i].as_f64().unwrap());
+    tab.drag([x, y], [x - 96.0, y]);
+    assert_eq!(tab.run("scene.stage.scale"), 2.5);
+    let distance = "scene.view.scrollLeft - scene.afterZoom";
+    assert_eq!(tab.run(distance), 0);
+    tab.drag([x, y], [x - 96.0, y]);
+    assert_eq!(tab.run(distance), 96);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn live_zoom_rejects_a_late_crop_that_no_longer_covers_the_view() {
+    let (_recorder, mut tab) = standalone_zoom();
+    // At 200% the visible area starts at (400, 300) and uses at most
+    // 192 × 152 samples. The same crop is too narrow after zooming out.
+    tab.run(
+        "const {stage, card, view, frame, whole} = scene;
+         const crop = {x: 384, y: 256, width: 256, height: 224};
+         const sample = () => card.canvas.getContext('2d').getImageData(512, 384, 1, 1).data[0]; 0",
+    );
+    assert_eq!(tab.run("stage.draw(frame(crop, 37)) && sample()"), 37);
+    tab.run("const late = frame(crop, 99); stage.zoom(0.5)");
+    assert_eq!(
+        tab.run("stage.scale === 1 && view.clientWidth > crop.width"),
+        true
+    );
+    assert_eq!(tab.run("stage.draw(late)"), false);
+    assert_ne!(tab.run("sample()"), 99);
+    assert_eq!(tab.run("stage.draw(frame(whole, 129)) && sample()"), 129);
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn a_tall_view_shows_the_last_row_at_one_to_one() {
