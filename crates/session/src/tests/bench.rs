@@ -75,6 +75,7 @@ pub struct Story {
     pub report_every_us: u64,
     /// Whether a request can also come from the front input, which stays low.
     pub front: bool,
+    pub auto_recovery: bool,
     pub requests_ms: Vec<u64>,
     pub stop_ms: u64,
     pub troubles: Vec<Trouble>,
@@ -102,6 +103,7 @@ impl Default for Story {
             acknowledgement_ms: 8,
             report_every_us: 200_000,
             front: false,
+            auto_recovery: true,
             requests_ms: vec![],
             stop_ms: 1000,
             troubles: vec![],
@@ -125,7 +127,7 @@ impl Story {
              [recording]\ndirectory = \"{}\"\nfilename = \"take\"\n\
              pre_trigger_frames = {}\npost_trigger_frames = {}\nrecording_capacity = {}\n\
              acknowledgement_pulse_ms = {}\nfront_gpio_enabled = {}\n\
-             boundary_timeout_ms = {}\n",
+             boundary_timeout_ms = {}\nauto_recovery = {}\n",
             takes.display(),
             self.pre,
             self.post,
@@ -133,6 +135,7 @@ impl Story {
             self.acknowledgement_ms,
             self.front,
             self.boundary_timeout_ms,
+            self.auto_recovery,
         );
         for (index, camera) in CameraName::ALL.into_iter().take(self.cameras).enumerate() {
             text += &format!("[{camera}]\nhardware_id = \"SYN-{index}\"\nroi = [16, 4, 16, 4]\n");

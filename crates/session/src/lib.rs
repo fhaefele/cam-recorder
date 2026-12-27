@@ -36,10 +36,13 @@
 //!
 //! 1. Its images are proven to belong together, or it is known that they never will be.
 //! 2. The file is written and compared with the images.
-//! 3. The counters of the board were read once more after its last image, and nothing that is
-//!    known by then contradicts the file. Otherwise the file is changed first.
+//! 3. Every counter of the board that ever had a value was read once more after its last
+//!    image, and nothing that is known by then contradicts the file. Otherwise the file is changed first.
 //! 4. The writer gets a permission that can be withdrawn until it is used. So a fault that is
 //!    noticed while the disk hangs still counts.
+//!
+//! A fault can still speak against a recording that has its final name. The file stays, and
+//! the log and the [`Outcome`] name it.
 //!
 //! # Faults
 //!

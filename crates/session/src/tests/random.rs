@@ -95,7 +95,7 @@ fn story() -> impl Strategy<Value = Story> {
         ),
         hangs,
         (log_fails, accused),
-        any::<bool>(),
+        (any::<bool>(), any::<bool>()),
     )
         .prop_map(
             |(
@@ -106,7 +106,7 @@ fn story() -> impl Strategy<Value = Story> {
                 (disk, acknowledgement_ms),
                 disk_hangs_ms,
                 (log_fails_ms, accused_ms),
-                front,
+                (front, auto_recovery),
             )| {
                 Story {
                     cameras: size.0,
@@ -118,6 +118,7 @@ fn story() -> impl Strategy<Value = Story> {
                     late_us: 0,
                     boundary_timeout_ms: 1000,
                     front,
+                    auto_recovery,
                     requests_ms: requests(&time.0, &troubles),
                     stop_ms: time.1,
                     troubles,
@@ -211,23 +212,29 @@ pub fn check(story: &Story, done: &Done) {
         assert!(done.outcome.problem.is_some(), "{}", show());
     }
     if done.had_late_work {
-        assert!(story.disk_hangs_ms.is_some(), "{}", show());
+        // Only a disk that really hung excuses it.
+        let (first, last) = (&done.events[0], done.events.last().unwrap());
+        let lasted = last.monotonic_ns.0 - first.monotonic_ns.0;
+        let has_hung = story.disk_hangs_ms.is_some_and(|ms| ms * MS <= lasted);
+        assert!(has_hung, "{}", show());
         assert!(!done.outcome.unfinished.is_empty());
         assert!(done.outcome.problem.is_some());
         return;
     }
     assert!(done.outcome.unfinished.is_empty());
+    // Recordings that were published before keep their names, but the operator and the log say
+    // which they are.
+    let mut contradicted = 0;
     if done.was_accused && summary.saved_valid > 0 {
-        // Its recordings keep their names, but the operator and the log say which they are.
         assert!(done.outcome.problem.is_some());
-        assert_eq!(done.report.count(RequestState::Valid), 0, "{}", show());
         let is_named = |path: &str| done.outcome.notices.iter().any(|one| one.contains(path));
         let named = done.accepted.iter().filter(|one| is_named(&one.path));
-        assert_eq!(named.count() as u64, summary.saved_valid, "{}", show());
-        return;
+        contradicted = named.count() as u64;
+        assert_eq!(contradicted, summary.saved_valid, "{}", show());
     }
     let states = [
-        (RequestState::Valid, summary.saved_valid),
+        (RequestState::Valid, summary.saved_valid - contradicted),
+        (RequestState::Contradictory, contradicted),
         (RequestState::Invalid, summary.saved_invalid),
         (RequestState::Incomplete, summary.incomplete),
         (RequestState::Failed, summary.publication_failures),
