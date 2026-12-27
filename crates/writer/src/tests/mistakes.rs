@@ -11,7 +11,7 @@ use std::{
 use cam_recorder_model::PixelFormat;
 use cam_recorder_recording::{CompletionState, Recording};
 
-use super::rig::{Rig, Setup};
+use super::rig::{PERIOD_NS, Rig, Setup};
 use crate::{
     Publication,
     content::Content,
@@ -344,4 +344,26 @@ fn every_value_and_every_unknown_object_is_compared() {
             group.link(".", "surplus").unwrap();
         });
     }
+}
+
+/// Readers find a frame by its receive time, so no two of a camera can have the
+/// same one. The writer does not invent another time.
+#[test]
+fn a_valid_segment_with_a_repeated_receive_time_is_refused() {
+    let mut rig = small(PixelFormat::Mono8);
+    rig.arm();
+    let reservation = rig.trigger();
+    // Two groups are received together after a pause.
+    rig.clock += 2 * PERIOD_NS;
+    rig.groups(1);
+    rig.is_clock_stuck = true;
+    rig.groups(1);
+    rig.is_clock_stuck = false;
+    rig.groups(1);
+    let publication = rig.store_ended(reservation);
+    let Publication::Failed(failure) = publication else {
+        panic!("{publication:?}");
+    };
+    assert!(failure.error.contains("timestamp"), "{}", failure.error);
+    assert_eq!(rig.files().into_iter().collect::<Vec<_>>(), [FILE]);
 }

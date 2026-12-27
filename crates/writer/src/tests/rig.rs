@@ -167,7 +167,11 @@ pub struct Rig {
     pulses: u64,
     /// How many of them each camera answered.
     answered: Vec<u64>,
-    clock: u64,
+    /// The host clock when something was received or decided last.
+    pub clock: u64,
+    /// The next group is received at the same time as the one before it.
+    pub is_clock_stuck: bool,
+    received: u64,
     _directory: tempfile::TempDir,
 }
 
@@ -222,6 +226,8 @@ impl Rig {
             pulses: 0,
             answered: vec![0; setup.cameras.len()],
             clock: HOST_START_NS,
+            is_clock_stuck: false,
+            received: 0,
             setup,
             _directory: directory,
         }
@@ -257,7 +263,10 @@ impl Rig {
         let elapsed = self.pulses * PERIOD_NS;
         self.pulses += 1;
         self.clock = self.clock.max(HOST_START_NS + elapsed + FRAME_NS);
-        let received = self.now().0;
+        if !self.is_clock_stuck {
+            self.received = self.now().0;
+        }
+        let received = self.received;
         let cameras = self.setup.cameras.iter().zip(0..);
         let frames = cameras.map(|(&(camera, ..), place)| {
             let delivered = deliver(camera);
