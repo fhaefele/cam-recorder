@@ -101,7 +101,7 @@ export class Region {
     const roi = previewing && limits ? [0, 0, limits.width.highest, limits.height.highest] : applied.roi;
     const known = limits && !changed && available && card?.camera.name === name
       && matches(card.camera, applied, roi) && !card.isNative && card.showsWholeImage && !card.canvas.hidden
-      && card.taken > confirmedAt && !card.isMissing && !card.element.hasAttribute('data-stale');
+      && card.taken > confirmedAt && card.isFresh;
     canvas.hidden = !known;
     if (!known) {
       this.enabled = false;

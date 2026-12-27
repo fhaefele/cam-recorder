@@ -198,6 +198,16 @@ fn full_sensor_edit_waits_for_matching_images_and_cancels_a_drag_on_takeover() {
     );
     tab.run("choose('camera1')");
     offer(&mut tab, generation, &sensor, editable);
+    // Cross the freshness limit between pointer events, before the next
+    // periodic update has had a chance to mark the displayed image stale.
+    tab.run(
+        "pointer('pointerdown', .125, .25);
+         const beforeExpiry = performance.now();
+         performance.now = () => beforeExpiry + 1001;
+         try { pointer('pointerup', .75, .75); } finally { delete performance.now; }",
+    );
+    assert_eq!(tab.run("field('camera1.roi.width').value"), "120");
+    offer(&mut tab, generation, &sensor, editable);
     tab.run("pointer('pointerdown', .125, .25); fixture.controller = 'other'; advance(); 0");
     tab.wait_for("!byId('take-over').hidden");
     tab.run("pointer('pointerup', .75, .75)");
