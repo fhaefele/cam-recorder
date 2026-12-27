@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io,
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         mpsc::{RecvTimeoutError, SyncSender, sync_channel},
@@ -10,6 +10,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{ExitReason, FromCameras, encode, send_all};
+use rustix::net::sockopt;
 
 use crate::{alarm::Alarm, contact::Contact, spawn};
 
@@ -27,6 +28,9 @@ const MOST_WAITING: usize = 1 << 16;
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// Messages that wait are sent together up to this size.
 const BATCH_BYTES: usize = 64 * 1024;
+/// The share of the socket's buffer that unread messages may take before
+/// [`Outbox::is_crowded`]. The rest is for messages that must not be lost.
+const CROWDED_SHARE: usize = 4;
 
 /// Sends messages without ever waiting for the recorder.
 ///
@@ -34,6 +38,7 @@ const BATCH_BYTES: usize = 64 * 1024;
 /// slow. The watch ends the process if [`Self::has_stopped`].
 #[derive(Clone, Debug)]
 pub struct Outbox {
+    socket: Arc<UnixStream>,
     queue: Arc<Queue>,
     contact: Arc<Mutex<Contact>>,
     alarm: Arc<Alarm>,
@@ -92,6 +97,7 @@ impl Queue {
 impl Outbox {
     pub fn start(socket: UnixStream, alarm: Arc<Alarm>) -> io::Result<Self> {
         let out = Self {
+            socket: Arc::new(socket),
             queue: Arc::default(),
             contact: Arc::new(Mutex::new(Contact::new(Instant::now()))),
             alarm,
@@ -101,7 +107,7 @@ impl Outbox {
             let mut batch = Vec::new();
             loop {
                 let flushed = sender.queue.take(&mut batch);
-                if send_all(&socket, &batch).is_err() {
+                if send_all(&sender.socket, &batch).is_err() {
                     return sender.alarm.raise(ExitReason::RecorderGone);
                 }
                 batch.clear();
@@ -159,6 +165,17 @@ impl Outbox {
         }
     }
 
+    /// Whether the recorder is so far behind with reading that a message which can be
+    /// missing should be left out.
+    ///
+    /// The socket keeps what the recorder has not read when this process ends, but only
+    /// as much as fits. What the queue still has is lost then. So it would be too late to
+    /// wait until messages stay in the queue.
+    pub fn is_crowded(&self) -> bool {
+        // Without an answer nothing is known, and then nothing is left out.
+        unread(&self.socket).is_ok_and(|(unread, room)| unread > room / CROWDED_SHARE)
+    }
+
     /// Whether the recorder does not live or does not read any more.
     pub fn has_stopped(&self) -> bool {
         self.contact().has_stopped(Instant::now()) || self.oldest() > READING_LIMIT
@@ -171,4 +188,16 @@ impl Outbox {
         let oldest = waiting.sending_since.or(first);
         oldest.map_or(Duration::ZERO, |added| added.elapsed())
     }
+}
+
+/// The memory that the messages take which the other side has not read, and the most that
+/// they can take.
+fn unread(socket: &UnixStream) -> io::Result<(usize, usize)> {
+    let mut unread: libc::c_int = 0;
+    // SAFETY: The descriptor is open, and the request writes one number to this address.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut unread) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let room = sockopt::socket_send_buffer_size(socket)?;
+    Ok((usize::try_from(unread).unwrap_or(0), room))
 }
