@@ -22,6 +22,12 @@ private = { ignore = false }
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+# The library of the camera vendor is used only in the camera process. A program
+# that needs it is named here as its only wrapper, and the recorder never is.
+deny = [
+    { crate = "basler-framegrabber" },
+    { crate = "basler-framegrabber-sys" },
+]
 
 [sources]
 unknown-registry = "deny"
