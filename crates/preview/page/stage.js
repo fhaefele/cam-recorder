@@ -83,11 +83,13 @@ class LiveCard extends Card {
     const {width, height} = this.camera;
     const show = this.prepare(bitmap, this.isPart(image) ? {x: region.x, y: region.y, width, height} : {});
     return () => {
+      // A suspended tab can get a new image before its next age check.
+      if (this.taken !== null && performance.now() - this.taken > STALE_MS) this.times.length = 0;
       Object.assign(this, {taken, step});
       // First, because the line takes room from the view.
-      this.showAge(this.target, this.reason, null);
+      const live = this.showAge(this.target, this.reason, null);
       show();
-      this.count();
+      if (live) this.count();
     };
   }
 
@@ -97,6 +99,7 @@ class LiveCard extends Card {
     return this.times.at(-1) - this.times[0] >= LEAST_SPAN_MS ? rate : 0;
   }
 
+  /** Returns whether the image counts towards the live viewing rate. */
   showAge(target, reason, problem) {
     this.target = target;
     // The last image can finish decoding after the session has ended.
@@ -107,7 +110,9 @@ class LiveCard extends Card {
     const isStale = age === null ? (reason ?? problem) !== null : age > STALE_MS || reason !== null;
     // An enlarged image must not pass for the pixels of the camera.
     const isEnlarged = this.nativeSince !== null && this.step > 1 && now - this.nativeSince > LONGEST_CHANGE_MS;
-    this.element.toggleAttribute('data-stale', isStale || isEnlarged);
+    const live = !isStale && !isEnlarged;
+    this.element.toggleAttribute('data-stale', !live);
+    if (!live) this.times.length = 0;
     const seconds = age === null ? '' : ` · last image ${(age / 1000).toFixed(1)} s old`;
     const enlarged = isEnlarged ? ' · enlarged, not 1:1' : '';
     this.say(age === null ? reason ?? problem ?? 'Waiting for images'
@@ -115,6 +120,7 @@ class LiveCard extends Card {
       : isEnlarged ? 'Enlarged, not 1:1 · waiting for the pixels' : '');
     const shownAge = age === null ? '—' : `${age.toFixed(0)} ms`;
     this.rate.textContent = `Target ${target ?? '—'} fps · Viewing ${this.measuredRate().toFixed(1)} fps · Age ${shownAge}`;
+    return live;
   }
 
   /** In pixels of the stored image: left, top, width, height. */

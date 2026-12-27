@@ -91,6 +91,47 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn the_viewing_rate_starts_over_after_a_stale_image() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "");
+    browser.run(
+        "window.viewing = () => [...document.querySelectorAll('.card .rate')]
+           .map(rate => Number(rate.textContent.match(/Viewing ([0-9.]+) fps/)[1])); 0",
+    );
+    let live = "viewing().length === 2 && viewing().every(rate => rate > 0)";
+    browser.wait_for(live);
+
+    // Keep delivering distinct groups, but the first camera's image is already old.
+    browser.run("window.answer = withHeader(header => header.cameras[0].age_ms = 2000); 0");
+    browser.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    let rates = browser.run("viewing()");
+    assert_eq!(rates[0].as_f64(), Some(0.0));
+    assert!(rates[1].as_f64().unwrap() > 0.0);
+
+    // Read the first fresh image before more images can establish a new rate.
+    browser.run(
+        "new MutationObserver((changes, observer) => {
+           if (!document.querySelector('.card').hasAttribute('data-stale')) {
+             window.firstRate = viewing()[0];
+             observer.disconnect();
+           }
+         }).observe(document.querySelector('.card .view'), {childList: true});
+         window.answer = null",
+    );
+    browser.wait_for("window.firstRate !== undefined");
+    assert_eq!(browser.run("window.firstRate").as_f64(), Some(0.0));
+    browser.wait_for(live);
+
+    browser.run("window.answer = () => Promise.reject(TypeError('disconnected')); 0");
+    browser.wait_for(&link("lost"));
+    assert_eq!(browser.run("viewing()"), json!([0, 0]));
+    browser.run("window.answer = null");
+    browser.wait_for(&link("connected"));
+    browser.wait_for(live);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_answer_that_contradicts_the_request_is_not_shown() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "");
