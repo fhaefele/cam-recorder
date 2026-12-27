@@ -179,6 +179,20 @@ fn a_panic_is_a_failure_with_a_reason() {
     assert_eq!(errors.matches(report).count(), 10);
     assert!(errors.contains(": a synthetic\\n\\u{1b}[2Jfault\n"));
     assert!(errors.ends_with("(2 lines left out here)\n"));
+    assert_eq!(
+        lines(&output.stdout).pop().unwrap()["stderr_incomplete"],
+        Value::Null
+    );
+
+    // Nobody can read about it then, so the last event says that something is missing.
+    let mut command = command("worker-panics=1", &arguments);
+    let output = command.stderr(full_disk()).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let last = lines(&output.stdout).pop().unwrap();
+    assert_eq!(
+        (&last["code"], &last["stderr_incomplete"]),
+        (&json!("ok"), &json!(true))
+    );
 }
 
 /// The line still waits behind those of the camera library, for which the pipe

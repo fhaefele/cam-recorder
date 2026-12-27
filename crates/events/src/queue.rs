@@ -114,7 +114,7 @@ impl Waiting {
     }
 }
 
-/// The state of a queue when it was closed.
+/// The state of a queue when it was closed, or after waiting for it.
 pub(crate) struct Closed {
     pub offered: u64,
     pub written: u64,
@@ -143,6 +143,16 @@ impl Closed {
 }
 
 impl State {
+    /// `offered` can leave out lines that came while somebody waited.
+    fn report(&self, offered: u64) -> Closed {
+        Closed {
+            offered,
+            written: self.written.min(offered),
+            stop: self.stop.clone(),
+            finished: self.ended.clone(),
+        }
+    }
+
     fn leave_out(&mut self, lines: u64) {
         match self.waiting.back_mut() {
             Some(Entry::LeftOut(before)) => *before += lines,
@@ -224,8 +234,8 @@ impl LineQueue {
     }
 
     /// Waits at most `timeout` until every line that was offered is written, and
-    /// returns whether that is so.
-    pub fn wait(&self, timeout: Duration) -> bool {
+    /// returns the state after that.
+    pub fn wait(&self, timeout: Duration) -> Closed {
         let state = self.shared.lock();
         let offered = state.offered;
         let is_pending = |state: &mut State| state.stop.is_none() && state.written < offered;
@@ -234,7 +244,7 @@ impl LineQueue {
             .changed
             .wait_timeout_while(state, timeout, is_pending)
             .unwrap_or_else(PoisonError::into_inner);
-        state.written >= offered
+        state.report(offered)
     }
 
     /// Accepts no further line and waits at most `timeout` for the others.
@@ -251,12 +261,7 @@ impl LineQueue {
             .changed
             .wait_timeout_while(state, timeout, |state| state.ended.is_none())
             .unwrap_or_else(PoisonError::into_inner);
-        Closed {
-            offered: state.offered,
-            written: state.written,
-            stop: state.stop.clone(),
-            finished: state.ended.clone(),
-        }
+        state.report(state.offered)
     }
 }
 

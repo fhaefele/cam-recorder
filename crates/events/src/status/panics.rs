@@ -29,7 +29,7 @@ impl PanicReports {
         panic::set_hook(Box::new(move |panic| {
             if count.fetch_add(1, Ordering::Relaxed) < SHOWN_PANICS {
                 errors.send_text(describe(panic));
-                if !is_stalled.load(Ordering::Relaxed) && !errors.wait(PATIENCE) {
+                if !is_stalled.load(Ordering::Relaxed) && errors.wait(PATIENCE).is_some() {
                     is_stalled.store(true, Ordering::Relaxed);
                 }
             } else {

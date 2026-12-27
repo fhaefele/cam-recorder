@@ -1254,6 +1254,45 @@ fn stderr_says_that_output_was_lost() {
     });
 }
 
+/// Without a reader of stderr, only stdout can tell.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_last_event_says_that_stderr_was_lost() {
+    let last = |errors: StatusStream, result: &str| {
+        let output = tempfile::tempfile().unwrap();
+        let mut read = output.try_clone().unwrap();
+        let mut status = RecordStatus::json(StatusStream::new(output), errors);
+        show_all(&mut status, &session_with(&[result]));
+        status.finished(Some(RUN), &[clip(1)]);
+        status.close();
+        let mut text = String::new();
+        read.rewind().unwrap();
+        read.read_to_string(&mut text).unwrap();
+        let last = json_lines(&text).pop().unwrap();
+        assert_eq!(last["event"], "finished");
+        last["stderr_incomplete"].clone()
+    };
+    in_time(move || {
+        let full = || File::options().write(true).open("/dev/full").unwrap();
+        let (reader, closed) = pipe();
+        drop(reader);
+        // A pipe that is full before the session writes to it.
+        let (stalled, mut writer) = io::pipe().unwrap();
+        let size = rustix::pipe::fcntl_setpipe_size(&stalled, 4096).unwrap();
+        writer.write_all(&vec![b'z'; size]).unwrap();
+        let waiting = StatusStream::new(File::from(std::os::fd::OwnedFd::from(writer)));
+        let silent = cam_recorder_events::StatusTarget::stalled().start();
+        for errors in [StatusStream::new(full()), closed, waiting, silent] {
+            assert_eq!(last(errors, "invalid"), true);
+        }
+        // Nothing is missing if there was nothing to say, or nobody to hear it.
+        assert_eq!(last(StatusStream::new(full()), "valid"), Value::Null);
+        assert_eq!(last(StatusStream::disabled(), "invalid"), Value::Null);
+        let file = StatusStream::new(tempfile::tempfile().unwrap());
+        assert_eq!(last(file, "invalid"), Value::Null);
+    });
+}
+
 /// Another process that shares the output can make it non-blocking.
 #[cfg(target_os = "linux")]
 #[test]

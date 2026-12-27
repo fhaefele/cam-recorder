@@ -14,12 +14,13 @@ const EVENT_ID_SHA256: &str = "event_id_sha256";
 
 /// When and where the event happened, and the result that it reports. These
 /// values have a bounded size, so they always fit.
-const VERDICT: [&str; 10] = [
+const VERDICT: [&str; 11] = [
     "command_version",
     "code",
     "severity",
     "exit_code",
     "summary",
+    "stderr_incomplete",
     "monotonic_ns",
     "acquisition_index",
     "capture_acquisition_index",

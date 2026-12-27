@@ -16,7 +16,7 @@ use std::{
 
 const MAX_WAITING_LINES: usize = 64;
 const MAX_WAITING_BYTES: usize = 16 * 1024 * 1024;
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A way to stdout or stderr that cannot disturb a recording.
 ///
@@ -155,9 +155,12 @@ impl StatusStream {
     }
 
     /// Waits at most `timeout` until the reader has got every line that must not
-    /// be left out, and returns whether that is so.
-    pub(super) fn wait(&self, timeout: Duration) -> bool {
-        self.lines.as_ref().is_ok_and(|lines| lines.wait(timeout))
+    /// be left out. Tells what is missing then, like [`close`](Self::close).
+    pub(super) fn wait(&self, timeout: Duration) -> Option<String> {
+        match &self.lines {
+            Ok(lines) => lines.wait(timeout).loss(),
+            Err(reason) => reason.as_deref().map(nothing_shown),
+        }
     }
 
     /// The same stream for another thread. Closing one of them closes both.
@@ -173,9 +176,13 @@ impl StatusStream {
     pub fn close(self) -> Option<String> {
         match self.lines {
             Ok(lines) => lines.close(CLOSE_TIMEOUT).loss(),
-            Err(reason) => reason.map(|reason| format!("nothing was shown: {reason}")),
+            Err(reason) => reason.as_deref().map(nothing_shown),
         }
     }
+}
+
+fn nothing_shown(reason: &str) -> String {
+    format!("nothing was shown: {reason}")
 }
 
 struct Destination {

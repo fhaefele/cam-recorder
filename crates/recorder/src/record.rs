@@ -51,6 +51,7 @@ Output with --json:
   Every line is one object. The last one is the event `finished` or `error` with the exit code.
   Without it the outcome is unknown, for example because the output was not read fast enough.
   An event that is too long for a pipe is shortened and has the key `details_omitted`.
+  If a part of stderr was lost, the last one has the key `stderr_incomplete`.
   `run_directory` is null if nothing was requested, because the directory is then removed.";
 
 /// How long a stop waits to learn where the final event can go.

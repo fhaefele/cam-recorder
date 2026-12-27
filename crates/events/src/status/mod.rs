@@ -9,6 +9,7 @@ pub use render::EventRenderer;
 pub use stream::{StatusStream, StatusTarget};
 
 use panics::PanicReports;
+use stream::CLOSE_TIMEOUT;
 
 use crate::{
     Event, EventBody, Failure, FrameLoss, Outcome, RecordingSummary, Role, Style,
@@ -31,7 +32,9 @@ const NAMED_RECORDINGS: usize = 10;
 /// JSON Lines for a client.
 ///
 /// No method waits for the reader or reports a failure, because the recording
-/// must not depend on its display. See [`StatusStream`].
+/// must not depend on its display. See [`StatusStream`]. Only the last ones,
+/// [`finished`](Self::finished), [`failed`](Self::failed) and
+/// [`close`](Self::close), wait for a quarter of a second.
 ///
 /// The caller passes every event of the session log, in the same order. From
 /// them this keeps its own account of the recordings, by the same rules as
@@ -40,7 +43,8 @@ const NAMED_RECORDINGS: usize = 10;
 ///
 /// Whatever the outcome, stderr gets one account at the end: why the session
 /// failed, which recordings are not valid, and that a part of stdout was lost.
-/// If stderr itself is lost, only the exit code and the session log are left.
+/// If a part of stderr is lost, the last event for a client says so. If both are
+/// lost, only the exit code and the session log are left.
 pub struct RecordStatus {
     /// First, so that it is dropped before the stream that it needs.
     panics: Option<PanicReports>,
@@ -68,6 +72,9 @@ struct FinalEvent<'a> {
     event_version: u64,
     #[serde(flatten)]
     outcome: Outcome,
+    /// Only there if it is true. A panic or a failure can be missing on stderr.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stderr_incomplete: bool,
     #[serde(flatten)]
     details: FinalDetails<'a>,
 }
@@ -108,6 +115,7 @@ pub fn usage_error_event(failure: &Failure) -> String {
         event: "error",
         event_version: Event::VERSION,
         outcome: failure.outcome,
+        stderr_incomplete: false,
         details: FinalDetails::Error {
             message: message.clone(),
             diagnostic: failure.diagnostic.as_ref(),
@@ -194,26 +202,20 @@ impl RecordStatus {
             }
         };
         let outcome = Outcome::of_session(&summary);
-        match &self.form {
-            Form::Text(renderer) => {
-                let mut text = renderer.summary(&summary);
-                if run_directory.is_none() {
-                    text.push_str("\nNo run directory retained.");
-                }
-                self.output.send_text(text);
+        if let Form::Text(renderer) = &self.form {
+            let mut text = renderer.summary(&summary);
+            if run_directory.is_none() {
+                text.push_str("\nNo run directory retained.");
             }
-            Form::Json { .. } => self.send_final(
-                "finished",
-                outcome,
-                FinalDetails::Finished {
-                    run_directory,
-                    artifact_paths,
-                    summary,
-                },
-                "",
-            ),
+            self.output.send_text(text);
         }
         self.name_imperfect_recordings();
+        let details = FinalDetails::Finished {
+            run_directory,
+            artifact_paths,
+            summary,
+        };
+        self.send_final("finished", outcome, details, "");
         outcome
     }
 
@@ -300,26 +302,19 @@ impl RecordStatus {
                 .map(|reason| cut(reason, FAILURE_CHARS).into_owned()),
             diagnostic: failure.diagnostic.clone(),
         };
-        match (&self.form, summary) {
-            (Form::Text(renderer), Some(summary)) => {
-                self.output.send_text(renderer.summary(&summary));
-            }
-            (Form::Text(_), None) => {}
-            (Form::Json { .. }, summary) => self.send_final(
-                "error",
-                failure.outcome,
-                FinalDetails::Error {
-                    message: failure.to_string(),
-                    diagnostic: failure.diagnostic.as_ref(),
-                    summary,
-                    error: None,
-                },
-                &failure.label,
-            ),
+        if let (Form::Text(renderer), Some(summary)) = (&self.form, &summary) {
+            self.output.send_text(renderer.summary(summary));
         }
         self.errors
             .send_text(report::failure_line(failure, self.error_style));
         self.name_imperfect_recordings();
+        let details = FinalDetails::Error {
+            message: failure.to_string(),
+            diagnostic: failure.diagnostic.as_ref(),
+            summary,
+            error: None,
+        };
+        self.send_final("error", failure.outcome, details, &failure.label);
         failure.outcome
     }
 
@@ -417,6 +412,8 @@ impl RecordStatus {
         self.errors.close();
     }
 
+    /// The last line for a client. It comes after everything on stderr, so that it
+    /// can say whether that has arrived. A person has no such line.
     fn send_final(
         &self,
         event: &'static str,
@@ -424,10 +421,14 @@ impl RecordStatus {
         details: FinalDetails,
         label: &str,
     ) {
+        if matches!(self.form, Form::Text(_)) {
+            return;
+        }
         let event = FinalEvent {
             event,
             event_version: Event::VERSION,
             outcome,
+            stderr_incomplete: self.errors.wait(CLOSE_TIMEOUT).is_some(),
             details,
         };
         self.output.send_json(&event, label);
