@@ -88,7 +88,7 @@ impl Core {
             let fault = acquisition_error(reason, ErrorType::Timeout);
             found.push(Found::from_group(fault, self.capture.counted_groups()));
         }
-        found.extend(self.lost_after_the_last_image(end));
+        found.extend(self.unseen_losses(end));
         self.capture.queued = self.queued(&end.boundaries.later);
         let counts = self.quiet_boundary(&end.boundaries);
         if let (Ok((_, pulses)), Some(_)) = (&counts, &self.selector) {
@@ -117,8 +117,9 @@ impl Core {
         self.found(found);
     }
 
-    /// Images that the driver lost and that no later image has told of.
-    fn lost_after_the_last_image(&mut self, end: &CaptureEnd) -> Vec<Found> {
+    /// Images that the driver lost and that no gap in the numbers has shown, because no image
+    /// followed or because the driver did not number them.
+    fn unseen_losses(&mut self, end: &CaptureEnd) -> Vec<Found> {
         let first_group = self.received_groups();
         let deliveries = &mut self.capture.deliveries;
         let mut found = Vec::new();
@@ -126,16 +127,20 @@ impl Core {
             let Some(Ok(lost)) = end.lost.get(name) else {
                 continue;
             };
-            let late = lost.saturating_sub(deliveries.discarded[index]);
-            if late == 0 {
+            let unseen = lost.saturating_sub(deliveries.gaps[index]);
+            if unseen == 0 {
                 continue;
             }
-            deliveries.losses += late;
-            let reason = "images were lost after the last one that arrived";
+            deliveries.losses += unseen;
+            let reason = if unseen > lost.saturating_sub(deliveries.discarded[index]) {
+                "the driver lost images without a gap in their numbers"
+            } else {
+                "images were lost after the last one that arrived"
+            };
             let fault = lost_images(
                 &self.cameras.ids[index],
                 reason,
-                late,
+                unseen,
                 deliveries.numbers[index],
             );
             found.push(Found::from_group(fault, first_group));

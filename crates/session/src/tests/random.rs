@@ -16,6 +16,7 @@ fn trouble() -> impl Strategy<Value = Trouble> {
     prop_oneof![
         place().prop_map(|(camera, pulse)| Trouble::Skip { camera, pulse }),
         place().prop_map(|(camera, pulse)| Trouble::Lose { camera, pulse }),
+        place().prop_map(|(camera, pulse)| Trouble::LoseUnnumbered { camera, pulse }),
         place().prop_map(|(camera, pulse)| Trouble::Corrupt { camera, pulse }),
         (1_u64..500).prop_map(|pulse| Trouble::CorruptAll { pulse }),
         place().prop_map(|(camera, pulse)| Trouble::Silent { camera, pulse }),

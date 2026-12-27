@@ -25,6 +25,8 @@ pub(crate) struct Deliveries {
     pub losses: u64,
     /// Images that the driver lost, as the last frame of each camera tells.
     pub discarded: Vec<u64>,
+    /// Those of them that a gap in the numbers of the images has shown.
+    pub gaps: Vec<u64>,
     times: ReceiveTimes,
     /// When the program had the last image of the newest group, or later.
     pub last_received: HostNanos,
@@ -40,6 +42,7 @@ impl Deliveries {
             counts: vec![0; count],
             losses: 0,
             discarded: vec![0; count],
+            gaps: vec![0; count],
             times: ReceiveTimes::default(),
             last_received: HostNanos(0),
         }
@@ -75,6 +78,7 @@ impl Deliveries {
             let transferred = transferred.filter(|&DeviceNanos(time)| time > 0);
             self.counts[index] += 1;
             self.losses += facts.missing_before;
+            self.gaps[index] += facts.missing_before;
             self.discarded[index] = facts.lost;
             self.numbers[index] = Some(facts.number);
             self.cadences[index].observe(facts.number, transferred, received);

@@ -41,6 +41,11 @@ pub enum Trouble {
         camera: usize,
         pulse: u64,
     },
+    /// The driver loses an image, but gives its number to the next one.
+    LoseUnnumbered {
+        camera: usize,
+        pulse: u64,
+    },
     Corrupt {
         camera: usize,
         pulse: u64,
@@ -134,6 +139,7 @@ impl Trouble {
         Some(match self {
             Self::Skip { pulse, .. }
             | Self::Lose { pulse, .. }
+            | Self::LoseUnnumbered { pulse, .. }
             | Self::Corrupt { pulse, .. }
             | Self::CorruptAll { pulse }
             | Self::Silent { pulse, .. }
@@ -428,6 +434,10 @@ impl Cameras {
                         camera: c,
                         pulse: p,
                     }
+                    | Trouble::LoseUnnumbered {
+                        camera: c,
+                        pulse: p,
+                    }
                     | Trouble::Corrupt {
                         camera: c,
                         pulse: p,
@@ -452,6 +462,11 @@ impl Cameras {
                 for trouble in self.troubles.iter().filter(of) {
                     match *trouble {
                         Trouble::Lose { .. } => is_lost = true,
+                        Trouble::LoseUnnumbered { .. } => {
+                            is_made = false;
+                            running.lost[camera] += 1;
+                            running.told[camera] += 1;
+                        }
                         Trouble::Corrupt { .. } | Trouble::CorruptAll { .. } => is_corrupt = true,
                         Trouble::Late { us, .. } => late = us * 1000,
                         _ => is_made = false,

@@ -750,3 +750,26 @@ fn a_generator_that_misses_a_response_is_no_fault_if_the_images_came() {
     check(&story, &done);
     assert_eq!(done.report.count(RequestState::Valid), 2);
 }
+
+/// The driver counts them, but the next image gets the number of the lost one.
+#[test]
+fn losses_without_a_gap_in_the_numbers_are_in_the_total() {
+    let story = Story {
+        troubles: [0, 1]
+            .map(|camera| Trouble::LoseUnnumbered { camera, pulse: 50 })
+            .into(),
+        stop_ms: 600,
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    let losses = done.events.iter().find_map(|event| match &event.body {
+        EventBody::AcquisitionStopped(event) => Some(event.observation_losses),
+        _ => None,
+    });
+    assert_eq!(losses, Some(2), "{}", done.log());
+    let is_told = |reason: &str| done.log().contains(reason);
+    assert!(is_told(
+        "the driver lost images without a gap in their numbers"
+    ));
+}
