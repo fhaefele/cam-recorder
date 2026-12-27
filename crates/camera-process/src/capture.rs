@@ -365,8 +365,8 @@ impl<C: Cameras> Capture<C> {
     /// Waits until the first pulses are answered, which are running now. An error of
     /// the capture until then is the answer to the request to start.
     pub fn await_first_pulses(&self) -> Result<(), CameraError> {
-        // Three images take five periods if only every second pulse is answered.
-        let limit = Duration::try_from_secs_f64(8.0 / self.context.frame_rate_hz);
+        // Five images take nine periods if only every second pulse is answered.
+        let limit = Duration::try_from_secs_f64(12.0 / self.context.frame_rate_hz);
         let limit = limit.map_or(FIRST_PULSES_LIMIT, |limit| {
             (limit + Duration::from_millis(100)).min(FIRST_PULSES_LIMIT)
         });
@@ -535,11 +535,18 @@ impl<C: Cameras> Context<C> {
 
     /// Whether about twice as many pulses were sent as the camera has made images, which are
     /// this many with those that were taken.
+    ///
+    /// The counter also has the pulses whose images are still being exposed or read out. Of a
+    /// camera that answers every pulse, two such images are enough to look like this at the
+    /// third image, but at the fifth it takes four. So earlier images confirm nothing.
     fn are_pulses_unanswered(&self, camera: CameraName, taken: u64) -> bool {
+        if taken < 5 {
+            return false;
+        }
         // In this order, so that an image that comes in between is not missed.
         let pulses = self.pulses_until(&self.cameras.pulse_count());
         let waiting = self.cameras.waiting_images(camera);
-        // After its third image such a camera has had five pulses.
+        // After its fifth image such a camera has had nine pulses.
         let counts = pulses.zip(waiting.ok());
         counts.is_some_and(|(pulses, waiting)| u64::from(pulses) + 1 >= 2 * (taken + waiting))
     }
