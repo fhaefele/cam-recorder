@@ -118,6 +118,10 @@ enum Incident {
     },
     /// The camera delivers nothing before the deadline.
     Silence,
+    /// The frame seems to have been received before the last one of the camera.
+    OldReceiveTime {
+        is_far: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +187,10 @@ struct Incidents {
     refused: bool,
     /// Two counts in a row could not be true.
     lost: bool,
+    /// The counter has shown a count that can be true.
+    was_read: bool,
+    /// A receive time went back before that, so no reading can prove anything.
+    unprovable: bool,
     /// Pulses and frames cannot both be right.
     impossible: bool,
     /// The contradictions that were reported.
@@ -362,6 +370,7 @@ impl Session {
         let mut local = 0;
         let mut silent = Vec::new();
         let mut untimed = Vec::new();
+        let mut went_back = Vec::new();
         for (camera, &what) in arrival.iter().enumerate().take(self.rig.cameras) {
             let incidents = self.incidents.last_mut().unwrap();
             let was_late = incidents.late[camera].is_some_and(|late| late + 1 == index);
@@ -390,6 +399,7 @@ impl Session {
                 Incident::Silence => silent.push(camera_id(camera)),
                 Incident::Nothing
                 | Incident::TooEarly
+                | Incident::OldReceiveTime { .. }
                 | Incident::Delay
                 | Incident::Gap
                 | Incident::NoUsableTime { .. } => {}
@@ -422,6 +432,15 @@ impl Session {
                     let time = time.then_some(DeviceNanos(1));
                     slot.as_mut().unwrap().timestamp_ns = time;
                 }
+                Incident::OldReceiveTime { is_far } if incidents.received[camera] > 1 => {
+                    let time = if is_far {
+                        1
+                    } else {
+                        incidents.received[camera] - 1
+                    };
+                    slot.as_mut().unwrap().received_ns = HostNanos(time);
+                    went_back.push(camera_id(camera));
+                }
                 Incident::Silence => *slot = None,
                 _ => {}
             }
@@ -434,7 +453,10 @@ impl Session {
         let pulses = pulses.collect();
         let incidents = self.incidents();
         incidents.pulses.push(pulses);
-        if local > 0 || !silent.is_empty() || !untimed.is_empty() {
+        // Only the readings before it can still prove something while pulses run.
+        incidents.unread |= !went_back.is_empty();
+        incidents.unprovable |= !went_back.is_empty() && !incidents.was_read;
+        if local > 0 || !silent.is_empty() || !untimed.is_empty() || !went_back.is_empty() {
             incidents.losses.push(index);
         }
         // Only these can make the timestamps contradict each other.
@@ -447,6 +469,7 @@ impl Session {
         before(self);
         let observed = self.rig.observe_counted(group);
         self.incidents().refused &= !self.rig.reads;
+        self.incidents().was_read |= self.rig.reads;
         let is_impossible = self.note_contradictions(&observed.faults);
         // Only a frame that came too early can contradict its own reading.
         let incidents = self.incidents();
@@ -470,6 +493,12 @@ impl Session {
             for camera in &silent {
                 assert!(faults.iter().any(|fault| fault.reason.contains(camera)));
             }
+            let clock = |fault: &&Fault| fault.reason.starts_with("the receive time of frames");
+            let clock: Vec<_> = faults.iter().filter(clock).collect();
+            assert_eq!(clock.len(), usize::from(!went_back.is_empty()));
+            for camera in &went_back {
+                assert!(clock[0].reason.contains(camera));
+            }
             for camera in &untimed {
                 let names = |fault: &Fault| {
                     fault.reason.contains("FG timestamp") && fault.reason.contains(camera)
@@ -477,11 +506,15 @@ impl Session {
                 assert_eq!(faults.iter().filter(|fault| names(fault)).count(), 1);
             }
         }
-        let is_expected = !silent.is_empty() || !untimed.is_empty() || may_mispair;
+        let is_expected =
+            !silent.is_empty() || !untimed.is_empty() || !went_back.is_empty() || may_mispair;
         assert!(others == 0 || is_expected, "{faults:?}");
         // The end has closed admission, and the next acquisition starts afresh.
         if !faults.is_empty() && self.incidents().ended.is_none() {
-            self.close(if self.auto_recovery {
+            let has_no_clock = self.usable && !went_back.is_empty();
+            self.close(if has_no_clock {
+                AfterFault::Stop
+            } else if self.auto_recovery {
                 AfterFault::Recover
             } else if others == 0 && !is_impossible {
                 AfterFault::FinishThenStop
@@ -502,6 +535,7 @@ impl Session {
             return self.refused_count(count);
         }
         self.incidents().refused = false;
+        self.incidents().was_read = true;
         let fault = self.rig.read_pulses(count);
         if self.note_contradictions(fault.as_slice()) {
             self.close(if self.auto_recovery {
@@ -729,6 +763,9 @@ impl Session {
             let missing = &frames.accounting.missing_positions;
             assert!((0..total).filter(|p| !missing.contains(p)).eq(images));
         }
+        let incidents = self.incidents();
+        let is_valid = handoff.provisional_outcome.is_valid();
+        assert!(!is_valid || !incidents.unprovable || incidents.ended.is_some());
         // Every segment that waits when they contradict each other says so.
         if let Some(reason) = self.incidents().contradictions.last().cloned() {
             let losses = loss_texts(&handoff.provisional_outcome);
@@ -878,6 +915,7 @@ impl Session {
                 self.refused_count(count);
             } else {
                 self.incidents().refused = false;
+                self.incidents().was_read = true;
                 assert_eq!(self.rig.read_pulses(count), None);
             }
         }
@@ -1011,6 +1049,10 @@ fn no_usable_time() -> impl Strategy<Value = Incident> {
     any::<(bool, bool)>().prop_map(|(went_back, gap)| Incident::NoUsableTime { went_back, gap })
 }
 
+fn old_receive_time() -> impl Strategy<Value = Incident> {
+    any::<bool>().prop_map(|is_far| Incident::OldReceiveTime { is_far })
+}
+
 /// Boxed, because the values of the nested strategies would fill the stack of a test.
 fn arrival() -> BoxedStrategy<Arrival> {
     let incident = || {
@@ -1023,6 +1065,7 @@ fn arrival() -> BoxedStrategy<Arrival> {
             2 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
             1 => no_usable_time(),
             1 => Just(Incident::Silence),
+            1 => old_receive_time(),
         ]
     };
     // Incidents rarely come alone.
@@ -1034,6 +1077,7 @@ fn arrival() -> BoxedStrategy<Arrival> {
         1 => any::<bool>().prop_map(|has_time| Incident::Damage { has_time }),
         1 => no_usable_time(),
         1 => Just(Incident::Silence),
+        1 => old_receive_time(),
     ];
     prop_oneof![
         30 => prop::array::uniform4(incident()),
@@ -1165,7 +1209,7 @@ fn random_sessions_produce_every_outcome() {
     let mut runner = TestRunner::deterministic();
     let steps = (prop::collection::vec(step(), 150), last_data());
     let mut total = Published::default();
-    for number in 0..600 {
+    for number in 0..1200 {
         let mut session = Session::new(2, (1, 2), 2, number % 4 > 0);
         let (steps, last) = steps.new_tree(&mut runner).unwrap().current();
         for step in steps {

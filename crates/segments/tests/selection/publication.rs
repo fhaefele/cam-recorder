@@ -441,7 +441,7 @@ fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
 /// The program cannot have had these frames before the last ones, so the order of the
 /// frames and the readings is not known.
 #[test]
-fn a_receive_time_that_went_back_proves_nothing() {
+fn no_reading_proves_anything_after_a_receive_time_that_went_back() {
     let mut rig = unproven();
     let mut group = rig.next();
     let frame = group.frames[1].as_mut().unwrap();

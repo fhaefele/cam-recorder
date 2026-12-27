@@ -150,8 +150,8 @@ impl Pairing {
         } else {
             None
         };
-        // A frame that seems to have come too early could prove a wrong group. After the
-        // latest possible time, neither this group nor a later one is a proof.
+        // A frame that seems to have come too early could make a later reading prove a wrong
+        // group. After the latest possible time no later reading proves anything.
         let last_received = last_received.unwrap_or(HostNanos(u64::MAX));
         let run = self.run_mut();
         let ReceivedGroup {
