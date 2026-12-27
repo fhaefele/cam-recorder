@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 
 use crate::{
     Error,
-    disk::{CopyError, Disk},
+    disk::{CopyError, Disk, PLAIN, PROGRAM},
     manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, Measured, is_program},
 };
 
@@ -218,7 +218,8 @@ impl Source<'_> {
         }
         // One byte more shows that a file is too long.
         let mut source = Measured::new(source.take(record.size.saturating_add(1)));
-        disk.write_new(&path, &mut source, is_program(name))
+        let mode = if is_program(name) { PROGRAM } else { PLAIN };
+        disk.write_new(&path, &mut source, mode)
             .map_err(|error| match error {
                 CopyError::Source(error) => self.unreadable(&error),
                 CopyError::Disk(error) => error,

@@ -67,6 +67,8 @@ mod running;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
+mod shell;
+#[cfg(target_os = "linux")]
 mod versions;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -78,6 +80,7 @@ pub use {
     error::Error,
     installation::{Change, Installation, Options, Status, Version},
     running::{InstalledVersion, keep_version_in_use},
+    shell::{BlockState, ShellSetup},
     versions::Running,
 };
 

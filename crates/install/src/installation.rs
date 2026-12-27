@@ -10,7 +10,7 @@ use std::{
 use crate::{
     Error, Owner, Running,
     commands::Commands,
-    disk::{CopyError, Disk},
+    disk::{CopyError, Disk, PROGRAM},
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
     probe,
     release::Release,
@@ -240,7 +240,7 @@ impl Installation {
         };
         File::open(program)
             .map_err(CopyError::Source)
-            .and_then(|mut source| self.disk.write_new(&copy, &mut source, true))
+            .and_then(|mut source| self.disk.write_new(&copy, &mut source, PROGRAM))
             .map_err(|error| match error {
                 CopyError::Source(error) => refuse(format!("it cannot be read: {error}")),
                 CopyError::Disk(error) => error,
@@ -317,7 +317,7 @@ impl Installation {
     fn remove_storage(&self) -> Result<bool, Error> {
         self.disk.remove_empty(&self.versions().directory())?;
         let settings = self.root.join(SETTINGS);
-        self.disk.remove_file(&Settings::unfinished(&settings))?;
+        self.disk.remove_file(&Disk::unfinished(&settings))?;
         self.disk.remove_file(&settings)?;
         // Whoever waits for this file notices that it is gone, see `lock`.
         self.disk.remove_file(&self.root.join(LOCK))?;

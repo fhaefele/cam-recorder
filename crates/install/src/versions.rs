@@ -19,7 +19,7 @@ use std::{
 
 use crate::{
     Error,
-    disk::{CopyError, Disk},
+    disk::{CopyError, Disk, PLAIN},
     manifest::{FileRecord, MANIFEST, Manifest, is_lower_hex, is_program, version_name},
 };
 
@@ -105,7 +105,7 @@ impl Versions<'_> {
         // First, so that an interrupted installation can be told from files of
         // somebody else.
         self.disk
-            .write_new(&path.join(MANIFEST), &mut bytes.as_slice(), false)
+            .write_new(&path.join(MANIFEST), &mut bytes.as_slice(), PLAIN)
             .map_err(|error| match error {
                 CopyError::Disk(error) => error,
                 CopyError::Source(error) => Error::disk("write", &path, error),
@@ -354,6 +354,14 @@ pub(crate) fn is_version_name(name: &str, rest: impl Fn(&str) -> bool) -> bool {
         && digits(commit)
         && version.starts_with(|c: char| c.is_ascii_digit())
         && rest(end)
+}
+
+/// The version and the first digits of the commit in the name of a version, which
+/// are known even if its files are damaged.
+pub(crate) fn parts_of_name(name: &str) -> (&str, &str) {
+    let mut parts = name.rsplitn(3, '-').skip(1);
+    let commit = parts.next().unwrap_or_default();
+    (parts.next().unwrap_or_default(), commit)
 }
 
 /// Whether this follows the name of a version that has the content of another.

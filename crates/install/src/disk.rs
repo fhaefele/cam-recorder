@@ -38,6 +38,10 @@ impl fmt::Display for Step {
     }
 }
 
+/// The permissions of a file that everybody may read, and of a program.
+pub(crate) const PLAIN: u32 = 0o644;
+pub(crate) const PROGRAM: u32 = 0o755;
+
 /// Runs before each [`Step`] with the path that it changes. An error takes the
 /// place of the change. Tests fail a step or end the process there.
 pub(crate) type Gate = Arc<dyn Fn(Step, &Path) -> io::Result<()> + Send + Sync>;
@@ -130,9 +134,8 @@ impl Disk {
         &self,
         path: &Path,
         source: &mut impl Read,
-        executable: bool,
+        mode: u32,
     ) -> Result<(), CopyError> {
-        let mode = if executable { 0o755 } else { 0o644 };
         let mut file = self.step(Step::CreateFile, path, || {
             let file = OpenOptions::new()
                 .write(true)
@@ -155,6 +158,33 @@ impl Disk {
         }
         self.step(Step::SyncFile, path, || file.sync_all())?;
         Ok(())
+    }
+
+    /// Writes a small file that is complete at every moment, whether it is new or
+    /// takes the place of another one. Its permissions stay.
+    pub fn replace_file(&self, path: &Path, content: &[u8]) -> Result<(), Error> {
+        let mode = path
+            .metadata()
+            .map_or(PLAIN, |found| found.permissions().mode() & 0o7777);
+        let new = Self::unfinished(path);
+        self.remove_file(&new)?;
+        self.write_new(&new, &mut &*content, mode)
+            .map_err(|error| match error {
+                CopyError::Disk(error) => error,
+                CopyError::Source(error) => Error::disk("write", &new, error),
+            })
+            .and_then(|()| self.rename(&new, path))
+            .inspect_err(|_| {
+                let _ = self.remove_file(&new);
+            })?;
+        self.sync_directory(path.parent().unwrap_or(path))
+    }
+
+    /// The name that a file has until it is complete.
+    pub fn unfinished(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(".cam-recorder-new");
+        path.with_file_name(name)
     }
 
     pub fn sync_directory(&self, path: &Path) -> Result<(), Error> {

@@ -8,20 +8,27 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Error,
-    disk::{CopyError, Disk},
-};
+use crate::{Channel, Error, disk::Disk, shell::Block};
 
 const FORMAT: u32 = 1;
 
+/// An earlier release can be installed again, so it has to be able to read what a
+/// later one wrote. That is why unknown entries are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     format: u32,
     /// The directory with the commands. Removing them later must find them, also
     /// if the environment has changed.
     pub commands: PathBuf,
+    /// Where updates come from. `None` after the installation of a file.
+    #[serde(default)]
+    pub channel: Option<Channel>,
+    /// Whether this computer records with cameras, so that every version needs a
+    /// camera program.
+    #[serde(default)]
+    pub cameras: bool,
+    #[serde(default)]
+    pub shells: Vec<Block>,
 }
 
 impl Settings {
@@ -29,6 +36,9 @@ impl Settings {
         Self {
             format: FORMAT,
             commands,
+            channel: None,
+            cameras: false,
+            shells: Vec::new(),
         }
     }
 
@@ -58,19 +68,6 @@ impl Settings {
             path: path.to_owned(),
             problem: format!("{}: {error}", self.commands.display()),
         })?;
-        let new = Self::unfinished(path);
-        disk.remove_file(&new)?;
-        disk.write_new(&new, &mut bytes.as_slice(), false)
-            .map_err(|error| match error {
-                CopyError::Disk(error) => error,
-                CopyError::Source(error) => Error::disk("write", &new, error),
-            })?;
-        disk.rename(&new, path)?;
-        disk.sync_directory(path.parent().unwrap_or(path))
-    }
-
-    /// The name that the file has until it is complete.
-    pub fn unfinished(path: &Path) -> PathBuf {
-        path.with_extension("json.new")
+        disk.replace_file(path, &bytes)
     }
 }
