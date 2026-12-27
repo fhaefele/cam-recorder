@@ -61,7 +61,8 @@ use std::{
 /// `preview-failure`, `trigger-eligibility`, `boundary-unavailable`,
 /// `publication-monitor`, `shutdown-requested` for another reason, `lifecycle`,
 /// all other events of tuning and everything that this version does not know
-/// are allowed anywhere. The most that they prove is that cameras were used.
+/// are allowed even after `acquisition-stopped`. The most that they prove is
+/// that cameras were used in the acquisition of the event.
 ///
 /// `failure`, `recovery-failed`, `cleanup-failure` except for the terminal and
 /// everything that says that the hardware, a recording or the log could not be
