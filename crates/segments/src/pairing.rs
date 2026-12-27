@@ -21,7 +21,7 @@ pub(crate) struct Pairing {
     run: Option<Run>,
     longest_wait: Duration,
     period_ns: i64,
-    /// The last known time of each camera.
+    /// The latest known time of each camera.
     last_times: Vec<Option<DeviceNanos>>,
     /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
@@ -231,7 +231,7 @@ impl Pairing {
                 lag_ns: None,
                 on_time: false,
             });
-            *last = time.or(*last);
+            *last = time.max(*last);
         }
         let mut causes = Vec::new();
         if !without_time.is_empty() {
