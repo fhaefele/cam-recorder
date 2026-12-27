@@ -1254,7 +1254,11 @@ fn the_group_is_kept() {
     else {
         return;
     };
-    std::os::unix::fs::chown(&rig.path, None, Some(other)).unwrap();
+    // A user namespace can report a group with no usable mapping.
+    if let Err(error) = std::os::unix::fs::chown(&rig.path, None, Some(other)) {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        return;
+    }
     let file = rig.file();
     save(
         &file,
@@ -1282,11 +1286,11 @@ fn rights_are_kept_and_respected() {
     assert!(matches!(read_only, SaveProblem::ReadOnly), "{read_only:?}");
 }
 
-/// An access list that gives the user 4321 these rights, as Linux stores it.
-fn access_list(rights: u16) -> Vec<u8> {
+/// An access list that gives a named user these rights, as Linux stores it.
+fn access_list(user: u32, rights: u16) -> Vec<u8> {
     let entries: [(u16, u16, u32); 5] = [
         (0x01, 6, u32::MAX),
-        (0x02, rights, 4321),
+        (0x02, rights, user),
         (0x04, 0, u32::MAX),
         (0x10, 4, u32::MAX),
         (0x20, 0, u32::MAX),
@@ -1304,10 +1308,23 @@ fn access_list(rights: u16) -> Vec<u8> {
 fn further_users_have_the_same_rights_as_before() {
     use rustix::fs::{XattrFlags, getxattr, setxattr};
     let access = "system.posix_acl_access";
-    let set = |path: &Path, name| setxattr(path, name, &access_list(4), XattrFlags::empty());
+    let shared = Rig::new(SESSION);
+    let set =
+        |path: &Path, name, user| setxattr(path, name, &access_list(user, 4), XattrFlags::empty());
+    let user = match set(&shared.path, access, 4321) {
+        Ok(()) => 4321,
+        Err(rustix::io::Errno::NOTSUP) => return,
+        // The current user can be the only mapped user in a namespace.
+        Err(rustix::io::Errno::INVAL) => {
+            let user = rustix::process::getuid().as_raw();
+            set(&shared.path, access, user).unwrap();
+            user
+        }
+        Err(error) => panic!("{error}"),
+    };
     let listed = |path: &Path| {
         let mut list = [0; 256];
-        getxattr(path, access, &mut list).is_ok_and(|length| list[..length] == access_list(4))
+        getxattr(path, access, &mut list).is_ok_and(|length| list[..length] == access_list(user, 4))
     };
     let save_one = |rig: &Rig| {
         let file = rig.file();
@@ -1317,25 +1334,29 @@ fn further_users_have_the_same_rights_as_before() {
         );
     };
 
-    let shared = Rig::new(SESSION);
-    if set(&shared.path, access) == Err(rustix::io::Errno::NOTSUP) {
-        return;
-    }
     save_one(&shared);
     assert!(listed(&shared.path));
 
     // The directory gives such a list to every new file, but this one had none.
     let private = Rig::new(SESSION);
     fs::set_permissions(&private.path, Permissions::from_mode(0o640)).unwrap();
-    set(&private.root, "system.posix_acl_default").unwrap();
+    set(&private.root, "system.posix_acl_default", user).unwrap();
     save_one(&private);
     assert!(!listed(&private.path));
     assert_eq!(fs::metadata(&private.path).unwrap().mode() & 0o7777, 0o640);
 
     // Another program takes the right away again. The mode stays the same.
     changed_late(
-        |rig| set(&rig.path, access).unwrap(),
-        |rig| setxattr(&rig.path, access, &access_list(0), XattrFlags::empty()).unwrap(),
+        |rig| set(&rig.path, access, user).unwrap(),
+        |rig| {
+            setxattr(
+                &rig.path,
+                access,
+                &access_list(user, 0),
+                XattrFlags::empty(),
+            )
+            .unwrap()
+        },
     );
 }
 
