@@ -21,8 +21,9 @@ use std::{
 pub(crate) const MAX_CLIENTS: usize = 4;
 /// A page asks again at once, so one that did not for this long is gone.
 const CLIENT_LEFT: Duration = Duration::from_secs(2);
-/// Older images are not sent. The page says that there are none.
-const LONGEST_AGE: Duration = Duration::from_secs(1);
+/// Pictures that nobody fetched for this long are not sent any more. The page
+/// says that there are no new ones.
+const LONGEST_SHELF_LIFE: Duration = Duration::from_secs(1);
 /// How often a waiting request looks for a new state of the recorder.
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -66,6 +67,8 @@ pub(crate) struct Board {
 struct State {
     number: u64,
     frame: Option<Arc<Frame>>,
+    /// When the pictures of the frame were ready.
+    published: Instant,
     clients: Vec<Client>,
     reports: Reports,
     page: PageState,
@@ -122,6 +125,7 @@ impl Board {
             state: Mutex::new(State {
                 number: 0,
                 frame: None,
+                published: Instant::now(),
                 clients: Vec::new(),
                 reports,
                 page: PageState {
@@ -197,6 +201,7 @@ impl Board {
             }
         }
         state.number += 1;
+        state.published = Instant::now();
         let older = state.frame.replace(Arc::new(frame));
         drop(state);
         self.changed.notify_all();
@@ -344,10 +349,11 @@ impl Visit {
         loop {
             state.refresh();
             let is_new =
-                |frame: &Arc<Frame>| frame.has(wish.crop) && frame.since.elapsed() <= LONGEST_AGE;
-            let frame = (state.number > wish.seen)
-                .then(|| state.frame.clone().filter(is_new))
-                .flatten();
+                state.number > wish.seen && state.published.elapsed() <= LONGEST_SHELF_LIFE;
+            let frame = state.frame.as_ref();
+            let frame = frame
+                .filter(|frame| is_new && frame.has(wish.crop))
+                .cloned();
             let waited = start.elapsed();
             let is_answered = frame.is_some() || state.page.version != wish.version;
             if is_answered || waited >= limit {
