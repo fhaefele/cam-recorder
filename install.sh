@@ -1,0 +1,114 @@
+#!/bin/sh
+# Installs cam-recorder for this user on Linux, with one command:
+#
+#   curl -fsSL https://raw.githubusercontent.com/fhaefele/cam-recorder/main/install.sh | sh
+#
+# To choose something without being asked, add options at the end, for example
+# `| sh -s -- --channel main`. All options of `cam-recorder-install install` work.
+#
+# This script only loads the archive and checks it. The installer inside decides
+# everything else.
+set -eu
+
+fail() {
+    echo "install.sh: error: $*. Nothing was changed" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || fail "the program $1 is needed$2"
+}
+
+load() {
+    case $github in
+    https://*) curl --proto '=https' --proto-redir '=https' -fsSL -o "$2" "$github/$repository/$1" ;;
+    *) curl -fsSL -o "$2" "$github/$repository/$1" ;;
+    esac
+}
+
+# Loads a release, which anybody can do.
+load_release() {
+    if [ -n "$version" ]; then
+        place=releases/download/v${version#v}
+    else
+        place=releases/latest/download
+    fi
+    load "$place/$file.sha256" "$work/checksum" ||
+        fail "there is no such release. --channel main installs the newest state of the main branch"
+    load "$place/$file" "$work/$file" || fail "the release cannot be loaded"
+    checksum=$(cut -c 1-64 "$work/checksum")
+}
+
+# Loads the newest build of the main branch that passed all checks. GitHub gives
+# it only to users that it knows.
+load_main() {
+    [ -z "$version" ] || fail "a version names a release, so it cannot come from the channel main"
+    need gh " for the channel main. Install it from https://cli.github.com"
+    gh auth token >/dev/null 2>&1 ||
+        fail "the channel main is only for GitHub users. Log in with \`gh auth login\` and try again"
+    actions=repos/$repository/actions
+    run=$(gh api "$actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+        --jq '.workflow_runs[0].id // empty') || fail "GitHub cannot be asked"
+    [ -n "$run" ] || fail "no build of the main branch has passed all checks yet"
+    found=$(gh api "$actions/runs/$run/artifacts?per_page=100" --jq \
+        ".artifacts[] | select(.name == \"$file\" and (.expired | not)) | \"\\(.id) \\(.digest)\"") ||
+        fail "GitHub cannot be asked"
+    [ -n "$found" ] || fail "GitHub stores no build of the newest commit that passed all checks, so the channel main has nothing to install at the moment"
+    gh api "$actions/artifacts/${found%% *}/zip" >"$work/$file" || fail "the build cannot be loaded"
+    checksum=${found##*sha256:}
+}
+
+# In a function, so that nothing runs if only a part of this script arrives.
+main() {
+    repository=fhaefele/cam-recorder
+    # Tests and mirrors have another address.
+    github=${CAM_RECORDER_GITHUB:-https://github.com}
+    channel=stable
+    version=
+    left=$#
+    while [ "$left" -gt 0 ]; do
+        option=$1
+        shift
+        left=$((left - 1))
+        case $option in
+        --channel | --version)
+            [ "$left" -gt 0 ] || fail "$option needs a value"
+            case $option in
+            --channel) channel=$1 ;;
+            --version) version=$1 ;;
+            esac
+            shift
+            left=$((left - 1))
+            ;;
+        --channel=*) channel=${option#*=} ;;
+        --version=*) version=${option#*=} ;;
+        *) set -- "$@" "$option" ;;
+        esac
+    done
+
+    [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] ||
+        fail "this script is for Linux on x86-64. For macOS and Windows, load cam-recorder-viewer from $github/$repository/releases"
+    file=cam-recorder-linux-x86_64.tar.gz
+    need tar ""
+    need sha256sum ""
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    case $channel in
+    stable)
+        need curl ""
+        load_release
+        ;;
+    main) load_main ;;
+    *) fail "the channel $channel does not exist. There are stable and main" ;;
+    esac
+    [ "$(sha256sum <"$work/$file" | cut -c 1-64)" = "$checksum" ] ||
+        fail "the archive does not have the right checksum. Try again"
+    mkdir "$work/release"
+    tar -xzf "$work/$file" -C "$work/release"
+    release=$(echo "$work"/release/*)
+    "$release/cam-recorder-install" install "$release" --channel "$channel" "$@" </dev/null
+}
+
+main "$@"

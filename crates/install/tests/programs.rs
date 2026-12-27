@@ -115,6 +115,144 @@ mod installed {
         String::from_utf8(output.stdout.clone()).unwrap()
     }
 
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
+    const FILE: &str = "cam-recorder-linux-x86_64.tar.gz";
+
+    /// A computer on which nothing is installed yet, with a directory in the place
+    /// of GitHub.
+    struct NewComputer {
+        directory: tempfile::TempDir,
+    }
+
+    impl NewComputer {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            fs::create_dir(directory.path().join("home")).unwrap();
+            Self { directory }
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.directory.path().join(path)
+        }
+
+        fn publish(&self, place: &str, commit: &str) {
+            let place = self.path("fhaefele/cam-recorder/releases").join(place);
+            fs::create_dir_all(&place).unwrap();
+            fs::copy(archive(self.directory.path(), commit), place.join(FILE)).unwrap();
+            fs::write(
+                place.join(format!("{FILE}.sha256")),
+                checksum(&place.join(FILE)),
+            )
+            .unwrap();
+        }
+
+        /// Lets `gh` have a build of the main branch.
+        fn build(&self, commit: &str) {
+            let build = archive(self.directory.path(), commit);
+            let script = format!(
+                "#!/bin/sh\ncase $* in\n'auth token') ;;\n*/runs\\?*) echo 7 ;;\n\
+                 */runs/7/artifacts*) echo '8 sha256:{}' ;;\n\
+                 */artifacts/8/zip) cat '{}' ;;\n*) exit 1 ;;\nesac\n",
+                &checksum(&build)[..64],
+                build.display()
+            );
+            self.gh(&script);
+        }
+
+        fn gh(&self, script: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            let gh = self.path("tools/gh");
+            fs::create_dir_all(gh.parent().unwrap()).unwrap();
+            fs::write(&gh, script).unwrap();
+            fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Runs the script from its standard input, as after a download.
+        fn run(&self, shell: &str, arguments: &[&str]) -> Output {
+            let tools = format!("{}:/usr/bin:/bin", self.path("tools").display());
+            Command::new(shell)
+                .args(["-s", "--", "--non-interactive"])
+                .args(arguments)
+                .stdin(fs::File::open(SCRIPT).unwrap())
+                .env_clear()
+                .env("HOME", self.path("home"))
+                .env("TMPDIR", self.directory.path().join("home"))
+                .env("PATH", tools)
+                .env(
+                    "CAM_RECORDER_GITHUB",
+                    format!("file://{}", self.directory.path().display()),
+                )
+                .output()
+                .unwrap()
+        }
+
+        fn names_in_home(&self) -> Vec<String> {
+            let entries = fs::read_dir(self.path("home")).unwrap();
+            let name = |entry: std::io::Result<fs::DirEntry>| {
+                entry.unwrap().file_name().into_string().unwrap()
+            };
+            entries.map(name).collect()
+        }
+    }
+
+    fn checksum(path: &Path) -> String {
+        text(&Command::new("sha256sum").arg(path).output().unwrap())
+    }
+
+    #[test]
+    fn one_command_installs_on_a_new_computer() {
+        for shell in ["sh", "bash"] {
+            let computer = NewComputer::new();
+            computer.publish("latest/download", "a");
+            computer.publish("download/v0.9.0", "b");
+            computer.build("c");
+            for (arguments, commit, channel) in [
+                (&["--completion", "bash"][..], "a", "stable"),
+                (&["--version", "0.9.0"], "b", "stable"),
+                (&["--version=v0.9.0", "--channel=stable"], "b", "stable"),
+                (&["--channel", "main"], "c", "main"),
+            ] {
+                let done = computer.run(shell, arguments);
+                assert!(text(&done).contains(&commit.repeat(12)), "{done:?}");
+                let settings = ".local/share/cam-recorder-install/settings.json";
+                let settings = computer.path("home").join(settings);
+                let settings = fs::read_to_string(settings).unwrap();
+                assert!(settings.contains(&format!("\"channel\": \"{channel}\"")));
+            }
+            let mut left = computer.names_in_home();
+            left.sort();
+            assert_eq!(left, [".bashrc", ".local"]);
+        }
+    }
+
+    #[test]
+    fn the_script_changes_nothing_if_something_is_wrong() {
+        let computer = NewComputer::new();
+        let refused = |arguments: &[&str], problem: &str| {
+            let error = error(&computer.run("sh", arguments));
+            assert!(error.contains(problem), "{error}");
+            assert!(computer.names_in_home().is_empty(), "{problem}");
+        };
+        refused(&[], "there is no such release");
+        refused(&["--channel", "beta"], "beta does not exist");
+        refused(&["--channel"], "needs a value");
+        refused(
+            &["--channel", "main", "--version", "1.0.0"],
+            "names a release",
+        );
+        computer.gh("#!/bin/sh\nexit 1\n");
+        refused(&["--channel", "main"], "gh auth login");
+        computer.gh("#!/bin/sh\n[ \"$1\" = auth ]\n");
+        refused(&["--channel", "main"], "GitHub cannot be asked");
+        // As before the checks have stored any file.
+        computer.gh("#!/bin/sh\ncase $* in *artifacts*) ;; *) echo 7 ;; esac\n");
+        refused(&["--channel", "main"], "nothing to install at the moment");
+        computer.publish("latest/download", "a");
+        let file = "fhaefele/cam-recorder/releases/latest/download/";
+        fs::write(computer.path(file).join(FILE), "damaged").unwrap();
+        refused(&[], "right checksum");
+    }
+
     #[test]
     fn removing_needs_consent_and_previews_change_nothing() {
         let directory = tempfile::tempdir().unwrap();
