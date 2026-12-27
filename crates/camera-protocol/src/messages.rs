@@ -18,7 +18,11 @@ pub enum ToCameras {
     /// The bytes of [`ImagePool::send_to`](cam_recorder_images::ImagePool::send_to)
     /// follow directly. Answered by [`FromCameras::PoolTaken`]. The process must
     /// not have a pool.
-    TakePool,
+    TakePool {
+        /// The recorder gives each handover another number. The answers repeat it, so that
+        /// none can be taken for that of another handover.
+        handover: u64,
+    },
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
@@ -60,12 +64,18 @@ pub enum ToCameras {
 #[derive(Debug, PartialEq)]
 pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
-    PoolTaken,
+    PoolTaken {
+        handover: u64,
+    },
     Started(Result<QuietBoundaries, CameraError>),
     /// The error means that there was nothing to stop.
     Stopped(Result<CaptureEnd, CameraError>),
-    /// The process has no access to the slots any more.
-    PoolReturned(Result<(), CameraError>),
+    /// The process has no access to the slots any more, unless this is an error.
+    PoolReturned {
+        /// That of the pool which it had, or `None` if it had none.
+        handover: Option<u64>,
+        result: Result<(), CameraError>,
+    },
     AcknowledgementRaised(Result<Switched, CameraError>),
     AcknowledgementLowered(Result<Switched, CameraError>),
     /// The last message. A request that has no answer until then gets none any more. `None`
@@ -655,7 +665,7 @@ impl Error for CameraError {}
 
 wire_enum!(ToCameras {
     1 => Open(request),
-    2 => TakePool,
+    2 => TakePool { handover },
     3 => Grants(grants),
     4 => Start(capture),
     5 => Stop(capture),
@@ -667,10 +677,10 @@ wire_enum!(ToCameras {
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
-    2 => PoolTaken,
+    2 => PoolTaken { handover },
     3 => Started(result),
     4 => Stopped(result),
-    5 => PoolReturned(result),
+    5 => PoolReturned { handover, result },
     6 => AcknowledgementRaised(result),
     7 => AcknowledgementLowered(result),
     8 => Closed(report),

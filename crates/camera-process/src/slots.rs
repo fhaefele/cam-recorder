@@ -11,22 +11,27 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// The image pool of the recorder while this process has it.
 #[derive(Debug, Default)]
 pub struct Slots {
-    pool: Mutex<Option<Arc<CameraPool>>>,
+    /// With the number of its handover.
+    pool: Mutex<Option<(u64, Arc<CameraPool>)>>,
     granted: Condvar,
 }
 
 impl Slots {
-    fn lock(&self) -> MutexGuard<'_, Option<Arc<CameraPool>>> {
+    fn lock(&self) -> MutexGuard<'_, Option<(u64, Arc<CameraPool>)>> {
         // It only ever changes as a whole.
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn current(&self) -> Option<Arc<CameraPool>> {
-        self.lock().clone()
+        self.lock().as_ref().map(|(_, pool)| Arc::clone(pool))
     }
 
-    pub fn set(&self, pool: CameraPool) {
-        *self.lock() = Some(Arc::new(pool));
+    pub fn handover(&self) -> Option<u64> {
+        self.lock().as_ref().map(|&(handover, _)| handover)
+    }
+
+    pub fn set(&self, handover: u64, pool: CameraPool) {
+        *self.lock() = Some((handover, Arc::new(pool)));
     }
 
     /// Ends the access to the memory. No capture may run.
@@ -37,7 +42,7 @@ impl Slots {
     /// Without a pool the grants are discarded. They were sent before the
     /// recorder learned that the pool was given back.
     pub fn add(&self, grants: Vec<Grant>) -> Result<(), InvalidMessage> {
-        if let Some(pool) = &*self.lock() {
+        if let Some((_, pool)) = &*self.lock() {
             for grant in grants {
                 pool.add_grant(grant)?;
             }

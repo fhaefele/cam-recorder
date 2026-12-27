@@ -185,7 +185,7 @@ fn the_pulses_are_not_read_after_a_fault() {
     }
     std::thread::sleep(15 * START.pulse_reading_interval);
     let readings = readings_until(&mut recorder, ToCameras::ReturnPool, |message| {
-        matches!(message, FromCameras::PoolReturned(_))
+        matches!(message, FromCameras::PoolReturned { .. })
     });
     // One can have been under way.
     assert!(readings <= 1, "{readings}");
@@ -440,7 +440,11 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
     );
     recorder.send(ToCameras::ReturnPool);
     let running = refused("a capture is running");
-    assert_eq!(recorder.next(), FromCameras::PoolReturned(running));
+    let returned = FromCameras::PoolReturned {
+        handover: Some(1),
+        result: running,
+    };
+    assert_eq!(recorder.next(), returned);
 
     let (_, second) = stop(&mut recorder, &pool);
     assert_eq!(second.acquisition_stopped, Ok(()));

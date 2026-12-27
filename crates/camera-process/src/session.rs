@@ -145,16 +145,16 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 }
                 continue;
             }
-            Ok(Some(ToCameras::TakePool)) => {
+            Ok(Some(ToCameras::TakePool { handover })) => {
                 if shared.slots.current().is_some() {
                     return wrong(&"image slots arrived before the previous ones were returned");
                 }
                 match CameraPool::receive_from(socket) {
-                    Ok(pool) => shared.slots.set(pool),
+                    Ok(pool) => shared.slots.set(handover, pool),
                     Err(error) => return wrong(&error),
                 }
                 shared.out.contact().received_pool(Instant::now());
-                shared.out.send(FromCameras::PoolTaken);
+                shared.out.send(FromCameras::PoolTaken { handover });
                 continue;
             }
             // It has told the contact everything that it says.
@@ -229,7 +229,10 @@ impl<D: CameraDriver> Session<D> {
                     "the request to stop the capture before has no answer yet",
                 ))),
                 Work::Stop(request) => FromCameras::Stopped(self.stop(request)),
-                Work::ReturnPool => FromCameras::PoolReturned(self.return_pool()),
+                Work::ReturnPool => FromCameras::PoolReturned {
+                    handover: self.shared.slots.handover(),
+                    result: self.return_pool(),
+                },
                 Work::Close | Work::End => break,
             };
             self.shared.out.send(answer);

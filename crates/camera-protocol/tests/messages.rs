@@ -61,7 +61,7 @@ fn to_cameras() -> Vec<ToCameras> {
             .into(),
             front_gpio_board_index: 3,
         }),
-        ToCameras::TakePool,
+        ToCameras::TakePool { handover: 31 },
         ToCameras::Grants(vec![grant(1), grant(2)]),
         ToCameras::Start(StartCapture {
             group_limit: Duration::from_millis(43),
@@ -152,7 +152,7 @@ fn from_cameras() -> Vec<FromCameras> {
         FromCameras::Opened(Err(CameraError::CamerasMissing {
             missing: vec!["left".to_owned(), "right".to_owned()],
         })),
-        FromCameras::PoolTaken,
+        FromCameras::PoolTaken { handover: 32 },
         FromCameras::Started(Ok(boundaries())),
         FromCameras::Stopped(Ok(CaptureEnd {
             boundaries: boundaries(),
@@ -161,7 +161,10 @@ fn from_cameras() -> Vec<FromCameras> {
             has_last_counters: true,
             acquisition_stopped: Ok(()),
         })),
-        FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
+        FromCameras::PoolReturned {
+            handover: Some(33),
+            result: Err(CameraError::NotPossibleNow("capturing".to_owned())),
+        },
         FromCameras::AcknowledgementRaised(Ok(switched)),
         FromCameras::AcknowledgementLowered(Err(CameraError::SettingDiffers {
             camera: Some(CameraName::Camera3),
@@ -305,7 +308,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (8, 1_706_913_863_618_406_681, 11_913_946_655_753_914_239),
+        (8, 5_098_490_879_598_501_257, 17_484_516_015_449_262_955),
         "{structure}"
     );
 }

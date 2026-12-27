@@ -125,7 +125,10 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
         );
         pool.reclaim_granted();
         recorder.send(ToCameras::ReturnPool);
-        assert_eq!(recorder.next(), FromCameras::PoolReturned(Ok(())));
+        let handover = Some(recorder.handovers);
+        let result = Ok(());
+        let returned = FromCameras::PoolReturned { handover, result };
+        assert_eq!(recorder.next(), returned);
         recorder.hand_over(&pool);
     }
     close(recorder);
@@ -383,7 +386,10 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
         FromCameras::Opened(Err(CameraError::NotPossibleNow(text)))
         | FromCameras::Started(Err(CameraError::NotPossibleNow(text)))
         | FromCameras::Stopped(Err(CameraError::NotPossibleNow(text)))
-        | FromCameras::PoolReturned(Err(CameraError::NotPossibleNow(text)))
+        | FromCameras::PoolReturned {
+            handover: Some(2),
+            result: Err(CameraError::NotPossibleNow(text)),
+        }
         | FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(text)))
         | FromCameras::AcknowledgementLowered(Err(CameraError::NotPossibleNow(text))) => text,
         other => panic!("unexpected {other:?}"),
@@ -424,8 +430,13 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
         error.to_string(),
         "the image slots do not fit the applied settings"
     );
-    recorder.send(ToCameras::ReturnPool);
-    assert_eq!(recorder.next(), FromCameras::PoolReturned(Ok(())));
+    // The second time there is none.
+    for handover in [Some(1), None] {
+        recorder.send(ToCameras::ReturnPool);
+        let result = Ok(());
+        let returned = FromCameras::PoolReturned { handover, result };
+        assert_eq!(recorder.next(), returned);
+    }
 
     let pool = pool(request.slot_layout(&opened.applied).unwrap(), 4);
     recorder.hand_over(&pool);
@@ -645,7 +656,7 @@ fn conversation() -> impl Strategy<Value = Vec<u8>> {
             3 => ToCameras::ReturnPool,
             4 => ToCameras::PulseAcknowledgement { length: QUIET },
             5 => ToCameras::LowerAcknowledgement,
-            6 => ToCameras::TakePool,
+            6 => ToCameras::TakePool { handover: 1 },
             7 => ToCameras::Alive { read: 0 },
             _ => ToCameras::Grants(vec![]),
         };
