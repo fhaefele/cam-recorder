@@ -256,6 +256,25 @@ fn until(page: &mut Page, state: &str) {
 }
 
 #[test]
+fn a_slow_camera_close_never_leaves_the_page_armed() {
+    let mut rig = configured("port = 0");
+    rig.script.faults.push(PlannedFault::new(
+        Step::Close,
+        Fault::Slow(Duration::from_secs(1)),
+    ));
+    let child = rig.start();
+    let mut page = watch(&rig);
+    until(&mut page, "armed");
+    signal(&child, Signal::INT);
+    rig.wait_on_board(|board| board.has_begun(Step::Close));
+    page.ask();
+    assert_eq!(page.state["status"]["state"], "stopping");
+    assert_eq!(page.state["is_over"], false);
+    assert!(!rig.board().closed);
+    rig.finish(child, 0);
+}
+
+#[test]
 fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
     drop(TcpListener::bind("127.0.0.1:0").unwrap());
     let rig = configured("port = 0");

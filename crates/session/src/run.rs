@@ -45,6 +45,9 @@ pub trait EventSink {
     /// `finished` is when the camera process completed the copy, before delivery.
     fn offer(&mut self, _images: &ImageLease, _finished: MonotonicNanos) {}
 
+    /// Announce the end of capture before waiting for the camera process to exit.
+    fn retiring(&mut self, _disposition: Disposition) {}
+
     /// Update the display even in the absence of events. Its failure is only a warning.
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
         None
@@ -256,6 +259,7 @@ impl<S: EventSink> Session<S> {
             let reason = format!("internal error: {}", message(&*panic));
             self.core.camera_failed(&reason, false, now());
         }
+        self.sink.retiring(self.core.disposition);
         let mut end = process.finish();
         if let Some(failure) = &end.failure
             && !self.core.camera_lost()

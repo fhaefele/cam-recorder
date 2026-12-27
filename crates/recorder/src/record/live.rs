@@ -10,6 +10,7 @@ use cam_recorder_events::{
 use cam_recorder_images::ImageLease;
 use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
 use cam_recorder_requests::Step;
+use cam_recorder_session::Disposition;
 use std::{
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -209,19 +210,46 @@ impl Live {
             Phase::Stopping(_) => "stopping",
         };
         self.changed = true;
+        if matches!(
+            event,
+            EventBody::ShutdownRequested(_) | EventBody::RecoveryStarted(_)
+        ) {
+            self.report();
+        }
+    }
+
+    fn report(&mut self) {
+        if let Some(started) = &mut self.started {
+            started.reporter.report(self.status.clone());
+            self.last = Some(Instant::now());
+            self.changed = false;
+        }
+    }
+
+    /// The next turn can be a long time away. A lost camera process might not
+    /// have supplied a shutdown event at all.
+    pub fn retiring(&mut self, disposition: Disposition) {
+        self.guard(|live| {
+            live.status.state = match disposition {
+                Disposition::Recovering => "recovering",
+                _ if live.status.publishing > 0 => "saving",
+                _ if matches!(live.phase, Phase::Stopping(StopReason::TerminalClosed)) => {
+                    "terminal closed"
+                }
+                _ => "stopping",
+            };
+            live.report();
+        });
     }
 
     pub fn update(&mut self) -> Option<PreviewFailure> {
         self.guard(|live| {
-            let Some(started) = &mut live.started else {
-                return;
-            };
             if live.changed && live.last.is_none_or(|last| last.elapsed() >= INTERVAL) {
-                started.reporter.report(live.status.clone());
-                live.last = Some(Instant::now());
-                live.changed = false;
+                live.report();
             }
-            live.failure = started.feed.take_failure();
+            if let Some(started) = &mut live.started {
+                live.failure = started.feed.take_failure();
+            }
         });
         self.failure.take()
     }

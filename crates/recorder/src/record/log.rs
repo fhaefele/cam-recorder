@@ -220,6 +220,10 @@ impl EventSink for &mut Log<'_> {
         self.live.offer(images, finished);
     }
 
+    fn retiring(&mut self, disposition: cam_recorder_session::Disposition) {
+        self.live.retiring(disposition);
+    }
+
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
         self.live.update()
     }
