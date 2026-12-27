@@ -101,6 +101,7 @@ fn from_cameras() -> Vec<FromCameras> {
         earlier: Some(reading(3)),
         later: reading(4),
         is_complete: true,
+        is_none_on_its_way: false,
     };
     let failed = || FailedImage {
         number: Some(17),
@@ -406,7 +407,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (9, 10_670_433_933_210_818_293, 11_512_826_385_255_463_533),
+        (10, 1_811_020_518_729_949_165, 17_523_170_148_875_370_483),
         "{structure}"
     );
 }
@@ -504,19 +505,23 @@ fn only_two_equal_readings_without_waiting_images_are_settled() {
             (CameraName::Camera2, Deliveries { received, queued }),
         ]),
     };
-    let boundaries = |earlier, later, is_complete| QuietBoundaries {
-        earlier,
-        later,
-        is_complete,
-    };
-    let settled = |earlier, later| boundaries(earlier, later, true).settled();
+    let boundaries =
+        |earlier, later, [is_complete, is_none_on_its_way]: [bool; 2]| QuietBoundaries {
+            earlier,
+            later,
+            is_complete,
+            is_none_on_its_way,
+        };
+    let settled = |earlier, later| boundaries(earlier, later, [true; 2]).settled();
     let twice = |reading: BoundaryReading| settled(Some(reading.clone()), reading);
     let error = || CameraError::Failed("unreadable".to_owned());
 
     let quiet = reading(Ok(40), 9, Ok(0));
     assert!(twice(quiet.clone()));
     assert!(!settled(None, quiet.clone()));
-    assert!(!boundaries(Some(quiet.clone()), quiet.clone(), false).settled());
+    for known in [[false, true], [true, false]] {
+        assert!(!boundaries(Some(quiet.clone()), quiet.clone(), known).settled());
+    }
     for later in [reading(Ok(41), 9, Ok(0)), reading(Ok(40), 10, Ok(0))] {
         assert!(!settled(Some(quiet.clone()), later));
     }

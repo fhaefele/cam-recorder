@@ -198,7 +198,8 @@ fn whole_session(process: &mut CameraProcess<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
-const STEPS: [(Step, Operation); 9] = [
+/// The steps in which only the recorder notices a hang.
+const STEPS: [(Step, Operation); 7] = [
     (Step::Open, Operation::Open),
     (Step::StartAcquisition, Operation::Start),
     (Step::StartTriggers, Operation::Start),
@@ -210,23 +211,31 @@ const STEPS: [(Step, Operation); 9] = [
         Operation::DeliverGroup,
     ),
     (Step::RaiseAcknowledgement, Operation::RaiseAcknowledgement),
-    (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
-    (Step::StopTriggers, Operation::Stop),
     (Step::StopAcquisition, Operation::Stop),
     (Step::Close, Operation::Close),
 ];
+/// The camera process limits these itself.
+const SWITCHING_OFF: [(Step, Operation); 2] = [
+    (Step::LowerAcknowledgement, Operation::LowerAcknowledgement),
+    (Step::StopTriggers, Operation::Stop),
+];
 
 /// Runs a session for each step with this fault in it, all at the same time.
-fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, Exit)) {
-    let tests = STEPS.map(|(step, operation)| {
-        let fault = fault.clone();
+fn with_fault_at_each_step(
+    steps: impl IntoIterator<Item = (Step, Operation)>,
+    fault: Fault,
+    limits: &Limits,
+    check: fn(Operation, Option<Failure>, Exit),
+) {
+    let tests = steps.into_iter().map(|(step, operation)| {
+        let (fault, limits) = (fault.clone(), limits.clone());
         std::thread::spawn(move || {
             let bench = Bench::new();
             let script = Script {
                 faults: vec![PlannedFault::new(step, fault)],
                 ..bench.script()
             };
-            let mut supervisor = bench.supervisor(simulated(script), short_limits());
+            let mut supervisor = bench.supervisor(simulated(script), limits);
             let mut process = supervisor.start().unwrap();
             let failure = whole_session(&mut process).err();
             let id = process.id().to_string();
@@ -241,7 +250,7 @@ fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, E
             assert_cleaned_up(&bench, &mut supervisor);
         })
     });
-    for test in tests {
+    for test in tests.collect::<Vec<_>>() {
         test.join().unwrap();
     }
 }
@@ -249,15 +258,27 @@ fn with_fault_at_each_step(fault: Fault, check: fn(Operation, Option<Failure>, E
 /// Acceptance: a hanging call ends in a kill and an unknown state of the outputs.
 #[test]
 fn a_call_that_hangs_at_any_step_ends_in_a_kill() {
-    with_fault_at_each_step(Fault::Hang, |operation, failure, exit| {
+    let limits = short_limits();
+    with_fault_at_each_step(STEPS, Fault::Hang, &limits, |operation, failure, exit| {
         assert_eq!(failure, Some(Failure::TimedOut(operation)));
         assert_eq!(exit, Exit::Signal(9));
     });
 }
 
+/// It does not need the recorder for that.
+#[test]
+fn a_process_that_cannot_switch_an_output_off_says_so_at_its_end() {
+    let limits = long_limits();
+    with_fault_at_each_step(SWITCHING_OFF, Fault::Hang, &limits, |_, failure, exit| {
+        assert_eq!(failure, Some(Failure::Ended));
+        assert_eq!(exit, Exit::Reason(ExitReason::OutputsUnknown));
+    });
+}
+
 #[test]
 fn a_crash_at_any_step_is_reported() {
-    with_fault_at_each_step(Fault::Crash, |operation, failure, exit| {
+    let (steps, limits) = (STEPS.into_iter().chain(SWITCHING_OFF), short_limits());
+    with_fault_at_each_step(steps, Fault::Crash, &limits, |operation, failure, exit| {
         assert_eq!(failure, Some(Failure::Ended), "{operation:?}");
         assert_eq!(exit, Exit::Signal(6));
     });
@@ -417,6 +438,33 @@ fn the_cameras_end_themselves_if_the_recorder_hangs() {
     }
 }
 
+/// Until the answer to the stop, the recorder does not know that the pulses are off.
+#[test]
+fn the_cameras_end_themselves_if_the_recorder_hangs_during_a_stop() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(Step::StopAcquisition, Fault::Hang)],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 40, START).unwrap();
+    group(&mut process).unwrap();
+    process.pulse_acknowledgement(FOREVER).unwrap();
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    process.stop_capture(STOP).unwrap();
+    bench.wait_for_board("the stop", |board| board.has_begun(Step::StopAcquisition));
+    // From here on the recorder does nothing.
+    let id = process.id().to_string();
+    eventually("the end of the camera process", || {
+        has_ended(&id).then_some(())
+    });
+    assert!(bench.board().is_safe());
+    // The call that hangs keeps it from its usual end.
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::Hung));
+}
+
 #[test]
 fn a_recorder_that_is_busy_for_seconds_gets_everything_afterwards() {
     let bench = Bench::new();
@@ -495,6 +543,48 @@ fn the_exit_reason_counts_more_than_the_report() {
         let end = supervisor.start().unwrap().finish();
         assert_eq!((end.exit, end.outputs), (Exit::Reason(reason), outputs));
         assert_eq!(supervisor.settle().is_some(), outputs == Outputs::Unknown);
+    }
+}
+
+/// Nobody knows then in which state the outputs are.
+#[test]
+fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
+    let bench = Bench::new();
+    let file = bench.path("messages");
+    let hello = Hello::of_this_process().into_bytes();
+    let report = |acknowledgement_low| {
+        let report = ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low,
+            released: Ok(()),
+        };
+        encode(FromCameras::CleanedUp(report)).unwrap()
+    };
+    let safe = report(Ok(()));
+    let unsafe_one = report(Err(CameraError::Failed("still high".to_owned())));
+    let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
+    for (messages, reason, is_safe) in [
+        (vec![&safe], finished, true),
+        (vec![&safe], unknown, false),
+        (vec![&safe, &unsafe_one], finished, false),
+        (vec![&safe, &safe], finished, false),
+    ] {
+        fs::write(&file, hello).unwrap();
+        let cleaned: Vec<u8> = messages.into_iter().flatten().copied().collect();
+        fs::write(bench.path("cleaned"), cleaned).unwrap();
+        // The first process ends without a word about the outputs.
+        let script = format!(
+            r#"cat "$0" >&0; case "$1" in serve) exit {};; *) cat "$(dirname "$0")/cleaned" >&0; exit {};; esac"#,
+            ExitReason::OutputsUnknown.code(),
+            reason.code()
+        );
+        let mut supervisor = bench.supervisor(shell(&script, &file), long_limits());
+        assert_eq!(
+            supervisor.start().unwrap().finish().outputs,
+            Outputs::Unknown
+        );
+        let end = supervisor.settle().unwrap();
+        assert_eq!(end.outputs_are_safe(), is_safe, "{end:?}");
     }
 }
 
@@ -591,6 +681,26 @@ fn a_recorder_may_pause_after_a_start() {
             other => panic!("unexpected {other:?}"),
         };
     }
+}
+
+/// The pause may be as long as the slots last, and not only as long as one message has slots.
+#[test]
+fn all_slots_that_a_pause_needs_are_granted_with_the_start() {
+    let bench = Bench::new();
+    let script = Script {
+        pace: Pace::RealTime,
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(2), 2500, START).unwrap();
+    assert_eq!(process.pool().unwrap().usage().granted, 2500);
+    // More than 1000 pulses.
+    std::thread::sleep(Duration::from_secs(6));
+    for pulse in 1..=1100 {
+        assert_group(&group(&mut process).unwrap(), pulse);
+    }
+    assert_eq!(process.finish().outputs, Outputs::Safe);
 }
 
 /// A slot that the recorder has freed since its last event counts as well.

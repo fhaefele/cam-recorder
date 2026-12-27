@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, Hello, Inventory, encode,
+    CameraError, Discovery, ExitReason, FromCameras, Hello, Inventory, ReleaseReport, encode,
 };
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step, inventory};
 use cam_recorder_camera_supervisor::{DiscoverError, Limits, Outputs, StartError};
@@ -120,4 +120,37 @@ fn only_the_answer_to_a_search_is_one() {
     let error = supervisor.discover().unwrap_err();
     let started = matches!(error, DiscoverError::Start(StartError::NoAnswer { .. }));
     assert!(started, "{error}");
+}
+
+/// Whatever it has found, the state of the outputs is unknown then.
+#[test]
+fn a_search_that_contradicts_itself_is_no_answer() {
+    let found = |released| {
+        let found = Ok(inventory());
+        encode(FromCameras::Found(Discovery { found, released })).unwrap()
+    };
+    let safe = found(Some(ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    }));
+    let untouched = found(None);
+    let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
+    for (messages, reason, is_answer) in [
+        (vec![&safe], finished, true),
+        (vec![&safe], unknown, false),
+        (vec![&untouched], unknown, false),
+        (vec![&safe, &untouched], finished, false),
+    ] {
+        let bench = Bench::new();
+        let answer = bench.path("answer");
+        let mut bytes = Hello::of_this_process().into_bytes().to_vec();
+        bytes.extend(messages.into_iter().flatten());
+        std::fs::write(&answer, bytes).unwrap();
+        let script = format!("cat \"$0\" >&0; exit {}", reason.code());
+        let mut supervisor = bench.supervisor(shell(&script, &answer), long_limits());
+        let result = supervisor.discover();
+        assert_eq!(result.is_ok(), is_answer, "{result:?}");
+        assert_eq!(supervisor.settle().is_some(), !is_answer);
+    }
 }

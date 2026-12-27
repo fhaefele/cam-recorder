@@ -9,8 +9,8 @@ use crate::{Discovery, MonotonicNanos, wire_enum, wire_struct};
 /// What the recorder sends.
 ///
 /// Each kind of request has at most one answer outstanding. Another one of the same
-/// kind before the answer ends the process. `Grants`, `LowerAcknowledgement` and
-/// `Alive` have none.
+/// kind before the answer ends the process. A `Start` before the answer to a `Stop` is
+/// refused. `Grants`, `LowerAcknowledgement` and `Alive` have none.
 #[derive(Debug, PartialEq)]
 pub enum ToCameras {
     /// Answered by [`FromCameras::Opened`]. A process can do this once.
@@ -42,7 +42,9 @@ pub enum ToCameras {
     /// Ends the current pulse early. It has no answer of its own, and does nothing
     /// if the pulse has ended in the meantime.
     LowerAcknowledgement,
-    /// Ends everything. Answered by [`FromCameras::Closed`], the last message.
+    /// Ends everything. Answered by [`FromCameras::Closed`], the last message. The
+    /// acknowledgement is lowered at once and not raised any more, also while a request from
+    /// before is still being done.
     Close,
     /// The sign of life of the recorder, at least once per second from the
     /// [`Hello`](crate::Hello) to the last message, whatever else it does. The process
@@ -85,8 +87,9 @@ pub enum FromCameras {
     /// The front input is not read any more.
     InputFailed(CameraError),
     /// No further group arrives until the next start. The process stops the pulses
-    /// right after this message, and the end of the capture still has all counts. A
-    /// capture that fails before [`Self::Started`] is an error of the start instead.
+    /// right after this message, or ends if that takes too long. The end of the capture
+    /// still has all counts. A capture that fails before [`Self::Started`] is an error of
+    /// the start instead.
     ///
     /// The front input and the pulses are not read any more either, and only their last
     /// readings can still follow. So the recorder may take as long as it needs until it
@@ -241,17 +244,18 @@ pub struct StartCapture {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopCapture {
-    /// When to give up waiting for equal readings.
+    /// When to give up waiting for [settled](QuietBoundaries::settled) readings.
     ///
     /// The last pair of readings can begin at its end, and afterwards the threads of the
-    /// capture have one more second to end. So the answer can take this limit, one
+    /// capture have one more second to end, also if one of them hangs that only reads
+    /// something. So the answer can take this limit, one
     /// [quiet time](StartCapture::quiet) and a second, and the time to switch the pulses
     /// off and to read the counts.
     pub limit: Duration,
 }
 
 /// Two readings with stopped pulses. If they are [settled](Self::settled), every
-/// pulse before has been answered or never will be.
+/// pulse before has been answered or most probably never will be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuietBoundaries {
     /// `None` if the process had to end before it could read again.
@@ -261,12 +265,30 @@ pub struct QuietBoundaries {
     /// At a stop it comes after the last group was sent. `false` if the capture still
     /// had an image in hand when the time was over, and then the counts are not final.
     pub is_complete: bool,
+    /// Whether each camera has as many images as pulses were counted since the start, with
+    /// those that cannot be used and those that the driver lost, or
+    /// [`Self::LATEST_IMAGE`] has passed since the pulses were stopped.
+    pub is_none_on_its_way: bool,
 }
 
 impl QuietBoundaries {
-    /// Whether the readings are complete and equal, and no image waits.
+    /// How long an image may take after the last pulse if it is missing. The transfer takes
+    /// some milliseconds.
+    ///
+    /// A [limit](StopCapture::limit) that is shorter cannot give settled counts if a camera
+    /// has skipped a pulse.
+    pub const LATEST_IMAGE: Duration = Duration::from_millis(500);
+
+    /// Whether the readings are complete and equal, no image waits, and none is on its way.
+    ///
+    /// This proves that the counts are final: whoever compares them with the pulses can
+    /// rely on the result. It does not say that they are equal. If images are missing, the
+    /// cameras skipped these pulses, unless a transfer took longer than
+    /// [`Self::LATEST_IMAGE`]. Nothing would show that one, and its image is lost when the
+    /// acquisition stops.
     pub fn settled(&self) -> bool {
         self.is_complete
+            && self.is_none_on_its_way
             && self.earlier.as_ref() == Some(&self.later)
             && self.later.pulse_count.is_ok()
             && self
@@ -309,8 +331,9 @@ pub struct CaptureEnd {
     pub boundaries: QuietBoundaries,
     /// Images since the start that the driver discarded, read after the last one.
     pub lost: BTreeMap<CameraName, Result<u64, CameraError>>,
-    /// An error also if the capture could not be ended in time. It counts as running
-    /// then, and another request to stop tries again.
+    /// An error also if the capture could not be ended in time. After any error it counts as
+    /// running, so no other one can start, and another request to stop tries again. The
+    /// counts stay the same if they were [complete](QuietBoundaries::is_complete).
     pub acquisition_stopped: Result<(), CameraError>,
     /// What each camera counted from before the first pulse until after the last image,
     /// one entry for each of its counters. An error is a reason why nothing is known.
@@ -762,6 +785,7 @@ wire_struct!(QuietBoundaries {
     earlier,
     later,
     is_complete,
+    is_none_on_its_way,
 });
 wire_struct!(BoundaryReading {
     pulse_count,
