@@ -19,6 +19,8 @@ tar.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["process"] }
+semver.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

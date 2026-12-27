@@ -45,9 +45,13 @@ pub use choices::{Channel, Shell};
 #[cfg(target_os = "linux")]
 mod commands;
 #[cfg(target_os = "linux")]
+mod computer;
+#[cfg(target_os = "linux")]
 mod disk;
 #[cfg(target_os = "linux")]
 mod error;
+#[cfg(target_os = "linux")]
+mod github;
 #[cfg(target_os = "linux")]
 mod installation;
 #[cfg(target_os = "linux")]

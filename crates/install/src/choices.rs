@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum Channel {
     /// The published releases
     Stable,
-    /// The newest state of the main branch that passed all checks
+    /// The newest state of the main branch that passed all checks. Needs the
+    /// program gh, logged in to GitHub
     Main,
 }
 

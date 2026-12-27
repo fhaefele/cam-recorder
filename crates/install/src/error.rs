@@ -33,6 +33,16 @@ pub enum Error {
     /// The installed version has a program that the release lacks.
     MissingProgram(String),
     CameraProgramNeeded,
+    /// GitHub has no suitable build or cannot be asked.
+    Online(String),
+    /// Something that was asked for makes no sense for this installation.
+    Choice(String),
+    CameraBuild(String),
+    /// The startup file of a shell cannot be changed.
+    ShellFile {
+        path: PathBuf,
+        problem: String,
+    },
     /// The name of a command belongs to somebody else.
     ForeignCommand {
         path: PathBuf,
@@ -121,6 +131,13 @@ impl fmt::Display for Error {
                  new one. Build it from the source of the release and pass it with \
                  --camera-program, or pass --without-camera-program",
             ),
+            Self::Online(problem) | Self::Choice(problem) => f.write_str(problem),
+            Self::CameraBuild(problem) => {
+                write!(f, "the camera program cannot be built: {problem}")
+            }
+            Self::ShellFile { path, problem } => {
+                write!(f, "{} cannot be changed: {problem}", path.display())
+            }
             Self::ForeignCommand { path, owner } => write!(
                 f,
                 "{} belongs to {owner}. Choose another directory for the commands with \

@@ -30,10 +30,19 @@ pub(crate) enum Failure {
 /// Runs a program that gets no input, in a process group of its own. On the time
 /// limit, everything that it started ends with it.
 pub(crate) fn run(command: &mut Command, limit: Duration) -> Result<Finished, Failure> {
+    run_into(command, Stdio::piped(), limit)
+}
+
+/// Like [`run`], but what the program prints goes to `output`.
+pub(crate) fn run_into(
+    command: &mut Command,
+    output: Stdio,
+    limit: Duration,
+) -> Result<Finished, Failure> {
     let deadline = Instant::now() + limit;
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(output)
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = start(command, deadline).map_err(Failure::Start)?;
@@ -41,11 +50,14 @@ pub(crate) fn run(command: &mut Command, limit: Duration) -> Result<Finished, Fa
     let errors = child.stderr.take().map(collect);
     let mut read = |text: Option<Receiver<String>>| {
         let left = deadline.saturating_duration_since(Instant::now());
-        text.and_then(|text| text.recv_timeout(left).ok())
-            .ok_or_else(|| {
+        match text.map(|text| text.recv_timeout(left)) {
+            None => Ok(String::new()),
+            Some(Ok(text)) => Ok(text),
+            Some(Err(_)) => {
                 end(&mut child);
-                Failure::Late
-            })
+                Err(Failure::Late)
+            }
+        }
     };
     let (output, errors) = (read(output)?, read(errors)?);
     loop {
