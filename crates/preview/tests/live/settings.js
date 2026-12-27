@@ -71,13 +71,13 @@
     }
     if (request === 'release') state.controller = null;
     if (request === 'unlock') state.phase = 'Unlocked';
-    const target = request['edit-region'];
-    if (target || request === 'end-region-edit') {
+    const previewCamera = request['edit-region'];
+    if (previewCamera || request === 'end-region-edit') {
       state.phase = 'ChangingPreview';
       state.cameras = {state: 'Changing'};
       window.finishRegion = () => {
         state.phase = 'Unlocked';
-        state.cameras = target ? {state: 'Previewing', camera: target} : {state: 'Verified'};
+        state.cameras = previewCamera ? {state: 'Previewing', camera: previewCamera} : {state: 'Verified'};
         advance();
       };
     }
