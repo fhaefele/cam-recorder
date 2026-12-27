@@ -1225,6 +1225,25 @@ fn recurring_camera_advice_is_reported_in_its_own_acquisition() {
         done.outcome.notices
     );
     for acquisition in 1..=16 {
+        let counts = format!("this session ({acquisition} in a row)");
+        let warnings: Vec<_> = done
+            .events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Notice(n)
+                    if event.acquisition_index.get() == acquisition
+                        && n.message.contains("Faults in ") =>
+                {
+                    Some(&n.message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("SYN-1"), "{warnings:?}");
+        assert!(warnings[0].contains(&counts), "{warnings:?}");
+        assert!(warnings[0].contains(&format!("Faults in {acquisition} ")));
+        assert!(warnings[0].contains("cable, connector and port"));
         for advice in ["a second time", "SYN-0 did not confirm", "shorter exposure"] {
             assert!(
                 done.events.iter().any(|event| {

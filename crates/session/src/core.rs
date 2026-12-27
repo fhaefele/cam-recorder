@@ -155,6 +155,8 @@ pub(crate) struct Core {
 
     /// The faults of this acquisition, each once.
     faults: Vec<Fault>,
+    /// One counter per configured camera, in the fixed order of cameras.ids.
+    camera_faults: Vec<faults::CameraFaults>,
     /// Last acquisition for which we logged a shutdown request. A process loss closes
     /// the gate earlier, while its queued events still have to be judged.
     shutdown_requested: Option<NonZeroU64>,
@@ -201,6 +203,7 @@ impl Core {
         Ok(Self {
             capture: Capture::new(CaptureId(1), &cameras, plan.revision.settings(), now),
             plan,
+            camera_faults: vec![faults::CameraFaults::default(); cameras.ids.len()],
             cameras,
             processes: vec![std::process::id(), camera_process],
             pool_bytes,
