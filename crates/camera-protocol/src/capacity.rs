@@ -6,7 +6,7 @@
 use std::{fmt, fs, io, path::Path};
 
 use cam_recorder_images::ImageShape;
-use cam_recorder_model::CameraName;
+use cam_recorder_model::{CameraName, PixelFormat};
 
 /// What one CXP-12 connection carries at most: 12.5 Gbit/s, of which the 8b/10b code
 /// leaves 80 %. A camera needs a part of it for its own packets, so it always
@@ -50,7 +50,19 @@ impl CameraLimits {
         self.reported_hz() / (1.0 + RATE_MARGIN)
     }
 
+    /// Refuses a rate that the camera cannot deliver, and limits that nobody can use.
     pub fn check(&self, camera: CameraName, frame_rate_hz: f64) -> Result<(), TooMuchData> {
+        for (value, setting) in [
+            (self.sensor_hz, "BslResultingAcquisitionFrameRate"),
+            (self.link_hz, "BslResultingTransferFrameRate"),
+            (self.readout_us, "SensorReadoutTime"),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(TooMuchData(format!(
+                    "{camera} reports the unusable {setting} {value}"
+                )));
+            }
+        }
         let highest_hz = self.highest_rate_hz();
         if frame_rate_hz <= highest_hz {
             return Ok(());
@@ -173,13 +185,15 @@ impl BoardConnection {
         })
     }
 
+    /// The highest rate at which the board can pass on one of each of these images,
+    /// calculated from its documentation.
+    pub fn highest_rate_hz(&self, images: &[ImageShape]) -> f64 {
+        self.current.image_bytes_per_s() / bytes_of(images)
+    }
+
     /// Refuses images that together need more than the board can pass on.
-    pub fn check(
-        &self,
-        images: impl IntoIterator<Item = ImageShape>,
-        frame_rate_hz: f64,
-    ) -> Result<(), TooMuchData> {
-        let bytes: f64 = images.into_iter().map(|shape| shape.bytes() as f64).sum();
+    pub fn check(&self, images: &[ImageShape], frame_rate_hz: f64) -> Result<(), TooMuchData> {
+        let bytes = bytes_of(images);
         let needed = bytes * frame_rate_hz;
         let possible = self.current.image_bytes_per_s();
         if needed <= possible {
@@ -187,17 +201,46 @@ impl BoardConnection {
         }
         let mut text = format!(
             "all cameras together send {:.0} MB/s at {frame_rate_hz} Hz, but the frame grabber \
-             passes on at most {:.0} MB/s over PCIe {}, which is enough for {:.1} Hz",
+             passes on at most {:.0} MB/s over PCIe {}, which is enough for about {:.1} Hz. {}",
             needed / 1e6,
             possible / 1e6,
             self.current,
-            round_down(possible / bytes, 10.0),
+            round_down(self.highest_rate_hz(images), 10.0),
+            advice(images),
         );
         if let Some(warning) = self.warning() {
             text = format!("{text}; {warning}");
         }
         Err(TooMuchData(text))
     }
+}
+
+fn bytes_of(images: &[ImageShape]) -> f64 {
+    images.iter().map(|shape| shape.bytes() as f64).sum()
+}
+
+/// What else than a lower rate helps. The board stores 10 and 12 bits alike, so only 8 bits
+/// help everywhere.
+fn advice(images: &[ImageShape]) -> &'static str {
+    if images
+        .iter()
+        .all(|shape| shape.format() == PixelFormat::Mono8)
+    {
+        "A smaller readout region allows more"
+    } else {
+        "A smaller readout region or Mono8 allows more"
+    }
+}
+
+/// Cameras send the bits of a sample without gaps.
+fn bits_on_link(image: ImageShape) -> f64 {
+    let samples = image.width() * image.height();
+    samples as f64 * f64::from(image.format().significant_bits())
+}
+
+/// The rate that no camera can exceed over one CXP-12 connection, calculated.
+pub fn camera_link_rate_hz(image: ImageShape) -> f64 {
+    CAMERA_LINK_BITS_PER_S / bits_on_link(image)
 }
 
 /// Refuses a rate that no camera can send over one CXP-12 connection.
@@ -209,20 +252,17 @@ pub fn check_camera_link(
     image: ImageShape,
     frame_rate_hz: f64,
 ) -> Result<(), TooMuchData> {
-    // Cameras send the bits of a sample without gaps.
-    let format = image.format();
-    let samples = image.width() * image.height();
-    let bits = samples as f64 * f64::from(format.significant_bits());
-    let needed = bits * frame_rate_hz;
+    let needed = bits_on_link(image) * frame_rate_hz;
     if needed <= CAMERA_LINK_BITS_PER_S {
         return Ok(());
     }
     Err(TooMuchData(format!(
         "{camera} sends {:.1} Gbit/s at {frame_rate_hz} Hz, but its CXP-12 connection carries at \
-         most {:.0} Gbit/s, which is enough for {:.1} Hz",
+         most {:.0} Gbit/s, which is enough for about {:.1} Hz. {}",
         needed / 1e9,
         CAMERA_LINK_BITS_PER_S / 1e9,
-        round_down(CAMERA_LINK_BITS_PER_S / bits, 10.0),
+        round_down(camera_link_rate_hz(image), 10.0),
+        advice(&[image]),
     )))
 }
 
@@ -241,7 +281,7 @@ impl std::error::Error for TooMuchData {}
 
 #[cfg(test)]
 mod tests {
-    use cam_recorder_model::{CameraName::Camera3, PixelFormat, PixelFormat::*, ReadoutRegion};
+    use cam_recorder_model::{CameraName::Camera3, PixelFormat::*, ReadoutRegion};
 
     use super::*;
 
@@ -260,7 +300,8 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "camera3 sends 12.0 Gbit/s at 200 Hz, but its CXP-12 connection carries at most 10 \
-             Gbit/s, which is enough for 166.2 Hz"
+             Gbit/s, which is enough for about 166.2 Hz. A smaller readout region or Mono8 \
+             allows more"
         );
     }
 
@@ -274,21 +315,22 @@ mod tests {
         let connected = |current| BoardConnection { current, highest };
         let full = connected(highest);
         assert_eq!(full.warning(), None);
-        full.check([image(2448, 2048, Mono8); 4], 210.0).unwrap();
-        full.check([image(2048, 1536, Mono12); 4], 200.0).unwrap();
+        full.check(&[image(2448, 2048, Mono8); 4], 210.0).unwrap();
+        full.check(&[image(2048, 1536, Mono12); 4], 200.0).unwrap();
         // 1000 x 1000 x 4 bytes at 1630 Hz are 6520 MB/s.
         let small = [image(1000, 1000, Mono8); 4];
-        full.check(small, 1630.0).unwrap();
+        full.check(&small, 1630.0).unwrap();
         assert_eq!(
-            full.check(small, 1631.0).unwrap_err().to_string(),
+            full.check(&small, 1631.0).unwrap_err().to_string(),
             "all cameras together send 6524 MB/s at 1631 Hz, but the frame grabber passes on at \
-             most 6520 MB/s over PCIe 8 GT/s x8, which is enough for 1630.0 Hz"
+             most 6520 MB/s over PCIe 8 GT/s x8, which is enough for about 1630.0 Hz. A \
+             smaller readout region allows more"
         );
         // Half the lanes, and a speed with another line code.
         for (slower, highest_hz) in [(link(8.0, 4), 815.0), (link(5.0, 8), 827.7)] {
             let connection = connected(slower);
-            connection.check(small, highest_hz).unwrap();
-            let error = connection.check(small, highest_hz + 0.5).unwrap_err();
+            connection.check(&small, highest_hz).unwrap();
+            let error = connection.check(&small, highest_hz + 0.5).unwrap_err();
             let warning = connection.warning().unwrap();
             assert!(warning.contains(&format!("PCIe {slower}, but supports 8 GT/s x8")));
             assert!(error.to_string().ends_with(&warning), "{error}");

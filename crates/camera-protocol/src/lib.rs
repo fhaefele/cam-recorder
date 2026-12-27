@@ -45,13 +45,15 @@ mod wire;
 
 pub use buffers::{MOST_IMAGE_BYTES, driver_buffers};
 pub use capacity::{
-    BoardConnection, CameraLimits, PciLink, RATE_MARGIN, TooMuchData, check_camera_link,
+    BoardConnection, CameraLimits, PciLink, RATE_MARGIN, TooMuchData, camera_link_rate_hz,
+    check_camera_link,
 };
 pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, encode, send_all};
 pub use hello::{Hello, VERSION, WrongHello};
 pub use inventory::{
-    CAMERA_MODEL, CameraState, CurrentSettings, Discovery, Fact, FoundCamera, Inventory,
-    SettingRange, SettingRanges, TriggerRouting, check_camera_model,
+    BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, CurrentSettings, Discovery,
+    EXPOSURE_STEP_US, Fact, FoundCamera, Inventory, SettingRange, SettingRanges, TriggerRouting,
+    board_serial, check_camera_model,
 };
 pub use messages::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,

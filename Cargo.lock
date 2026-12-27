@@ -138,9 +138,12 @@ name = "cam-recorder"
 version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-budget",
+ "cam-recorder-camera-protocol",
+ "cam-recorder-camera-supervisor",
  "cam-recorder-cli",
  "cam-recorder-config",
  "cam-recorder-events",
+ "cam-recorder-images",
  "cam-recorder-install",
  "cam-recorder-model",
  "cam-recorder-output",
@@ -428,6 +431,9 @@ name = "cam-recorder-simulated"
 version = "1.0.0-dev"
 dependencies = [
  "cam-recorder",
+ "cam-recorder-camera-protocol",
+ "cam-recorder-camera-simulation",
+ "cam-recorder-camera-supervisor",
  "cam-recorder-config",
  "cam-recorder-events",
  "cam-recorder-model",

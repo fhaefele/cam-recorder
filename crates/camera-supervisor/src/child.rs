@@ -260,9 +260,11 @@ fn separate() -> io::Result<()> {
     setsid()?;
     // Whatever the recorder has open, and did not mark itself, ends here.
     const ALL: libc::c_uint = libc::c_uint::MAX;
+    let mark = libc::CLOSE_RANGE_CLOEXEC as c_int;
     // SAFETY: The call takes no pointer. It only marks descriptors to be closed
-    // by exec, so those that the standard library still needs stay open.
-    let result = unsafe { libc::close_range(3, ALL, libc::CLOSE_RANGE_CLOEXEC as c_int) };
+    // by exec, so those that the standard library still needs stay open. The
+    // libc of the portable build has no function for it.
+    let result = unsafe { libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, ALL, mark) };
     if result == 0 {
         Ok(())
     } else {

@@ -5,6 +5,10 @@
 //! and its recordings like the recorder, but without images. The variable
 //! `SIMULATION` changes what happens, see [`Scenario`].
 //!
+//! With the variable `CAMERA_PROGRAM` it uses that program for its cameras, like the
+//! recorder does. `CAMERA_SCRIPT` is the first argument of it, and `BOARD` a file that
+//! stands for the frame grabber.
+//!
 //! This is a stand-in for the tests of the commands, not a model of a recording
 //! session. Unlike the recorder, its session
 //!
@@ -19,10 +23,11 @@
 mod session;
 
 use cam_recorder::{
-    Board, Camera, Cameras, Capabilities, Comparison, Controls, DiscoveryError, FinishedSession,
-    FrameTriggerCapabilities, GpioRouting, HardwareFindings, Inventory, NumericRange, RecordError,
-    RecordProblem, required_comparisons,
+    Board, Camera, Cameras, Capabilities, Comparison, ConnectedCameras, Controls, DiscoveryError,
+    FinishedSession, FrameTriggerCapabilities, GpioRouting, HardwareFindings, Inventory,
+    NumericRange, RecordError, RecordProblem, Searched, required_comparisons,
 };
+use cam_recorder_camera_supervisor::CameraProgram;
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::RecordStatus;
 use cam_recorder_requests::Keyboard;
@@ -66,10 +71,8 @@ impl Simulated {
             Ok(())
         }
     }
-}
 
-impl Cameras for Simulated {
-    fn inventory(&mut self, camera_output: &mut String) -> Result<Inventory, DiscoveryError> {
+    fn inventory(&self, camera_output: &mut String) -> Result<Inventory, DiscoveryError> {
         self.discover(camera_output)?;
         if self.scenario.has("nothing-connected") {
             return Ok(Inventory::default());
@@ -99,7 +102,7 @@ impl Cameras for Simulated {
     }
 
     fn compare(
-        &mut self,
+        &self,
         session: &LoadedSession,
         camera_output: &mut String,
     ) -> Result<HardwareFindings, DiscoveryError> {
@@ -119,14 +122,8 @@ impl Cameras for Simulated {
             // Everything but the serial number of a camera fits without a value.
             let expected = camera.map_or(json!("synthetic"), |id| json!(id));
             let actual = if passed { json!([expected]) } else { json!([]) };
-            findings.comparisons.push(Comparison {
-                name,
-                expected,
-                actual,
-                passed,
-                exclusive_minimum: None,
-                unit: None,
-            });
+            let comparison = Comparison::new(name, expected, actual, passed);
+            findings.comparisons.push(comparison);
         }
         for (name, camera) in &settings.cameras {
             if !is_missing(&format!("{name}.")) {
@@ -136,6 +133,28 @@ impl Cameras for Simulated {
             }
         }
         Ok(findings)
+    }
+}
+
+/// The scenarios leave the outputs alone.
+fn searched<T>(found: Result<T, DiscoveryError>) -> Searched<T> {
+    Searched {
+        found,
+        outputs: None,
+    }
+}
+
+impl Cameras for Simulated {
+    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory> {
+        searched(Self::inventory(self, camera_output))
+    }
+
+    fn compare(
+        &mut self,
+        session: &LoadedSession,
+        camera_output: &mut String,
+    ) -> Searched<HardwareFindings> {
+        searched(Self::compare(self, session, camera_output))
     }
 
     fn record(
@@ -241,6 +260,16 @@ fn camera(serial: &str, port: u32) -> Camera {
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
+    if let Some(path) = env::var_os("CAMERA_PROGRAM") {
+        let program = CameraProgram {
+            path: path.into(),
+            arguments: env::var_os("CAMERA_SCRIPT").into_iter().collect(),
+            environment: Vec::new(),
+        };
+        let board = env::var_os("BOARD").unwrap_or_default();
+        let mut cameras = ConnectedCameras::with(program, board.into());
+        return cam_recorder::run(&arguments, &mut cameras);
+    }
     let scenario = Scenario(env::var("SIMULATION").unwrap_or_default());
     // Such as a library that has much to do before the process can end.
     let late = scenario.number("late-end-ms").map(Duration::from_millis);

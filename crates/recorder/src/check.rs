@@ -1,12 +1,14 @@
 //! `check`: whether a session could be recorded now.
 
+mod compare;
 mod report;
 mod required;
 
+pub(crate) use compare::compare;
 pub use required::required_comparisons;
 
 use crate::{
-    Cameras,
+    Cameras, Searched,
     session::{broken_timing, load_session},
 };
 use cam_recorder_budget::{MeasureError, ThisMachine, file_size_limit};
@@ -25,11 +27,23 @@ use std::{
     process::ExitCode,
 };
 
-/// Check whether a session could be recorded now, without changing anything
+/// Check whether a session could be recorded now
 ///
 /// Compares the session TOML with the connected hardware, memory, disk space
-/// and access to the recording directory. No camera is started and no setting
-/// is written.
+/// and access to the recording directory. No camera is started and none of its
+/// settings is written.
+///
+/// But looking at the cameras opens the frame grabber, which stops its pulses,
+/// sets its outputs to ground and resets its trigger settings. An exposure below
+/// 121 us can be 121 us afterwards.
+///
+/// The check is refused while this recorder records or searches somewhere else.
+/// Other programs are not noticed: do not run it while the Python recorder or a
+/// tool of Basler uses the frame grabber, because their recording would stop.
+///
+/// The highest frame rate is calculated from the size and format of the images.
+/// Only a camera that already has the settings of the session tells the exact one.
+/// For any other, `record` checks it when it starts.
 ///
 /// Not checked are the front inputs, the acknowledgement output and the
 /// terminal. Only `record` can do that.
@@ -73,6 +87,33 @@ pub struct Comparison {
     pub exclusive_minimum: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<&'static str>,
+    /// Whether `actual` was calculated and not reported by the hardware.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
+    /// Why it does not fit and what helps, or what is still open although it fits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Comparison {
+    /// One without a unit or a note.
+    pub fn new(
+        name: impl Into<String>,
+        expected: impl Into<Value>,
+        actual: impl Into<Value>,
+        passed: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            expected: expected.into(),
+            actual: actual.into(),
+            passed,
+            exclusive_minimum: None,
+            unit: None,
+            estimated: false,
+            note: None,
+        }
+    }
 }
 
 /// The recording directory after trying to use it.
@@ -92,7 +133,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         } else {
             report.text(arguments.verbose, console::style(color))
         };
-        Ok((report.outcome(), text, report.failure().cloned()))
+        Ok((report.outcome(), text, report.problem()))
     });
     if arguments.verbose || !matches!(checked, Ok((Outcome::Ok, ..))) {
         console::show_camera_output(&camera_output);
@@ -112,15 +153,15 @@ fn check<'a>(
     camera_output: &mut String,
 ) -> Result<Report<'a>, Failure> {
     const INTERRUPTED: &str = "Configuration check interrupted before startup";
-    let compared = cameras.compare(session, camera_output);
-    let (hardware, not_found) = match compared.map_err(|error| error.into_failure(INTERRUPTED)) {
-        Ok(hardware) => (hardware, None),
+    // A disk can take long, so it comes before anything that has to be told about the outputs.
+    let (output, disk) = try_output(session.session.directory());
+    let compared = Searched::wait_for(INTERRUPTED, || cameras.compare(session, camera_output));
+    let (hardware, outputs, not_found) = match compared {
+        Ok((hardware, outputs)) => (hardware, outputs, None),
         Err(failure) if failure.outcome == Outcome::Interrupted => return Err(failure),
         // Everything else can still be checked.
-        Err(failure) => (HardwareFindings::default(), Some(failure)),
+        Err(failure) => (HardwareFindings::default(), None, Some(failure)),
     };
-    let directory = session.session.directory();
-    let (output, disk) = try_output(directory);
     let settings = session.session.settings();
     Ok(Report {
         session,
@@ -134,6 +175,7 @@ fn check<'a>(
         broken_timing: broken_timing(session),
         comparisons: hardware.comparisons,
         not_found,
+        outputs,
         output,
     })
 }

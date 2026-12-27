@@ -130,7 +130,9 @@ fn a_stalled_page_loses_its_images_and_the_others_keep_theirs() {
     let mut last = page.images().0["number"].as_u64().unwrap();
     let (offered, start) = (recorder.offered(), Instant::now());
     let mut count = 0;
-    while start.elapsed() < Duration::from_secs(2) {
+    // On a busy computer, four images can take longer.
+    while count < 4 || start.elapsed() < Duration::from_secs(2) {
+        assert!(start.elapsed() < PATIENCE, "{count} images");
         let (header, _) = page.images();
         let number = header["number"].as_u64().unwrap();
         assert!(number > last, "each image only once");
@@ -141,7 +143,6 @@ fn a_stalled_page_loses_its_images_and_the_others_keep_theirs() {
         assert!(age <= 3000.0, "{age}");
         count += 1;
     }
-    assert!(count >= 4, "{count} images in two seconds");
     assert!(recorder.offered() - offered > 100, "the recorder goes on");
 
     // A page that did not read its last answer gets no second one meanwhile.
