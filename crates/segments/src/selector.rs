@@ -227,6 +227,10 @@ impl<H> Selector<H> {
     /// Pass all of them on before the end. The frames of a later one are released,
     /// but it can still show a fault or a contradiction.
     ///
+    /// While pulses run, a group has to follow every capture deadline, also if no camera has
+    /// delivered a frame. Without groups nothing tells how long a segment has waited for
+    /// its proof, and it keeps its slot without a limit.
+    ///
     /// Missing and damaged frames, gaps and wrong pairing are found here. What a
     /// group cannot show is reported with [`fault`](Self::fault). A damaged frame
     /// counts as received, so it has to be in the counts of the end too.
@@ -606,7 +610,8 @@ impl<H> Selector<H> {
     /// A segment is invalid and stays so if nothing has proven it when a group comes
     /// more than [`PulseRun::longest_wait`](cam_recorder_timing::PulseRun::longest_wait)
     /// after its last one. Otherwise it could block the only recording slot for as long
-    /// as the pulses run. During a recovery or a stop, and always after
+    /// as the pulses run. This needs a group after every capture deadline, see
+    /// [`observe`](Self::observe). During a recovery or a stop, and always after
     /// [`stop_generator`](Self::stop_generator), it waits for the counts of the end
     /// instead. So always call [`end_acquisition`](Self::end_acquisition), also if they
     /// cannot be read.
