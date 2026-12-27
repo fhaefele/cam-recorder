@@ -451,6 +451,16 @@ mod tests {
             damaged.remove(index);
             assert!(read(&damaged).is_err(), "removed {index}");
         }
+        for after in [hardware, hardware + 1, hardware + 2] {
+            let mut duplicate = log.clone();
+            let mut changed = log[hardware].clone();
+            changed["cameras"]["SYN-LEFT"]["camera"]["sensor_readout_time_us"] = json!(71.0);
+            duplicate.insert(after + 1, changed);
+            assert!(
+                read(&duplicate).is_err(),
+                "second hardware report after {after}"
+            );
+        }
         let mut wrong = log.clone();
         wrong[hardware]["acquisition_index"] = json!(1);
         assert!(read(&wrong).is_err());

@@ -15,6 +15,9 @@ pub(super) struct Tuning {
     /// A release counts once per recording, after a result.
     pub released: usize,
     clean_stop: bool,
+    /// Older logs can repeat hardware reports. In explicit sessions the
+    /// acquisition must identify exactly one readout for Player alignment.
+    hardware_reports: u8,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -52,6 +55,7 @@ impl Run {
         fits(
             matches!(self.tuning.phase, Phase::Initial | Phase::Locked)
                 && self.cameras == Cameras::Running
+                && self.tuning.hardware_reports <= 1
                 && self.recovery == Recovery::None
                 && self.tuning.released == self.accepted.len(),
         )?;
@@ -149,16 +153,25 @@ impl Tuning {
         self.snapshot == Some(current)
     }
 
-    pub fn hardware(&mut self) -> Result<(), Conflict> {
+    pub fn next_acquisition(&mut self) {
+        self.hardware_reports = 0;
+    }
+
+    pub fn hardware(&mut self) -> bool {
+        self.hardware_reports = self.hardware_reports.saturating_add(1);
+        if matches!(self.phase, Phase::Initial | Phase::Legacy) {
+            return true;
+        }
+        if self.hardware_reports != 1 {
+            return false;
+        }
         if let Phase::Started(restart) = self.phase {
             self.phase = Phase::Hardware(restart);
-        } else {
-            fits(!matches!(
-                self.phase,
-                Phase::Restarting | Phase::Applied | Phase::Refused | Phase::Failed
-            ))?;
         }
-        Ok(())
+        !matches!(
+            self.phase,
+            Phase::Restarting | Phase::Applied | Phase::Refused | Phase::Failed
+        )
     }
 
     pub fn acknowledgement(&mut self) -> Result<(), Conflict> {

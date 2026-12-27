@@ -273,3 +273,23 @@ fn an_open_request_gate_while_tuning_is_a_contradiction_even_during_arming() {
         verify(&run.stop().events, None);
     }
 }
+
+#[test]
+fn an_explicit_acquisition_has_only_one_hardware_description() {
+    let run = tuned();
+    for after in [
+        "hardware-configuration",
+        "acknowledgement-startup",
+        "tuning-locked",
+    ] {
+        let mut lines = run.events.clone();
+        let mut duplicate = run.last("hardware-configuration");
+        duplicate["cameras"]["SYN-LEFT"]["camera"]["sensor_readout_time_us"] = json!(981.0);
+        lines.insert(run.place(after) + 1, duplicate);
+        verify(&lines, None);
+    }
+    let mut legacy = Recorder::new();
+    legacy.open();
+    legacy.emit("hardware-configuration", json!({}));
+    verify(&legacy.stop().events, Some(Outcome::Ok));
+}

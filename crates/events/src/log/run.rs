@@ -266,9 +266,9 @@ impl Run {
                     Some(settings) => settings.has_cameras(&ids),
                     None => *self.hardware.get_or_insert_with(|| ids.clone()) == ids,
                 };
-                self.compare_hardware(facts.acquisition_index, is_same)
+                let confirmed = self.tuning.hardware();
+                self.compare_hardware(facts.acquisition_index, is_same && confirmed)
                     .and(used)
-                    .and(self.tuning.hardware())
             }
             EventBody::AcknowledgementStartup(route) => self
                 .use_cameras()
@@ -424,6 +424,7 @@ impl Run {
     fn advance_acquisition(&mut self, next: NonZeroU64) -> Result<(), Conflict> {
         let expected = self.acquisition.checked_add(1);
         self.acquisition = next;
+        self.tuning.next_acquisition();
         self.cameras = Cameras::Unopened;
         self.is_faulty = false;
         agree(expected == Some(next), Conflict::Acquisition)
