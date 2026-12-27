@@ -818,7 +818,7 @@ impl Tuning {
     pub fn ready(&mut self, id: ActionId, now: HostNanos) -> bool {
         let is_current =
             matches!(self.state, State::Locking { restart: Some(action), .. } if action == id);
-        if !is_current || self.stopping || self.cameras != CameraState::Verified {
+        if !is_current || self.cameras != CameraState::Verified {
             return false;
         }
         self.state = State::Locked { since: now };
@@ -919,8 +919,10 @@ impl Tuning {
     pub fn stop(&mut self) {
         self.stopping = true;
         self.version += 1;
-        if matches!(self.state, State::Draining(_)) {
-            self.finish_operation(OperationState::Cancelled);
+        match &mut self.state {
+            State::Draining(_) => self.finish_operation(OperationState::Cancelled),
+            State::Locking { restart, .. } => *restart = None,
+            _ => {}
         }
     }
 

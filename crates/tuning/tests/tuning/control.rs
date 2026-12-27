@@ -564,7 +564,9 @@ fn a_recorder_that_stops_accepts_nothing_more() {
     let mut rig = Rig::unlocked();
     let restart = rig.begin(Request::Lock);
     rig.tuning.stop();
-    assert!(!rig.tuning.ready(restart.id, HostNanos(9000)));
+    let stopped = rig.tuning.status();
+    end_every_way(&mut rig.tuning, restart.id);
+    assert_eq!(rig.tuning.status(), stopped);
 }
 
 #[test]
