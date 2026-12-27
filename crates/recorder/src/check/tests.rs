@@ -188,3 +188,37 @@ fn the_black_level_range_follows_the_requested_pixel_format() {
         }
     }
 }
+#[test]
+fn an_unknown_pcie_connection_only_warns_but_an_insufficient_one_fails() {
+    let settings = session();
+    let mut found = inventory();
+    let name = "hardware.data_rate_hz";
+    let mut connection = found.connection.take().unwrap();
+    let unknown = comparison(&settings, &found, name);
+    assert!(unknown.passed && unknown.actual.is_null());
+    let note = unknown.note.unwrap();
+    assert!(
+        note.contains("PCIe") && note.contains("slot speed") && note.contains("lane count"),
+        "{note}"
+    );
+    connection.current.lanes = 1;
+    found.connection = Some(connection);
+    assert!(!comparison(&settings, &found, name).passed);
+}
+
+#[test]
+fn a_slow_camera_connection_warns_even_when_the_rate_fits() {
+    let settings = session();
+    let mut found = inventory();
+    found.cameras[0].link = Ok("CXP6_X1".into());
+    let checks = compare(&settings, &found).comparisons;
+    assert!(checks.iter().all(|check| check.passed));
+    let notes: Vec<_> = checks
+        .iter()
+        .filter_map(|check| check.note.as_deref())
+        .collect();
+    assert_eq!(notes.len(), 1);
+    for part in ["camera1", "CXP6_X1", "CXP-12", "cable"] {
+        assert!(notes[0].contains(part), "{notes:?}");
+    }
+}

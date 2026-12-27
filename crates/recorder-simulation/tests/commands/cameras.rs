@@ -232,14 +232,6 @@ fn hardware_that_a_recording_would_refuse_is_named() {
             "camera1.gain",
             "do not support this session",
         ),
-        (
-            Inventory {
-                connection: None,
-                ..inventory()
-            },
-            "hardware.data_rate_hz",
-            "the system does not tell",
-        ),
     ];
     for (inventory, name, reason) in cases {
         let (code, reasons, failed) = Rig::with(inventory).check();
@@ -317,6 +309,21 @@ fn a_rate_above_what_a_link_carries_is_refused_with_the_highest_one() {
     ] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
+}
+
+#[test]
+fn an_unknown_pcie_connection_leaves_the_session_ready_with_a_warning() {
+    let rig = Rig::with(Inventory {
+        connection: None,
+        ..inventory()
+    });
+    let (code, document) = rig.json("check");
+    assert_eq!(code, 0);
+    let rate = comparison(&document, "hardware.data_rate_hz");
+    assert_eq!(rate["passed"], true);
+    assert_eq!(rate["actual"], Value::Null);
+    let note = rate["note"].as_str().unwrap();
+    assert!(note.contains("PCIe") && rig.check_text().1.contains(note));
 }
 
 #[test]

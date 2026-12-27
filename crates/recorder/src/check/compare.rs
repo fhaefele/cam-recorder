@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Makes all [required comparisons](super::required_comparisons) that this hardware allows.
-/// A fact that could not be read fits nothing, and its comparison says why.
+/// Unreadable settings fail. An unknown PCIe connection only warns, as at startup.
 pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFindings {
     let rate_hz = settings.hardware.frame_rate_hz;
     let shape =
@@ -123,18 +123,19 @@ fn board_rate(
     shapes: &Result<Vec<ImageShape>, String>,
 ) -> Comparison {
     let name = "hardware.data_rate_hz";
-    let known = match (&found.connection, shapes) {
-        (Some(connection), Ok(shapes)) => Ok((connection, shapes)),
-        (None, _) => Err(
-            "the system does not tell how the frame grabber is connected, so nothing \
-                          has checked whether it can pass on all images"
-                .to_owned(),
-        ),
-        (_, Err(error)) => Err(error.clone()),
+    let shapes = match shapes {
+        Ok(shapes) => shapes,
+        Err(error) => return Comparison::new(name, rate_hz, (), false).refused(error),
     };
-    let (connection, shapes) = match known {
-        Ok(known) => known,
-        Err(reason) => return Comparison::new(name, rate_hz, (), false).refused(reason),
+    let Some(connection) = &found.connection else {
+        return Comparison {
+            note: Some(
+                "the PCIe connection of the frame grabber is unknown. Check the slot speed and \
+                 lane count before recording to make sure it can carry all images"
+                    .into(),
+            ),
+            ..Comparison::new(name, rate_hz, (), true)
+        };
     };
     let rate = Comparison::rate(name, rate_hz, connection.highest_rate_hz(shapes)).estimated();
     match connection.check(shapes, rate_hz) {
@@ -166,12 +167,15 @@ impl OneCamera<'_> {
                 Ok(()) => model,
                 Err(error) => model.refused(error),
             },
-            Comparison::new(
-                name("board"),
-                expected_board,
-                interface_id(&board.model, &board.serial),
-                is_board,
-            ),
+            Comparison {
+                note: self.link_warning(found),
+                ..Comparison::new(
+                    name("board"),
+                    expected_board,
+                    interface_id(&board.model, &board.serial),
+                    is_board,
+                )
+            },
             Comparison::new(
                 name("internal_generator"),
                 true,
@@ -195,6 +199,16 @@ impl OneCamera<'_> {
                 .push(Comparison::new(capabilities, "available", (), false).refused(error)),
         }
         comparisons
+    }
+
+    fn link_warning(&self, found: &FoundCamera) -> Option<String> {
+        let link = found.link.as_ref().ok()?;
+        (!link.starts_with("CXP12_")).then(|| {
+            format!(
+                "{} is connected with {link}, which is not CXP-12. Check its cable and plugs",
+                self.name
+            )
+        })
     }
 
     fn shape(&self) -> Result<ImageShape, String> {
