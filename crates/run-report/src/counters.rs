@@ -102,7 +102,7 @@ impl Counter {
 
     /// Whether a fault says by how much it rose. The recorder calculates with 16
     /// bits.
-    pub(crate) fn is_increment(self, told: u64, before: u64, after: u64) -> bool {
+    fn is_increment(self, told: u64, before: u64, after: u64) -> bool {
         if self.can_fall() {
             return told == after.saturating_sub(before);
         }
