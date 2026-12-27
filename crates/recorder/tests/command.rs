@@ -86,6 +86,10 @@ fn help_can_be_asked_for_in_every_usual_way() {
         let help = recorder(&[command, "--help"]);
         assert!(help.status.success());
         let shown = text(&help.stdout);
+        if ["check", "list"].contains(&command) {
+            // Either would stop the recording of a program that does not know the lock.
+            assert!(shown.contains("Other programs are not noticed"), "{shown}");
+        }
         assert!(shown.contains(&format!("Usage: cam-recorder {command} ")));
         assert!(shown.contains(option), "{shown}");
         for other in [["help", command], [command, "help"], [command, "-h"]] {
