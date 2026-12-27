@@ -1,9 +1,11 @@
 //! What the image thread and the requests of the browsers share: the newest
 //! images, who waits for some, and the state of the page.
 //!
-//! Only threads of the preview use it. All of them have the same low priority.
+//! Only preview threads use it during acquisition. The recorder may replace the
+//! cameras between acquisitions.
 
 use crate::{
+    configuration::{Configuration, Generation},
     limits::Counted,
     picture::Region,
     status::{Outcome, Reports, Status},
@@ -29,6 +31,7 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The images of one group.
 pub(crate) struct Frame {
+    pub(crate) generation: Generation,
     /// When the camera process finished copying them.
     pub(crate) since: Instant,
     /// The version of the state whose display settings the pictures have.
@@ -54,6 +57,7 @@ pub(crate) struct Crop {
 
 /// What a page has and what it wants.
 pub(crate) struct Wish {
+    pub(crate) generation: Generation,
     /// The number of its last images, 0 for none.
     pub(crate) seen: u64,
     /// The version of the state that it knows, 0 for none.
@@ -78,9 +82,12 @@ struct State {
 }
 
 /// Everything about the page except the images. Pages get it when it changes.
+#[derive(Clone)]
 pub(crate) struct PageState {
+    pub(crate) config: Arc<Configuration>,
+    pub(crate) generation: Generation,
     pub(crate) version: u64,
-    pub(crate) status: Option<Status>,
+    pub(crate) status: Option<Arc<Status>>,
     /// As the browser keeps them. They hold for all pages.
     pub(crate) display: BTreeMap<CameraName, Map<String, Value>>,
     pub(crate) end: Option<End>,
@@ -88,6 +95,7 @@ pub(crate) struct PageState {
 }
 
 /// Why there are no more images.
+#[derive(Clone)]
 pub(crate) enum End {
     Failed(String),
     /// The session is over. Nothing if the recorder did not say how.
@@ -129,13 +137,15 @@ pub(crate) enum Refusal {
 }
 
 pub(crate) struct Update {
+    pub(crate) page: Option<PageState>,
+    pub(crate) generation: Generation,
     /// If there are images that the page does not have.
     pub(crate) frame: Option<(u64, Arc<Frame>)>,
     pub(crate) waited: Duration,
 }
 
 impl Board {
-    pub(crate) fn new(reports: Reports) -> Self {
+    pub(crate) fn new(reports: Reports, config: Configuration) -> Self {
         Self {
             state: Mutex::new(State {
                 number: 0,
@@ -144,6 +154,8 @@ impl Board {
                 clients: Vec::new(),
                 reports,
                 page: PageState {
+                    config: Arc::new(config),
+                    generation: Generation::INITIAL,
                     version: 1,
                     status: None,
                     display: BTreeMap::new(),
@@ -159,6 +171,27 @@ impl Board {
     fn lock(&self) -> MutexGuard<'_, State> {
         // Every change is complete before anything can panic.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called between acquisitions. Keep client reservations until the last byte
+    /// of each answer has gone, even if it belongs to the old acquisition.
+    pub(crate) fn replace(&self, config: Configuration) -> Generation {
+        let config = Arc::new(config);
+        let mut state = self.lock();
+        let generation = Generation(state.page.generation.0 + 1);
+        state.page.generation = generation;
+        state.page.config = config;
+        state.page.version += 1;
+        state.page.settings.clear();
+        state.page.display.clear();
+        for client in &mut state.clients {
+            client.crop = None;
+        }
+        let older = state.frame.take();
+        drop(state);
+        self.changed.notify_all();
+        drop(older);
+        generation
     }
 
     // ---- The image thread ----
@@ -183,24 +216,16 @@ impl Board {
         self.lock().is_stopping()
     }
 
-    /// The parts of images that pages wait for, each once and the longest wait
-    /// first.
-    pub(crate) fn wanted_crops(&self) -> Vec<Crop> {
+    /// An old offer must never be copied with new dimensions or crops.
+    pub(crate) fn for_images(
+        &self,
+        generation: Generation,
+    ) -> Option<(Arc<Configuration>, Vec<Crop>)> {
         let state = self.lock();
-        let mut wanted: Vec<_> = state
-            .clients
-            .iter()
-            .filter(|client| client.is_present())
-            .filter_map(|client| Some((client.last_turn, client.crop?)))
-            .collect();
-        wanted.sort_by_key(|&(last_turn, _)| last_turn);
-        let mut crops = Vec::new();
-        for (_, crop) in wanted {
-            if !crops.contains(&crop) {
-                crops.push(crop);
-            }
+        if state.page.generation != generation {
+            return None;
         }
-        crops
+        Some((Arc::clone(&state.page.config), state.wanted_crops()))
     }
 
     /// The display settings, and the version of the state that they are from.
@@ -211,6 +236,9 @@ impl Board {
 
     pub(crate) fn publish(&self, frame: Frame) {
         let mut state = self.lock();
+        if frame.generation != state.page.generation || state.is_stopping() {
+            return;
+        }
         let now = Instant::now();
         for client in &mut state.clients {
             if frame.has(client.crop) {
@@ -286,18 +314,25 @@ impl Board {
     /// Returns the version of the state that has these settings.
     pub(crate) fn set_display(
         &self,
+        generation: Generation,
         camera: CameraName,
         fields: Map<String, Value>,
         settings: Settings,
-    ) -> u64 {
+    ) -> Result<u64, &'static str> {
         let mut state = self.lock();
+        if generation != state.page.generation {
+            return Err("the cameras have changed");
+        }
+        if !state.page.config.cameras.contains_key(&camera) {
+            return Err("unknown camera");
+        }
         state.page.display.insert(camera, fields);
         state.page.settings.insert(camera, settings);
         state.page.version += 1;
         let version = state.page.version;
         drop(state);
         self.changed.notify_all();
-        version
+        Ok(version)
     }
 
     // ---- The end ----
@@ -334,6 +369,24 @@ impl Board {
 }
 
 impl State {
+    /// Each part once and the longest wait first.
+    fn wanted_crops(&self) -> Vec<Crop> {
+        let mut wanted: Vec<_> = self
+            .clients
+            .iter()
+            .filter(|client| client.is_present())
+            .filter_map(|client| Some((client.last_turn, client.crop?)))
+            .collect();
+        wanted.sort_by_key(|&(last_turn, _)| last_turn);
+        let mut crops = Vec::new();
+        for (_, crop) in wanted {
+            if !crops.contains(&crop) {
+                crops.push(crop);
+            }
+        }
+        crops
+    }
+
     fn is_stopping(&self) -> bool {
         matches!(self.page.end, Some(End::Session(_)))
     }
@@ -350,9 +403,9 @@ impl State {
             return;
         }
         if let Some(status) = self.reports.read()
-            && self.page.status.as_ref() != Some(&status)
+            && self.page.status.as_deref() != Some(&status)
         {
-            self.page.status = Some(status);
+            self.page.status = Some(Arc::new(status));
             self.page.version += 1;
         }
     }
@@ -390,7 +443,10 @@ impl Visit {
         let mut state = self.board.lock();
         loop {
             state.refresh();
-            let is_new = !state.is_stopping()
+            let generation = state.page.generation;
+            let current = wish.generation == generation;
+            let is_new = current
+                && !state.is_stopping()
                 && state.number > wish.seen
                 && state.published.elapsed() <= LONGEST_SHELF_LIFE;
             let frame = state.frame.as_ref();
@@ -404,11 +460,11 @@ impl Visit {
                     self.board.changed.notify_all();
                 }
                 client.needs_images = needs_images;
-                client.crop = wish.crop.filter(|_| needs_images);
+                client.crop = wish.crop.filter(|_| current && needs_images);
             }
             let waited = start.elapsed();
-            let is_answered =
-                state.is_stopping() || frame.is_some() || state.page.version != wish.version;
+            let changed = !current || state.page.version != wish.version;
+            let is_answered = state.is_stopping() || frame.is_some() || changed;
             if is_answered || waited >= limit {
                 let (number, version) = (state.number, state.page.version);
                 if let Some(client) = state.client(&self.id) {
@@ -418,7 +474,14 @@ impl Visit {
                     }
                 }
                 let frame = frame.map(|frame| (number, frame));
-                return Update { frame, waited };
+                // Read the descriptions under the same lock as the frame.
+                let page = changed.then(|| state.page.clone());
+                return Update {
+                    generation,
+                    page,
+                    frame,
+                    waited,
+                };
             }
             let pause = STATUS_INTERVAL.min(limit - waited);
             let result = self.board.changed.wait_timeout(state, pause);
@@ -459,6 +522,7 @@ mod tests {
 
     fn wish(seen: u64, x: usize) -> Wish {
         Wish {
+            generation: Generation::INITIAL,
             seen,
             version: 1,
             crop: Some(crop(x)),
@@ -476,6 +540,7 @@ mod tests {
 
     fn frame(crops: Vec<(Crop, Sent)>) -> Frame {
         Frame {
+            generation: Generation::INITIAL,
             since: Instant::now(),
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
@@ -484,9 +549,50 @@ mod tests {
     }
 
     #[test]
+    fn replacement_discards_pending_crops_and_late_pictures_but_keeps_visits() {
+        let board = Arc::new(Board::new(status::channel().1, Configuration::default()));
+        board.publish(frame(vec![(crop(1), sent())]));
+        let first = board.enter("first").unwrap();
+        let sending = first.wait(
+            &Wish {
+                version: 0,
+                ..wish(0, 1)
+            },
+            Duration::ZERO,
+        );
+        let other = board.enter("other").unwrap();
+        let old = wish(1, 2);
+        other.wait(&old, Duration::ZERO);
+        assert_eq!(board.lock().wanted_crops(), [crop(2)]);
+
+        let next = board.replace(Configuration::default());
+        assert!(board.lock().frame.is_none());
+        assert!(board.lock().wanted_crops().is_empty());
+        assert!(board.for_images(Generation::INITIAL).is_none());
+        assert!(matches!(board.enter("first"), Err(Refusal::Behind)));
+        assert_eq!(sending.page.unwrap().generation, Generation::INITIAL);
+        assert_eq!(sending.frame.unwrap().1.generation, Generation::INITIAL);
+
+        // A request validated just before replacement must not restore its crop.
+        let update = other.wait(&old, Duration::ZERO);
+        assert!(update.frame.is_none());
+        assert_eq!(update.page.unwrap().generation, next);
+        assert!(board.lock().wanted_crops().is_empty());
+        let current = Frame {
+            generation: next,
+            ..frame(vec![])
+        };
+        board.publish(current);
+        board.publish(frame(vec![]));
+        let state = board.lock();
+        assert_eq!(state.number, 2);
+        assert_eq!(state.frame.as_ref().unwrap().generation, next);
+    }
+
+    #[test]
     fn a_missing_camera_does_not_hold_up_the_others_at_one_to_one() {
         let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(reports, Configuration::default()));
         let visit = board.enter("page").unwrap();
         let mut partial = frame(Vec::new());
         partial.cameras = BTreeMap::from([(CameraName::Camera2, sent())]);
@@ -501,7 +607,7 @@ mod tests {
     #[test]
     fn a_slow_page_keeps_its_crop_until_it_gets_images() {
         let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(reports, Configuration::default()));
         let ask = |id, x| {
             board
                 .enter(id)
@@ -513,19 +619,19 @@ mod tests {
         assert!(ask("fast", 2).is_none());
         // Only one crop fits at a time. Both pages must get a turn.
         board.publish(frame(vec![(crop(1), sent())]));
-        assert_eq!(board.wanted_crops(), [crop(2), crop(1)]);
+        assert_eq!(board.lock().wanted_crops(), [crop(2), crop(1)]);
         board.publish(frame(vec![(crop(2), sent())]));
         assert!(ask("fast", 2).is_some());
-        assert_eq!(board.wanted_crops(), [crop(1)]);
+        assert_eq!(board.lock().wanted_crops(), [crop(1)]);
         board.publish(frame(vec![(crop(1), sent())]));
         assert_eq!(ask("slow", 1).unwrap().0, 3);
-        assert!(board.wanted_crops().is_empty());
+        assert!(board.lock().wanted_crops().is_empty());
     }
 
     #[test]
     fn a_slow_page_gets_images_while_the_state_changes_all_the_time() {
         let (mut reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(reports, Configuration::default()));
         let mut images = 0;
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -544,6 +650,7 @@ mod tests {
                 }
             });
             let mut wish = Wish {
+                generation: Generation::INITIAL,
                 seen: 0,
                 version: 0,
                 crop: None,
@@ -567,7 +674,7 @@ mod tests {
     #[test]
     fn a_failed_reporter_clears_armed_even_after_the_image_thread_failed() {
         let (mut reporter, reports) = status::channel();
-        let board = Board::new(reports);
+        let board = Board::new(reports, Configuration::default());
         reporter.report(status(0));
         board.end(End::Failed("image thread".into()));
         let version = board.page(|page| {
@@ -587,7 +694,7 @@ mod tests {
     #[test]
     fn a_late_failure_cannot_replace_the_outcome() {
         let (reporter, reports) = status::channel();
-        let board = Board::new(reports);
+        let board = Board::new(reports, Configuration::default());
         board.end(End::Failed("first".into()));
         board.end(End::Session(Some(Outcome {
             ending: status::Ending::StoppedByOperator,
@@ -605,10 +712,11 @@ mod tests {
     #[test]
     fn a_page_that_knows_the_outcome_does_not_wait_for_images() {
         let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(reports, Configuration::default()));
         board.end(End::Session(None));
         let visit = board.enter("late").unwrap();
         let wish = Wish {
+            generation: Generation::INITIAL,
             seen: 0,
             version: board.page(|page| page.version),
             crop: None,
@@ -623,7 +731,7 @@ mod tests {
     #[test]
     fn an_equal_state_is_no_news() {
         let (mut reporter, reports) = status::channel();
-        let board = Board::new(reports);
+        let board = Board::new(reports, Configuration::default());
         let mut version_after = |publishing| {
             reporter.report(status(publishing));
             board.page(|page| page.version)
@@ -636,9 +744,10 @@ mod tests {
     #[test]
     fn a_page_that_left_wants_no_images() {
         let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(reports, Configuration::default()));
         let visit = board.enter("page").unwrap();
         let wish = Wish {
+            generation: Generation::INITIAL,
             seen: 0,
             version: 0,
             crop: None,
@@ -654,7 +763,7 @@ mod tests {
     #[test]
     fn the_page_without_images_for_the_longest_time_is_first() {
         let (_reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(reports, Configuration::default()));
         let short = Duration::from_millis(1);
         let first = board.enter("first").unwrap();
         let second = board.enter("second").unwrap();
@@ -665,10 +774,10 @@ mod tests {
         let limit = Duration::from_secs(5);
         thread::scope(|scope| {
             scope.spawn(|| first.wait(&wish(1, 1), limit));
-            while board.wanted_crops().is_empty() {}
+            while board.lock().wanted_crops().is_empty() {}
             scope.spawn(|| second.wait(&wish(1, 2), limit));
-            while board.wanted_crops().len() < 2 {}
-            assert_eq!(board.wanted_crops(), [crop(2), crop(1)]);
+            while board.lock().wanted_crops().len() < 2 {}
+            assert_eq!(board.lock().wanted_crops(), [crop(2), crop(1)]);
             board.end(End::Failed(String::new()));
         });
     }

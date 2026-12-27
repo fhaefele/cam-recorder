@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+cam-recorder-playback.workspace = true
 png.workspace = true
 tempfile.workspace = true
 

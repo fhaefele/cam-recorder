@@ -402,3 +402,43 @@ fn the_page_fits_a_narrow_window_and_keeps_its_theme() {
         false
     );
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn opening_player_keeps_the_live_tab_and_its_view() {
+    use cam_recorder_playback::{Collection, Player, Sources, page};
+    use cam_recorder_preview::{Preview, Services};
+
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let settings = crate::simulation::settings(&cameras, PixelFormat::Mono8, 200, "port = 0");
+    let player = Player::new(
+        Collection::open(Sources {
+            watch: true,
+            ..Sources::default()
+        })
+        .unwrap(),
+    );
+    let (opened, ready) = std::sync::mpsc::sync_channel(1);
+    let services = Services::default().player(page, move |request| {
+        if request.path == "/api/recording" {
+            let _ = opened.try_send(());
+        }
+        player.answer(request)
+    });
+    let started = Preview::start_with(&settings, "/run".as_ref(), services)
+        .ok()
+        .unwrap();
+    let mut browser = Chromium::start();
+    browser.open(&format!("{}player", started.preview.url()));
+    ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
+    browser.click("a[href='/']");
+    browser
+        .wait_for("location.pathname === '/' && document.querySelectorAll('.card').length === 2");
+    browser.click("#native");
+    browser.click("#display");
+    browser.run("window.original = document.querySelector('.card'); 0");
+    browser.click("a[href='/player']");
+    ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
+    assert_eq!(browser.run("location.pathname === '/' && window.original.isConnected &&
+        !document.querySelector('#adjustments').hidden && document.querySelector('#native').ariaPressed === 'true'"), true);
+}
