@@ -101,7 +101,8 @@ impl Collection {
         lock(&self.entries).selected()
     }
 
-    /// If this fails, the selection stays as it is.
+    /// If this fails, the selection stays as it is. Otherwise the recording stays
+    /// open until another one is selected.
     pub fn select(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let clip = self.clip_with_log(id)?;
         lock(&self.entries).select(id, &clip)?;
@@ -123,7 +124,8 @@ impl Collection {
         Ok(clip)
     }
 
-    /// The recording with this ID, and never another one that has its name now.
+    /// The recording with this ID, and never another one that has its name now. It
+    /// stays open only if there is room for it, so that this closes no other one.
     pub fn clip(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let open_clip = || lock(&self.entries).open_clip(id);
         if let Some(clip) = open_clip().filter(|clip| clip.is_untouched()) {
@@ -154,8 +156,14 @@ impl Collection {
         let mut entries = lock(&self.entries);
         entries.settle(id, found, file)?;
         let clip = clip?;
-        entries.keep_open(id, &clip);
+        entries.keep_if_room(id, &clip);
         Ok(clip)
+    }
+
+    /// Keeps a recording open whose images are wanted, in place of the one that was
+    /// not used for the longest time.
+    pub fn keep_open(&self, id: RecordingId, clip: &Arc<Clip>) {
+        lock(&self.entries).keep_open(id, clip);
     }
 
     /// The name under which the recording was found.
@@ -167,21 +175,22 @@ impl Collection {
     fn select_first(&self) -> Result<(), String> {
         let candidates = lock(&self.entries).overview().recordings;
         let mut problems = Vec::new();
-        let mut second_choice: Option<(usize, RecordingId)> = None;
+        let mut second_choice: Option<(usize, RecordingId, Arc<Clip>)> = None;
         for (index, Listed { id, path, .. }) in candidates.into_iter().enumerate() {
-            if second_choice.is_some_and(|(found, _)| index > found + MAX_FURTHER) {
+            let found = second_choice.as_ref().map(|(found, ..)| *found);
+            if found.is_some_and(|found| index > found + MAX_FURTHER) {
                 break;
             }
             match self.clip(id) {
                 Ok(clip) if clip.usual_order().is_some() => {
-                    return self.select(id).map(|_| ());
+                    return lock(&self.entries).select(id, &clip);
                 }
-                Ok(_) => second_choice = second_choice.or(Some((index, id))),
+                Ok(clip) => second_choice = second_choice.or(Some((index, id, clip))),
                 Err(problem) => problems.push(format!("{}: {problem}", path.display())),
             }
         }
-        if let Some((_, id)) = second_choice {
-            return self.select(id).map(|_| ());
+        if let Some((_, id, clip)) = second_choice {
+            return lock(&self.entries).select(id, &clip);
         }
         problems.extend(lock(&self.entries).directory_problem.clone());
         if problems.is_empty() {
