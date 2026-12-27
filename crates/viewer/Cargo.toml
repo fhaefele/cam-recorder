@@ -11,7 +11,13 @@ publish.workspace = true
 [dependencies]
 cam-recorder-cli.workspace = true
 cam-recorder-events.workspace = true
+cam-recorder-playback.workspace = true
+cam-recorder-web.workspace = true
 clap.workspace = true
+ctrlc.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

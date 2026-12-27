@@ -12,7 +12,7 @@ use cam_recorder_camera_supervisor::{CameraProcess, Event, Failure, Limits, Oper
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
-    session::{capture, group, long_limits, next, simulated},
+    session::{capture, group, long_limits, next, simulated, started},
     support::{Bench, PATIENCE, START, STOP, request},
 };
 
@@ -66,6 +66,7 @@ fn a_recorder_that_is_busy_long_after_a_capture_is_alive() {
         };
         with(silent, |mut process| {
             capture(&mut process, &request(2), 4, START).unwrap();
+            started(&mut process).unwrap();
             while !matches!(next(&mut process).unwrap(), Event::Fault(_)) {}
             thread::sleep(busy);
             process.stop_capture(STOP).unwrap();
@@ -91,7 +92,7 @@ fn a_recorder_that_pauses_does_not_blame_the_process() {
             ..START
         };
         capture(&mut process, &request(2), 40, start).unwrap();
-        while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+        started(&mut process).unwrap();
         process
             .pulse_acknowledgement(Duration::from_millis(1500))
             .unwrap();
@@ -297,7 +298,7 @@ fn a_hang_is_noticed_after_a_start_that_was_refused() {
     };
     with(hang, |mut process| {
         capture(&mut process, &request(2), 4, START).unwrap();
-        while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+        started(&mut process).unwrap();
         process.start_capture(START).unwrap();
         let begin = Instant::now();
         let mut refused = false;
@@ -330,7 +331,7 @@ fn a_stop_may_take_the_quiet_time_of_its_start() {
         ..START
     };
     capture(&mut process, &request(2), 4, start).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
     // The times of a start that is refused are not those of the capture.
     process.start_capture(START).unwrap();
     while !matches!(next(&mut process).unwrap(), Event::Started(Err(_))) {}
@@ -365,7 +366,8 @@ fn a_stop_may_take_two_quiet_times_more_while_leases_hold_all_slots() {
     assert_ends_well(process);
 }
 
-/// A recorder that does not stay here for long still has to notice a hang.
+/// A recorder that does not stay here for long still has to notice a hang. The time for it
+/// begins with the last group.
 #[test]
 fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
     let tests = [100, 700].map(|pause| {
@@ -380,14 +382,17 @@ fn a_hang_is_noticed_however_rarely_the_recorder_looks() {
             };
             with(hang, |mut process| {
                 capture(&mut process, &request(2), 4, START).unwrap();
-                let begin = Instant::now();
+                let mut last = Instant::now();
                 let failure = loop {
                     match process.next(Instant::now()) {
+                        // Nothing would hang after a start that was refused.
+                        Ok(Some(Event::Started(started))) => drop(started.unwrap()),
+                        Ok(Some(Event::Group(_))) => last = Instant::now(),
                         Ok(Some(_)) => {}
                         Ok(None) => thread::sleep(Duration::from_millis(pause)),
                         Err(failure) => break failure,
                     }
-                    assert!(begin.elapsed() < Duration::from_secs(9), "{pause} ms");
+                    assert!(last.elapsed() < Duration::from_secs(9), "{pause} ms");
                 };
                 assert_eq!(failure, Failure::TimedOut(Operation::DeliverGroup));
             });
@@ -422,7 +427,7 @@ fn stop_after_a_refused_start(is_answered: bool) -> Duration {
     let mut supervisor = bench.supervisor(simulated(script), limits);
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
     let long = StartCapture {
         quiet: Duration::from_secs(60),
         ..START

@@ -14,6 +14,8 @@ const PARSER_BYTES: u64 = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Problem {
     Invalid(Unreadable),
+    /// This setting has another value than the applied one.
+    Contradiction(String),
     UnsupportedSchema,
 }
 
@@ -22,6 +24,9 @@ impl Problem {
     pub(crate) fn reason(&self) -> String {
         match self {
             Self::Invalid(error) => error.to_string(),
+            Self::Contradiction(setting) => {
+                format!("{setting} contradicts the applied configuration")
+            }
             Self::UnsupportedSchema => self.to_string(),
         }
     }
@@ -30,7 +35,13 @@ impl Problem {
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(error) => write!(f, "invalid embedded effective-session.toml: {error}"),
+            Self::Invalid(_) | Self::Contradiction(_) => {
+                write!(
+                    f,
+                    "invalid embedded effective-session.toml: {}",
+                    self.reason()
+                )
+            }
             Self::UnsupportedSchema => f.write_str("unsupported effective-session.toml schema"),
         }
     }
@@ -62,10 +73,7 @@ pub(crate) fn check(
         return Err(Problem::UnsupportedSchema);
     }
     match applied.and_then(|applied| difference(table, applied)) {
-        Some(key) => {
-            let problem = format!("{key} contradicts the applied configuration");
-            Err(Unreadable(problem).into())
-        }
+        Some(setting) => Err(Problem::Contradiction(setting)),
         None => Ok(()),
     }
 }

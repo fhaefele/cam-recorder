@@ -18,7 +18,7 @@ pub struct CleanUpEnd {
 }
 
 impl CleanUpEnd {
-    /// Whether pulses and acknowledgement are known to be off.
+    /// Whether the pulses, their exported output and the acknowledgement are known to be off.
     pub fn outputs_are_safe(&self) -> bool {
         self.report
             .as_ref()

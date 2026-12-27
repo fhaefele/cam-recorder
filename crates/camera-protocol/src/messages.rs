@@ -691,7 +691,7 @@ pub struct ReleaseReport {
 }
 
 impl ReleaseReport {
-    /// Whether pulses and acknowledgement are known to be off.
+    /// Whether the pulses, their exported output and the acknowledgement are known to be off.
     pub fn outputs_are_safe(&self) -> bool {
         self.triggers_stopped.is_ok() && self.acknowledgement_low.is_ok()
     }

@@ -11,9 +11,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
-    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError,
-    ReleaseReport, StartCapture, StopCapture, ToCameras,
+    CameraError, CaptureEnd, CaptureStart, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
+    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading,
+    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -22,7 +22,7 @@ use crate::{
     CameraDriver, Cameras, OpenFailure,
     acknowledgement::Command,
     alarm::Alarm,
-    capture::{Capture, LastCounts},
+    capture::{Capture, IMAGES_UNKNOWN, LastCounts},
     link_errors::{self, AllCounts, LinkErrorCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
@@ -31,7 +31,8 @@ use crate::{
 
 /// How long the last messages may take to reach the system after an alarm.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
-/// How long images may still arrive before the pulses of a capture start.
+/// How long images may still arrive before the pulses of a capture start, and how long it may
+/// take after that until it is known that none came.
 const BASELINE_LIMIT: Duration = Duration::from_secs(1);
 
 /// What the main thread does, in the order it was asked.
@@ -457,6 +458,22 @@ impl<D: CameraDriver> Session<D> {
     }
 }
 
+/// Why the pulses cannot start after these readings, or after an image that came later.
+fn not_quiet(boundaries: &QuietBoundaries) -> CameraError {
+    if let Some(error) = boundaries.failure() {
+        return error.clone();
+    }
+    let QuietBoundaries { earlier, later, .. } = boundaries;
+    let has_come = |camera: &Deliveries| camera.received > 0 || camera.queued != Ok(0);
+    let is_arriving = later.cameras.values().any(has_come)
+        || earlier.as_ref().is_some_and(|earlier| earlier != later);
+    CameraError::failed(if boundaries.is_complete || is_arriving {
+        "images or pulses arrive although the generator is stopped"
+    } else {
+        IMAGES_UNKNOWN
+    })
+}
+
 impl<C: Cameras> Open<C> {
     /// After an error the pulses are off, or the alarm is raised. The caller ends
     /// the capture then.
@@ -488,10 +505,8 @@ impl<C: Cameras> Open<C> {
         // It must not go on without somebody who takes the images.
         capture.check()?;
         // The recorder would take an image from before the pulses for the first one.
-        if !boundaries.settled() || capture.may_have_image()? {
-            let arriving = "images or pulses arrive although the generator is stopped";
-            let error = boundaries.failure().cloned();
-            return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
+        if !boundaries.settled() || capture.has_image(BASELINE_LIMIT)? {
+            return Err(not_quiet(&boundaries));
         }
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
             Ok(_) => error,

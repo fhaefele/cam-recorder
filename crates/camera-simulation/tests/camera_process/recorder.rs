@@ -235,6 +235,19 @@ impl Recorder {
         self.capture(request, 6, START)
     }
 
+    /// Waits for the answer to the start and drops the groups before it. After a refusal nothing
+    /// would come that a test waits for.
+    pub fn wait_until_started(&mut self) {
+        loop {
+            match self.next() {
+                FromCameras::Started(Ok(_)) => return,
+                FromCameras::Group(_) | FromCameras::Input(_) | FromCameras::InputPaused { .. } => {
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
     /// The next group, whose slot is granted again when the images are dropped.
     pub fn group(&mut self, pool: &ImagePool) -> (CompletedGroupFacts, ImageLease) {
         self.grant(pool);

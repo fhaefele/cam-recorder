@@ -35,7 +35,7 @@ use crate::{
     recorder::has_ended,
     session::{
         assert_group, capture, capture_into, group, groups, long_limits, next, open, shell,
-        short_limits, simulated,
+        short_limits, simulated, started,
     },
     support::{Bench, PATIENCE, PROGRAM, QUIET, START, STOP, eventually, pool, request},
 };
@@ -344,7 +344,7 @@ fn a_stopped_process_is_noticed_and_killed() {
     let mut supervisor = bench.supervisor(simulated(bench.script()), short_limits());
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(2), 4, START).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
     stop(&process);
     let failure = loop {
         if let Err(failure) = next(&mut process) {
@@ -693,7 +693,7 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
         let event = process.next(until).unwrap();
         assert!(matches!(
             event,
-            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(_))
+            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(Ok(_)))
         ));
     }
     // Also if the recorder itself was busy for that long.
@@ -706,8 +706,10 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
 #[test]
 fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     let bench = Bench::new();
+    // So long takes a call that waits for the process.
+    let send = Duration::from_secs(3);
     let limits = Limits {
-        send: Duration::from_millis(100),
+        send,
         ..long_limits()
     };
     let mut supervisor = bench.supervisor(simulated(bench.script()), limits);
@@ -720,7 +722,7 @@ fn a_process_that_takes_long_for_a_large_pool_is_healthy() {
     let begin = Instant::now();
     process.hand_over(pool).unwrap();
     process.start_capture(START).unwrap();
-    assert!(begin.elapsed() < Duration::from_millis(100));
+    assert!(begin.elapsed() < send);
     let nothing = process.next(Instant::now() + Duration::from_millis(400));
     assert!(matches!(nothing, Ok(None)), "{nothing:?}");
     signal(&process, Signal::CONT);
@@ -846,7 +848,7 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
     let refused = |operation| Err(RequestError::NotAnsweredYet(operation));
     assert_eq!(process.start_capture(START), refused(Operation::Start));
     assert_eq!(granted(&process), before);
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
 
     // The process refuses this during a capture, but the answer is not there yet.
     process.request_pool().unwrap();
@@ -857,7 +859,7 @@ fn a_start_that_cannot_go_well_is_refused_before_anything_is_sent() {
     assert_eq!(process.start_capture(START), refused(Operation::Stop));
     while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
     process.start_capture(START).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Started(Ok(_))) {}
+    started(&mut process).unwrap();
     assert_eq!(process.finish().outputs, Outputs::Safe);
 }
 

@@ -587,6 +587,7 @@ fn no_image_waits_for_a_reading_of_the_pulses() {
     let reading = loop {
         match recorder.receive().unwrap() {
             FromCameras::Pulses(reading) => break reading,
+            FromCameras::Started(Err(error)) => panic!("{error}"),
             FromCameras::Group(group) => {
                 drop(accept(&pool, group));
                 recorder.grant(&pool);
@@ -699,7 +700,7 @@ fn the_errors_of_the_connections_are_read_after_a_fault() {
         ..Script::default()
     });
     let pool = recorder.capture(&request(2), 5, START);
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     recorder.grant(&pool);
     while !matches!(recorder.next(), FromCameras::Fault(_)) {}
     let (_, end) = stop(&mut recorder, &pool);
@@ -766,7 +767,7 @@ fn a_crash_while_the_errors_of_the_connections_are_read_does_not_lose_the_counts
         ..Script::default()
     });
     let _pool = recorder.capture(&request(2), 200, START);
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     // Many groups wait in the process, and the counts come after them.
     std::thread::sleep(Duration::from_millis(200));
     recorder.send(ToCameras::Stop(STOP));
@@ -850,6 +851,10 @@ fn a_start_waits_only_for_the_first_image_of_every_camera() {
         });
         let pool = recorder.default_capture(&request(2));
         assert!(started(&mut recorder, &pool).has_first_images);
+        // The late images that follow are no reason to end the capture either.
+        for _ in 0..20 {
+            recorder.group(&pool);
+        }
         assert!(stop(&mut recorder, &pool).1.boundaries.settled());
     }
 }
@@ -1094,6 +1099,7 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
                 }
             }
             FromCameras::Stopped(end) => break assert!(end.unwrap().has_last_counters),
+            FromCameras::Started(Err(error)) => panic!("{error}"),
             _ => {}
         }
     }
@@ -1312,7 +1318,7 @@ fn the_readings_at_a_start_and_a_stop_are_the_quiet_time_apart() {
     let begin = Instant::now();
     let start = StartCapture { quiet, ..START };
     let _pool = recorder.capture(&request(2), 4, start);
-    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    recorder.wait_until_started();
     assert!(begin.elapsed() >= quiet);
     let begin = Instant::now();
     recorder.send(ToCameras::Stop(STOP));
