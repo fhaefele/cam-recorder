@@ -186,8 +186,9 @@ impl Installation {
                 }
             }
             Err(problem) => {
-                let build = self.build_of(&self.github(PATIENCE), &name, settings.channel)?;
+                let (build, options) = self.replacement(&name, &settings)?;
                 plan.push(format!("install {} again, because {problem}", build.name()));
+                plan.extend(self.plan_version(&settings, &options, None, false));
             }
         }
         for block in &settings.shells {

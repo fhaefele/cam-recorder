@@ -822,7 +822,13 @@ impl Installation {
                     notes,
                 }
             }
-            Err(_) => self.replace(&name, is_active, &settings)?,
+            Err(_) => {
+                let (build, options) = self.replacement(&name, &settings)?;
+                self.change_version(is_active.then_some(&name), |before| {
+                    self.install_build(&self.github(PATIENCE), &build, &options, before)
+                })
+                .map_err(|error| self.repair_error(error, &settings))?
+            }
         };
         for block in &settings.shells {
             let file = block.file.display();
@@ -855,17 +861,30 @@ impl Installation {
         Ok((manifest, is_quiet))
     }
 
-    /// Installs the build of a version again.
-    fn replace(&self, name: &str, is_active: bool, settings: &Settings) -> Result<Change, Error> {
-        let github = self.github(PATIENCE);
-        let build = self.build_of(&github, name, settings.channel)?;
+    /// What a repair must load and whether it can reuse the camera program.
+    fn replacement(&self, name: &str, settings: &Settings) -> Result<(Build, Options), Error> {
+        if let Ok(manifest) = read_manifest(&self.versions().path(name)) {
+            self.commands(settings).check(manifest.commands())?;
+        }
+        let build = self
+            .build_of(&self.github(PATIENCE), name, settings.channel)
+            .map_err(|error| self.repair_error(error, settings))?;
+        build.check_available()?;
         let mut options = Options::default();
         if let Some(program) = self.kept_camera_program(Some(name), &build, &options)? {
             options.cameras = Cameras::Ready(program);
         }
-        self.change_version(is_active.then_some(name), |before| {
-            self.install_build(&github, &build, &options, before)
-        })
+        Ok((build, options))
+    }
+
+    fn repair_error(&self, mut error: Error, settings: &Settings) -> Error {
+        if settings.cameras
+            && self.computer.sdk.is_some()
+            && let Error::Online(text) | Error::Choice(text) | Error::CameraBuild(text) = &mut error
+        {
+            text.push_str(". To keep the installed camera program if it works, run `unset BASLER_FG_SDK_DIR` and try again");
+        }
+        error
     }
 
     /// The build that a version was installed from. It can come from the other channel,
@@ -892,6 +911,11 @@ impl Installation {
             let full = github.commit(commit)?.ok_or_else(|| {
                 Error::Online(format!("GitHub does not know the commit {commit}"))
             })?;
+            if !full.starts_with(commit) {
+                return Err(Error::Online(format!(
+                    "GitHub gave commit {full} instead of {commit}"
+                )));
+            }
             github.main_build(Some(&full), None)
         };
         match channel {

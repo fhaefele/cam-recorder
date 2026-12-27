@@ -345,8 +345,14 @@ impl GitHub<'_> {
             .arg(format!("repos/{REPOSITORY}/actions/artifacts/{id}/zip"))
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_HOST", "github.com");
-        let ended = process::run_into(&mut gh, Stdio::from(file), LONGEST_DOWNLOAD)
-            .map_err(|failure| no_program("gh", "https://cli.github.com", &failure))?;
+        let ended =
+            process::run_into(&mut gh, Stdio::from(file), LONGEST_DOWNLOAD).map_err(|failure| {
+                no_program(
+                    "gh",
+                    "https://cli.github.com or name a release with --version",
+                    &failure,
+                )
+            })?;
         // What gh says if it does not know who asks.
         const NOT_LOGGED_IN: i32 = 4;
         match ended.status.code() {

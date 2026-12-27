@@ -840,3 +840,163 @@ printf 200
         assert!(error.contains("does not store"), "{error}");
     }
 }
+
+/// Only the release metadata is available. The comparison cannot be reached.
+fn offer_release(scene: &Scene, version: &str, hash: &str) {
+    let release = json!({"tag_name":format!("v{version}"), "assets":[{
+        "name":asset(), "size":1, "browser_download_url":"unused"
+    }]});
+    scene.tool(
+        "curl",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+    */releases/tags/v{version}*) echo '{release}' ;;
+    */commits/v{version}*) echo '{hash}' ;;
+    *) exit 6 ;;
+esac
+printf 200
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_named_older_release_is_announced_without_a_comparison() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(NEW), &from(Channel::Stable))
+        .unwrap();
+    offer_release(&scene, OLD, &commit(OLD));
+    let source = Source::Channel(Some(OLD.to_owned()));
+    let plan = installation
+        .plan_install(&source, &Options::default())
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("is older than version")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn a_repair_checks_the_commit_of_the_release() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(OLD), &from(Channel::Stable))
+        .unwrap();
+    fs::remove_file(scene.active().join("cam-recorder")).unwrap();
+    offer_release(&scene, OLD, &commit(NEW));
+    assert_says(installation.repair(), "is not from commit");
+}
+
+/// A single stored build, also in response to a query by short commit.
+fn offer_main(scene: &Scene, hash: &str) {
+    let run = json!({"id":1, "head_sha":hash, "head_branch":"main", "event":"push", "conclusion":"success"});
+    let runs = json!({"workflow_runs":[run]});
+    let files = json!({"artifacts":[{"id":1,"name":asset(),"expired":false,"size_in_bytes":1,"workflow_run":{"id":1}}]});
+    scene.tool(
+        "curl",
+        &format!(
+            r#"#!/bin/sh
+case "$*" in
+    */commits/*) echo '{hash}' ;;
+    */runs\?*) echo '{runs}' ;;
+    */artifacts\?*) echo '{files}' ;;
+    *) exit 6 ;;
+esac
+printf 200
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_repair_checks_the_full_commit_of_a_main_build() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(OLD), &from(Channel::Main))
+        .unwrap();
+    fs::remove_file(scene.active().join("cam-recorder")).unwrap();
+    offer_main(&scene, &commit(NEW));
+    let error = installation.plan_repair().unwrap_err().to_string();
+    assert!(error.contains(&commit(OLD)[..12]), "{error}");
+}
+
+#[test]
+fn a_damaged_main_build_without_gh_can_be_replaced_by_a_named_release() {
+    let scene = Scene::new();
+    let mut computer = Scene::computer(scene.home.path());
+    computer.search = scene.path("tools").into();
+    let installation = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+    installation
+        .install(&scene.release(NEW), &from(Channel::Main))
+        .unwrap();
+    fs::remove_file(scene.active().join("cam-recorder")).unwrap();
+    offer_main(&scene, &commit(NEW));
+    let error = installation
+        .install_loaded(&scene.release(OLD), &from(Channel::Stable))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("gh") && error.contains("--version"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_repair_checks_a_kept_camera_program_before_starting_it() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let options = Options {
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        ..from(Channel::Stable)
+    };
+    installation.install(&scene.release(OLD), &options).unwrap();
+    offer_release(&scene, OLD, &commit(OLD));
+    let camera = scene.active().join(CAMERA_PROGRAM);
+    let started = scene.path("started");
+    let script = fs::read_to_string(&camera).unwrap();
+    write_program(&camera, format!("{script}touch '{}'\n", started.display()));
+    let plan = installation.plan_repair().unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("build the camera program")),
+        "{plan:?}"
+    );
+    installation.repair().unwrap_err();
+    assert!(!started.exists());
+}
+
+#[test]
+fn a_repair_explains_how_to_keep_the_installed_sdk() {
+    let scene = Scene::new();
+    let options = Options {
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        ..Options::default()
+    };
+    scene
+        .installation()
+        .install(&scene.release(OLD), &options)
+        .unwrap();
+    let sdk = scene.path("FramegrabberSDK5.12");
+    fs::create_dir_all(sdk.join("include")).unwrap();
+    fs::create_dir(sdk.join("lib64")).unwrap();
+    fs::write(sdk.join("include/basler_fg.h"), "").unwrap();
+    let computer = Computer {
+        sdk: Some(sdk),
+        ..Scene::computer(scene.home.path())
+    };
+    let installation = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+    for result in [
+        installation.repair().map(drop),
+        installation.plan_repair().map(drop),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("unset BASLER_FG_SDK_DIR"), "{error}");
+    }
+    scene.installation().repair().unwrap();
+}
