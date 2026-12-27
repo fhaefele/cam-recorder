@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error,
     fmt, io,
     sync::{
@@ -13,10 +13,10 @@ use cam_recorder_model::CameraName;
 use crate::{
     grant::{FilledSlot, Grant, GrantId, InvalidMessage},
     handover::PoolDescription,
-    layout::{ImageShape, SlotLayout},
+    layout::{ImageShape, MAX_PARTS, SlotLayout},
     mapping::Mapping,
     pool_id::PoolId,
-    samples,
+    samples::{self, WORD_BYTES},
 };
 
 /// The camera process's side of the image slots.
@@ -136,10 +136,10 @@ impl CameraPool {
         let writer = SlotWriter {
             pool: self,
             grant,
-            complete: self
+            stored: self
                 .layout
                 .shapes()
-                .map(|(camera, _)| (camera, false))
+                .map(|(camera, _)| (camera, AtomicU64::new(0)))
                 .collect(),
             submitted: false,
         };
@@ -162,30 +162,26 @@ impl CameraPool {
 pub struct SlotWriter<'a> {
     pool: &'a CameraPool,
     grant: GrantId,
-    complete: Vec<(CameraName, bool)>,
+    /// One bit for each part of an image that was stored.
+    stored: BTreeMap<CameraName, AtomicU64>,
     submitted: bool,
 }
 
 impl SlotWriter<'_> {
     /// One writer per camera. They may be used on different threads at once.
-    pub fn images(&mut self) -> impl Iterator<Item = ImageWriter<'_>> {
-        let Self {
-            pool,
-            grant,
-            complete,
-            ..
-        } = self;
-        pool.layout
-            .placements()
-            .zip(complete)
-            .map(|((camera, placement), (_, complete))| ImageWriter {
-                camera,
-                shape: placement.shape,
-                words: pool
-                    .mapping
-                    .words(pool.layout.image_range(grant.slot, placement)),
-                complete,
-            })
+    pub fn images(&self) -> impl Iterator<Item = ImageWriter<'_>> {
+        self.stored.keys().filter_map(|&camera| self.image(camera))
+    }
+
+    pub fn image(&self, camera: CameraName) -> Option<ImageWriter<'_>> {
+        let placement = self.pool.layout.placement(camera)?;
+        let range = self.pool.layout.image_range(self.grant.slot, placement);
+        Some(ImageWriter {
+            camera,
+            shape: placement.shape,
+            words: self.pool.mapping.words(range),
+            stored: self.stored.get(&camera)?,
+        })
     }
 
     /// Ends the right to write and returns the message for the recorder.
@@ -203,9 +199,8 @@ impl SlotWriter<'_> {
         // channel uses atomic values.
         fence(Ordering::Release);
         let complete = self
-            .complete
-            .iter()
-            .filter_map(|&(camera, complete)| complete.then_some(camera))
+            .images()
+            .filter_map(|image| image.is_complete().then_some(image.camera))
             .collect::<BTreeSet<_>>();
         FilledSlot::new(self.grant, complete)
     }
@@ -232,7 +227,7 @@ pub struct ImageWriter<'a> {
     camera: CameraName,
     shape: ImageShape,
     words: &'a [AtomicU64],
-    complete: &'a mut bool,
+    stored: &'a AtomicU64,
 }
 
 impl ImageWriter<'_> {
@@ -248,18 +243,35 @@ impl ImageWriter<'_> {
     ///
     /// Mono10 and Mono12 samples arrive in the high bits of 16-bit
     /// little-endian words and are stored in the low bits.
-    pub fn fill(self, delivered: &[u8]) -> Result<(), WrongImageSize> {
-        *self.complete = false;
+    pub fn fill(&self, delivered: &[u8]) -> Result<(), WrongImageSize> {
+        (0..self.shape.parts()).try_for_each(|part| self.fill_part(part, delivered))
+    }
+
+    /// Copies one of the [`ImageShape::parts`] of the image, which is complete after
+    /// the last one. `delivered` is the whole image, the same one for all parts.
+    pub fn fill_part(&self, part: usize, delivered: &[u8]) -> Result<(), WrongImageSize> {
         if delivered.len() != self.shape.bytes() {
+            self.stored.store(0, Ordering::Relaxed);
             return Err(WrongImageSize {
                 camera: self.camera,
                 expected_bytes: self.shape.bytes(),
                 actual_bytes: delivered.len(),
             });
         }
-        samples::store(self.words, delivered, self.shape.format());
-        *self.complete = true;
+        let bytes = self.shape.part(part);
+        if !bytes.is_empty() {
+            let words = &self.words[bytes.start / WORD_BYTES..];
+            samples::store(words, &delivered[bytes], self.shape.format());
+            // The threads that copy have to meet before the slot is finished, so this
+            // orders nothing.
+            self.stored.fetch_or(1 << part, Ordering::Relaxed);
+        }
         Ok(())
+    }
+
+    pub fn is_complete(&self) -> bool {
+        let missing = MAX_PARTS - self.shape.parts();
+        self.stored.load(Ordering::Relaxed) == u64::MAX >> missing
     }
 }
 
@@ -365,7 +377,7 @@ mod tests {
     fn a_forked_child_cannot_change_an_open_slot() {
         let (recorder, pool) = connected(1);
         pool.add_grant(recorder.grant().unwrap()).unwrap();
-        let mut slot = pool.begin().unwrap();
+        let slot = pool.begin().unwrap();
         slot.images().next().unwrap().fill(&[0x5a; 6000]).unwrap();
         let address = pool.mapping.words(0..8).as_ptr();
         let zeros = File::open("/dev/zero").unwrap();
