@@ -568,8 +568,9 @@ fn ctrl_c_waits_for_the_end_of_the_search() {
         }
         let mut child = rig.command(&arguments);
         let child = child.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let child = child.spawn().unwrap();
+        let mut child = child.spawn().unwrap();
         while !rig.board().has_begun(Step::Discover) {
+            assert_eq!(child.try_wait().unwrap(), None, "it ended without a search");
             thread::sleep(Duration::from_millis(5));
         }
         // `timeout` passes it on.
