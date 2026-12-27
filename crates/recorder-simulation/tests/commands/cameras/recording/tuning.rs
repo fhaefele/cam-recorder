@@ -2,10 +2,22 @@
 
 mod apply;
 mod region;
+mod shared;
 
 use super::*;
+use crate::chromium::Chromium;
 use live::page;
 use recovery::events;
+
+fn click(tab: &mut Chromium, selector: &str) {
+    tab.wait_for(&format!(
+        "document.querySelector('{selector}:enabled')?.getClientRects().length > 0"
+    ));
+    tab.run(&format!(
+        "document.querySelector('{selector}').scrollIntoView({{block: 'center'}})"
+    ));
+    tab.click(selector);
+}
 
 /// One browser tab. Each command is made once, so its name serves as its ID.
 struct Operator {
