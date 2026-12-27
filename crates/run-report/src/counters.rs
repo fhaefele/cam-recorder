@@ -1,5 +1,6 @@
 //! The transport counters that count faults.
 
+use crate::history::{MAX_CAMERAS, MAX_ID_BYTES};
 use cam_recorder_events::{IntegrityCounters, PerCamera, PublicationContinuity, TransportCounters};
 use std::collections::BTreeSet;
 
@@ -23,6 +24,45 @@ pub(crate) const FAULT_COUNTERS: [(&str, Read); 7] = [
         all.missing_camera_response_count
     }),
 ];
+
+/// Which cameras the readings of a session are about. The recorder makes the
+/// first one before it starts the cameras, and names all of them in each.
+#[derive(Debug, Default)]
+pub(crate) struct Readings {
+    /// The cameras that every reading names.
+    named: Option<BTreeSet<String>>,
+}
+
+impl Readings {
+    pub(crate) fn add(&mut self, reading: &IntegrityCounters) {
+        let cameras = &reading.unavailable;
+        match &mut self.named {
+            Some(named) => named.retain(|camera| cameras.contains_key(camera)),
+            None => {
+                let possible = cameras.keys().filter(|camera| camera.len() <= MAX_ID_BYTES);
+                self.named = Some(possible.take(MAX_CAMERAS).cloned().collect());
+            }
+        }
+    }
+
+    /// Why nobody can know that no counter rose while the `cameras` were open.
+    pub(crate) fn problem(&self, cameras: &[String]) -> Option<String> {
+        let Some(named) = &self.named else {
+            return Some(
+                "The log has no reading of the transport counters, so a fault of them can be \
+                 missing"
+                    .into(),
+            );
+        };
+        let mut left_out = cameras.iter().filter(|camera| !named.contains(*camera));
+        left_out.next().map(|camera| {
+            format!(
+                "Not every reading of the transport counters names camera {camera}, so a fault \
+                 of it can be missing"
+            )
+        })
+    }
+}
 
 /// The counters of each camera that a reading has a value for.
 pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, &'static str)> {

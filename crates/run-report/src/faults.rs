@@ -6,13 +6,14 @@
 use crate::{
     clock::Position,
     counters,
+    history::MAX_ID_BYTES,
     problems::{plural, shortened},
 };
 use cam_recorder_events::{
     EventBody, Fault, FaultEvidence, FrameLoss, IntegrityCounters, Record, SkippedFrameTriggers,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU64,
@@ -22,7 +23,6 @@ use std::{
 const MAX_KNOWN: usize = 4096;
 const MAX_ACQUISITIONS: usize = 4096;
 const MAX_CAMERAS: usize = 64;
-const MAX_ID_BYTES: usize = 512;
 
 /// How exactly the log tells when a fault happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,9 @@ pub(crate) enum Doubt {
     /// A transport counter rose, and it was not read between the end of the
     /// recording and this line. The rise can be older than the recording.
     BeforeReading(Position),
+    /// A transport counter rose while a recording was handed over that was judged
+    /// before this one, or while this one was.
+    HandedOver(Position),
 }
 
 impl fmt::Display for Doubt {
@@ -57,8 +60,13 @@ impl fmt::Display for Doubt {
             ),
             Self::BeforeReading(at) => write!(
                 f,
-                "{at} tells of a transport fault, and after the recording was called valid no \
-                 reading of the counters showed that they were still the same"
+                "{at} tells of a transport fault. It can be older than the end of this recording, \
+                 because the transport counters were not read in between"
+            ),
+            Self::HandedOver(at) => write!(
+                f,
+                "{at} tells that a transport counter rose around the end of this recording or of \
+                 an earlier one"
             ),
         }
     }
@@ -84,6 +92,8 @@ struct Acquisition {
     counted: BTreeSet<String>,
     /// The recordings that were judged before the first fault, in this order.
     judged: Vec<usize>,
+    /// Where each of them is in `judged`.
+    order: HashMap<usize, usize>,
     /// How many of them each counter of each camera covers with its last
     /// reading. What it counts later is about later frames, because the
     /// recorder reads the counters and judges the recordings one after the other.
@@ -134,6 +144,8 @@ impl Faults {
     pub(crate) fn judged(&mut self, recording: usize, acquisition: NonZeroU64) -> Option<Doubt> {
         let acquisition = self.acquisition(acquisition)?;
         if acquisition.first.is_none() {
+            let place = acquisition.judged.len();
+            acquisition.order.entry(recording).or_insert(place);
             acquisition.judged.push(recording);
         }
         acquisition.first.map(Doubt::AfterFault)
@@ -179,6 +191,32 @@ impl Faults {
         let affected = acquisition.judged.drain(from..);
         affected
             .map(|recording| (recording, Doubt::BeforeReading(at)))
+            .collect()
+    }
+
+    /// Notes that a counter was another one after a recording was handed over than
+    /// before. A reading can be older than the line about the hand-over and
+    /// newer than the rise, so it does not spare this recording.
+    pub(crate) fn rose_during_handover(
+        &mut self,
+        at: Position,
+        record: &Record,
+        (camera, counter): (&str, &str),
+        recording: Option<usize>,
+    ) -> Vec<(usize, Doubt)> {
+        let affected = self.rose(at, record, camera, [counter]);
+        let mut indices: Vec<_> = affected.into_iter().map(|(index, _)| index).collect();
+        let acquisition = self.acquisitions.get_mut(&record.acquisition_index);
+        if let (Some(acquisition), Some(recording)) = (acquisition, recording)
+            && let Some(&from) = acquisition.order.get(&recording)
+        {
+            let from = from.min(acquisition.judged.len());
+            let later = acquisition.judged.drain(from..);
+            indices.extend(later);
+        }
+        let doubted = indices.into_iter();
+        doubted
+            .map(|index| (index, Doubt::HandedOver(at)))
             .collect()
     }
 

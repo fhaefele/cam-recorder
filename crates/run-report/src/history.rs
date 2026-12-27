@@ -3,7 +3,7 @@
 use crate::{
     Excerpt, Incidents, Tally,
     clock::{Position, SinceStart},
-    counters,
+    counters::{self, Readings},
     faults::{self, Doubt, Faults},
     harmless::Meaning,
     problems::{Problems, shortened},
@@ -21,8 +21,8 @@ use std::{
     num::NonZeroU64,
 };
 
-const MAX_CAMERAS: usize = 16;
-const MAX_ID_BYTES: usize = 512;
+pub(crate) const MAX_CAMERAS: usize = 16;
+pub(crate) const MAX_ID_BYTES: usize = 512;
 
 /// What a log says about a session, whether or not it is true.
 #[derive(Debug)]
@@ -40,6 +40,7 @@ pub(crate) struct History {
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
     pub(crate) faults: Faults,
+    readings: Readings,
     /// The first acquisition that started and whose end has no event.
     without_stop: Option<NonZeroU64>,
     running: Option<NonZeroU64>,
@@ -205,6 +206,12 @@ impl History {
                  are not all known"
             ));
         }
+        if history.is_whole()
+            && history.has_started()
+            && let Some(problem) = history.readings.problem(&history.cameras)
+        {
+            problems.warning(problem);
+        }
         if let Some((line, version)) = first {
             if history.has_no_event() {
                 // The reader stops at a version that a second line confirms.
@@ -235,6 +242,7 @@ impl History {
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
             faults: Faults::default(),
+            readings: Readings::default(),
             without_stop: None,
             running: None,
             events: BTreeMap::new(),
@@ -362,13 +370,19 @@ impl History {
     fn faults(&mut self, at: Position, record: &Record, body: &EventBody) {
         self.faults.lost_frame(at, record, body);
         match body {
-            EventBody::IntegrityCounters(reading) => self.faults.read(record, reading),
+            EventBody::IntegrityCounters(reading) => {
+                self.readings.add(reading);
+                self.faults.read(record, reading);
+            }
             EventBody::PublicationContinuity(event) => {
                 let has_risen =
                     |change: &counters::Change| change.before.and(change.after).is_some();
+                let recording = body.segment().and_then(|it| self.by_id.get(&it.event_id));
+                let recording = recording.copied();
                 for change in counters::changes(event).into_iter().filter(has_risen) {
-                    let counters = [change.counter];
-                    let affected = self.faults.rose(at, record, change.camera, counters);
+                    let counter = (change.camera, change.counter);
+                    let faults = &mut self.faults;
+                    let affected = faults.rose_during_handover(at, record, counter, recording);
                     self.doubt(affected);
                 }
             }

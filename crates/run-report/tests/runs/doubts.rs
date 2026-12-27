@@ -1,6 +1,6 @@
 //! Events that speak against a session or a recording, and those that do not.
 
-use crate::run::*;
+use crate::{incidents::of, run::*};
 use cam_recorder_run_report::{Outcome, RequestState::*, RunReport};
 use serde_json::{Value, json};
 
@@ -437,7 +437,7 @@ fn a_sound_session_raises_no_doubt() {
         ),
         (
             "integrity-counters",
-            json!({"error": NO_COUNTERS, "unavailable": {"SYN-A": ["overflow_count"]},
+            json!({"error": NO_COUNTERS, "unavailable": {"SYN-A": ["overflow_count"], "SYN-C": []},
                 "unavailable_reasons": {}, "raw_diagnostics": {}}),
         ),
         ("preview-failure", json!({"message": "no browser"})),
@@ -806,17 +806,13 @@ fn a_fault_that_is_not_understood_makes_recordings_doubtful() {
 
 /// Reads the transport counters. The cameras lack the given counters.
 fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
-    let mut unavailable = json!({"SYN-A": [], "SYN-C": []});
+    run.wait(SECOND_NS);
+    let reading = run.read_counters();
+    reading["error"] = error;
     for (camera, counter) in missing {
-        let counters = unavailable[*camera].as_array_mut().unwrap();
+        let counters = reading["unavailable"][*camera].as_array_mut().unwrap();
         counters.push(json!(counter));
     }
-    run.wait(SECOND_NS);
-    run.event(
-        "integrity-counters",
-        json!({"error": error, "unavailable": unavailable, "unavailable_reasons": {},
-            "raw_diagnostics": {}}),
-    );
 }
 
 /// The recorder compares a counter with its last known value, however old that
@@ -894,7 +890,7 @@ fn a_transport_fault_affects_the_recordings_since_the_last_reading() {
             "{what}"
         );
         if state == Doubtful {
-            assert!(reason(&report, 1).contains("no reading of the counters showed"));
+            assert!(reason(&report, 1).contains("the transport counters were not read in between"));
         }
     }
     // Without any reading each recording of the acquisition can be affected.
@@ -975,6 +971,46 @@ fn a_doubt_without_a_skip_names_no_camera_to_check() {
     assert!(text.contains(sentence), "{text}");
 }
 
+/// Nobody could tell whether a counter rose.
+#[test]
+fn a_session_without_readings_of_all_cameras_is_not_complete() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.read_counters();
+    run.stop();
+    assert_eq!(run.report().outcome(), Outcome::Complete);
+
+    let last = |run: &Run| {
+        let mut events = run.events.iter();
+        events
+            .rposition(|one| one["event"] == "integrity-counters")
+            .unwrap()
+    };
+    let index = last(&run);
+    run.events[index]["unavailable"] = json!({"SYN-A": []});
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid)]);
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert_eq!(
+        report.warnings(),
+        [
+            "Not every reading of the transport counters names camera SYN-C, so a fault of it can be \
+          missing"
+        ]
+    );
+
+    for _ in 0..2 {
+        let index = last(&run);
+        run.events.remove(index);
+    }
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert_eq!(
+        report.warnings(),
+        ["The log has no reading of the transport counters, so a fault of them can be missing"]
+    );
+}
+
 /// The recorder writes a fault for such a rise, so its line is missing here.
 #[test]
 fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
@@ -1000,6 +1036,9 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
         run.record("before", End::Valid);
         read_counters(&mut run, Value::Null, &[]);
         run.record("one", End::Valid);
+        run.record("next", End::Valid);
+        // The recorder reads them before it writes the event.
+        read_counters(&mut run, Value::Null, &[]);
         run.about(
             "one",
             "publication-continuity",
@@ -1013,10 +1052,70 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
         let report = run.report();
         assert_eq!(
             states(&report),
-            [("before", Valid), ("one", state), ("after", state)],
+            [
+                ("before", Valid),
+                ("one", state),
+                ("next", state),
+                ("after", state)
+            ],
             "{before} {after}"
         );
         assert_eq!(report.outcome(), outcome, "{before} {after}");
+    }
+}
+
+/// The names of all counters whose rise is a fault.
+const FAULT_COUNTERS: [&str; 7] = [
+    "overflow_count",
+    "camera_frame_lost_count",
+    "camera_frame_corrupt_count",
+    "trigger_ack_missing_count",
+    "period_limit_violations",
+    "frame_trigger_missed_count",
+    "missing_camera_response_count",
+];
+
+#[test]
+fn each_counter_is_compared_and_known_by_its_own_name() {
+    for name in FAULT_COUNTERS {
+        // A rise of only this one while a recording is handed over.
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut before = transport(2)["before"].clone();
+        for (index, other) in FAULT_COUNTERS.iter().enumerate() {
+            before[*other] = json!(10 + index);
+        }
+        let mut after = before.clone();
+        after[name] = json!(90);
+        run.about(
+            "one",
+            "publication-continuity",
+            json!({"frame_ids_before": {}, "frame_id_sources": {}, "frame_ids_after": {},
+                "transport_counters_before": {"SYN-A": before},
+                "transport_counters_after": {"SYN-A": after}, "recorder_state": "armed",
+                "transport_counter_errors": {"before": null, "after": null}}),
+        );
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)], "{name}");
+        let shown = &of(&report, "publication-continuity")[0].description;
+        assert!(
+            shown.starts_with(&format!("{name} of camera SYN-A was 1")),
+            "{shown}"
+        );
+        assert!(shown.ends_with("before and 90 after it"), "{shown}");
+
+        // A reading without only this one.
+        for (missing, state) in [(name, Doubtful), ("trigger_input_count", Valid)] {
+            let mut run = Run::start();
+            run.record("one", End::Valid);
+            read_counters(&mut run, Value::Null, &[("SYN-A", missing)]);
+            let mut fault = transport(2);
+            fault["increments"] = json!({name: 2});
+            run.event("integrity-fault", fault);
+            run.stop();
+            assert_eq!(states(&run.report()), [("one", state)], "{name} {missing}");
+        }
     }
 }
 
@@ -1192,7 +1291,7 @@ fn requested_settings_that_the_log_tells_later_are_compared_too() {
 fn the_end_of_another_acquisition_does_not_count() {
     let mut run = Run::start();
     run.recover();
-    run.events.remove(2);
+    run.events.remove(3);
     run.stop();
     let report = run.report();
     assert_eq!(report.outcome(), Outcome::Explained);
@@ -1201,7 +1300,7 @@ fn the_end_of_another_acquisition_does_not_count() {
     // The cameras stop again before the second acquisition is announced.
     let mut run = Run::start();
     run.recover();
-    run.events.remove(2);
+    run.events.remove(3);
     run.events.pop();
     run.stop();
     let names: Vec<_> = run.events.iter().map(|one| &one["event"]).collect();
@@ -1210,6 +1309,7 @@ fn the_end_of_another_acquisition_does_not_count() {
         [
             "session-start",
             "startup",
+            "integrity-counters",
             "recovery-restarting",
             "acquisition-stopped",
             "shutdown-complete"

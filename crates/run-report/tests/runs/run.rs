@@ -109,7 +109,17 @@ impl Run {
         let first = settings(0);
         run.write("effective-session.toml", first.toml.as_bytes());
         run.startup();
+        run.read_counters();
         run
+    }
+
+    /// The recorder reads all counters of all cameras.
+    pub fn read_counters(&mut self) -> &mut Value {
+        self.event(
+            "integrity-counters",
+            json!({"error": null, "unavailable": {"SYN-A": [], "SYN-C": []},
+                "unavailable_reasons": {}, "raw_diagnostics": {}}),
+        )
     }
 
     pub fn path(&self) -> &Path {

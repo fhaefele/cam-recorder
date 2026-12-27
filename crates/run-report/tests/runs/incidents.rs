@@ -21,7 +21,7 @@ fn cleanup_failure(run: &mut Run, message: &str) {
     );
 }
 
-fn of<'a>(report: &'a RunReport, event: &str) -> Vec<&'a Incident> {
+pub fn of<'a>(report: &'a RunReport, event: &str) -> Vec<&'a Incident> {
     let incidents = report.incidents().iter();
     incidents.filter(|one| one.event == event).collect()
 }
@@ -44,13 +44,13 @@ fn an_early_stall_does_not_hide_a_later_failure() {
     let [stall] = of(&report, "camera-timing")[..] else {
         panic!("{}", report.text());
     };
-    assert_eq!((stall.line, stall.last_line, stall.count), (3, 102, 100));
+    assert_eq!((stall.line, stall.last_line, stall.count), (4, 103, 100));
     assert_eq!(stall.last_time.0 - stall.time.0, 99 * SECOND_NS);
     assert_eq!(stall.cameras, ["SYN-A"]);
     assert_eq!(of(&report, "cleanup-failure").len(), 1);
     assert_eq!(report.incidents().omitted().total(), 0);
     let text = report.text();
-    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 3 to 102, acquisition 1): \
+    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 4 to 103, acquisition 1): \
                     camera-timing: camera SYN-A has irregular frames: 1 stall\n";
     assert!(text.contains(sentence), "{text}");
     assert!(text.contains("the output stays high"), "{text}");
@@ -134,7 +134,7 @@ fn the_same_problem_in_other_lines_is_one_entry() {
     let entries: Vec<_> = entries
         .map(|one| (one.line, one.last_line, one.count))
         .collect();
-    assert_eq!(entries, [(3, 6, 3), (5, 5, 1)]);
+    assert_eq!(entries, [(4, 7, 3), (6, 6, 1)]);
 }
 
 /// The cameras were started again between them, so it came back.
