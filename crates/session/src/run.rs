@@ -74,7 +74,6 @@ pub struct Session<S> {
     files: Files,
     writers: Writers,
     work: Receiver<Work>,
-    limits: crate::Limits,
     has_log_failed: bool,
     has_lost_inputs: bool,
 }
@@ -102,6 +101,17 @@ impl<S: EventSink> Session<S> {
         sink: S,
     ) -> Result<Self, PlanError> {
         plan.revision.check_names(process.requested_cameras())?;
+        let pool_bytes = process.pool().map_or(0, ImagePool::bytes);
+        let core = Core::new(plan, pool_bytes, process.id(), now())?;
+        Self::with_core(core, run, process.pool().map(ImagePool::id), sink)
+    }
+
+    pub(crate) fn with_core(
+        core: Core,
+        run: RunDirectory,
+        pool: Option<PoolId>,
+        sink: S,
+    ) -> Result<Self, PlanError> {
         let (sender, work) = mpsc::channel();
         let answer = |sender: &Sender<Work>| sender.clone();
         let files = answer(&sender);
@@ -109,15 +119,13 @@ impl<S: EventSink> Session<S> {
             // Without a session nobody needs the answer.
             let _ = files.send(Work::Files(answer));
         });
-        let workers = plan.revision.settings().recording.writer_workers;
+        let workers = core.plan.revision.settings().recording.writer_workers;
         let writers = Writers::start(workers, move |number, answer| {
             let _ = sender.send(Work::Writer(number, answer));
         });
-        let pool_bytes = process.pool().map_or(0, ImagePool::bytes);
         Ok(Self {
-            limits: plan.limits.clone(),
-            pool: process.pool().map(ImagePool::id),
-            core: Core::new(plan, pool_bytes, process.id(), now())?,
+            pool,
+            core,
             sink,
             files: files.map_err(PlanError::Thread)?,
             writers: writers.map_err(PlanError::Thread)?,
@@ -254,9 +262,7 @@ impl<S: EventSink> Session<S> {
 
     fn take_work(&mut self, inputs: &Receiver<Input>) {
         self.check_log();
-        while let Ok(answer) = self.work.try_recv() {
-            self.take_answer(answer);
-        }
+        self.take_answers();
         for _ in 0..INPUTS_PER_TURN {
             match inputs.try_recv() {
                 Ok(input) => self.core.input(input, now()),
@@ -279,6 +285,12 @@ impl<S: EventSink> Session<S> {
         {
             self.has_log_failed = true;
             self.core.log_failed(&reason, now());
+        }
+    }
+
+    fn take_answers(&mut self) {
+        while let Ok(answer) = self.work.try_recv() {
+            self.take_answer(answer);
         }
     }
 
@@ -385,27 +397,45 @@ impl<S: EventSink> Session<S> {
     ///
     /// `clean_up` is what the supervisor has [done](cam_recorder_camera_supervisor::Supervisor::settle)
     /// after the camera process could not leave the outputs safe.
-    pub fn finish(mut self, ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Report {
+    pub fn finish(self, ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Report {
+        self.finish_until(ended, clean_up, |_, _| false)
+    }
+
+    /// Like [finish](Self::finish), but lets the caller end a stalled writer wait.
+    pub fn finish_until(
+        mut self,
+        ended: &Ended,
+        clean_up: Option<&CleanUpEnd>,
+        stop_waiting: impl FnMut(&mut S, usize) -> bool,
+    ) -> Report {
         self.core.cameras_closed(closed(ended, clean_up), now());
         self.perform(None);
-        self.finish_retired()
+        self.finish_retired_until(stop_waiting)
     }
 
     /// Drain all writers once, after the last retirement.
-    pub fn finish_retired(mut self) -> Report {
+    pub fn finish_retired(self) -> Report {
+        self.finish_retired_until(|_, _| false)
+    }
+
+    /// The callback gets the event sink and the number still awaiting a result.
+    pub fn finish_retired_until(
+        mut self,
+        stop_waiting: impl FnMut(&mut S, usize) -> bool,
+    ) -> Report {
         if self.disposition() == Disposition::Recovering {
             self.fail(Problem {
                 kind: ErrorType::Acquisition,
                 message: "Camera recovery ended before completion".into(),
             });
         }
-        self.wait_for_writers();
+        let cancelled = self.wait_for_writers(stop_waiting);
         self.check_location();
-        self.core.finish(now());
+        self.core.finish(now(), cancelled);
         self.perform(None);
         // Threads that still write have to see that nobody permits anything any more.
         drop(self.writers);
-        let run = self.files.close(self.limits.files);
+        let run = self.files.close(self.core.plan.limits.files);
         Report {
             // The last events may have been the first ones that nobody could write.
             outcome: self.core.outcome(),
@@ -413,10 +443,15 @@ impl<S: EventSink> Session<S> {
         }
     }
 
-    fn wait_for_writers(&mut self) {
+    fn wait_for_writers(&mut self, mut stop_waiting: impl FnMut(&mut S, usize) -> bool) -> bool {
+        self.take_answers();
+        self.perform(None);
         while !self.core.is_drained() {
+            if stop_waiting(&mut self.sink, self.core.saving()) {
+                return true;
+            }
             let Some(rest) = self.core.writer_time_left(now()) else {
-                return;
+                break;
             };
             match self.work.recv_timeout(rest.min(MONITOR)) {
                 Ok(answer) => self.take_answer(answer),
@@ -428,12 +463,13 @@ impl<S: EventSink> Session<S> {
             }
             self.perform(None);
         }
+        false
     }
 
     /// The events name the recordings by their path, so it has to be right at the end.
     fn check_location(&mut self) {
         self.files.order(FilesOrder::CheckLocation);
-        let deadline = Instant::now() + self.limits.files;
+        let deadline = Instant::now() + self.core.plan.limits.files;
         while let Some(rest) = deadline.checked_duration_since(Instant::now()) {
             let Ok(answer) = self.work.recv_timeout(rest) else {
                 break;

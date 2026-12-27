@@ -247,6 +247,12 @@ pub fn settings(story: &Story, takes: &Path) -> (RequestedSession, Readback) {
 }
 
 pub fn play(story: &Story) -> Done {
+    let (bench, root) = captured(story, !story.replacements.is_empty());
+    let directory = bench.run.path().to_owned();
+    bench.finish(directory, root)
+}
+
+fn captured(story: &Story, managed: bool) -> (Bench, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(root.path()).unwrap();
     let takes = base.join("takes");
@@ -315,13 +321,13 @@ pub fn play(story: &Story) -> Done {
         watches_inputs: !story.front,
         was_accused: false,
     };
-    bench.core.managed = !story.replacements.is_empty();
+    bench.core.managed = managed;
     for body in &begin {
         bench.core.announce(body.clone(), HostNanos(START));
     }
     bench.core.begin(HostNanos(START));
     bench.perform(true);
-    bench.capture(story, &plan, &begin).finish(directory, root)
+    (bench.capture(story, &plan, &begin), root)
 }
 
 impl Bench {
@@ -473,7 +479,7 @@ impl Bench {
             self.perform(false);
         }
         let had_late_work = !self.core.is_drained();
-        self.core.finish(HostNanos(self.now));
+        self.core.finish(HostNanos(self.now), false);
         self.perform(false);
         // The threads of the disk wake up when nobody listens any more.
         self.disk_works(true);
@@ -811,4 +817,62 @@ fn opening_events(
             },
         }),
     ]
+}
+
+#[test]
+fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
+    use crate::{Disposition, Ended, Session};
+    use cam_recorder_camera_protocol::{ExitReason, ReleaseReport};
+    use cam_recorder_camera_supervisor::{End, Exit, Outputs};
+
+    let (mut bench, _root) = captured(
+        &Story {
+            requests_ms: vec![300],
+            disk_hangs_ms: Some(320),
+            troubles: vec![Trouble::Lose {
+                camera: 1,
+                pulse: 120,
+            }],
+            ..Story::default()
+        },
+        true,
+    );
+    // Switch from simulated time to the host clock without expiring the writer.
+    bench.core.plan.limits.writers = Duration::from_nanos(u64::MAX);
+    let pool = bench.cameras.pool;
+    let id = pool.id();
+    let mut session = Session::with_core(bench.core, bench.run, Some(id), &bench.log).unwrap();
+    let mut ended = Ended {
+        process: End {
+            failure: None,
+            exit: Exit::Reason(ExitReason::Finished),
+            outputs: Outputs::Safe,
+            release: Some(ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }),
+            events: vec![],
+            pool: Some(pool),
+            output: Default::default(),
+        },
+    };
+    let pool = session.retire(&mut ended, None).unwrap().unwrap();
+    assert_eq!(pool.id(), id);
+    assert!(pool.usage().retained > 0);
+    let (sender, inputs) = mpsc::channel();
+    sender
+        .send(Input::Stop(StopRequest {
+            cause: StopCause::CtrlC,
+            detected: MonotonicNanos::now(),
+        }))
+        .unwrap();
+    assert_eq!(session.service(&inputs), Disposition::Stopping);
+    let report = session.finish_retired_until(|_, count| {
+        assert_eq!(count, 1);
+        true
+    });
+    assert_eq!(report.outcome.unfinished.len(), 1);
+    assert!(report.outcome.problem.unwrap().message.contains("operator"));
+    assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
 }

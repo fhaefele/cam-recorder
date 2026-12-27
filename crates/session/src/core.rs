@@ -111,7 +111,7 @@ pub enum Disposition {
 }
 
 pub(crate) struct Core {
-    plan: Plan,
+    pub(crate) plan: Plan,
     cameras: Cameras,
     /// This program and the camera process.
     processes: Vec<u32>,
@@ -398,6 +398,10 @@ impl Core {
         self.recordings.is_empty() && self.pending.is_none()
     }
 
+    pub(crate) fn saving(&self) -> usize {
+        self.recordings.iter().filter(|r| !r.has_result()).count()
+    }
+
     pub fn writer_time_left(&mut self, now: HostNanos) -> Option<Duration> {
         let since = self.writer_progress.get_or_insert(now);
         let elapsed = Duration::from_nanos(now.0.saturating_sub(since.0));
@@ -444,7 +448,7 @@ impl Core {
     /// The session is over. Recordings without a result have none, and nobody knows what
     /// will become of their files. The [`outcome`](Self::outcome) is known once the last events
     /// are in the log.
-    pub fn finish(&mut self, now: HostNanos) {
+    pub fn finish(&mut self, now: HostNanos, cancelled: bool) {
         self.advance(now);
         let mut unfinished = Vec::new();
         for recording in std::mem::take(&mut self.recordings) {
@@ -458,8 +462,13 @@ impl Core {
         self.summary.publication_failures += unfinished.len() as u64;
         if !unfinished.is_empty() {
             let files = unfinished.join(", ");
+            let cause = if cancelled {
+                "The operator ended the wait"
+            } else {
+                "The disk did not finish in time"
+            };
             let reason = format!(
-                "The disk did not finish in time. These recordings may be incomplete or have \
+                "{cause}. These recordings may be incomplete or have \
                  their final name: {files}"
             );
             self.fail(ErrorType::Publication, reason);
