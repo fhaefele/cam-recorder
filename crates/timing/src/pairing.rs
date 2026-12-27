@@ -49,9 +49,9 @@ pub enum PairingFaultCause {
     DifferentFrameTriggers {
         cameras: Vec<usize>,
     },
-    /// All cameras are late and may have moved by the same number of pulses, or a
-    /// camera was late and an incomplete group ends the run before the reason is
-    /// known.
+    /// All cameras are late and may have moved by the same number of pulses, which can also be
+    /// if the last frame of some has no usable timestamp. Or a camera was late and an
+    /// incomplete group ends the run before the reason is known.
     UnexplainedInterval,
     /// A frame arrived before its pulse could have caused it, so the expected
     /// time was wrong. That can have any camera as its origin, and nothing that
@@ -570,15 +570,19 @@ impl PairingMonitor {
             .collect();
         if !cameras.is_empty() {
             // All cameras may have skipped the same pulses if one number fits them all. A
-            // camera that is only delayed may be further behind.
-            let all_late =
-                (0..runs.len()).all(|camera| group.position(camera) == Some(Position::Late));
-            let late = || runs.iter().flatten();
-            let least = late()
-                .filter(is_skip)
-                .map(|run| *run.periods_behind.start());
-            let most = late().map(|run| *run.periods_behind.end());
-            let together = all_late && least.max() <= most.min();
+            // camera that is only delayed may be further behind, and one whose last frame says
+            // nothing may have skipped any number.
+            let has_kept_up = |camera| {
+                let position = group.position(camera);
+                matches!(position, Some(Position::OnTime | Position::Early))
+            };
+            let is_known = |camera| group.position(camera).is_some();
+            let least = runs.iter().flatten().filter(is_skip);
+            let least = least.map(|run| *run.periods_behind.start());
+            let known = (0..runs.len()).filter(|&camera| is_known(camera));
+            let most =
+                known.filter_map(|camera| Some(*runs[camera].as_ref()?.periods_behind.end()));
+            let together = !(0..runs.len()).any(has_kept_up) && least.max() <= most.min();
             return Some(if together {
                 PairingFaultCause::UnexplainedInterval
             } else {

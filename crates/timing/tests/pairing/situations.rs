@@ -1789,6 +1789,27 @@ fn cameras_that_may_have_skipped_equally_many_pulses_are_not_called_different() 
     assert_eq!(fault(&more).cause, different(&[0, 1]));
 }
 
+/// Camera 1 may have skipped the same pulse if its last frame has no timestamp, even if it was
+/// on time while camera 0 was already delayed.
+#[test]
+fn a_missing_timestamp_does_not_make_a_common_skip_the_fault_of_one_camera() {
+    let camera = Camera::steady(24).skipping(&[21]);
+    let delayed = camera.clone().deviating(20, 5 * MS);
+    for (left, last) in [(camera.clone(), 22), (delayed, 21)] {
+        let rig = Rig::at(200.0, vec![left, camera.clone()]);
+        let mut groups = rig.groups();
+        groups[last][1].as_mut().unwrap().timestamp_ns = None;
+        let mut run = rig.begin();
+        for group in &groups[..last] {
+            run.observe(group).unwrap();
+        }
+        let fault = run.observe(&groups[last]).unwrap_err();
+        assert!((0..=last).all(|group| !rig.is_torn(group)));
+        assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+        assert_eq!(judge(START..20, &run), SegmentProof::Proven);
+    }
+}
+
 #[test]
 fn a_range_that_is_no_segment_is_an_error() {
     let (run, _) = settled(START + 5);
