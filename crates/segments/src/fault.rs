@@ -1,46 +1,7 @@
-use cam_recorder_events::Fault;
-
-/// Which groups a fault makes unusable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Extent {
-    /// Not known. Every segment that is still here is affected.
-    Unknown,
-    /// This group and all later ones. This says nothing about the pairing of
-    /// the groups before it.
-    From { group: u64 },
-    /// The pairing check failed, for any reason. All groups before `first_group`
-    /// are confirmed.
-    Pairing {
-        first_group: u64,
-        /// For `first_group` and those after it, whether the frame of every
-        /// camera is known to belong to the group. The frames of a camera are
-        /// kept until the first one that is not.
-        on_time: Vec<Vec<bool>>,
-    },
-}
-
-impl Extent {
-    pub(crate) fn first_group(&self) -> Option<u64> {
-        match self {
-            Self::Unknown => None,
-            Self::From { group } => Some(*group),
-            Self::Pairing { first_group, .. } => Some(*first_group),
-        }
-    }
-
-    pub(crate) fn is_usable(&self, group: u64, camera: usize) -> bool {
-        let Some(offset) = self.first_group().and_then(|n| group.checked_sub(n)) else {
-            return true;
-        };
-        let Self::Pairing { on_time, .. } = self else {
-            return false;
-        };
-        let cameras = usize::try_from(offset).ok().and_then(|n| on_time.get(n));
-        cameras
-            .and_then(|cameras| cameras.get(camera))
-            .is_some_and(|&on_time| on_time)
-    }
-}
+use crate::{Damage, Group};
+use cam_recorder_events::{
+    ErrorType, Fault, FaultEvidence, FrameIdSource, FrameSource, FrameStatus, ObservationFault,
+};
 
 /// What the session does about a fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +16,95 @@ pub enum AfterFault {
     FinishThenStop,
 }
 
+/// A fault that is not about one frame.
 #[derive(Debug)]
 pub(crate) struct ReportedFault {
     pub fault: Fault,
-    pub first_group: Option<u64>,
+    /// The first group that it may concern.
+    pub first_group: u64,
+}
+
+/// A frame that is lost or follows a lost one. A segment that keeps the frame
+/// lists this with its position.
+#[derive(Debug)]
+pub(crate) struct FrameFault {
+    pub group: u64,
+    pub camera: usize,
+    previous_id: Option<u64>,
+    frame_id: u64,
+    /// `None` if the image is good, but its identifier does not follow.
+    damage: Option<Damage>,
+}
+
+impl FrameFault {
+    /// Every damaged frame and every gap in a group. `previous_ids` are those of
+    /// the last frames before it.
+    pub fn find<H>(group: &Group<H>, index: u64, previous_ids: &[Option<u64>]) -> Vec<Self> {
+        let mut faults = Vec::new();
+        for (camera, (frame, &previous_id)) in group.frames.iter().zip(previous_ids).enumerate() {
+            let Some(frame) = frame else { continue };
+            let mut add = |damage| {
+                faults.push(Self {
+                    group: index,
+                    camera,
+                    previous_id,
+                    frame_id: frame.frame_id,
+                    damage,
+                });
+            };
+            if let Err(damage) = &frame.image {
+                add(Some(damage.clone()));
+            }
+            if previous_id.is_some_and(|id| id.checked_add(1) != Some(frame.frame_id)) {
+                add(None);
+            }
+        }
+        faults
+    }
+
+    pub fn to_fault(&self, camera_ids: &[String]) -> Fault {
+        let (error_code, error_description) = match &self.damage {
+            Some(damage) => (damage.error_code, damage.error_description.clone()),
+            None => (None, None),
+        };
+        let observation = ObservationFault {
+            camera_id: camera_ids[self.camera].clone(),
+            previous_frame_id: self.previous_id,
+            frame_id: Some(self.frame_id),
+            source: FrameSource::FramegrabberSdk,
+            frame_id_source: FrameIdSource::SdkDmaNumber,
+            status: self
+                .damage
+                .as_ref()
+                .map_or(FrameStatus::Accepted, |damage| damage.kind.into()),
+            error_code,
+            error_description,
+        };
+        match self.damage {
+            Some(_) => Fault {
+                reason: "failed frame observation".into(),
+                evidence: FaultEvidence::FailedObservation(observation),
+            },
+            None => Fault {
+                reason: "delivery identifier is not consecutive".into(),
+                evidence: FaultEvidence::DeliveryIdDiscontinuity(observation),
+            },
+        }
+    }
+}
+
+/// The fault of a group in which a camera delivered nothing.
+pub(crate) fn missing_cameras<H>(group: &Group<H>, camera_ids: &[String]) -> Option<Fault> {
+    let frames = camera_ids.iter().zip(&group.frames);
+    let missing = frames.filter(|(_, frame)| frame.is_none());
+    let missing: Vec<&str> = missing.map(|(id, _)| id.as_str()).collect();
+    (!missing.is_empty()).then(|| Fault {
+        reason: format!(
+            "no frame before the capture deadline from {}",
+            missing.join(", ")
+        ),
+        evidence: FaultEvidence::AcquisitionError {
+            error_type: ErrorType::Timeout,
+        },
+    })
 }

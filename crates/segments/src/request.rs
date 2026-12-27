@@ -1,4 +1,5 @@
 use cam_recorder_events::{Decision, HostNanos, RejectionReason, RequestSource, SegmentRef};
+use cam_recorder_timing::CaptureGroups;
 use std::sync::Arc;
 
 /// Something that asks for a recording.
@@ -64,7 +65,7 @@ impl Obstacle {
 pub struct Commitment {
     /// The group of [`Selector::boundary`](crate::Selector::boundary) for which
     /// the file name was chosen.
-    pub boundary_group: u64,
+    pub boundary_group: CaptureGroups,
     pub segment: SegmentRef,
     pub decided_ns: HostNanos,
     pub committed_ns: HostNanos,

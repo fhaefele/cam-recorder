@@ -1,22 +1,32 @@
-use crate::{Boundary, CameraAccounting, Frame, Loss, Rejections, TriggerRequest, Windows};
+use crate::{Boundary, CameraAccounting, Frame, Loss, Rejections, TriggerRequest};
 use cam_recorder_events::{HostNanos, SegmentRef};
-use std::borrow::Cow;
+use cam_recorder_model::SegmentWindow;
+use std::{borrow::Cow, sync::Arc};
 
-/// An accepted segment with its final evidence.
+/// The images of an accepted segment and how it came about.
 ///
-/// The selector gives it away by value and keeps nothing of it, so no later
-/// fault or request can change it.
+/// The selector gives it away by value and keeps no image of it. Its outcome is
+/// not a part of it, because that can change until the segment is published. See
+/// [`Selector::clear_for_publication`](crate::Selector::clear_for_publication).
 #[derive(Debug)]
 pub struct Segment<H> {
     /// Counts accepted requests of the session from 1.
     pub recording_number: u64,
     pub identity: SegmentRef,
-    pub windows: Windows,
+    pub window: SegmentWindow,
     pub trigger: TriggerEvidence,
-    /// One entry per camera, in the order given to the selector.
-    pub cameras: Vec<CameraFrames<H>>,
-    pub outcome: SegmentOutcome,
     pub rejections: Rejections,
+    pub(crate) cameras: Vec<CameraFrames<H>>,
+    /// Released after the images, so that the selector can tell.
+    pub(crate) in_use: Arc<()>,
+}
+
+impl<H> Segment<H> {
+    /// One entry per camera, in the order given to the selector. The images stay
+    /// here, because the slot of the segment is free only when they are released.
+    pub fn cameras(&self) -> &[CameraFrames<H>] {
+        &self.cameras
+    }
 }
 
 #[derive(Debug)]
@@ -65,8 +75,8 @@ pub struct OutputSwitch {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SegmentOutcome {
-    /// Every camera has an image at every position, and nothing speaks against
-    /// any of them.
+    /// Every camera has an image at every position, all groups are proven to be
+    /// paired correctly, and nothing speaks against any of them.
     Valid,
     /// The window is full, but there is evidence against it.
     Invalid {

@@ -18,6 +18,7 @@ unused_must_use = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
+cam-recorder-budget = { path = "crates/budget" }
 cam-recorder-config = { path = "crates/config" }
 cam-recorder-events = { path = "crates/events" }
 cam-recorder-images = { path = "crates/images" }

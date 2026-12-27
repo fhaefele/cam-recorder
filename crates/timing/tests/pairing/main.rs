@@ -1,5 +1,8 @@
-//! Behaviour of the pairing monitor on simulated camera groups.
+//! Behaviour of a run on simulated camera groups.
 
+mod counts;
+mod evidence;
+mod extremes;
 mod properties;
 mod simulator;
 mod situations;
