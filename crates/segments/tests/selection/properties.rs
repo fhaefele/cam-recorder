@@ -191,6 +191,8 @@ struct Incidents {
     has_time: [bool; 4],
     /// Cameras with a frame that had a number.
     has_number: [bool; 4],
+    /// A failed frame had none.
+    is_unnumbered: bool,
     /// A camera did not answer a pulse, but numbers its frames as if it had.
     /// The first group with such a frame.
     skipped: Option<u64>,
@@ -497,6 +499,7 @@ impl Session {
                 None => (None, None, None),
             };
             incidents.has_number[camera] |= number.is_some();
+            incidents.is_unnumbered |= slot.is_some() && number.is_none();
             incidents.has_time[camera] |= time.is_some();
             if let Some(HostNanos(time)) = received {
                 incidents.received[camera] = time;
@@ -781,6 +784,7 @@ impl Session {
                 self.rig.selector.refuse(ticket, obstacle, decided)
             }
         };
+        let decision = decision.unwrap();
         if let Decision::Rejected { .. } = decision {
             assert!(
                 self.closed
@@ -890,7 +894,10 @@ impl Session {
             Err(NotCleared::Unknown(_)) => panic!("the slot is one of this selector"),
         };
         self.check_outcome(&segment, clearance.outcome(), &expected);
-        let StillHeld(clearance) = self.rig.selector.release(clearance).unwrap_err();
+        let refusal = self.rig.selector.release(clearance).unwrap_err();
+        let NotReleased::StillHeld(clearance) = refusal else {
+            panic!("the slot is one of this selector");
+        };
         drop(segment);
         self.rig.selector.release(clearance).unwrap();
     }
@@ -946,6 +953,8 @@ impl Session {
             SegmentOutcome::Valid => {
                 self.published.valid += 1;
                 assert!(is_spotless);
+                // The counts of the end alone prove nothing then.
+                assert!(incidents.was_read || !incidents.is_unnumbered);
                 let pre = expected.window.pre_trigger_frames() as usize;
                 for (camera, boundary) in segment
                     .cameras()
@@ -1079,16 +1088,21 @@ impl Session {
         settle: bool,
         last: LastData,
     ) {
-        let window = match self.rig.selector.state() {
-            State::Tuning => window(pre, post),
-            State::Recovering => self.window,
-            _ => return,
-        };
+        if !matches!(self.rig.selector.state(), State::Tuning | State::Recovering) {
+            return;
+        }
         self.end_acquisition(counts, last);
         if self.stopped {
             // The last groups have shown a fault.
             assert_eq!(self.rig.selector.state(), State::Stopping);
             return;
+        }
+        let mut window = window(pre, post);
+        // The end can have interrupted the tuning.
+        if self.rig.selector.state() == State::Recovering && window != self.window {
+            let refused = self.rig.restart(window);
+            assert_eq!(refused, Err(RestartRefused::OtherWindow));
+            window = self.window;
         }
         self.rig.restart(window).unwrap();
         self.rig.reads = reads;

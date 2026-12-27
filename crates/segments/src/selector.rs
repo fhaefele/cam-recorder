@@ -1,8 +1,8 @@
 use crate::{
     Acknowledgement, AcquisitionStart, Admission, AfterFault, Boundary, Clearance, Commitment,
     EndRefused, Group, Handoff, HandoffId, NoAcknowledgementExpected, NoFinalCounts, NotCleared,
-    NotReady, NotRecording, Obstacle, OutputSwitch, Rejection, RestartRefused, SegmentOutcome,
-    Slot, StillHeld, Ticket, TriggerRequest,
+    NotReady, NotRecording, NotReleased, Obstacle, OutputSwitch, Rejection, RestartRefused,
+    SegmentOutcome, Slot, StartRefused, Ticket, TriggerRequest, UnknownTicket,
     acquisition::{Acquisition, Findings, Rest},
     capture::{Capture, Commit, Progress},
     publication::{Outstanding, Standing},
@@ -10,9 +10,9 @@ use crate::{
 };
 use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, RejectionReason};
 use cam_recorder_timing::{
-    CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
+    CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused,
 };
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::{collections::VecDeque, num::NonZeroU64, sync::Arc};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -105,8 +105,8 @@ pub struct Selector<H> {
     capacity: NonZeroU64,
     auto_recovery: bool,
     phase: Phase,
-    /// A ticket is out.
-    deciding: bool,
+    /// The decision whose ticket is out.
+    deciding: Option<Arc<()>>,
     acquisition: Acquisition<H>,
     capture: Option<Capture<H>>,
     /// Segments whose capture ended, oldest first.
@@ -141,6 +141,8 @@ impl<H> Selector<H> {
     /// lost images and gaps make a segment invalid, and everything else ends it, also a
     /// lost pulse counter.
     ///
+    /// Refuses counts with which nothing could be proven. Read them again or give up.
+    ///
     /// # Panics
     ///
     /// If there is no camera, or not one timing per camera.
@@ -150,14 +152,14 @@ impl<H> Selector<H> {
         auto_recovery: bool,
         now: HostNanos,
         start: AcquisitionStart,
-    ) -> Result<Self, WrongBoundary> {
+    ) -> Result<Self, StartRefused> {
         Ok(Self {
             acquisition: Acquisition::new(camera_ids.len(), start)?,
             camera_ids,
             capacity,
             auto_recovery,
             phase: Phase::Open,
-            deciding: false,
+            deciding: None,
             capture: None,
             captured: VecDeque::new(),
             handed_over: Vec::new(),
@@ -346,12 +348,19 @@ impl<H> Selector<H> {
 
     /// Decides whether a request may go on. Everything but its boundary and
     /// file name is checked here, and nothing is queued.
+    ///
+    /// What counts is the state at this call, not the one when the request was detected. So
+    /// one that was detected during a capture is accepted if the capture has ended and its
+    /// slot is free by now. The recording names the time of the detection. Only a request that
+    /// was detected before the start or the last [`reopen`](Self::reopen), or that
+    /// [began](TriggerRequest::began_while_filling) too early, is refused for its time.
     pub fn request(&mut self, request: TriggerRequest, now: HostNanos) -> Admission {
         match self.obstacle(Some(&request)) {
             Some(reason) => Admission::Refused(self.reject(request, reason, None, now)),
             None => {
-                self.deciding = true;
-                Admission::Admitted(Ticket { request })
+                let decision = Arc::new(());
+                self.deciding = Some(decision.clone());
+                Admission::Admitted(Ticket { request, decision })
             }
         }
     }
@@ -359,7 +368,7 @@ impl<H> Selector<H> {
     /// The first reason against a request. Without a request, one that is
     /// detected now.
     fn obstacle(&self, request: Option<&TriggerRequest>) -> Option<RejectionReason> {
-        if self.deciding {
+        if self.deciding.is_some() {
             return Some(RejectionReason::BoundaryProcessing);
         }
         if let Some(reason) = self.closed() {
@@ -409,16 +418,19 @@ impl<H> Selector<H> {
     /// Switch the acknowledgement output only after an accepted decision, and
     /// report both switches.
     #[must_use = "the request may still be rejected"]
-    pub fn commit(&mut self, ticket: Ticket, commitment: Commitment) -> Decision {
-        self.deciding = false;
-        let request = ticket.request;
+    pub fn commit(
+        &mut self,
+        ticket: Ticket,
+        commitment: Commitment,
+    ) -> Result<Decision, UnknownTicket> {
+        let request = self.take_back(ticket)?;
         let closed = match self.phase {
             // The fault was found while the queued groups were observed.
             Phase::Recovering { tuning: false } => Some(RejectionReason::ShuttingDown),
             _ => self.closed(),
         };
         if let Some(reason) = closed {
-            return self.reject(request, reason, None, commitment.decided_ns);
+            return Ok(self.reject(request, reason, None, commitment.decided_ns));
         }
         let is_ready = self.acquisition.is_ready();
         let boundary = self.acquisition.boundary.clone();
@@ -426,7 +438,7 @@ impl<H> Selector<H> {
             boundary.filter(|boundary| is_ready && boundary.group == commitment.boundary_group)
         else {
             let reason = RejectionReason::BoundaryUnavailable;
-            return self.reject(request, reason, None, commitment.decided_ns);
+            return Ok(self.reject(request, reason, None, commitment.decided_ns));
         };
 
         self.accepted += 1;
@@ -443,17 +455,31 @@ impl<H> Selector<H> {
             },
             self.acquisition.take_history(),
         ));
-        Decision::Accepted {
+        Ok(Decision::Accepted {
             segment: commitment.segment,
             boundary_committed_ns: commitment.committed_ns,
-        }
+        })
     }
 
     /// Gives up an admitted request.
-    pub fn refuse(&mut self, ticket: Ticket, obstacle: Obstacle, now: HostNanos) -> Decision {
-        self.deciding = false;
+    pub fn refuse(
+        &mut self,
+        ticket: Ticket,
+        obstacle: Obstacle,
+        now: HostNanos,
+    ) -> Result<Decision, UnknownTicket> {
+        let request = self.take_back(ticket)?;
         let (reason, error) = obstacle.into_reason();
-        self.reject(ticket.request, reason, error, now)
+        Ok(self.reject(request, reason, error, now))
+    }
+
+    fn take_back(&mut self, ticket: Ticket) -> Result<TriggerRequest, UnknownTicket> {
+        let own = self.deciding.as_ref();
+        if !own.is_some_and(|own| Arc::ptr_eq(own, &ticket.decision)) {
+            return Err(UnknownTicket(ticket));
+        }
+        self.deciding = None;
+        Ok(ticket.request)
     }
 
     fn reject(
@@ -577,9 +603,9 @@ impl<H> Selector<H> {
     /// them, they contradict the frames, and no segment that is not published yet is valid.
     ///
     /// Two equal readings are not enough. Pass counts only if whoever read them says that no
-    /// frame is on its way and that every frame is in them. Otherwise, and always after a
-    /// failed frame without a number, pass [`NoFinalCounts::Failed`]. Wrong counts that happen
-    /// to agree would prove a wrong segment.
+    /// frame is on its way and that every frame is in them. Otherwise pass
+    /// [`NoFinalCounts::Failed`]. Wrong counts that happen to agree would prove a wrong
+    /// segment.
     ///
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
@@ -692,37 +718,28 @@ impl<H> Selector<H> {
 
     /// The segment is published and reported. Its slot is free once the
     /// [`Segment`](crate::Segment) with its images is dropped, so do that before.
-    pub fn release(&mut self, clearance: Clearance) -> Result<(), StillHeld<Clearance>> {
-        if self.free(clearance.handoff_id()) {
-            Ok(())
-        } else {
-            Err(StillHeld(clearance))
-        }
+    pub fn release(&mut self, clearance: Clearance) -> Result<(), NotReleased<Clearance>> {
+        self.free(clearance, Clearance::handoff_id)
     }
 
     /// Like [`release`](Self::release) for a segment that is not published, for
     /// example because it could not be written.
-    pub fn abandon(&mut self, slot: Slot) -> Result<(), StillHeld<Slot>> {
-        if self.free(&slot.id) {
-            Ok(())
-        } else {
-            Err(StillHeld(slot))
-        }
+    pub fn abandon(&mut self, slot: Slot) -> Result<(), NotReleased<Slot>> {
+        self.free(slot, |slot| &slot.id)
     }
 
-    /// Returns false while the images of the segment are held, and for a segment of another
-    /// selector.
-    fn free(&mut self, id: &HandoffId) -> bool {
+    fn free<T>(&mut self, owner: T, id: fn(&T) -> &HandoffId) -> Result<(), NotReleased<T>> {
+        let id = id(&owner);
         let mut segments = self.handed_over.iter();
         let Some(index) = segments.position(|segment| segment.id == *id) else {
-            return false;
+            return Err(NotReleased::Unknown(owner));
         };
         if id.0.strong_count() > 0 {
-            return false;
+            return Err(NotReleased::StillHeld(owner));
         }
         self.handed_over.remove(index);
         self.finish_draining();
-        true
+        Ok(())
     }
 
     /// Stops accepting requests for good. An open capture goes on.
@@ -737,7 +754,9 @@ impl<H> Selector<H> {
     ///
     /// A fault during tuning is treated like any other one, also a lost pulse counter and
     /// also after the stop command: with recovery it interrupts tuning, and without
-    /// recovery it ends the session.
+    /// recovery it ends the session. What only the counts of the
+    /// [end](Self::end_acquisition) show changes nothing here, because the next start takes a
+    /// new baseline.
     pub fn begin_tuning(&mut self) -> Result<(), NotRecording> {
         if self.phase != Phase::Open {
             return Err(NotRecording);
@@ -762,11 +781,14 @@ impl<H> Selector<H> {
     }
 
     /// The pulses start again, for a recovery or with settings from camera
-    /// tuning. Groups are counted from 0, and nothing of the previous
+    /// tuning. Only tuning can change the window. Groups are counted from 0, and nothing of the previous
     /// acquisition is used, including its rejected requests.
     ///
     /// End the acquisition and hand over every captured segment before. The
     /// outcome of segments that are still being written is final from here on.
+    ///
+    /// If this is refused, nothing has changed. Counts with which nothing could be proven are
+    /// refused like in [`new`](Self::new).
     ///
     /// # Panics
     ///
@@ -775,7 +797,7 @@ impl<H> Selector<H> {
         if !matches!(self.phase, Phase::Tuning | Phase::Recovering { .. }) {
             return Err(RestartRefused::NotClosed);
         }
-        if self.deciding {
+        if self.deciding.is_some() {
             return Err(RestartRefused::RequestPending);
         }
         if !self.acquisition.evidence.pairing.has_ended() {
@@ -787,15 +809,18 @@ impl<H> Selector<H> {
         if start.capture == self.acquisition.evidence.pairing.capture() {
             return Err(RestartRefused::SameCapture);
         }
-        let next = Acquisition::new(self.camera_ids.len(), start)
-            .map_err(|_| RestartRefused::WrongBoundary)?;
+        let is_recovery = matches!(self.phase, Phase::Recovering { .. });
+        if is_recovery && start.window != self.acquisition.window {
+            return Err(RestartRefused::OtherWindow);
+        }
+        let next = Acquisition::new(self.camera_ids.len(), start)?;
         for segment in &mut self.handed_over {
             if let Standing::Current(claim) = &segment.standing {
                 let outcome = self.acquisition.evidence.judge(claim, &self.camera_ids);
                 segment.standing = Standing::Settled(outcome);
             }
         }
-        if let Phase::Recovering { .. } = self.phase {
+        if is_recovery {
             // Startup proved again that the output is low.
             self.output = Output::Ready;
         }
@@ -821,7 +846,7 @@ impl<H> Selector<H> {
             Phase::Tuning => Some(RejectionReason::Tuning),
             Phase::Open | Phase::Draining | Phase::Stopping => return Err(NotReady::NotClosed),
         };
-        if self.deciding {
+        if self.deciding.is_some() {
             return Err(NotReady::RequestPending);
         }
         if !self.acquisition.serves_new_segments() {

@@ -5,8 +5,10 @@ use cam_recorder_events::HostNanos;
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
-    CaptureId, FrameRate, OtherCapture, PulseReading, Refused, WrongBoundary,
+    BoundaryReading, CameraDeliveries, CaptureId, FrameRate, OtherCapture, PulseCountError,
+    PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
+use std::num::NonZeroU64;
 
 /// Runs a script on two cameras and returns the answers to all requests and
 /// the outcomes of all segments.
@@ -80,7 +82,7 @@ impl Script {
                 };
                 let now = rig.now();
                 let ticket = self.ticket.take().unwrap();
-                rig.selector.refuse(ticket, obstacle, now)
+                rig.selector.refuse(ticket, obstacle, now).unwrap()
             }
             "low" => return rig.low(),
             "low-fails" => {
@@ -359,6 +361,34 @@ fn a_recovery_ends_only_with_a_free_slot() {
     assert!(rig.selector.is_eligible());
 }
 
+/// Without a history the window of the first session could begin at any time.
+#[test]
+fn a_ticket_of_another_session_changes_nothing() {
+    let mut rig = Rig::new(2, 0, 2, 1);
+    let mut other = Rig::new(2, 0, 2, 1);
+    let own = rig.admit();
+    let ticket = other.admit();
+    let (commitment, now) = (rig.commitment(), rig.now());
+    let refused = rig.selector.commit(ticket, commitment.clone());
+    let UnknownTicket(ticket) = refused.unwrap_err();
+    let obstacle = Obstacle::BoundaryUnavailable;
+    let refused = rig.selector.refuse(ticket, obstacle.clone(), now);
+    let UnknownTicket(ticket) = refused.unwrap_err();
+    assert_eq!(answer(&rig.commit(own)), "accepted");
+    rig.low();
+
+    // Nor while the recording runs that it would replace.
+    rig.groups(1);
+    let commitment = rig.commitment();
+    let refused = rig.selector.commit(ticket, commitment);
+    let UnknownTicket(ticket) = refused.unwrap_err();
+    rig.groups(1);
+    let segment = rig.publish().0;
+    assert_eq!(segment.recording_number, 1);
+    assert_eq!(segment.rejections.rows, []);
+    assert_eq!(answer(&other.commit(ticket)), "accepted");
+}
+
 /// Late data of the running acquisition would count for the next one, and counts of
 /// other cameras could never prove a recording.
 #[test]
@@ -374,9 +404,76 @@ fn an_acquisition_starts_only_with_its_own_number_and_counts() {
     for (counted, cameras) in [(1, 2), (2, 3)] {
         let mut start = start(2);
         start.baseline = boundary(CaptureId(counted), 0, std::iter::repeat_n(0, cameras));
-        let refused = rig.selector.restart(start);
-        assert_eq!(refused, Err(RestartRefused::WrongBoundary));
+        assert!(matches!(
+            rig.selector.restart(start),
+            Err(RestartRefused::Start(StartRefused::WrongBoundary(_)))
+        ));
     }
+    rig.restart(window(1, 1)).unwrap();
+}
+
+/// The images of the last recording are still in use, and the pool has no room for a longer
+/// history next to them.
+#[test]
+fn a_recovery_keeps_the_window() {
+    let mut rig = Rig::new(2, 0, 20, 2);
+    rig.trigger();
+    rig.groups(20);
+    let being_written = rig.hand_over().unwrap();
+    rig.fault("cable", rig.next_group, AfterFault::Recover);
+    assert!(!rig.end());
+    let restarted = rig.restart(window(14, 1));
+    assert_eq!(restarted, Err(RestartRefused::OtherWindow));
+    rig.restart(window(0, 20)).unwrap();
+    drop(being_written);
+
+    // Tuning has waited for the images. If it is interrupted, it can go on with another
+    // window.
+    let mut rig = Rig::new(2, 0, 20, 2);
+    rig.selector.begin_tuning().unwrap();
+    rig.fault("cable", rig.next_group, AfterFault::Recover);
+    assert!(!rig.end());
+    let restarted = rig.restart(window(14, 1));
+    assert_eq!(restarted, Err(RestartRefused::OtherWindow));
+    rig.restart(window(0, 20)).unwrap();
+    rig.settle();
+    let now = rig.now();
+    rig.selector.reopen(now).unwrap();
+    assert_eq!(rig.selector.state(), State::Tuning);
+    assert!(!rig.end());
+    rig.restart(window(14, 1)).unwrap();
+}
+
+/// Nothing that is read later could prove a recording.
+#[test]
+fn an_acquisition_does_not_start_with_a_count_that_the_counter_cannot_show() {
+    let rate = FrameRate::from_hz(50.0).unwrap();
+    let start = |number, now| {
+        let capture = CaptureId(number);
+        let mut start = start(capture, 1, window(1, 1), rate, now);
+        let reading = BoundaryReading {
+            capture,
+            pulse_count: 65_536,
+            cameras: vec![CameraDeliveries {
+                received: 0,
+                queued: 0,
+            }],
+        };
+        start.baseline = QuietBoundary::settled(&reading, reading.clone()).unwrap();
+        start
+    };
+    let refused = StartRefused::NotCountable(PulseCountError::OutOfRange { value: 65_536 });
+    let now = HostNanos(1000);
+    let ids = vec![camera_id(0)];
+    let selector = Selector::<()>::new(ids, NonZeroU64::MIN, true, now, start(1, now));
+    assert_eq!(selector.err(), Some(refused));
+
+    let mut rig = Rig::new(1, 1, 1, 1);
+    rig.fault("cable", rig.next_group, AfterFault::Recover);
+    assert!(!rig.end());
+    let restarted = rig.selector.restart(start(2, rig.host_now()));
+    assert_eq!(restarted, Err(RestartRefused::Start(refused)));
+    assert_eq!(rig.selector.state(), State::Recovering);
     rig.restart(window(1, 1)).unwrap();
 }
 

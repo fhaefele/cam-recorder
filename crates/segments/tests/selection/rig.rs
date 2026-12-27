@@ -446,7 +446,7 @@ impl Rig {
     /// Switches the output to high if the request is accepted.
     pub fn commit(&mut self, ticket: Ticket) -> Decision {
         let commitment = self.commitment();
-        let decision = self.selector.commit(ticket, commitment);
+        let decision = self.selector.commit(ticket, commitment).unwrap();
         if let Decision::Accepted { .. } = decision {
             let high = self.switch(None);
             self.selector.acknowledged_high(high).unwrap();
@@ -479,7 +479,7 @@ impl Rig {
     /// Accepts a request and finishes its acknowledgement.
     pub fn trigger(&mut self) {
         for clearance in std::mem::take(&mut self.published) {
-            if let Err(StillHeld(clearance)) = self.selector.release(clearance) {
+            if let Err(NotReleased::StillHeld(clearance)) = self.selector.release(clearance) {
                 self.published.push(clearance);
             }
         }

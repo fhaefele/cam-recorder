@@ -1,5 +1,5 @@
 use crate::{
-    Boundary, Group, Received,
+    Boundary, Group, Received, StartRefused,
     fault::{FrameFault, ReportedFault, missing_cameras},
     group::{Facts, InvalidGroup, LastFrame},
     pairing::{JudgedGroup, Pairing},
@@ -8,7 +8,6 @@ use cam_recorder_events::{Fault, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_timing::{
     CameraTiming, CaptureGroups, CaptureId, FrameRate, OtherCapture, QuietBoundary, Unsettled,
-    WrongBoundary,
 };
 use std::collections::VecDeque;
 
@@ -104,7 +103,7 @@ impl<H> Acquisition<H> {
     /// # Panics
     ///
     /// If there is no camera, or not one timing per camera.
-    pub fn new(cameras: usize, start: AcquisitionStart) -> Result<Self, WrongBoundary> {
+    pub fn new(cameras: usize, start: AcquisitionStart) -> Result<Self, StartRefused> {
         assert_eq!(
             start.cameras.len(),
             cameras,

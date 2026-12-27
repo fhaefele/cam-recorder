@@ -1,6 +1,6 @@
 use cam_recorder_events::{Decision, HostNanos, RejectionReason, RequestSource, SegmentRef};
 use cam_recorder_timing::CaptureGroups;
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 /// Something that asks for a recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +40,21 @@ pub enum Admission {
 #[must_use = "other requests are refused until the ticket is given back"]
 pub struct Ticket {
     pub(crate) request: TriggerRequest,
+    /// The selector that admitted the request holds the same.
+    pub(crate) decision: Arc<()>,
 }
+
+/// The ticket is not for the request that this selector is deciding, so nothing has changed.
+#[derive(Debug)]
+pub struct UnknownTicket(pub Ticket);
+
+impl fmt::Display for UnknownTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the Recording Trigger Request was not admitted by this session")
+    }
+}
+
+impl std::error::Error for UnknownTicket {}
 
 /// Why an admitted request cannot be committed.
 #[derive(Clone, Debug, PartialEq, Eq)]

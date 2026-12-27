@@ -70,7 +70,9 @@ fn a_clearance_counts_for_one_segment_and_not_for_its_number() {
 
     // Neither does it free a slot of the other session.
     drop(theirs.segment);
-    let StillHeld(clearance) = second.selector.release(clearance).unwrap_err();
+    let NotReleased::Unknown(clearance) = second.selector.release(clearance).unwrap_err() else {
+        panic!("the segment is not one of this session");
+    };
     assert_eq!(second.selector.capacity().outstanding_segments, 1);
     first.selector.release(clearance).unwrap();
     assert_eq!(first.selector.capacity().outstanding_segments, 0);
@@ -93,12 +95,18 @@ fn a_slot_is_free_only_without_its_images() {
         } = rig.hand_over().unwrap();
         if published {
             let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
-            let StillHeld(clearance) = rig.selector.release(clearance).unwrap_err();
+            let refusal = rig.selector.release(clearance).unwrap_err();
+            let NotReleased::StillHeld(clearance) = refusal else {
+                panic!("the segment is one of this session");
+            };
             assert_eq!(rig.selector.capacity().outstanding_segments, 1);
             drop(segment);
             rig.selector.release(clearance).unwrap();
         } else {
-            let StillHeld(slot) = rig.selector.abandon(slot).unwrap_err();
+            let refusal = rig.selector.abandon(slot).unwrap_err();
+            let NotReleased::StillHeld(slot) = refusal else {
+                panic!("the segment is one of this session");
+            };
             assert_eq!(rig.selector.capacity().outstanding_segments, 1);
             drop(segment);
             rig.selector.abandon(slot).unwrap();
@@ -359,6 +367,45 @@ fn a_frame_after_one_without_a_number_can_show_a_contradiction() {
     assert!(faults[0].reason.starts_with(CONTRADICTION));
     let refusal = rig.selector.clear_for_publication(slot, &valid);
     assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
+}
+
+/// The driver reports a failed image where there was none. It makes up for a pulse that the
+/// camera has skipped, although every frame belongs to the pulse after its own.
+#[test]
+fn a_failed_image_without_a_number_proves_nothing() {
+    // Without readings the counts of the end agree. With them, the failed image comes so soon
+    // that no pulse seems to be skipped before it.
+    for (reads, delay) in [(false, 0), (true, -90)] {
+        let mut rig = Rig::unsettled(1, window(1, 1), 1, true, 50.0);
+        rig.skipped[0] = 1;
+        rig.reads = reads;
+        rig.settle();
+        rig.groups(1);
+        rig.trigger();
+        rig.groups(1);
+        assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+        rig.delays[0].push_back(delay);
+        let mut group = rig.next();
+        fail(&mut group, 0, DamageKind::FailedBuffer).frame_id = None;
+        let _ = rig.observe_group(group);
+        rig.skipped[0] = 0;
+        assert!(!rig.end());
+        let outcome = rig.publish().1;
+        assert!(!outcome.is_valid(), "{reads}");
+    }
+}
+
+/// The next image then has the first time that counts. It must not look like one that came
+/// before its pulse.
+#[test]
+fn a_time_that_went_back_after_a_failed_image_without_a_number_is_no_contradiction() {
+    let mut rig = Rig::unsettled(2, window(1, 1), 1, true, 50.0);
+    let mut group = rig.next();
+    fail(&mut group, 1, DamageKind::FailedBuffer).frame_id = None;
+    assert_eq!(rig.observe_group(group).faults.len(), 1);
+    let mut group = rig.next();
+    good(&mut group, 1).timestamp_ns = Some(DeviceNanos(1));
+    assert_eq!(rig.observe_group(group).faults, []);
 }
 
 /// Nobody knows which cameras its frames are from. So they neither prove the segment
@@ -633,6 +680,17 @@ fn a_counter_that_is_lost_at_the_end_is_reported_once() {
     assert!(rig.try_reading(pulses).is_err());
     let clearance = rig.selector.clear_for_publication(slot, &valid);
     assert_eq!(clearance.unwrap().outcome(), &SegmentOutcome::Valid);
+}
+
+/// The same counts show that a frame is missing.
+#[test]
+fn a_contradiction_comes_before_the_loss_of_the_counter() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let pulses = rig.pulses();
+    assert!(rig.try_reading(pulses + 1000).is_err());
+    rig.silent[0] += 1;
+    let fault = rig.end_showing(pulses + 1000, pulses).unwrap();
+    assert!(fault.reason.starts_with(CONTRADICTION));
 }
 
 /// A fault during tuning is one like any other, also after the stop command.

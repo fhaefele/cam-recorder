@@ -96,6 +96,24 @@ fn every_received_frame_is_counted() {
     }
 }
 
+/// The capture goes on after the damaged image, whose time is wrong too.
+#[test]
+fn a_damaged_image_does_not_hide_that_the_next_time_went_back() {
+    let mut rig = Rig::without_recovery(2, 0, 3, 1);
+    rig.trigger();
+    rig.groups(1);
+    let mut group = rig.next();
+    fail(&mut group, 0, DamageKind::Corrupt).timestamp_ns = Some(DeviceNanos(1));
+    let _ = rig.observe_group(group);
+    assert!(rig.selector.is_capturing());
+    let mut group = rig.next();
+    good(&mut group, 0).timestamp_ns = Some(DeviceNanos(2));
+    let faults = rig.observe_group(group).faults;
+    let went_back = "FG timestamp did not advance for cam-red";
+    assert!(faults.iter().any(|fault| fault.reason.contains(went_back)));
+    assert!(!rig.selector.is_capturing());
+}
+
 /// The readings while the pulses run belong to the same comparison as the end.
 #[test]
 fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {
@@ -792,7 +810,7 @@ fn a_failed_acknowledgement_makes_the_segment_invalid() {
         rig.groups(1);
         let ticket = rig.admit();
         let commitment = rig.commitment();
-        let _ = rig.selector.commit(ticket, commitment);
+        rig.selector.commit(ticket, commitment).unwrap();
         let (high, low) = (rig.switch(high), rig.switch(low));
         rig.selector.acknowledged_high(high).unwrap();
         rig.selector.acknowledged_low(low).unwrap();

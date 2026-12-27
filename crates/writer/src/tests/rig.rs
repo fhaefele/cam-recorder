@@ -405,7 +405,7 @@ impl Rig {
         };
         let decision = self.selector.commit(ticket, commitment);
         assert!(
-            matches!(decision, Decision::Accepted { .. }),
+            matches!(decision, Ok(Decision::Accepted { .. })),
             "{decision:?}"
         );
         let mut switch = |failure: Option<&str>| OutputSwitch {

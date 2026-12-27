@@ -98,7 +98,7 @@ pub enum NotCleared {
 impl fmt::Display for NotCleared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Unknown(_) => "the recording was not handed over by this session",
+            Self::Unknown(_) => NOT_HANDED_OVER,
             Self::Changed { .. } => "the outcome of the recording changed while it was written",
         })
     }
@@ -106,18 +106,27 @@ impl fmt::Display for NotCleared {
 
 impl std::error::Error for NotCleared {}
 
-/// The slot cannot be free yet, because the [`Segment`] with its images still
-/// exists, or it is not one of this selector.
-#[derive(Debug)]
-pub struct StillHeld<T>(pub T);
+/// Why a slot did not become free.
+#[derive(Debug, PartialEq)]
+pub enum NotReleased<T> {
+    /// The [`Segment`] with its images still exists. Drop it and try again.
+    StillHeld(T),
+    /// The slot is not one of this selector, so trying again does not help.
+    Unknown(T),
+}
 
-impl<T> fmt::Display for StillHeld<T> {
+impl<T> fmt::Display for NotReleased<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the images of the recording are still in use, or it is not of this session")
+        f.write_str(match self {
+            Self::StillHeld(_) => "the images of the recording are still in use",
+            Self::Unknown(_) => NOT_HANDED_OVER,
+        })
     }
 }
 
-impl<T: fmt::Debug> std::error::Error for StillHeld<T> {}
+impl<T: fmt::Debug> std::error::Error for NotReleased<T> {}
+
+const NOT_HANDED_OVER: &str = "the recording was not handed over by this session";
 
 /// A segment whose slot is held outside.
 pub(crate) struct Outstanding {

@@ -94,7 +94,7 @@ fn a_name_that_was_chosen_for_another_boundary_is_refused() {
     let ticket = rig.admit();
     let commitment = rig.commitment();
     rig.groups(1);
-    let decision = rig.selector.commit(ticket, commitment);
+    let decision = rig.selector.commit(ticket, commitment).unwrap();
     assert_eq!(answer(&decision), "trigger-boundary-unavailable");
     rig.trigger();
     rig.groups(1);
@@ -118,7 +118,7 @@ fn a_boundary_of_an_earlier_acquisition_is_refused() {
     let mut commitment = rig.commitment();
     assert_eq!(commitment.boundary_group.numbers(), old.numbers());
     commitment.boundary_group = old;
-    let decision = rig.selector.commit(ticket, commitment);
+    let decision = rig.selector.commit(ticket, commitment).unwrap();
     assert_eq!(answer(&decision), "trigger-boundary-unavailable");
     rig.trigger();
 }

@@ -1,7 +1,7 @@
 //! The only place that asks `cam-recorder-timing` about the pairing of frames.
 
 use crate::{
-    AcquisitionStart, EndRefused, Group, NoFinalCounts, Received,
+    AcquisitionStart, EndRefused, Group, NoFinalCounts, Received, StartRefused,
     group::{Facts, InvalidGroup, LastFrame},
 };
 use cam_recorder_events::{
@@ -10,7 +10,7 @@ use cam_recorder_events::{
 use cam_recorder_timing::{
     CaptureGroups, CaptureId, Contradiction, Delivery, FrameEvidence, GroupEvidence, OtherCapture,
     PairingFault, PairingFaultCause, PulseCountError, PulseReading, PulseRun, QuietBoundary,
-    Refused, SegmentProof, StoppedRun, WrongBoundary,
+    Refused, SegmentProof, StoppedRun,
 };
 use std::{ops::Range, time::Duration};
 
@@ -21,7 +21,7 @@ pub(crate) struct Pairing {
     run: Option<Run>,
     longest_wait: Duration,
     period_ns: i64,
-    /// The last known time of each camera.
+    /// The latest known time of each camera.
     last_times: Vec<Option<DeviceNanos>>,
     /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
@@ -62,7 +62,7 @@ pub(crate) struct PairingEnd {
 }
 
 impl Pairing {
-    pub fn begin(start: AcquisitionStart) -> Result<Self, WrongBoundary> {
+    pub fn begin(start: AcquisitionStart) -> Result<Self, StartRefused> {
         let AcquisitionStart {
             capture,
             frame_rate,
@@ -71,18 +71,24 @@ impl Pairing {
             baseline_read,
             ..
         } = start;
+        let mut run = PulseRun::begin(capture, frame_rate, &cameras, baseline, baseline_read)?;
+        // Any reading tells why the counter is lost. The run is not used then.
+        if run.is_counter_lost()
+            && let Err(Refused::Failed(error)) = run.read_pulses(PulseReading {
+                capture,
+                pulse_count: 0,
+                began: baseline_read,
+                ended: baseline_read,
+            })
+        {
+            return Err(StartRefused::NotCountable(error));
+        }
         Ok(Self {
             capture,
             period_ns: frame_rate.period_ns(),
             last_times: vec![None; cameras.len()],
             longest_wait: PulseRun::longest_wait(frame_rate),
-            run: Some(Run::Running(PulseRun::begin(
-                capture,
-                frame_rate,
-                &cameras,
-                baseline,
-                baseline_read,
-            )?)),
+            run: Some(Run::Running(run)),
             last_received: baseline_read,
             has_lost_counter: false,
             counts_failed: None,
@@ -143,13 +149,17 @@ impl Pairing {
             Some(InvalidGroup::CameraCount { .. }) => &[],
             Some(InvalidGroup::ReceiveTime { .. }) | None => group.frames.as_slice(),
         };
-        let deliveries = frames.iter().zip(last_frames).map(|(frame, last)| {
+        let last = last_frames.iter().zip(&self.last_times);
+        let deliveries = frames.iter().zip(last).map(|(frame, (last, last_time))| {
             let frame = Facts::of(frame.as_ref()?);
+            // The run cannot see that a time went back behind one that it did not get.
+            let is_new = |time: &DeviceNanos| last_time.is_none_or(|last| *time > last);
             Some(Delivery {
                 // An unknown number belongs to a lost image, which is reported anyway. Its
-                // frame counts nevertheless.
+                // frame counts nevertheless. But there may have been none, so its time proves
+                // nothing, and without a time the counts of the end do not either.
                 number: frame.frame_id.or(last.next_id()).unwrap_or_default(),
-                timestamp_ns: frame.timestamp_ns,
+                timestamp_ns: frame.frame_id.and(frame.timestamp_ns).filter(is_new),
             })
         });
         let mut deliveries: Vec<_> = deliveries.collect();
@@ -225,7 +235,7 @@ impl Pairing {
                 lag_ns: None,
                 on_time: false,
             });
-            *last = time.or(*last);
+            *last = time.max(*last);
         }
         let mut causes = Vec::new();
         if !without_time.is_empty() {
