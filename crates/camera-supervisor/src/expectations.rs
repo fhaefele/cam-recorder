@@ -84,6 +84,14 @@ impl Expectations {
         }
     }
 
+    /// Changes the time of an operation, if it is expected.
+    pub fn set_limit(&mut self, operation: Operation, limit: Duration) {
+        let waiting = self.waiting.iter_mut();
+        for expected in waiting.filter(|expected| expected.operation == operation) {
+            expected.limit = limit;
+        }
+    }
+
     /// Ends an operation whose answer has `arrived`. Returns whether this can be the answer:
     /// the process has begun with the operation, and not before the request.
     pub fn answer(&mut self, operation: Operation, arrived: Instant) -> bool {

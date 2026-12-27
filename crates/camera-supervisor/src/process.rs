@@ -239,6 +239,8 @@ pub struct CameraProcess<'a> {
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
     requested: Option<CaptureTimes>,
+    /// The limit in the last request to stop.
+    stopping: Duration,
     /// Whether the process has told of something that it did with the board.
     has_used_board: bool,
     /// The last message, once it has arrived.
@@ -293,6 +295,7 @@ impl<'a> CameraProcess<'a> {
             open_requested: false,
             running: CaptureTimes::default(),
             requested: None,
+            stopping: Duration::ZERO,
             has_used_board: false,
             closed: None,
             is_trusted: true,
@@ -377,13 +380,9 @@ impl<'a> CameraProcess<'a> {
 
     /// Answered by [`Event::Stopped`].
     pub fn stop_capture(&mut self, stop: StopCapture) -> Result<(), RequestError> {
-        // The last pair of readings can begin at the end of the limit.
-        // The answer to a start can still be on its way.
-        let requested = self.requested.unwrap_or_default();
-        let quiet = self.running.quiet.max(requested.quiet);
-        let own = stop.limit.saturating_add(quiet);
-        let limit = self.supervisor.limits.stop.saturating_add(own);
-        self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
+        let own = stop.limit;
+        self.request(Operation::Stop, self.stop_limit(own), ToCameras::Stop(stop))?;
+        self.stopping = own;
         self.expected.end(Operation::DeliverGroup, Instant::now());
         Ok(())
     }
@@ -547,6 +546,16 @@ impl<'a> CameraProcess<'a> {
         self.expected.want_slots(self.is_ending) && self.pool.as_ref().is_some_and(no_slot)
     }
 
+    /// How long a stop may take that has this limit itself.
+    fn stop_limit(&self, own: Duration) -> Duration {
+        // The last pair of readings can begin at the end of the limit.
+        // The answer to a start can still be on its way.
+        let requested = self.requested.unwrap_or_default();
+        let quiet = self.running.quiet.max(requested.quiet);
+        let own = own.saturating_add(quiet);
+        self.supervisor.limits.stop.saturating_add(own)
+    }
+
     /// How long the next group of the running capture may take.
     fn group_limit(&self) -> Duration {
         // The process itself waits so long for the first image of a group, and once
@@ -636,6 +645,9 @@ impl<'a> CameraProcess<'a> {
                             .expect(Operation::DeliverGroup, limit, arrived);
                     }
                 }
+                // A stop that waits stops only the capture that is running now.
+                let limit = self.stop_limit(self.stopping);
+                self.expected.set_limit(Operation::Stop, limit);
                 Event::Started(result)
             }
             FromCameras::Stopped(result) => {
