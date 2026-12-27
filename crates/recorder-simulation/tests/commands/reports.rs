@@ -289,6 +289,59 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     }
 }
 
+#[test]
+fn a_check_without_a_driver_still_reports_everything_else() {
+    const FAILURE: &str = "Hardware discovery failed: the driver is not loaded";
+    let session = Session::with("session.toml/below-a-file", 1);
+    let (code, document) = check(&session, "no-driver");
+    assert_eq!(
+        (code, &document["code"]),
+        (Some(3), &json!("discovery_failed"))
+    );
+    assert_eq!(document["error"], json!({"message": FAILURE}));
+    let reasons = document["operations"]["record"]["reasons"].as_array();
+    let reasons = reasons.unwrap();
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(
+        reasons[0]
+            .as_str()
+            .unwrap()
+            .starts_with("Cannot measure free disk")
+    );
+    // Not also that nothing was compared.
+    assert_eq!(reasons[1], FAILURE);
+    assert_eq!(
+        document["output_access"],
+        json!({"status": "failed", "reasons": [reasons[2]]})
+    );
+    assert_eq!(document["hardware_comparisons"], json!([]));
+    let resources = &document["recording_resources"];
+    assert_eq!(resources["completed_segment_bytes"], 120_000_000);
+    assert_eq!(resources["acquisition_buffer_bytes_complete"], false);
+    assert_eq!(document["timing_checks"].as_array().unwrap().len(), 3);
+
+    let output = run("no-driver", &["check", "--config", &session.config]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(text(&output.stderr).ends_with(&format!("\n{FAILURE}\n")));
+    let shown = text(&output.stdout);
+    for line in [
+        "Recording readiness  NOT READY\n",
+        "  Hardware checks: not possible\n",
+        "  Timing checks: 3/3 passed\n",
+        "  Output access: failed  (",
+        "  ! Hardware discovery failed: the driver is not loaded\n",
+    ] {
+        assert!(shown.contains(line), "{line}\n{shown}");
+    }
+
+    // The operator does not want to wait for the rest.
+    let (code, document) = check(&session, "interrupted");
+    assert_eq!(
+        (code, &document["output_access"]),
+        (Some(130), &Value::Null)
+    );
+}
+
 /// Without a handler for the signal, the first write would end the process.
 #[test]
 fn a_limit_for_the_size_of_files_is_a_reason_like_a_full_disk() {

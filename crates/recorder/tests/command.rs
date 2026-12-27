@@ -303,7 +303,8 @@ fn commands_without_their_work_fail_and_say_so() {
     ] {
         let output = recorder(arguments);
         assert_eq!(output.status.code(), Some(3));
-        assert!(output.stdout.is_empty());
+        // Everything that needs no camera can be checked.
+        assert_eq!(output.stdout.is_empty(), arguments[0] != "check");
         assert_eq!(text(&output.stderr), reason);
     }
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);

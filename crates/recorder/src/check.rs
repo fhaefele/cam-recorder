@@ -89,13 +89,16 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
         } else {
             report.text(arguments.verbose, console::style(color))
         };
-        Ok((report.outcome(), text))
+        Ok((report.outcome(), text, report.not_found))
     });
-    if arguments.verbose || !matches!(checked, Ok((Outcome::Ok, _))) {
+    if arguments.verbose || !matches!(checked, Ok((Outcome::Ok, ..))) {
         console::show_camera_output(&camera_output);
     }
     match checked {
-        Ok((outcome, text)) => console::report(outcome, &text),
+        Ok((outcome, text, None)) => console::report(outcome, &text),
+        Ok((_, text, Some(failure))) => {
+            console::fail_with_report(&failure, &text, arguments.json, color)
+        }
         Err(failure) => console::fail(&failure, arguments.json, color),
     }
 }
@@ -106,9 +109,13 @@ fn check<'a>(
     camera_output: &mut String,
 ) -> Result<Report<'a>, Failure> {
     const INTERRUPTED: &str = "Configuration check interrupted before startup";
-    let hardware = cameras
-        .compare(session, camera_output)
-        .map_err(|error| error.into_failure(INTERRUPTED))?;
+    let compared = cameras.compare(session, camera_output);
+    let (hardware, not_found) = match compared.map_err(|error| error.into_failure(INTERRUPTED)) {
+        Ok(hardware) => (hardware, None),
+        Err(failure) if failure.outcome == Outcome::Interrupted => return Err(failure),
+        // Everything else can still be checked.
+        Err(failure) => (HardwareFindings::default(), Some(failure)),
+    };
     let directory = session.session.directory();
     let (output, disk) = try_output(directory);
     let settings = session.session.settings();
@@ -116,6 +123,7 @@ fn check<'a>(
         session,
         resources: Resources::new(settings, &hardware.buffer_counts, &ThisMachine, disk),
         comparisons: hardware.comparisons,
+        not_found,
         output,
     })
 }

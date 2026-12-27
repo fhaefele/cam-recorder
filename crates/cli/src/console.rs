@@ -22,14 +22,30 @@ pub fn report(outcome: Outcome, text: &str) -> ExitCode {
 /// Reports a failure on stderr and, for `--json`, also as a document on stdout.
 /// JSON output never has colour, also not on stderr.
 pub fn fail(failure: &Failure, json: bool, color: impl Into<ColorChoice>) -> ExitCode {
+    let (mut output, mut errors) = (io::stdout(), io::stderr());
+    let style = error_style(json, color);
+    deliver_failure(failure, json, style, &mut output, &mut errors).into()
+}
+
+/// Reports a failure on stderr, and on stdout a report that also has the rest.
+pub fn fail_with_report(
+    failure: &Failure,
+    text: &str,
+    json: bool,
+    color: impl Into<ColorChoice>,
+) -> ExitCode {
+    let style = error_style(json, color);
+    deliver_failure(failure, false, style, &mut io::sink(), &mut io::stderr());
+    report(failure.outcome, text)
+}
+
+fn error_style(json: bool, color: impl Into<ColorChoice>) -> Style {
     let color = if json {
         ColorChoice::Never
     } else {
         color.into()
     };
-    let (mut output, mut errors) = (io::stdout(), io::stderr());
-    let style = Style::for_stream(color, &errors);
-    deliver_failure(failure, json, style, &mut output, &mut errors).into()
+    Style::for_stream(color, &io::stderr())
 }
 
 /// The style of a report for people on stdout.

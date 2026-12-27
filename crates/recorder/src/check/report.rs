@@ -3,7 +3,7 @@
 use super::{Comparison, Output, required::not_compared};
 use cam_recorder_budget::{Available, Budget, EstimateTooLarge, MeasureError, Shortage, System};
 use cam_recorder_config::{LoadedSession, Settings, TimingLimit};
-use cam_recorder_events::{Outcome, Role, Style, error_text, json_document, one_line};
+use cam_recorder_events::{Failure, Outcome, Role, Style, error_text, json_document, one_line};
 use cam_recorder_model::RunId;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;
@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, num::NonZeroU64, path::PathBuf, time::SystemTim
 pub(super) struct Report<'a> {
     pub session: &'a LoadedSession,
     pub comparisons: Vec<Comparison>,
+    /// Why nothing could be compared, if the search for hardware failed.
+    pub not_found: Option<Failure>,
     pub output: Output,
     pub resources: Resources,
 }
@@ -41,6 +43,14 @@ struct Document<'a> {
     configuration_path: String,
     configuration_sha256: &'a str,
     resolved_configuration: Value,
+    /// Where every command has the reason why it could not do its work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Message>,
+}
+
+#[derive(Serialize)]
+struct Message {
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -211,7 +221,9 @@ impl Report<'_> {
     /// Hardware that does not fit matters more than a shortage, which may be gone
     /// with other hardware.
     pub fn outcome(&self) -> Outcome {
-        if !self.hardware_fits() {
+        if let Some(failure) = &self.not_found {
+            failure.outcome
+        } else if !self.hardware_fits() {
             Outcome::HardwareUnavailable
         } else if !self.reasons().is_empty() {
             Outcome::ResourcesUnavailable
@@ -232,6 +244,19 @@ impl Report<'_> {
     /// Why the session cannot be recorded.
     fn reasons(&self) -> Vec<String> {
         let mut reasons = self.resources.shortages();
+        if let Some(failure) = &self.not_found {
+            // It is also the reason why nothing else is known about the hardware.
+            reasons.push(failure.to_string());
+        } else {
+            reasons.extend(self.misfits());
+        }
+        reasons.extend(self.output.problem.clone());
+        reasons
+    }
+
+    /// What the hardware that was found lacks.
+    fn misfits(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
         if !self.comparisons.iter().all(|comparison| comparison.passed) {
             reasons.push(
                 "configured hardware or camera capabilities do not support this session".into(),
@@ -250,7 +275,6 @@ impl Report<'_> {
                 .iter()
                 .map(|camera| format!("acquisition buffer count unavailable for {camera}")),
         );
-        reasons.extend(self.output.problem.clone());
         reasons
     }
 
@@ -277,6 +301,9 @@ impl Report<'_> {
             configuration_sha256: session.sha256(),
             resolved_configuration: serde_json::from_str(session.canonical_json())
                 .expect("the canonical form of a session is JSON"),
+            error: self.not_found.as_ref().map(|failure| Message {
+                message: failure.to_string(),
+            }),
         })
     }
 
@@ -366,10 +393,13 @@ impl Report<'_> {
             String::new(),
             format!(
                 "  Hardware checks: {}",
-                passed(
-                    self.comparisons.iter().filter(|item| item.passed).count(),
-                    self.comparisons.len() + self.not_compared().len()
-                )
+                match self.not_found {
+                    Some(_) => verdict(false, "not possible"),
+                    None => passed(
+                        self.comparisons.iter().filter(|item| item.passed).count(),
+                        self.comparisons.len() + self.not_compared().len()
+                    ),
+                }
             ),
             format!(
                 "  Timing checks: {}",
@@ -574,6 +604,7 @@ mod tests {
                     unit: None,
                 })
                 .collect(),
+            not_found: None,
             output: Output {
                 will_create: false,
                 problem: Some("Cannot prepare /syn/recordings".into()),
