@@ -324,7 +324,7 @@ impl History {
         let meaning = Meaning::of(body, self.has_started());
         self.incidents.observe(line, record, body, meaning);
         let at = self.position(line, record);
-        if self.settings.is_tuning() {
+        if self.settings.may_have_restarted() {
             self.faults.restarted(record);
         }
         self.faults(at, record, body, problems);

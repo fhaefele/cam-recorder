@@ -11,8 +11,9 @@ use std::collections::BTreeSet;
 
 #[test]
 fn every_event_is_written_with_the_keys_and_values_it_was_read_with() {
-    let events = events(SESSION);
-    for (line, event) in SESSION.lines().zip(&events) {
+    let examples = format!("{SESSION}{}\n", common::RESTART);
+    let events = events(&examples);
+    for (line, event) in examples.lines().zip(&events) {
         let written = event.to_json();
         assert_eq!(
             serde_json::from_str::<Value>(&written).unwrap(),

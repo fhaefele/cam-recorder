@@ -935,3 +935,83 @@ fn a_counter_with_a_value_and_a_reason_against_it_is_not_known() {
     counters["unavailable_reasons"] = json!({"overflow_count": "read failed"});
     assert_eq!(run.report().outcome(), Outcome::Explained);
 }
+
+#[test]
+fn explicit_restarts_keep_each_recording_with_its_own_settings_and_acquisition() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.tune_with_restarts();
+    run.record("two", End::Valid);
+    run.stop();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
+    assert_eq!(states(&report), [("one", Valid), ("two", Valid)]);
+    let log = run.events.clone();
+    for (name, field, wrong) in [
+        ("tuning-unlocked", "explicit_restarts", json!(false)),
+        (
+            "tuning-restarting",
+            "acknowledgement_output",
+            json!("unknown"),
+        ),
+        ("configuration-applied", "configuration_revision", json!(2)),
+        (
+            "configuration-applied",
+            "configuration_sha256",
+            json!("other"),
+        ),
+    ] {
+        run.events.clone_from(&log);
+        event(&mut run, name)[field] = wrong;
+        let report = run.report();
+        assert!(report.has_errors(), "{name} {field}");
+        assert_ne!(states(&report)[1].1, Valid, "{name} {field}");
+    }
+    run.events = log;
+    let index = run
+        .events
+        .iter()
+        .rposition(|line| line["event"] == "hardware-configuration")
+        .unwrap();
+    run.events.remove(index);
+    let report = run.report();
+    assert_ne!(states(&report)[1].1, Valid);
+    assert!(report.has_errors());
+}
+
+#[test]
+fn an_explicit_unlock_keeps_counter_evidence_before_the_first_restart() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.about(
+        "one",
+        "publication-continuity",
+        handed_over(&json!(5), &json!(5)),
+    );
+    run.tune_with_restarts();
+    run.record("two", End::Valid);
+    run.stop();
+    event(&mut run, "acquisition-stopped")["transport_counters"]["SYN-C"]["overflow_count"] =
+        json!(0);
+    let report = run.report();
+    assert_eq!(
+        states(&report),
+        [("one", Doubtful), ("two", Valid)],
+        "{}",
+        report.text()
+    );
+}
+
+#[test]
+fn the_read_back_rate_still_applies_while_admission_is_closed() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.tune_with_restarts();
+    run.stop();
+    let mut stops = run
+        .events
+        .iter_mut()
+        .filter(|line| line["event"] == "acquisition-stopped");
+    stops.nth(1).unwrap()["camera_timing"] = timing(&json!({"configured_rate_hz": 33.0}));
+    assert_contradicts(&run.report(), Doubtful, &"configured_rate_hz");
+}
