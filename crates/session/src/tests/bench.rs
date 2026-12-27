@@ -314,7 +314,7 @@ pub fn play_with_inputs(story: &Story, with_signals: bool) -> Done {
     for body in begin {
         bench.core.announce(body, HostNanos(START));
     }
-    bench.core.begin(HostNanos(START));
+    bench.core.caught_up(HostNanos(START), true);
     bench.perform(true);
     bench.capture(story, with_signals);
     bench.finish(directory, root)

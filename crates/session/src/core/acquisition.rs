@@ -229,10 +229,19 @@ impl Capture {
 }
 
 impl Core {
-    pub(super) fn start_capture(&mut self) {
+    pub(super) fn start_if_waiting(&mut self) {
+        if self.capture.phase != Phase::Waiting {
+            return;
+        }
         if self.is_closed {
             self.capture.phase = Phase::Ended;
             return;
+        }
+        if self.capture.id == CaptureId(2) {
+            self.notices.push(format!(
+                "The cameras were started a second time, because {}.",
+                CameraError::UnsettledBaseline
+            ));
         }
         self.capture.phase = Phase::Starting;
         self.capture.ordered = self.now;
@@ -321,22 +330,21 @@ impl Core {
     fn started(&mut self, result: Result<CaptureStart, CameraError>) {
         let start = match result {
             Ok(start) => start,
-            Err(error @ CameraError::UnsettledBaseline)
-                if !self.is_closed && self.capture.can_retry() =>
-            {
+            Err(CameraError::UnsettledBaseline) if !self.is_closed && self.capture.can_retry() => {
                 // Only this answer confirms that acquisition already stopped without
                 // an image. Start afresh, including the counters and the front input.
-                self.notices.push(format!(
-                    "The cameras were started a second time, because {error}."
-                ));
+                // Wait for the next input check before starting again.
                 let settings = self.plan.revision.settings();
                 self.capture = Capture::new(CaptureId(2), &self.cameras, settings, self.now);
-                self.start_capture();
                 return;
             }
             Err(error) => {
                 self.capture.early.clear();
-                if self.capture.phase == Phase::Stopping && error == CameraError::UnsettledBaseline
+                if self.capture.phase == Phase::Stopping
+                    && matches!(
+                        error,
+                        CameraError::UnsettledBaseline | CameraError::NotPossibleNow(_)
+                    )
                 {
                     // The stop was requested while the counts were still being read.
                     return;

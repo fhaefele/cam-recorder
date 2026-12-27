@@ -215,13 +215,6 @@ impl Core {
         self.log(body);
     }
 
-    /// Starts the pulses.
-    pub fn begin(&mut self, now: HostNanos) {
-        self.advance(now);
-        self.start_capture();
-        self.settle();
-    }
-
     pub fn camera(&mut self, event: CameraEvent, now: HostNanos) {
         self.advance(now);
         self.capture_event(event);
@@ -307,6 +300,7 @@ impl Core {
         // The stop flag may precede the stop message. Keep servicing deadlines
         // (including the last acknowledgement) even while acceptance is blocked.
         if can_commit {
+            self.start_if_waiting();
             self.decide_pending();
         }
         self.settle();

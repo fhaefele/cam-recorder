@@ -175,8 +175,7 @@ impl<S: EventSink> Session<S> {
 
     fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &mut Inputs<'_>) {
         // A stop that came during the start counts.
-        let mut can_wait = inputs.take(&mut self.core, false, now);
-        self.core.begin(now());
+        let mut can_wait = inputs.take(&mut self.core, true, now);
         self.perform(Some(process));
         while !self.core.can_close_cameras() {
             let turn = if !can_wait {
