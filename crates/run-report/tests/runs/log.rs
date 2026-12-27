@@ -135,6 +135,36 @@ fn a_valid_recording_is_only_valid_up_to_the_end_of_a_cut_log() {
     assert_eq!(is_final(&report), json!(true));
 }
 
+/// A log can have its end and still not show everything before it.
+#[test]
+fn an_end_alone_does_not_make_a_log_whole() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    let is_final = |report: &RunReport| document(report)["summary"]["request_states_final"].clone();
+    assert_eq!(is_final(&run.report()), json!(true));
+
+    // Another count than the events give.
+    let end = run.events.last_mut().unwrap();
+    end["summary"]["rejected"] = json!(1);
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert_eq!(states(&report), [("one", Valid)]);
+    assert_eq!(is_final(&report), json!(false));
+    assert!(report.text().contains("\n  Valid recordings: "));
+    run.events.last_mut().unwrap()["summary"]["rejected"] = json!(0);
+
+    let log = run.log();
+    let (first, others) = log.split_once('\n').unwrap();
+    let damaged = format!("{first}\nsynthetic\n{others}");
+    run.write("runtime.jsonl", damaged.as_bytes());
+    let report = RunReport::new(run.path());
+    assert_eq!(report.outcome(), Outcome::Unknown);
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    assert_eq!(is_final(&report), json!(false));
+    assert!(!report.text().contains("Valid recordings: "));
+}
+
 /// The recorder has ended for certain here.
 #[test]
 fn a_damaged_line_does_not_mean_that_the_recorder_is_running() {
