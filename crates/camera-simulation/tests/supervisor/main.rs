@@ -497,6 +497,48 @@ fn the_exit_reason_counts_more_than_the_report() {
     }
 }
 
+/// Nobody knows then in which state the outputs are.
+#[test]
+fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
+    let bench = Bench::new();
+    let file = bench.path("messages");
+    let hello = Hello::of_this_process().into_bytes();
+    let report = |acknowledgement_low| {
+        let report = ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low,
+            released: Ok(()),
+        };
+        encode(FromCameras::CleanedUp(report)).unwrap()
+    };
+    let safe = report(Ok(()));
+    let unsafe_one = report(Err(CameraError::Failed("still high".to_owned())));
+    let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
+    for (messages, reason, is_safe) in [
+        (vec![&safe], finished, true),
+        (vec![&safe], unknown, false),
+        (vec![&safe, &unsafe_one], finished, false),
+        (vec![&safe, &safe], finished, false),
+    ] {
+        fs::write(&file, hello).unwrap();
+        let cleaned: Vec<u8> = messages.into_iter().flatten().copied().collect();
+        fs::write(bench.path("cleaned"), cleaned).unwrap();
+        // The first process ends without a word about the outputs.
+        let script = format!(
+            r#"cat "$0" >&0; case "$1" in serve) exit {};; *) cat "$(dirname "$0")/cleaned" >&0; exit {};; esac"#,
+            ExitReason::OutputsUnknown.code(),
+            reason.code()
+        );
+        let mut supervisor = bench.supervisor(shell(&script, &file), long_limits());
+        assert_eq!(
+            supervisor.start().unwrap().finish().outputs,
+            Outputs::Unknown
+        );
+        let end = supervisor.settle().unwrap();
+        assert_eq!(end.outputs_are_safe(), is_safe, "{end:?}");
+    }
+}
+
 /// The process waits as long as the recorder needs its slots.
 #[test]
 fn leases_that_hold_all_slots_are_not_a_failure() {
