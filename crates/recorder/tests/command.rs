@@ -238,7 +238,7 @@ fn an_exposure_that_is_too_long_is_named_for_every_camera() {
     let output = recorder(&["check", "--config", path]);
     assert_eq!(output.status.code(), Some(2));
     assert!(text(&output.stdout).starts_with("Recording readiness  NOT READY\n"));
-    assert!(text(&output.stderr).ends_with(&format!("{expected}\n")));
+    assert!(text(&output.stderr).contains(&format!("{expected}; ")));
 }
 
 #[test]
