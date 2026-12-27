@@ -448,7 +448,8 @@ impl SimulatedCameras {
                     | Incident::ForeignPulses
                     | Incident::LostAfterStop { .. }
                     | Incident::ShortImage { .. }
-                    | Incident::CorruptImage { .. } => {}
+                    | Incident::CorruptImage { .. }
+                    | Incident::NoPulseCount => {}
                 }
             }
             let after_start = (pulse - generator.base) as f64 * self.period_ns;
@@ -698,7 +699,11 @@ impl Cameras for SimulatedCameras {
 
     fn pulse_count(&self) -> Result<u64, CameraError> {
         self.hardware.call(Step::ReadPulseCount, || {
-            Ok((FIRST_PULSE_COUNT + self.state().generator.sent) % (1 << 16))
+            let state = self.state();
+            if state.generator.running && self.has(&Incident::NoPulseCount) {
+                return Err(CameraError::failed("the counter cannot be read now"));
+            }
+            Ok((FIRST_PULSE_COUNT + state.generator.sent) % (1 << 16))
         })
     }
 

@@ -6,9 +6,9 @@ use cam_recorder_camera_protocol::{
     BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd, CaptureFault,
     CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason, FailedImage, Frame,
     FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample, MAX_MESSAGE_BYTES,
-    MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReadError, ReleaseReport,
-    RequestedCamera, Role, Schema, StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire,
-    WrongHello, encode,
+    MessageReader, MonotonicNanos, OpenRequest, Opened, PulseReading, QuietBoundaries, ReadError,
+    ReleaseReport, RequestedCamera, Role, Schema, StartCapture, StopCapture, Switched, ToCameras,
+    VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -66,6 +66,7 @@ fn to_cameras() -> Vec<ToCameras> {
         ToCameras::Start(StartCapture {
             group_limit: Duration::from_millis(43),
             quiet: Duration::from_millis(20),
+            pulse_reading_interval: Duration::from_micros(3090),
             watch_front_input: true,
         }),
         ToCameras::Stop(StopCapture {
@@ -175,8 +176,17 @@ fn from_cameras() -> Vec<FromCameras> {
                 (CameraName::Camera3, Frame::Failed(failed())),
             ]
             .into(),
-            pulse_count: Some(65_535),
             finished: MonotonicNanos(u64::MAX),
+        }),
+        FromCameras::Pulses(PulseReading {
+            began: MonotonicNanos(81),
+            ended: MonotonicNanos(82),
+            count: Ok(65_535),
+        }),
+        FromCameras::Pulses(PulseReading {
+            began: MonotonicNanos(83),
+            ended: MonotonicNanos(84),
+            count: Err(error()),
         }),
         FromCameras::Counters(CounterReport {
             at: MonotonicNanos(11),
@@ -293,7 +303,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (5, 7_964_334_772_041_065_070, 2_406_951_262_715_794_119),
+        (6, 8_232_034_520_734_111_294, 5_010_128_914_303_639_865),
         "{structure}"
     );
 }

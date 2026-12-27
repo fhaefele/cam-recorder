@@ -14,8 +14,8 @@ pub trait CameraDriver: Send + 'static {
     /// Finds the board and the cameras and applies all settings.
     ///
     /// Stopping the pulses and lowering the acknowledgement comes first, before it
-    /// looks for the cameras, because an earlier process may have left both on. If the recorder ends in the meantime,
-    /// the process waits for this call up to
+    /// looks for the cameras, because an earlier process may have left both on. If the
+    /// recorder ends in the meantime, the process waits for this call up to
     /// [`OPENING_LIMIT`](crate::OPENING_LIMIT).
     ///
     /// On success the pulses are stopped, the acknowledgement is low, and every
@@ -64,6 +64,10 @@ pub struct OpenFailure {
 /// It is then switched off, again and again for a short time, and the process ends
 /// if that does not succeed. A program that is run for this has to be started with
 /// [`tool`](crate::tool).
+///
+/// Once a call that switches an output has returned, it must have no later effect, also
+/// if it returned an error. Otherwise it could switch the output on after another call
+/// has switched it off, and nobody would notice.
 pub trait Cameras: Send + Sync + Sized + 'static {
     type Image<'a>: CapturedImage
     where

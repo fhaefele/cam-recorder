@@ -14,8 +14,8 @@ use std::{
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CompletedGroup, CounterReport, ExitReason, Frame,
     FromCameras, InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened,
-    QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched, ToCameras,
-    encode, send_all,
+    PulseReading, QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched,
+    ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -48,6 +48,7 @@ pub enum Event {
     AcknowledgementLowered(Result<Switched, CameraError>),
     Group(Group),
     Counters(CounterReport),
+    Pulses(PulseReading),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
@@ -70,7 +71,6 @@ pub struct Group {
     pub images: ImageLease,
     /// Has an entry for every camera of the pool.
     pub frames: BTreeMap<CameraName, Frame>,
-    pub pulse_count: Option<u64>,
     /// When the camera process had copied the images.
     pub finished: MonotonicNanos,
     /// When the message arrived here, or later if the recorder was busy for more
@@ -638,6 +638,7 @@ impl<'a> CameraProcess<'a> {
                 Event::Group(self.accept(group, at)?)
             }
             FromCameras::Counters(report) => Event::Counters(report),
+            FromCameras::Pulses(reading) => Event::Pulses(reading),
             FromCameras::Input(samples) => Event::Input(samples),
             FromCameras::InputPaused { from, to } => Event::InputPaused { from, to },
             FromCameras::InputFailed(error) => Event::InputFailed(error),
@@ -674,7 +675,6 @@ impl<'a> CameraProcess<'a> {
         Ok(Group {
             images,
             frames: group.frames,
-            pulse_count: group.pulse_count,
             finished: group.finished,
             arrived,
         })

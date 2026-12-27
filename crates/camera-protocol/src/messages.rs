@@ -74,6 +74,7 @@ pub enum FromCameras {
     /// Once before the pulses of a capture start, then about every second, and once
     /// after they have stopped. So the reports of one capture show every change.
     Counters(CounterReport),
+    Pulses(PulseReading),
     /// The next samples of the front input, oldest first.
     Input(Vec<InputSample>),
     /// The front input was not read in between, so a pulse can have been missed.
@@ -86,6 +87,9 @@ pub enum FromCameras {
     /// No further group arrives until the next start. The process stops the pulses
     /// right after this message, and the end of the capture still has all counts. A
     /// capture that fails before the pulses run is an error of the start instead.
+    ///
+    /// The front input and the pulses are not read any more either, and only their last
+    /// readings can still follow. So the recorder may take as long as it needs until it stops the capture.
     Fault(CaptureFault),
 
     /// The only message of a cleanup process.
@@ -206,13 +210,21 @@ pub struct StartCapture {
     /// An image on its way is in no reading, so less than
     /// [`Opened::shortest_quiet`] is refused.
     pub quiet: Duration,
-    /// Whether to read the front input during the capture.
+    /// Time between the beginnings of two [`FromCameras::Pulses`]. Less than
+    /// [`PulseReading::SHORTEST_INTERVAL`] is refused.
+    pub pulse_reading_interval: Duration,
+    /// Whether to read the front input from here to the stop or a fault.
     pub watch_front_input: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopCapture {
     /// When to give up waiting for equal readings.
+    ///
+    /// The last pair of readings can begin at its end, and afterwards the threads of the
+    /// capture have one more second to end. So the answer can take this limit, one
+    /// [quiet time](StartCapture::quiet) and a second, and the time to switch the pulses
+    /// off and to read the counts.
     pub limit: Duration,
 }
 
@@ -252,7 +264,8 @@ impl QuietBoundaries {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryReading {
-    /// The counter of the generator as read. It wraps and starts anywhere.
+    /// The counter of the generator as read. It wraps and starts anywhere, and counts a
+    /// pulse when it begins.
     pub pulse_count: Result<u64, CameraError>,
     pub cameras: BTreeMap<CameraName, Deliveries>,
 }
@@ -288,9 +301,6 @@ pub struct CompletedGroup {
     pub slot: FilledSlot,
     /// Has an entry for every camera of the session.
     pub frames: BTreeMap<CameraName, Frame>,
-    /// The counter of the generator after the last image was received, if it
-    /// could be read.
-    pub pulse_count: Option<u64>,
     /// When the slot was full and this message was made.
     pub finished: MonotonicNanos,
 }
@@ -389,13 +399,37 @@ pub struct FrameFacts {
     pub number: u64,
     /// End of the transfer on the clock of the board, which all cameras share.
     pub transferred_ns: u64,
-    /// When the camera process received the image.
+    /// When the camera process had taken the image from the driver, before it copied any
+    /// image of the group.
     pub received: MonotonicNanos,
     /// Images between the previous frame and this one that were not delivered.
     pub missing_before: u64,
     /// Images since the start that the driver discarded because all buffers were
     /// occupied.
     pub lost: u64,
+}
+
+/// The counter of the generator while pulses come.
+///
+/// The images do not decide when it is read. A reading right after each image would always
+/// see the same part of a period, and with some exposures it could then never show that
+/// every pulse before it was answered.
+///
+/// The first reading begins after the generator was started, and none begins after the
+/// process has begun to stop it. One that was late is not made up for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulseReading {
+    /// Every pulse that began before this is counted.
+    pub began: MonotonicNanos,
+    /// No pulse that began after this is counted.
+    pub ended: MonotonicNanos,
+    /// See [`BoundaryReading::pulse_count`].
+    pub count: Result<u64, CameraError>,
+}
+
+impl PulseReading {
+    /// Without a limit the messages could fill the memory.
+    pub const SHORTEST_INTERVAL: Duration = Duration::from_millis(1);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -600,6 +634,7 @@ wire_enum!(FromCameras {
     13 => InputFailed(error),
     14 => Fault(fault),
     15 => CleanedUp(report),
+    16 => Pulses(reading),
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -627,6 +662,7 @@ wire_struct!(CameraFacts {
 wire_struct!(StartCapture {
     group_limit,
     quiet,
+    pulse_reading_interval,
     watch_front_input,
 });
 wire_struct!(StopCapture { limit });
@@ -649,7 +685,6 @@ wire_struct!(CaptureEnd {
 wire_struct!(CompletedGroup {
     slot,
     frames,
-    pulse_count,
     finished,
 });
 wire_enum!(Frame {
@@ -678,6 +713,11 @@ wire_struct!(FrameFacts {
     received,
     missing_before,
     lost,
+});
+wire_struct!(PulseReading {
+    began,
+    ended,
+    count,
 });
 wire_struct!(CounterReport { at, cameras });
 wire_struct!(CameraCounters {

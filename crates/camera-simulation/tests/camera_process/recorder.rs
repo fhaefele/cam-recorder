@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cam_recorder_camera_protocol::{
@@ -82,13 +82,17 @@ impl Recorder {
 
     /// With any last argument for the program.
     pub fn asking_for(script: Script, request: &str) -> Self {
+        Self::spawn(script, request, Stdio::null())
+    }
+
+    fn spawn(script: Script, request: &str, errors: Stdio) -> Self {
         let (socket, theirs) = UnixStream::pair().unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         let process = Command::new(PROGRAM)
             .args([&script.into_argument(), request])
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(errors)
             .process_group(0)
             .spawn()
             .unwrap();
@@ -101,7 +105,12 @@ impl Recorder {
     }
 
     pub fn start(script: Script) -> Self {
-        let mut recorder = Self::silent(script, Role::Serve);
+        Self::start_with_errors(script, Stdio::null())
+    }
+
+    /// Lets the process write its errors to `errors`.
+    pub fn start_with_errors(script: Script, errors: Stdio) -> Self {
+        let mut recorder = Self::spawn(script, Role::Serve.argument(), errors);
         recorder.write(&Hello::of_this_process().into_bytes());
         let mut hello = [0; Hello::BYTES];
         recorder.socket.read_exact(&mut hello).unwrap();
@@ -144,12 +153,14 @@ impl Recorder {
         })
     }
 
-    /// The next message that is not a report of the counters, which come at any
-    /// time.
+    /// The next message that is not a reading of counters, which come at any time.
     pub fn next(&mut self) -> FromCameras {
+        let give_up = Instant::now() + PATIENCE;
         loop {
             match self.receive() {
-                Some(FromCameras::Counters(_)) => {}
+                Some(FromCameras::Counters(_) | FromCameras::Pulses(_)) => {
+                    assert!(Instant::now() < give_up, "nothing but counters arrives");
+                }
                 Some(message) => return message,
                 None => panic!("the camera process ended"),
             }
@@ -278,21 +289,12 @@ pub struct CompletedGroupFacts {
         cam_recorder_model::CameraName,
         cam_recorder_camera_protocol::Frame,
     >,
-    pub pulse_count: Option<u64>,
 }
 
 pub fn accept(pool: &ImagePool, group: CompletedGroup) -> (CompletedGroupFacts, ImageLease) {
-    let CompletedGroup {
-        slot,
-        frames,
-        pulse_count,
-        ..
-    } = group;
+    let CompletedGroup { slot, frames, .. } = group;
     let images = pool.accept(slot).unwrap();
-    let facts = CompletedGroupFacts {
-        frames,
-        pulse_count,
-    };
+    let facts = CompletedGroupFacts { frames };
     (facts, images)
 }
 
