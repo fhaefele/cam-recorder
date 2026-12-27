@@ -297,21 +297,24 @@ fn images_without_the_last_display_settings_are_named() {
            requestAnimationFrame(look);
          })(); 0",
     );
-    // Also if another page has made the change.
+    // Also if another page has made the change. Without new images it stays so.
     let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    let progress = "document.querySelector('#display-progress').textContent";
     for is_on in [true, false] {
-        browser.run("window.named = 0");
+        recorder.stall(true);
         let target = format!(
             "/api/display?session={session}&camera=camera1&settings={{%22hdrEnabled%22:{is_on}}}"
         );
         assert_eq!(post(recorder.port, &target).status, 200);
         browser.wait_for(&format!(
-            "window.named > 0 && document.querySelector('[name=hdrEnabled]').checked === {is_on}
-             && document.querySelector('#display-progress').textContent === ''"
+            "{progress} !== '' && document.querySelector('[name=hdrEnabled]').checked === {is_on}"
         ));
+        recorder.stall(false);
+        browser.wait_for(&format!("{progress} === ''"));
         assert_eq!(browser.run("window.wrong"), 0);
     }
 
+    browser.run("window.named = 0");
     browser.click("[name=hdrEnabled]");
     browser.wait_for(
         "window.named > 5 && document.querySelector('#display-progress').textContent === ''",
