@@ -260,3 +260,68 @@ fn a_stop_flag_during_apply_waits_for_the_queued_stop_reason() {
     assert_eq!(done.count("startup"), 1);
     assert_eq!(done.count("tuning-operation-failed"), 1);
 }
+
+#[test]
+fn a_stop_before_the_first_counter_discards_the_unconfirmed_restart() {
+    // The helper sends Counters, Started(Err) and Stopped(Err) in response
+    // to Stop. The queued Ctrl+C has already cancelled the tuning command.
+    let story = Story {
+        troubles: vec![Trouble::SlowSecondStart],
+        stop_ms: 500,
+        ..Story::default()
+    };
+    let (mut bench, root) = retired(story.troubles.clone());
+    stage(&mut bench, true);
+    let directory = bench.run.path().to_owned();
+    let applied = run(bench, &story).finish(directory, root);
+    let locked = play(&Story {
+        tuning: vec![(300, Command::Unlock), (350, Command::Lock)],
+        ..story
+    });
+    for done in [applied, locked] {
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert_eq!(done.starts, 2);
+        assert_eq!(done.count("tuning-operation-failed"), 1);
+        assert_eq!(done.count("shutdown-requested"), 1);
+        assert_eq!(done.count("acquisition-stopped"), 2);
+        assert_eq!(done.usage.retained, 0);
+        let last = done
+            .events
+            .iter()
+            .filter(|e| e.acquisition_index.get() == 2);
+        for event in last {
+            assert_eq!(event.configuration_revision, 0);
+            match &event.body {
+                EventBody::ShutdownRequested(stop) => {
+                    assert_eq!(stop.reason, cam_recorder_events::StopReason::CtrlC);
+                }
+                EventBody::AcquisitionStopped(end) => {
+                    assert_eq!(end.frame_triggers_stopped, Some(true));
+                    assert!(end.transport_counters.is_none());
+                    assert!(end.camera_timing.is_empty());
+                }
+                EventBody::IntegrityCounters(_)
+                | EventBody::CameraTiming(_)
+                | EventBody::Startup(_)
+                | EventBody::HardwareConfiguration(_)
+                | EventBody::ConfigurationApplied(_)
+                | EventBody::TuningLocked(_) => panic!("{} before confirmation", event.body.name()),
+                _ => {}
+            }
+        }
+        let EventBody::ShutdownComplete(end) = &done.events.last().unwrap().body else {
+            panic!("missing shutdown");
+        };
+        assert_eq!(
+            end.stopped.acknowledgement_output,
+            AcknowledgementOutput::Low
+        );
+        assert_eq!(end.stopped.frame_triggers_stopped, Some(true));
+        assert_eq!(
+            done.report.outcome(),
+            cam_recorder_run_report::Outcome::Explained,
+            "{}",
+            done.report.text()
+        );
+    }
+}

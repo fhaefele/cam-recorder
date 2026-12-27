@@ -378,6 +378,8 @@ impl Cameras {
             CameraOrder::Start(start) => self.start(start, now),
             CameraOrder::Stop(_) => {
                 if self.running.take_if(|run| now < run.first_pulse).is_some() {
+                    // The counter thread finishes before the Start refusal.
+                    self.send_report(now, None);
                     let error =
                         CameraError::NotPossibleNow("stopped before the first pulse".into());
                     self.send(now, CameraEvent::Started(Err(error)));
@@ -437,7 +439,10 @@ impl Cameras {
         self.origin = Some(first_pulse);
         self.first_group = self.groups.len();
         self.starts += 1;
-        self.send_report(now + MS, None);
+        // A slow baseline can be cancelled before the first reading.
+        if !slow {
+            self.send_report(now + MS, None);
+        }
         if self.starts == 2 && self.troubles.contains(&Trouble::RefuseSecondStart) {
             self.send(
                 first_pulse,

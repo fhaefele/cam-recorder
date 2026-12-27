@@ -402,6 +402,16 @@ impl Core {
         }
     }
 
+    /// The selector still belongs to the previous acquisition. Its presence
+    /// distinguishes a restart from the first start even after cancellation.
+    fn unconfirmed_restart(&self) -> bool {
+        self.selector.is_some() && !self.capture.selecting
+    }
+
+    fn cancelling_restart(&self) -> bool {
+        self.unconfirmed_restart() && (self.capture.phase == Phase::Stopping || self.is_stopping())
+    }
+
     pub(super) fn capture_event(&mut self, event: CameraEvent) {
         let is_early = !self.capture.selecting
             && matches!(self.capture.phase, Phase::Starting | Phase::Stopping);
@@ -427,6 +437,9 @@ impl Core {
                 self.input_pauses.count += 1;
                 self.input_pauses.longest = self.input_pauses.longest.max(length);
             }
+            // The helper may send its last counter before answering Start.
+            // Neither that reading nor an image can belong to the old revision.
+            _ if is_early && self.cancelling_restart() => {}
             event if is_early && (self.awaiting_lock_start() || self.awaiting_change_start()) => {
                 // A faulty helper must not grow the pre-start queue indefinitely.
                 if self.capture.early.len() >= 256 {
@@ -515,7 +528,7 @@ impl Core {
                 return;
             }
         };
-        if self.capture.phase == Phase::Stopping && self.selector.is_some() {
+        if self.cancelling_restart() {
             self.capture.early.clear();
             return;
         }
