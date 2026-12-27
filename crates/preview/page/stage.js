@@ -93,6 +93,13 @@ export class SharedView {
     }, true);
   }
 
+  // Starting a full-sensor preview restarts the cameras and retires
+  // pending edits. The server must already know which camera to keep.
+  get selectionConfirmed() {
+    return !this.current || (this.cards === this.stage.cards
+      && this.current.camera === this.stage.selected && !this.sent && !this.pending);
+  }
+
   get following() {
     return this.cards === this.stage.cards && this.current && !this.authority;
   }

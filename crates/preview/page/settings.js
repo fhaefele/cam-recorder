@@ -104,7 +104,8 @@ export class SettingsPanel {
     const {fresh, status, confirmedAt} = this.commands;
     const card = fresh && !$('settings').hidden && !document.hidden ? this.stage.selectedCard : null;
     this.region.update(card, status, this.fields, this.editable, confirmedAt);
-    $('edit-region').disabled = !this.region.enabled || this.fields.dirty || status.cameras.state !== 'Verified';
+    $('edit-region').disabled = !this.region.enabled || this.fields.dirty
+      || status.cameras.state !== 'Verified' || !this.stage.shared.selectionConfirmed;
   }
 
   render() {
