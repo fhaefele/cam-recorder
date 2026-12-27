@@ -1509,9 +1509,8 @@ fn a_file_is_compared_with_what_the_writer_says() {
 #[test]
 fn a_damaged_restart_does_not_make_the_file_contradict_the_log() {
     let mut run = Run::start();
-    run.event("integrity-fault", acquisition_error());
-    run.recover();
-    run.record("one", End::Valid);
+    run.record("one", End::Incomplete);
+    run.record("two", End::Valid);
     run.stop();
     let restarts = |event: &Value| event["event"] == "recovery-restarting";
     let line = run.events.iter().position(restarts).unwrap();
@@ -1519,6 +1518,24 @@ fn a_damaged_restart_does_not_make_the_file_contradict_the_log() {
     lines[line].insert(0, '#');
     run.write("runtime.jsonl", (lines.join("\n") + "\n").as_bytes());
     let report = RunReport::new(run.path());
-    assert_eq!(states(&report), [("one", Doubtful)]);
+    assert_eq!(states(&report), [("one", Incomplete), ("two", Doubtful)]);
     assert_eq!(report.outcome(), Outcome::Unknown);
+}
+
+/// The reason is not that somebody took it away.
+#[cfg(unix)]
+#[test]
+fn a_settings_file_without_permission_is_named_with_the_reason() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.stop();
+    let settings = run.file("effective-session.toml");
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o000)).unwrap();
+    // Permissions do not hold for everybody.
+    if let Err(problem) = fs::read(&settings) {
+        let report = run.report();
+        let errors = report.errors().join("\n");
+        assert!(errors.contains(&problem.to_string()), "{errors}");
+    }
 }

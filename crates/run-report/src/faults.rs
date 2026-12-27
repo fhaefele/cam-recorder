@@ -628,6 +628,9 @@ mod tests {
         let mut faults = Faults::default();
         faults.judged(0, first, HostNanos(10));
         faults.read(&line(20), &reading);
+        // A reading that is only written later spares no less.
+        faults.read(&line(5), &reading);
+        assert_eq!(faults.acquisitions[&first].covered.values().max(), Some(&1));
         assert_eq!(faults.happened(at, &line(5)), [(0, Doubt::Earlier(at))]);
         faults.judged(1, first, HostNanos(30));
         let rose = faults.rose(at, &line(40), "SYN-A", ["overflow_count"]);

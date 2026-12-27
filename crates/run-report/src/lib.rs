@@ -850,7 +850,12 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("secret.h5");
         fs::write(&secret, "outside of the run").unwrap();
-        let exchanges: [&dyn Fn(&Path); 4] = [
+        let sound = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../recording/tests/data/valid.h5"
+        );
+        let exchanges: [&dyn Fn(&Path); 5] = [
+            &|clip| assert!(fs::copy(sound, clip).unwrap() > 0),
             &|clip| std::os::unix::fs::symlink(&secret, clip).unwrap(),
             &|clip| fs::write(clip, "another file").unwrap(),
             &|clip| fs::create_dir(clip).unwrap(),

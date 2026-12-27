@@ -471,20 +471,31 @@ fn a_fault_or_a_reading_with_an_earlier_time_does_not_spare_a_recording() {
         let mut events = run.events.iter();
         events.rposition(|event| event["event"] == name).unwrap()
     };
+    let lost = json!({"phase": "observed", "camera_id": "SYN-A", "frame_id": 7,
+        "timestamp_ns": null, "status": "dropped", "source": "framegrabber_sdk",
+        "error_code": null, "error_description": null});
     for (fault, name) in [
         (correspondence(41), "integrity-fault"),
         (transport(1), "integrity-counters"),
+        (lost, "frame-loss"),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
         run.record("two", End::Valid);
         read_counters(&mut run, Value::Null, &[]);
-        run.event("integrity-fault", fault);
+        let is_loss = fault["phase"] == "observed";
+        let event = if is_loss {
+            "frame-loss"
+        } else {
+            "integrity-fault"
+        };
+        run.event(event, fault);
         run.stop();
         let report = run.report();
         assert_eq!(states(&report), [("one", Valid), ("two", Valid)], "{name}");
         // The second recording was judged after it.
-        let (judged, late) = (place(&run, "frame-loss"), place(&run, name));
+        let (judged, late) = (place(&run, "writer-start") - 1, place(&run, name));
+        assert_eq!(run.events[judged]["phase"], "segment-summary");
         let judged = run.events[judged]["monotonic_ns"].as_u64().unwrap();
         run.events[late]["monotonic_ns"] = json!(judged);
         let report = run.report();
