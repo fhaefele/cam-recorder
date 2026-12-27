@@ -221,6 +221,16 @@ fn only_the_source_and_the_own_settings_decide_what_is_built() {
     assert_eq!(seen, "", "the program of another user has run");
 }
 
+/// A process that is killed in any case, also if the test fails before that.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// What the next change finds after an installer that was killed during a build.
 #[test]
 fn a_build_ends_with_the_installer_and_leaves_nothing_for_long() {
@@ -242,7 +252,7 @@ fn a_build_ends_with_the_installer_and_leaves_nothing_for_long() {
     let waits_in = waits.to_str().unwrap();
     let good = ("rust-toolchain.toml", TOOLCHAIN);
     set_source(&online, OLD, OLD, &[good, ("waits", waits_in)]);
-    let mut installer = Command::new(env::current_exe().unwrap())
+    let installer = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
             "tests::cameras::a_build_ends_with_the_installer_and_leaves_nothing_for_long",
@@ -252,6 +262,7 @@ fn a_build_ends_with_the_installer_and_leaves_nothing_for_long() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    let installer = Killed(installer);
     let wait_until = |is_true: &dyn Fn() -> bool| {
         let end = Instant::now() + Duration::from_secs(20);
         while !is_true() {
@@ -266,8 +277,7 @@ fn a_build_ends_with_the_installer_and_leaves_nothing_for_long() {
     assert_eq!(names(&online.scene.root()), ["built", "loaded", "lock"]);
     let mode = online.scene.root().join("built").metadata().unwrap();
     assert_eq!(mode.permissions().mode() & 0o777, 0o700);
-    installer.kill().unwrap();
-    installer.wait().unwrap();
+    drop(installer);
     wait_until(&|| fs::read_link(&program).is_err());
     assert!(online.scene.root().join("built/source").exists());
 
