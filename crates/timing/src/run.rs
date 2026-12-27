@@ -355,6 +355,7 @@ impl PulseRun {
         if let Err(fault) = &mut status {
             if is_first_fault {
                 self.pairing.trust_only(self.running.frames());
+                self.running.stop_proving();
             }
             if let Some(trusted) = self.pairing.fault() {
                 fault.clone_from(trusted);
@@ -380,8 +381,9 @@ impl PulseRun {
     /// were received later have already been observed.
     ///
     /// Readings that began after the program told the generator to stop only follow the
-    /// counter and are not compared, and neither are those after a fault. Pass all readings
-    /// on before [`StoppedRun::stop`]: after its counts an older value cannot be true.
+    /// counter and are not compared. Readings after a fault prove nothing more, but can still
+    /// show a contradiction. Pass all readings on before [`StoppedRun::stop`]: after its
+    /// counts an older value cannot be true.
     ///
     /// A value that cannot be true is an error and proves nothing, and the next one that can
     /// is compared again. If the counter may have wrapped unnoticed since the last such value,
@@ -400,9 +402,7 @@ impl PulseRun {
         } = reading;
         let pulses = self.pulses.sample(pulse_count, began, ended);
         let pulses = pulses.map_err(Refused::Failed)?;
-        let is_running = self.stopped.is_none_or(|stopped| began < stopped);
-        // So a segment that a fault has refuted stays refuted.
-        if is_running && self.pairing.fault().is_none() {
+        if self.stopped.is_none_or(|stopped| began < stopped) {
             self.running.read(pulses, began, ended);
         }
         Ok(CountedPulses {

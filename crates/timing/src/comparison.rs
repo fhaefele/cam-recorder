@@ -50,6 +50,8 @@ pub(crate) struct RunningComparison {
     unconfirmed: Option<LastReading>,
     /// The pulses have stopped or paused, so they are not regular any more.
     has_ended: bool,
+    /// After a fault only contradictions are looked for.
+    has_fault: bool,
     /// See [`frames`](Self::frames).
     shown: Vec<u64>,
     /// The first one. Nothing that is shown after it can be trusted.
@@ -98,6 +100,7 @@ impl RunningComparison {
             next_pulse: None,
             unconfirmed: None,
             has_ended: false,
+            has_fault: false,
             shown: vec![0; cameras.len()],
             contradiction: None,
         }
@@ -124,6 +127,12 @@ impl RunningComparison {
     /// seems.
     pub const fn contradiction(&self) -> Option<&Contradiction> {
         self.contradiction.as_ref()
+    }
+
+    /// The timestamps show a fault. Nothing more is proven, so a segment that the fault has
+    /// refuted stays refuted.
+    pub const fn stop_proving(&mut self) {
+        self.has_fault = true;
     }
 
     /// Adds a group without a fault. `ended_ns` holds the transfer timestamps.
@@ -220,7 +229,7 @@ impl RunningComparison {
                     early_ns: saturate(own_ns - latest_pulse_ns),
                 };
                 self.contradiction.get_or_insert(early);
-            } else if latest_pulse_ns < next_ns {
+            } else if !self.has_fault && latest_pulse_ns < next_ns {
                 *shown = latest.group + 1;
             }
         }

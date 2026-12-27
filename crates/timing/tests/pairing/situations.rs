@@ -1118,6 +1118,31 @@ fn a_reading_after_a_fault_proves_nothing_more() {
     assert_eq!(run.compared_groups(), compared);
 }
 
+#[test]
+fn a_reading_after_a_fault_still_shows_a_wrong_counter() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(31); 2]);
+    let readings = (1..=20).map(|pulse| Reading::at(pulse * 5 * MS - 1000));
+    rig.host.readings = Some(readings.collect());
+    let mut groups = rig.groups();
+    groups[30][1].as_mut().unwrap().number += 1;
+    let mut run = rig.begin();
+    for group in &groups[..30] {
+        run.observe(group).unwrap();
+    }
+    assert_eq!(judge(START..30, &run), SegmentProof::Proven);
+    let _ = run.observe(&groups[30]).unwrap_err();
+    assert_eq!(judge(START..30, &run), SegmentProof::Proven);
+    run.read(&Reading::at(31 * 5 * MS), 29);
+    assert_eq!(
+        run.contradictions(),
+        [Contradiction::FewerPulsesThanGroups {
+            group: 29,
+            pulses: 29,
+        }]
+    );
+    assert_eq!(judge(START..30, &run), SegmentProof::Refuted);
+}
+
 /// Reads just before every pulse and once this long after the pulse that would have
 /// followed the last one. The program has the last frames 20 ms late, so that it gets
 /// this reading before the last group, or it has them at once and stops before.
