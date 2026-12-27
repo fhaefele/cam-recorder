@@ -82,13 +82,17 @@ impl Recorder {
 
     /// With any last argument for the program.
     pub fn asking_for(script: Script, request: &str) -> Self {
+        Self::spawn(script, request, Stdio::null())
+    }
+
+    fn spawn(script: Script, request: &str, errors: Stdio) -> Self {
         let (socket, theirs) = UnixStream::pair().unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         let process = Command::new(PROGRAM)
             .args([&script.into_argument(), request])
             .stdin(OwnedFd::from(theirs))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(errors)
             .process_group(0)
             .spawn()
             .unwrap();
@@ -101,7 +105,12 @@ impl Recorder {
     }
 
     pub fn start(script: Script) -> Self {
-        let mut recorder = Self::silent(script, Role::Serve);
+        Self::start_with_errors(script, Stdio::null())
+    }
+
+    /// Lets the process write its errors to `errors`.
+    pub fn start_with_errors(script: Script, errors: Stdio) -> Self {
+        let mut recorder = Self::spawn(script, Role::Serve.argument(), errors);
         recorder.write(&Hello::of_this_process().into_bytes());
         let mut hello = [0; Hello::BYTES];
         recorder.socket.read_exact(&mut hello).unwrap();

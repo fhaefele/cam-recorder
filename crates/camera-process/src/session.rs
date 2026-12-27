@@ -85,7 +85,10 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
     loop {
         let message = reader.read(socket);
         if let Ok(Some(message)) = &message {
-            match shared.out.contact().received(message, Instant::now()) {
+            // A `match` on the call itself would hold the lock while the text is
+            // written, which can block. The watch needs this lock.
+            let accepted = shared.out.contact().received(message, Instant::now());
+            match accepted {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(text) => return wrong(&text),
