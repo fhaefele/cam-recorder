@@ -13,7 +13,8 @@ use std::{collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, ti
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, Frame, FrameFacts, FromCameras, Hello,
-    InputSample, MonotonicNanos, Role, StartCapture, SwitchError, ToCameras, VERSION, encode,
+    InputSample, MonotonicNanos, OpenRefusal, Role, StartCapture, SwitchError, ToCameras, VERSION,
+    encode,
 };
 use cam_recorder_camera_simulation::{
     DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault, Script,
@@ -51,13 +52,13 @@ fn stop(recorder: &mut Recorder, pool: &ImagePool) -> (u64, CaptureEnd) {
     let mut groups = 0;
     loop {
         match recorder.next() {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 groups += 1;
                 drop(accept(pool, group));
                 recorder.grant(pool);
             }
-            FromCameras::Started(Ok(_)) => {}
-            FromCameras::Stopped(Ok(end)) => return (groups, end),
+            FromCameras::Started(_, Ok(_)) => {}
+            FromCameras::Stopped(_, Ok(end)) => return (groups, end),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -91,7 +92,7 @@ fn two_captures_deliver_every_image_and_count_every_pulse() {
     let mut pulse = 0;
     for _ in 0..2 {
         recorder.grant(&pool);
-        recorder.send(ToCameras::Start(START));
+        recorder.begin_capture(START);
         let mut received = 0;
         let mut times = Vec::new();
         for number in 1..=40 {
@@ -275,7 +276,7 @@ fn images_wait_in_the_driver_while_no_slot_is_free() {
     // The only slot is in use now, so no further group can come.
     std::thread::sleep(Duration::from_millis(50));
     let messages = recorder.until_now();
-    let started = |message: &_| matches!(message, FromCameras::Started(Ok(_)));
+    let started = |message: &_| matches!(message, FromCameras::Started(_, Ok(_)));
     assert!(messages.iter().all(started), "{messages:?}");
     drop(first);
     let (group, _) = recorder.group(&pool);
@@ -381,9 +382,12 @@ fn two_names_for_one_camera_are_refused_before_the_board_is_used() {
 fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
     let mut recorder = Recorder::start(Script::default());
     let refused = |message| match message {
-        FromCameras::Opened(Err(CameraError::NotPossibleNow(text)))
-        | FromCameras::Started(Err(CameraError::NotPossibleNow(text)))
-        | FromCameras::Stopped(Err(CameraError::NotPossibleNow(text)))
+        FromCameras::Opened(Err(OpenRefusal {
+            error: CameraError::NotPossibleNow(text),
+            readback: None,
+        }))
+        | FromCameras::Started(_, Err(CameraError::NotPossibleNow(text)))
+        | FromCameras::Stopped(_, Err(CameraError::NotPossibleNow(text)))
         | FromCameras::PoolReturned {
             handover: Some(2),
             result: Err(CameraError::NotPossibleNow(text)),
@@ -399,7 +403,7 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
     };
     let request = request(2);
     for (message, expected) in [
-        (ToCameras::Start(START), "no camera is open"),
+        (ToCameras::Start(1, START), "no camera is open"),
         (ToCameras::Stop(STOP), "no camera is open"),
         (pulse(1), "no camera is open"),
     ] {
@@ -412,7 +416,10 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
             ToCameras::Open(request.clone()),
             "the cameras were opened before",
         ),
-        (ToCameras::Start(START), "the recorder sent no image slots"),
+        (
+            ToCameras::Start(2, START),
+            "the recorder sent no image slots",
+        ),
         (ToCameras::Stop(STOP), "no capture is running"),
     ] {
         recorder.send(message);
@@ -422,8 +429,8 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
     let other = support::request(3);
     let other = other.slot_layout(&Recorder::start(Script::default()).open(&other).applied);
     recorder.hand_over(&pool(other.unwrap(), 2));
-    recorder.send(ToCameras::Start(START));
-    let FromCameras::Started(Err(error)) = recorder.next() else {
+    recorder.send(ToCameras::Start(3, START));
+    let FromCameras::Started(_, Err(error)) = recorder.next() else {
         panic!("started with slots for other cameras");
     };
     assert_eq!(
@@ -440,11 +447,11 @@ fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
 
     let pool = pool(request.slot_layout(&opened.applied).unwrap(), 4);
     recorder.hand_over(&pool);
-    recorder.send(ToCameras::Start(START));
-    assert!(matches!(recorder.next(), FromCameras::Started(Ok(_))));
+    recorder.send(ToCameras::Start(4, START));
+    assert!(matches!(recorder.next(), FromCameras::Started(_, Ok(_))));
     recorder.send(ToCameras::ReturnPool);
     assert_eq!(refused(recorder.next()), "a capture is running");
-    recorder.send(ToCameras::Start(START));
+    recorder.send(ToCameras::Start(5, START));
     assert_eq!(refused(recorder.next()), "a capture is running already");
 
     recorder.send(pulse(100));
@@ -528,13 +535,13 @@ fn a_slow_answer_does_not_hold_up_groups() {
     let mut groups = 0;
     loop {
         match recorder.next() {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 groups += 1;
                 drop(accept(&pool, group));
                 recorder.grant(&pool);
             }
             FromCameras::AcknowledgementRaised(Ok(_)) => break,
-            FromCameras::Started(Ok(_)) => {}
+            FromCameras::Started(_, Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -563,7 +570,7 @@ fn the_front_input_arrives_in_order_with_its_edges() {
         changes.map(|pair| pair[1].high).collect::<Vec<_>>()
     };
     while edges(&samples).len() < 3 {
-        if let FromCameras::Input(next) = recorder.next() {
+        if let FromCameras::Input(_, next) = recorder.next() {
             samples.extend(next);
         }
     }
@@ -587,7 +594,7 @@ fn a_front_input_that_cannot_be_read_is_reported() {
         ..START
     };
     let _pool = recorder.capture(&request(2), 1, start);
-    let expected = FromCameras::InputFailed(CameraError::Failed("no level".to_owned()));
+    let expected = FromCameras::InputFailed(1, CameraError::Failed("no level".to_owned()));
     while recorder.next() != expected {}
 }
 
@@ -608,6 +615,18 @@ fn another_version_ends_the_process_before_a_camera_is_opened() {
         assert_eq!(code, Some(ExitReason::OtherVersion.code()));
     }
     assert_eq!(bench.board().log, [""; 0]);
+}
+
+#[test]
+fn even_a_refused_start_uses_up_its_number() {
+    let mut recorder = Recorder::start(Script::default());
+    recorder.send(ToCameras::Start(1, START));
+    assert!(matches!(
+        recorder.next(),
+        FromCameras::Started(1, Err(CameraError::NotPossibleNow(_)))
+    ));
+    recorder.send(ToCameras::Start(1, START));
+    assert_eq!(recorder.reason(), Some(ExitReason::WrongMessage));
 }
 
 /// Such requests would fill the memory while a call to the cameras hangs.
@@ -691,8 +710,14 @@ fn the_boundary_is_found_after_every_group_that_the_driver_had() {
     let (_, held) = recorder.group(&pool);
     std::thread::sleep(Duration::from_millis(60));
     // Only the newest request is answered.
-    recorder.send(ToCameras::FindBoundary { request: 6 });
-    recorder.send(ToCameras::FindBoundary { request: 7 });
+    recorder.send(ToCameras::FindBoundary {
+        capture: 1,
+        request: 6,
+    });
+    recorder.send(ToCameras::FindBoundary {
+        capture: 1,
+        request: 7,
+    });
     let asked = MonotonicNanos::now().0;
     drop(held);
     recorder.grant(&pool);
@@ -701,7 +726,7 @@ fn the_boundary_is_found_after_every_group_that_the_driver_had() {
     let mut resumed = None;
     while after.len() < 3 {
         match recorder.next() {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 let (group, images) = accept(&pool, group);
                 let arrivals = group
                     .frames
@@ -717,11 +742,14 @@ fn the_boundary_is_found_after_every_group_that_the_driver_had() {
                 drop(images);
                 recorder.grant(&pool);
             }
-            FromCameras::BoundaryFound { request } => {
+            FromCameras::BoundaryFound {
+                capture: 1,
+                request,
+            } => {
                 assert_eq!((request, is_found), (7, false));
                 is_found = true;
             }
-            FromCameras::Started(Ok(_)) => {}
+            FromCameras::Started(_, Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -739,14 +767,17 @@ fn conversation() -> impl Strategy<Value = Vec<u8>> {
     let valid = (0..10_u8).prop_map(|kind| {
         let message = match kind {
             0 => ToCameras::Open(request(2)),
-            1 => ToCameras::Start(START),
+            1 => ToCameras::Start(1, START),
             2 => ToCameras::Stop(STOP),
             3 => ToCameras::ReturnPool,
             4 => ToCameras::PulseAcknowledgement { length: QUIET },
             5 => ToCameras::LowerAcknowledgement,
             6 => ToCameras::TakePool { handover: 1 },
             7 => ToCameras::Alive { read: 0 },
-            8 => ToCameras::FindBoundary { request: 1 },
+            8 => ToCameras::FindBoundary {
+                capture: 1,
+                request: 1,
+            },
             _ => ToCameras::Grants(vec![]),
         };
         encode(message).unwrap()

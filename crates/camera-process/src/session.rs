@@ -12,8 +12,8 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
-    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError,
-    ReleaseReport, StartCapture, StopCapture, SwitchError, Switched, ToCameras,
+    LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRefusal, OpenRequest, Opened, PulseReading,
+    ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched, ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 use cam_recorder_model::CameraName;
@@ -44,11 +44,11 @@ fn untimed(result: Result<Switched, SwitchError>) -> Result<(), CameraError> {
 #[derive(Debug)]
 pub enum Work {
     Open(OpenRequest),
-    Start(StartCapture),
-    /// A request to start that came before the answer to a request to stop. A message of
-    /// the old capture could otherwise be taken for one of the new capture.
-    StartDuringStop,
-    Stop(StopCapture),
+    Start(u64, StartCapture),
+    /// A start that arrived while a stop was pending must still be refused
+    /// when the main thread gets to it.
+    StartDuringStop(u64),
+    Stop(u64, StopCapture),
     ReturnPool,
     Close,
     /// The alarm was raised.
@@ -107,6 +107,7 @@ fn not_now(text: &str) -> CameraError {
 /// while a camera setting takes long.
 pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
     let mut reader = MessageReader::new();
+    let mut latest = 0;
     let wrong = |text: &dyn std::fmt::Display| {
         shared.alarm.raise_with(ExitReason::WrongMessage, text);
     };
@@ -129,9 +130,18 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
         }
         let request = match message {
             Ok(Some(ToCameras::Open(request))) => Work::Open(request),
-            Ok(Some(ToCameras::Start(_))) if is_stopping => Work::StartDuringStop,
-            Ok(Some(ToCameras::Start(request))) => Work::Start(request),
-            Ok(Some(ToCameras::Stop(request))) => Work::Stop(request),
+            Ok(Some(ToCameras::Start(id, request))) => {
+                if id <= latest {
+                    return wrong(&"the capture number did not increase");
+                }
+                latest = id;
+                if is_stopping {
+                    Work::StartDuringStop(id)
+                } else {
+                    Work::Start(id, request)
+                }
+            }
+            Ok(Some(ToCameras::Stop(request))) => Work::Stop(latest, request),
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
             Ok(Some(ToCameras::Close)) => {
                 // At once, whatever the main thread still has to do before.
@@ -166,8 +176,8 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 shared.out.send(FromCameras::PoolTaken { handover });
                 continue;
             }
-            Ok(Some(ToCameras::FindBoundary { request })) => {
-                shared.boundary.ask(request);
+            Ok(Some(ToCameras::FindBoundary { capture, request })) => {
+                shared.boundary.ask(capture, request);
                 continue;
             }
             // It has told the contact everything that it says.
@@ -237,27 +247,34 @@ impl<D: CameraDriver> Session<D> {
         {
             let answer = match work {
                 Work::Open(request) => FromCameras::Opened(self.open(&request)),
-                Work::Start(request) => match self.start(request) {
+                Work::Start(id, request) => match self.start(id, request) {
                     // The capture has sent the answer.
                     Ok(()) => continue,
-                    Err(error) => FromCameras::Started(Err(error)),
+                    Err(error) => FromCameras::Started(id, Err(error)),
                 },
-                Work::StartDuringStop => FromCameras::Started(Err(not_now(
-                    "the request to stop the capture before has no answer yet",
-                ))),
-                Work::Stop(request) => {
-                    let end = self.stop(request);
+                Work::StartDuringStop(id) => FromCameras::Started(
+                    id,
+                    Err(not_now(
+                        "the request to stop the capture before has no answer yet",
+                    )),
+                ),
+                Work::Stop(latest, request) => {
+                    // A refused start can leave an earlier capture running.
+                    let (id, end) = match self.stop(request) {
+                        Ok((id, end)) => (id, Ok(end)),
+                        Err(error) => (latest, Err(error)),
+                    };
                     // Counters can be read only while nothing crosses the connection.
                     let is_silent = end.as_ref().ok().map(|end| {
                         end.triggers_stopped.is_ok()
                             && end.boundaries.is_none_on_its_way
                             && end.acquisition_stopped.is_ok()
                     });
-                    self.shared.out.send(FromCameras::Stopped(end));
+                    self.shared.out.send(FromCameras::Stopped(id, end));
                     match (is_silent, &mut self.state) {
                         (Some(is_silent), State::Open(open)) => {
                             let errors = open.link_errors_since_start(&self.shared.out, is_silent);
-                            FromCameras::LinkErrors(errors)
+                            FromCameras::LinkErrors(id, errors)
                         }
                         _ => continue,
                     }
@@ -286,17 +303,17 @@ impl<D: CameraDriver> Session<D> {
         self.shared.outputs.exit(reason)
     }
 
-    fn open(&mut self, request: &OpenRequest) -> Result<Opened, CameraError> {
+    fn open(&mut self, request: &OpenRequest) -> Result<Opened, OpenRefusal> {
         let driver = match mem::replace(&mut self.state, State::Released(None)) {
             State::Unopened(driver) => driver,
             other => {
                 self.state = other;
-                return Err(not_now("the cameras were opened before"));
+                return Err(not_now("the cameras were opened before").into());
             }
         };
         if let Err(error) = check(request) {
             self.state = State::Unopened(driver);
-            return Err(error);
+            return Err(error.into());
         }
         let outputs = &self.shared.outputs;
         outputs.opening();
@@ -316,11 +333,15 @@ impl<D: CameraDriver> Session<D> {
                 });
                 Ok(opened)
             }
-            Err(OpenFailure { error, released }) => {
+            Err(OpenFailure {
+                error,
+                released,
+                readback,
+            }) => {
                 let released = released.map(|report| *report);
                 outputs.not_opened(released.as_ref());
                 self.state = State::Released(released);
-                Err(error)
+                Err(OpenRefusal { error, readback })
             }
         }
     }
@@ -332,7 +353,7 @@ impl<D: CameraDriver> Session<D> {
         }
     }
 
-    fn start(&mut self, request: StartCapture) -> Result<(), CameraError> {
+    fn start(&mut self, id: u64, request: StartCapture) -> Result<(), CameraError> {
         let shared = Arc::clone(&self.shared);
         let open = self.opened()?;
         if let Acquisition::Captured(_) = open.acquisition {
@@ -377,7 +398,7 @@ impl<D: CameraDriver> Session<D> {
         if let Acquisition::Abandoned = open.acquisition {
             open.stop_acquisition()?;
         }
-        let started = open.start_capture(&shared, pool, request);
+        let started = open.start_capture(&shared, pool, id, request);
         // Only a successful stop preserves permission to retry an unsettled baseline.
         started.map_err(|error| match open.abandon_capture() {
             Ok(())
@@ -390,7 +411,7 @@ impl<D: CameraDriver> Session<D> {
         })
     }
 
-    fn stop(&mut self, request: StopCapture) -> Result<CaptureEnd, CameraError> {
+    fn stop(&mut self, request: StopCapture) -> Result<(u64, CaptureEnd), CameraError> {
         let outputs = Arc::clone(&self.shared.outputs);
         let open = self.opened()?;
         let Acquisition::Captured(capture) = &mut open.acquisition else {
@@ -404,19 +425,22 @@ impl<D: CameraDriver> Session<D> {
             has_last_counters,
             has_ended,
         } = capture.finish(request.limit);
-        Ok(CaptureEnd {
-            triggers_stopped,
-            boundaries,
-            lost,
-            has_last_counters,
-            // It must not stop while a thread can still have an image.
-            acquisition_stopped: if has_ended {
-                open.stop_acquisition()
-            } else {
-                let error = "a call to the cameras did not return in time";
-                Err(CameraError::failed(error))
+        Ok((
+            capture.id(),
+            CaptureEnd {
+                triggers_stopped,
+                boundaries,
+                lost,
+                has_last_counters,
+                // It must not stop while a thread can still have an image.
+                acquisition_stopped: if has_ended {
+                    open.stop_acquisition()
+                } else {
+                    let error = "a call to the cameras did not return in time";
+                    Err(CameraError::failed(error))
+                },
             },
-        })
+        ))
     }
 
     fn return_pool(&mut self) -> Result<(), CameraError> {
@@ -481,6 +505,7 @@ impl<C: Cameras> Open<C> {
         &mut self,
         shared: &Arc<Shared>,
         pool: Arc<CameraPool>,
+        id: u64,
         request: StartCapture,
     ) -> Result<(), CameraError> {
         // It would send its commands while the pulses come.
@@ -489,7 +514,7 @@ impl<C: Cameras> Open<C> {
             let _ = reading.join();
         }
         self.cameras.start_acquisition()?;
-        let capture = Capture::start(&self.cameras, shared, pool, self.frame_rate_hz, request);
+        let capture = Capture::start(&self.cameras, shared, pool, self.frame_rate_hz, id, request);
         let capture = Box::new(capture.map_err(CameraError::failed)?);
         self.acquisition = Acquisition::Captured(capture);
         let Acquisition::Captured(capture) = &mut self.acquisition else {

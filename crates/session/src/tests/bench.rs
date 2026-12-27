@@ -789,6 +789,7 @@ impl Done {
 pub fn opened(names: &[CameraName], applied: Readback) -> Opened {
     let text = || "synthetic".to_owned();
     let facts = |channel| CameraFacts {
+        serial: format!("SYN-{channel}"),
         model: text(),
         connector: channel + 1,
         channel,
@@ -799,6 +800,7 @@ pub fn opened(names: &[CameraName], applied: Readback) -> Opened {
         link: Ok("CXP12_X1".into()),
     };
     Opened {
+        board_hz: None,
         board: BoardFacts {
             serial: text(),
             model: text(),

@@ -55,9 +55,9 @@ fn lost_images_are_in_the_counts_at_the_end() {
     assert_eq!(received + 2, pulses(&end));
 
     // The counters of the board show them as well, and no start sets them back.
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     let report = loop {
-        if let FromCameras::Counters(report) = recorder.receive().unwrap() {
+        if let FromCameras::Counters(_, report) = recorder.receive().unwrap() {
             break report;
         }
     };
@@ -76,13 +76,14 @@ fn pulse_readings(recorder: &mut Recorder, pool: &ImagePool, wanted: usize) -> V
     let mut readings = Vec::new();
     while readings.len() < wanted {
         match recorder.receive().unwrap() {
-            FromCameras::Pulses(reading) => readings.push(reading),
-            FromCameras::Group(group) => {
+            FromCameras::Pulses(_, reading) => readings.push(reading),
+            FromCameras::Group(_, group) => {
                 drop(accept(pool, group));
                 recorder.grant(pool);
             }
-            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) | FromCameras::LinkErrors(_) => {
-            }
+            FromCameras::Started(_, Ok(_))
+            | FromCameras::Counters(..)
+            | FromCameras::LinkErrors(..) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -136,12 +137,12 @@ fn the_pulses_are_read_at_their_own_interval_while_they_come() {
     let mut late = 0;
     loop {
         match recorder.receive().unwrap() {
-            FromCameras::Pulses(reading) => late += u32::from(reading.began > asked),
-            FromCameras::Group(group) => {
+            FromCameras::Pulses(_, reading) => late += u32::from(reading.began > asked),
+            FromCameras::Group(_, group) => {
                 drop(accept(&pool, group));
                 recorder.grant(&pool);
             }
-            FromCameras::Stopped(end) => break assert!(end.unwrap().boundaries.settled()),
+            FromCameras::Stopped(_, end) => break assert!(end.unwrap().boundaries.settled()),
             _ => {}
         }
     }
@@ -158,7 +159,7 @@ fn readings_until(
     let messages = std::iter::from_fn(|| recorder.receive());
     let before = messages.take_while(|message| !is_answer(message));
     before
-        .filter(|message| matches!(message, FromCameras::Pulses(_)))
+        .filter(|message| matches!(message, FromCameras::Pulses(..)))
         .count()
 }
 
@@ -177,9 +178,9 @@ fn the_pulses_are_not_read_after_a_fault() {
     let mut has_started = false;
     loop {
         match recorder.next() {
-            FromCameras::Fault(_) => break,
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            FromCameras::Started(result) => has_started = result.is_ok(),
+            FromCameras::Fault(..) => break,
+            FromCameras::Group(_, group) => drop(accept(&pool, group)),
+            FromCameras::Started(_, result) => has_started = result.is_ok(),
             other => panic!("unexpected {other:?}"),
         }
         if has_started {
@@ -198,16 +199,18 @@ fn the_pulses_are_not_read_after_a_fault() {
 fn stopped(recorder: &mut Recorder, pool: &ImagePool) -> CaptureEnd {
     loop {
         match recorder.receive().unwrap() {
-            FromCameras::Stopped(end) => {
+            FromCameras::Stopped(_, end) => {
                 let end = end.unwrap();
                 assert_eq!(end.acquisition_stopped, Ok(()));
                 return end;
             }
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 drop(accept(pool, group));
                 recorder.grant(pool);
             }
-            FromCameras::Started(Ok(_)) | FromCameras::Counters(_) | FromCameras::Pulses(_) => {}
+            FromCameras::Started(_, Ok(_))
+            | FromCameras::Counters(..)
+            | FromCameras::Pulses(..) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -245,7 +248,7 @@ fn a_slow_reading_of_the_pulses_holds_up_nothing_and_stays_in_its_capture() {
 
     recorder.grant(&pool);
     let second = MonotonicNanos::now();
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     let readings = pulse_readings(&mut recorder, &pool, 1);
     assert!(readings[0].began > second);
 }
@@ -296,9 +299,9 @@ fn images_that_are_still_on_their_way_are_not_lost() {
     recorder.send(ToCameras::Stop(STOP));
     let end = loop {
         match recorder.next() {
-            FromCameras::Stopped(end) => break end.unwrap(),
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            FromCameras::Started(Ok(_)) => {}
+            FromCameras::Stopped(_, end) => break end.unwrap(),
+            FromCameras::Group(_, group) => drop(accept(&pool, group)),
+            FromCameras::Started(_, Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     };
@@ -330,9 +333,9 @@ fn a_failed_image_without_a_number_is_uncertain_also_after_a_stop() {
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let given_up = loop {
         match recorder.next() {
-            FromCameras::Stopped(end) => break end.unwrap(),
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            FromCameras::Started(Ok(_)) => {}
+            FromCameras::Stopped(_, end) => break end.unwrap(),
+            FromCameras::Group(_, group) => drop(accept(&pool, group)),
+            FromCameras::Started(_, Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     };
@@ -439,13 +442,13 @@ fn a_stop_waits_only_for_a_missing_image_and_not_for_long() {
         recorder.send(ToCameras::Stop(STOP));
         let end = loop {
             match recorder.next() {
-                FromCameras::Stopped(end) => break end.unwrap(),
-                FromCameras::Group(group) => {
+                FromCameras::Stopped(_, end) => break end.unwrap(),
+                FromCameras::Group(_, group) => {
                     drop(accept(&pool, group));
                     recorder.grant(&pool);
                 }
-                FromCameras::Started(Ok(_)) => {}
-                FromCameras::Fault(_) if missing > 0 => {}
+                FromCameras::Started(_, Ok(_)) => {}
+                FromCameras::Fault(..) if missing > 0 => {}
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -483,11 +486,11 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
             .all(|result| matches!(result, Err(CameraError::NotPossibleNow(_))))
     );
     let refused = |text: &str| Err(CameraError::NotPossibleNow(text.to_owned()));
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     let running = refused("a capture is running already");
     assert_eq!(
         recorder.next(),
-        FromCameras::Started(running.map(|()| unreachable!()))
+        FromCameras::Started(2, running.map(|()| unreachable!()))
     );
     recorder.send(ToCameras::ReturnPool);
     let running = refused("a capture is running");
@@ -505,7 +508,7 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
         (second.boundaries, second.lost),
         (first.boundaries, first.lost)
     );
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     assert_eq!(numbers(&recorder.group(&pool).0.frames), [1, 1]);
     close(recorder);
 }
@@ -531,12 +534,12 @@ fn another_stop_repeats_the_last_counts() {
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let first = loop {
         match recorder.next() {
-            FromCameras::Stopped(end) => break end.unwrap(),
-            FromCameras::Group(group) => {
+            FromCameras::Stopped(_, end) => break end.unwrap(),
+            FromCameras::Group(_, group) => {
                 drop(accept(&pool, group));
                 recorder.grant(&pool);
             }
-            FromCameras::Started(Ok(_)) => {}
+            FromCameras::Started(_, Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     };
@@ -559,8 +562,8 @@ fn an_acquisition_that_runs_on_after_a_failed_start_is_stopped_by_the_next_one()
     });
     let pool = recorder.default_capture(&request(2));
     let error = CameraError::Failed("busy, and then busy".to_owned());
-    assert_eq!(recorder.next(), FromCameras::Started(Err(error)));
-    recorder.send(ToCameras::Start(START));
+    assert_eq!(recorder.next(), FromCameras::Started(1, Err(error)));
+    recorder.begin_capture(START);
     recorder.group(&pool);
     close(recorder);
 }
@@ -578,17 +581,17 @@ fn a_start_before_the_answer_to_a_stop_is_refused() {
     recorder.group(&pool);
     recorder.send(ToCameras::Stop(STOP));
     bench.wait_for_board("the stop", |board| board.has_begun(Step::StopAcquisition));
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     stopped(&mut recorder, &pool);
     let answer = recorder.next();
-    let FromCameras::Started(Err(CameraError::NotPossibleNow(_))) = answer else {
+    let FromCameras::Started(2, Err(CameraError::NotPossibleNow(_))) = answer else {
         panic!("unexpected {answer:?}");
     };
     let starts = bench.board().log;
     let starts = starts.iter().filter(|line| *line == "pulses on");
     assert_eq!(starts.count(), 1);
     // Afterwards it is possible.
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     recorder.group(&pool);
     close(recorder);
 }
@@ -605,9 +608,9 @@ fn no_image_waits_for_a_reading_of_the_pulses() {
     let mut groups = 0;
     let reading = loop {
         match recorder.receive().unwrap() {
-            FromCameras::Pulses(reading) => break reading,
-            FromCameras::Started(Err(error)) => panic!("{error}"),
-            FromCameras::Group(group) => {
+            FromCameras::Pulses(_, reading) => break reading,
+            FromCameras::Started(_, Err(error)) => panic!("{error}"),
+            FromCameras::Group(_, group) => {
                 drop(accept(&pool, group));
                 recorder.grant(&pool);
                 groups += 1;
@@ -624,7 +627,7 @@ fn link_errors(
     recorder: &mut Recorder,
 ) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
     match recorder.receive().unwrap() {
-        FromCameras::LinkErrors(errors) => errors,
+        FromCameras::LinkErrors(_, errors) => errors,
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -662,7 +665,7 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
     };
     let pool = recorder.capture(&request(2), 6, START);
     let mut before = FIRST_PULSE_COUNT as u16;
-    for _ in 0..2 {
+    for attempt in 1..=2 {
         recorder.group(&pool);
         let (_, end) = stop(&mut recorder, &pool);
         // Otherwise no trigger would have crossed the bad connection.
@@ -671,10 +674,13 @@ fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
         assert!(pulses > 0);
         before = count;
         let expected = [(Camera1, rise(3 * pulses)), (Camera2, rise(0))];
-        assert_eq!(link_errors(&mut recorder), expected.into());
+        assert_eq!(
+            recorder.receive().unwrap(),
+            FromCameras::LinkErrors(attempt, expected.into())
+        );
         assert!(end.boundaries.settled());
         recorder.grant(&pool);
-        recorder.send(ToCameras::Start(START));
+        recorder.begin_capture(START);
     }
 }
 
@@ -737,7 +743,7 @@ fn the_errors_of_the_connections_are_read_after_a_fault() {
     let pool = recorder.capture(&request(2), 5, START);
     recorder.wait_until_started();
     recorder.grant(&pool);
-    while !matches!(recorder.next(), FromCameras::Fault(_)) {}
+    while !matches!(recorder.next(), FromCameras::Fault(..)) {}
     let (_, end) = stop(&mut recorder, &pool);
     assert!(!end.boundaries.settled());
     let errors = link_errors(&mut recorder);
@@ -783,7 +789,7 @@ fn the_counts_of_a_stop_do_not_wait_for_the_errors_of_the_connections() {
 
     // The next pulses wait until the reading has ended.
     recorder.grant(&pool);
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     recorder.group(&pool);
     assert!(begin.elapsed() >= slow, "{:?}", begin.elapsed());
     stop(&mut recorder, &pool);
@@ -812,7 +818,7 @@ fn a_crash_while_the_errors_of_the_connections_are_read_does_not_lose_the_counts
     std::thread::sleep(Duration::from_millis(300));
     let messages = recorder.until_end();
     let ends = messages.into_iter().filter_map(|message| match message {
-        FromCameras::Stopped(end) => Some(end.unwrap()),
+        FromCameras::Stopped(_, end) => Some(end.unwrap()),
         _ => None,
     });
     let ends: Vec<_> = ends.collect();
@@ -864,11 +870,11 @@ fn a_camera_that_answers_every_second_pulse_shows_only_in_the_counts() {
 fn started(recorder: &mut Recorder, pool: &ImagePool) -> CaptureStart {
     loop {
         match recorder.next() {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 drop(accept(pool, group));
                 recorder.grant(pool);
             }
-            FromCameras::Started(start) => return start.unwrap(),
+            FromCameras::Started(_, start) => return start.unwrap(),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -917,8 +923,8 @@ fn a_start_tells_that_the_first_images_have_not_come_in_time() {
         let error = loop {
             match recorder.next() {
                 // It has the image of the other camera.
-                FromCameras::Group(_) => {}
-                FromCameras::Fault(fault) => break fault.error().to_string(),
+                FromCameras::Group(..) => {}
+                FromCameras::Fault(_, fault) => break fault.error().to_string(),
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -943,8 +949,8 @@ fn images_without_a_slot_are_counted_as_queued() {
         }));
         let end = loop {
             match recorder.next() {
-                FromCameras::Stopped(end) => break end.unwrap(),
-                FromCameras::Started(Ok(_)) => {}
+                FromCameras::Stopped(_, end) => break end.unwrap(),
+                FromCameras::Started(_, Ok(_)) => {}
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -981,14 +987,14 @@ fn stop_during(step: Step, call: Duration, incidents: Vec<Incident>) -> ([u64; 2
     let mut delivered = [0; 2];
     loop {
         match recorder.next() {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 let frames = accept(&pool, group).0.frames;
                 for (count, camera) in delivered.iter_mut().zip([Camera1, Camera2]) {
                     let frame = frames.get(&camera);
                     *count += u64::from(matches!(frame, Some(Frame::Delivered(_))));
                 }
             }
-            FromCameras::Stopped(end) => return (delivered, end.unwrap()),
+            FromCameras::Stopped(_, end) => return (delivered, end.unwrap()),
             _ => {}
         }
     }
@@ -1059,8 +1065,8 @@ fn a_capture_that_was_given_up_loses_neither_an_image_nor_its_slot() {
             recorder.send(ToCameras::Stop(SHORT_STOP));
             loop {
                 match recorder.next() {
-                    FromCameras::Stopped(end) => return end.unwrap(),
-                    FromCameras::Started(Ok(_)) => {}
+                    FromCameras::Stopped(_, end) => return end.unwrap(),
+                    FromCameras::Started(_, Ok(_)) => {}
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -1075,7 +1081,7 @@ fn a_capture_that_was_given_up_loses_neither_an_image_nor_its_slot() {
             assert_eq!(count.received, 0);
             assert!(count.queued.clone().unwrap() >= in_hand, "{step:?}");
         }
-        recorder.send(ToCameras::Start(START));
+        recorder.begin_capture(START);
         let (group, _) = recorder.group(&pool);
         assert_eq!(numbers(&group.frames), [1, 1]);
         close(recorder);
@@ -1124,11 +1130,11 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
     let mut groups = 0;
     loop {
         match recorder.receive().unwrap() {
-            FromCameras::Counters(report) => {
+            FromCameras::Counters(_, report) => {
                 let missing = |camera| report.cameras[&camera].trigger_acks_missing.clone();
                 reports.push([Camera1, Camera2].map(missing));
             }
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 drop(accept(&pool, group));
                 recorder.grant(&pool);
                 groups += 1;
@@ -1136,8 +1142,8 @@ fn a_missing_acknowledgement_is_in_the_reports_of_its_capture() {
                     recorder.send(ToCameras::Stop(STOP));
                 }
             }
-            FromCameras::Stopped(end) => break assert!(end.unwrap().has_last_counters),
-            FromCameras::Started(Err(error)) => panic!("{error}"),
+            FromCameras::Stopped(_, end) => break assert!(end.unwrap().has_last_counters),
+            FromCameras::Started(_, Err(error)) => panic!("{error}"),
             _ => {}
         }
     }
@@ -1237,7 +1243,7 @@ fn silence_after_closing_is_no_fault() {
     recorder.group(&pool);
     recorder.send(ToCameras::Close);
     let messages = recorder.until_end();
-    let is_fault = |message: &FromCameras| matches!(message, FromCameras::Fault(_));
+    let is_fault = |message: &FromCameras| matches!(message, FromCameras::Fault(..));
     assert!(!messages.iter().any(is_fault), "{messages:?}");
     assert!(matches!(
         messages.last(),
@@ -1257,7 +1263,7 @@ fn a_report_says_why_it_has_no_counters() {
     });
     let _pool = recorder.default_capture(&request(1));
     let report = loop {
-        if let FromCameras::Counters(report) = recorder.receive().unwrap() {
+        if let FromCameras::Counters(_, report) = recorder.receive().unwrap() {
             break report;
         }
     };
@@ -1276,7 +1282,7 @@ fn a_start_without_a_pulse_count_says_why() {
         ..Script::default()
     });
     let _pool = recorder.default_capture(&request(1));
-    let answer = FromCameras::Started(Err(CameraError::Failed(error)));
+    let answer = FromCameras::Started(1, Err(CameraError::Failed(error)));
     assert_eq!(recorder.next(), answer);
 }
 
@@ -1292,8 +1298,8 @@ fn every_image_has_the_time_of_its_receipt() {
     for _ in 0..5 {
         let group = loop {
             match recorder.next() {
-                FromCameras::Group(group) => break group,
-                FromCameras::Started(Ok(_)) => {}
+                FromCameras::Group(_, group) => break group,
+                FromCameras::Started(_, Ok(_)) => {}
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -1322,8 +1328,8 @@ fn an_image_that_waits_for_a_slot_was_received_before() {
     recorder.grant(&pool);
     let group = loop {
         match recorder.next() {
-            FromCameras::Group(group) => break group,
-            FromCameras::Started(Ok(_)) => {}
+            FromCameras::Group(_, group) => break group,
+            FromCameras::Started(_, Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     };
@@ -1361,7 +1367,7 @@ fn the_readings_at_a_start_and_a_stop_are_the_quiet_time_apart() {
     assert!(begin.elapsed() >= quiet);
     let begin = Instant::now();
     recorder.send(ToCameras::Stop(STOP));
-    while !matches!(recorder.next(), FromCameras::Stopped(Ok(_))) {}
+    while !matches!(recorder.next(), FromCameras::Stopped(_, Ok(_))) {}
     assert!(begin.elapsed() >= quiet);
 }
 
@@ -1372,8 +1378,8 @@ pub fn take_seven(recorder: &mut Recorder, pool: &ImagePool) {
     let mut before = 0;
     loop {
         match recorder.next() {
-            FromCameras::Group(group) => drop(accept(pool, group)),
-            FromCameras::Started(Ok(_)) => break,
+            FromCameras::Group(_, group) => drop(accept(pool, group)),
+            FromCameras::Started(_, Ok(_)) => break,
             other => panic!("unexpected {other:?}"),
         }
         before += 1;
@@ -1476,9 +1482,9 @@ fn counts_with_a_failed_image_without_a_number_are_not_settled() {
     let mut has_started = false;
     let fault = loop {
         match recorder.next() {
-            FromCameras::Fault(fault) => break fault,
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            FromCameras::Started(result) => has_started = result.is_ok(),
+            FromCameras::Fault(_, fault) => break fault,
+            FromCameras::Group(_, group) => drop(accept(&pool, group)),
+            FromCameras::Started(_, result) => has_started = result.is_ok(),
             other => panic!("unexpected {other:?}"),
         }
         if has_started {
@@ -1565,7 +1571,7 @@ fn a_missing_camera_is_reported_without_a_free_slot() {
         };
         let missing = "camera2 delivered no image within 40 ms after the others";
         assert_eq!(fault.error().to_string(), missing);
-        let FromCameras::Stopped(Ok(end)) = recorder.next() else {
+        let FromCameras::Stopped(_, Ok(end)) = recorder.next() else {
             panic!("more than a fault");
         };
         // The image of the other camera was taken and never sent.
@@ -1607,8 +1613,8 @@ fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
         (start(too_short), "a quiet time of "),
         (short_limit, "a limit for a group of "),
     ] {
-        recorder.send(ToCameras::Start(start));
-        let FromCameras::Started(Err(error)) = recorder.next() else {
+        recorder.begin_capture(start);
+        let FromCameras::Started(_, Err(error)) = recorder.next() else {
             panic!("it was accepted");
         };
         let error = error.to_string();
@@ -1617,7 +1623,7 @@ fn a_quiet_time_in_which_an_image_can_be_on_its_way_is_refused() {
             "{error}"
         );
     }
-    recorder.send(ToCameras::Start(start(shortest)));
+    recorder.begin_capture(start(shortest));
     recorder.group(&pool);
     assert!(stop(&mut recorder, &pool).1.boundaries.settled());
 }
@@ -1640,11 +1646,11 @@ fn the_shortest_limit_for_a_group_is_enough_for_the_first_image() {
     let opened = recorder.open(&request);
     let pool = pool(request.slot_layout(&opened.applied).unwrap(), 6);
     recorder.hand_over(&pool);
-    recorder.send(ToCameras::Start(StartCapture {
+    recorder.begin_capture(StartCapture {
         group_limit: opened.shortest_group_limit(),
         quiet: opened.shortest_quiet(),
         ..START
-    }));
+    });
     let (group, _) = recorder.group(&pool);
     assert_eq!(numbers(&group.frames), [1, 1]);
 }

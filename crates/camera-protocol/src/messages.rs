@@ -4,7 +4,7 @@ use cam_recorder_config::{CameraSettings, Hardware, Readback, Settings};
 use cam_recorder_images::{FilledSlot, Grant, ImageShape, SlotLayout};
 use cam_recorder_model::{CameraName, PixelFormat};
 
-use crate::{Discovery, MonotonicNanos, wire_enum, wire_struct};
+use crate::{CameraLimits, Discovery, MonotonicNanos, wire_enum, wire_struct};
 
 /// What the recorder sends.
 ///
@@ -29,8 +29,9 @@ pub enum ToCameras {
     Grants(Vec<Grant>),
     /// Answered by [`FromCameras::Started`] when the pulses run and every camera has
     /// delivered its first image, or some time for that has passed. The first groups can
-    /// arrive before that.
-    Start(StartCapture),
+    /// arrive before that. The recorder numbers attempts in increasing order
+    /// from one on each connection, including retries of a failed start.
+    Start(u64, StartCapture),
     /// Stops the pulses, and later the acquisition. Answered by
     /// [`FromCameras::Stopped`], after all groups. The acknowledgement is not a part of
     /// the capture: one for its last recording may be raised after this answer. It ends
@@ -52,7 +53,7 @@ pub enum ToCameras {
     /// Asks for a sign that the driver has no complete group left to send.
     /// Answered by [`FromCameras::BoundaryFound`] with the same number, unless a newer one of
     /// these comes first or no capture delivers groups.
-    FindBoundary { request: u64 },
+    FindBoundary { capture: u64, request: u64 },
     /// Ends everything. Answered by [`FromCameras::Closed`], the last message. The
     /// acknowledgement is lowered at once and not raised any more, also while a request from
     /// before is still being done.
@@ -68,15 +69,20 @@ pub enum ToCameras {
 }
 
 /// What the camera process sends.
+///
+/// Capture reports repeat the number of the [start](ToCameras::Start) as
+/// their first field. A refused start has its own number even if an earlier
+/// capture keeps running. A stop with nothing to stop repeats the latest
+/// attempt, or zero if there was none.
 #[derive(Debug, PartialEq)]
 pub enum FromCameras {
-    Opened(Result<Opened, CameraError>),
+    Opened(Result<Opened, OpenRefusal>),
     PoolTaken {
         handover: u64,
     },
-    Started(Result<CaptureStart, CameraError>),
+    Started(u64, Result<CaptureStart, CameraError>),
     /// The error means that there was nothing to stop. Otherwise [`Self::LinkErrors`] follows.
-    Stopped(Result<CaptureEnd, CameraError>),
+    Stopped(u64, Result<CaptureEnd, CameraError>),
     /// The process has no access to the slots any more, unless this is an error.
     PoolReturned {
         /// That of the pool which it had, or `None` if it had none.
@@ -89,7 +95,7 @@ pub enum FromCameras {
     /// if this process did not touch the pulses or the outputs, so that they are as before.
     Closed(Option<ReleaseReport>),
 
-    Group(CompletedGroup),
+    Group(u64, CompletedGroup),
     /// After [`ToCameras::FindBoundary`], every group in hand was sent and the driver
     /// reported no complete group waiting. New images can arrive after that check.
     ///
@@ -97,13 +103,14 @@ pub enum FromCameras {
     /// group that it has in hand, and without images after some milliseconds. It does not come
     /// while a group waits for a free slot.
     BoundaryFound {
+        capture: u64,
         request: u64,
     },
     /// Once before the pulses of a capture start, then about every second, and once after
     /// the request to stop has switched them off, unless that reading takes too long. If
     /// [it came](CaptureEnd::has_last_counters), the reports of one capture show every change.
-    Counters(CounterReport),
-    Pulses(PulseReading),
+    Counters(u64, CounterReport),
+    Pulses(u64, PulseReading),
     /// What each camera counted from before the first pulse until after the last image, one
     /// entry for each of its counters. An error is a reason why nothing is known.
     ///
@@ -114,19 +121,23 @@ pub enum FromCameras {
     ///
     /// They are a hint at a bad cable and no fault of the recording. A link can have such
     /// errors for each image and lose none.
-    LinkErrors(BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>),
+    LinkErrors(
+        u64,
+        BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>,
+    ),
     /// The next samples of the front input, oldest first. If a reading takes too long at a
     /// stop, the last ones are missing.
-    Input(Vec<InputSample>),
+    Input(u64, Vec<InputSample>),
     /// The front input was not read for so long that a signal can have been missed. The camera
     /// process leaves out pauses of a few milliseconds, although a very short signal can be
     /// missed in one.
     InputPaused {
+        capture: u64,
         from: MonotonicNanos,
         to: MonotonicNanos,
     },
     /// The front input is not read any more.
-    InputFailed(CameraError),
+    InputFailed(u64, CameraError),
     /// No further group arrives until the next start. The process stops the pulses
     /// right after this message, or ends if that takes too long. The end of the capture
     /// still has all counts. A capture that fails before [`Self::Started`] is an error of
@@ -135,7 +146,7 @@ pub enum FromCameras {
     /// The front input and the pulses are not read any more either, and only their last
     /// readings can still follow. So the recorder may take as long as it needs until it
     /// stops the capture.
-    Fault(CaptureFault),
+    Fault(u64, CaptureFault),
 
     /// The only message of a cleanup process.
     CleanedUp(ReleaseReport),
@@ -192,11 +203,47 @@ impl OpenRequest {
     }
 }
 
+/// Why the opening failed, with measurements made before giving the board back.
+/// An opening with measurements still needs the release report in [`FromCameras::Closed`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenRefusal {
+    pub error: CameraError,
+    pub readback: Option<Box<RejectedSettings>>,
+}
+
+impl From<CameraError> for OpenRefusal {
+    fn from(error: CameraError) -> Self {
+        Self {
+            error,
+            readback: None,
+        }
+    }
+}
+
+impl fmt::Display for OpenRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// Settings that were read back after writing the whole group. Only the cameras
+/// whose speeds were read successfully are present in [`Self::cameras`].
+/// This evidence can explain a refusal. It never authorizes a capture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RejectedSettings {
+    pub applied: Readback,
+    pub cameras: BTreeMap<CameraName, CameraFacts>,
+    pub board_hz: Option<f64>,
+}
+
 /// The cameras are set up, the pulses are stopped, the acknowledgement is low,
 /// and all of this was read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
     pub board: BoardFacts,
+    /// Highest rate for the actual image shapes and negotiated PCIe connection.
+    /// Unknown when the operating system cannot report the connection.
+    pub board_hz: Option<f64>,
     pub applied: Readback,
     pub cameras: BTreeMap<CameraName, CameraFacts>,
     /// The camera whose channel generates the Frame Triggers for all.
@@ -217,6 +264,8 @@ pub struct BoardFacts {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraFacts {
+    /// Read from the camera connected to this DMA channel.
+    pub serial: String,
     pub model: String,
     /// The connector on the board, from 1.
     pub connector: u8,
@@ -236,7 +285,32 @@ pub struct CameraFacts {
     pub link: Result<String, CameraError>,
 }
 
+impl CameraFacts {
+    /// The speeds and readout time measured with this exposure.
+    pub fn limits(&self, exposure_us: f64) -> CameraLimits {
+        CameraLimits {
+            sensor_hz: self.highest_acquisition_rate_hz,
+            link_hz: self.highest_transfer_rate_hz,
+            exposure_us,
+            readout_us: self.sensor_readout_us,
+        }
+    }
+}
+
 impl Opened {
+    /// Keep the measurements from an unsuccessful inspection apart from any
+    /// settings that a capture can use.
+    pub fn refused(self, error: CameraError) -> OpenRefusal {
+        OpenRefusal {
+            error,
+            readback: Some(Box::new(RejectedSettings {
+                applied: self.applied,
+                cameras: self.cameras,
+                board_hz: self.board_hz,
+            })),
+        }
+    }
+
     /// The shortest [`StartCapture::quiet`]: exposure and readout, each of the
     /// camera that needs longest, and one period for the transfer.
     pub fn shortest_quiet(&self) -> Duration {
@@ -801,35 +875,35 @@ wire_enum!(ToCameras {
     1 => Open(request),
     2 => TakePool { handover },
     3 => Grants(grants),
-    4 => Start(capture),
+    4 => Start(attempt, capture),
     5 => Stop(capture),
     6 => ReturnPool,
     7 => PulseAcknowledgement { length },
     8 => LowerAcknowledgement,
     9 => Close,
     10 => Alive { read },
-    11 => FindBoundary { request },
+    11 => FindBoundary { capture, request },
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
     2 => PoolTaken { handover },
-    3 => Started(result),
-    4 => Stopped(result),
+    3 => Started(attempt, result),
+    4 => Stopped(attempt, result),
     5 => PoolReturned { handover, result },
     6 => AcknowledgementRaised(result),
     7 => AcknowledgementLowered(result),
     8 => Closed(report),
-    9 => Group(group),
-    10 => Counters(report),
-    11 => Input(samples),
-    12 => InputPaused { from, to },
-    13 => InputFailed(error),
-    14 => Fault(fault),
+    9 => Group(attempt, group),
+    10 => Counters(attempt, report),
+    11 => Input(attempt, samples),
+    12 => InputPaused { capture, from, to },
+    13 => InputFailed(attempt, error),
+    14 => Fault(attempt, fault),
     15 => CleanedUp(report),
-    16 => Pulses(reading),
-    17 => LinkErrors(errors),
+    16 => Pulses(attempt, reading),
+    17 => LinkErrors(attempt, errors),
     18 => Found(discovery),
-    19 => BoundaryFound { request },
+    19 => BoundaryFound { capture, request },
 });
 wire_struct!(OpenRequest {
     hardware,
@@ -847,14 +921,22 @@ wire_struct!(BoardFacts {
     applet,
     sdk_version,
 });
+wire_struct!(OpenRefusal { error, readback });
+wire_struct!(RejectedSettings {
+    applied,
+    cameras,
+    board_hz
+});
 wire_struct!(Opened {
     board,
+    board_hz,
     applied,
     cameras,
     generator,
     warnings,
 });
 wire_struct!(CameraFacts {
+    serial,
     model,
     connector,
     channel,
