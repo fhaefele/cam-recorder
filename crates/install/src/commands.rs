@@ -165,6 +165,7 @@ impl Commands<'_> {
     pub fn hidden(&self, name: &str) -> Option<String> {
         let own = self.path(name);
         let search = env::var_os("PATH").unwrap_or_default();
+        let is_searched = env::split_paths(&search).any(|found| is_same(&found, &self.directory));
         let first = env::split_paths(&search)
             .map(|directory| directory.join(name))
             .find(|path| path.is_file());
@@ -172,6 +173,11 @@ impl Commands<'_> {
             Some(first) if first == own => None,
             // The same directory under another name.
             Some(first) if first.canonicalize().ok() == own.canonicalize().ok() => None,
+            Some(first) if !is_searched => Some(format!(
+                "{} is not in PATH, so the shell finds {} instead",
+                self.directory.display(),
+                first.display()
+            )),
             Some(first) => Some(format!(
                 "the shell finds {} before {}",
                 first.display(),
@@ -183,6 +189,14 @@ impl Commands<'_> {
             )),
         }
     }
+}
+
+/// Whether two paths lead to the same directory.
+pub(crate) fn is_same(one: &Path, other: &Path) -> bool {
+    one == other
+        || one
+            .canonicalize()
+            .is_ok_and(|one| other.canonicalize().is_ok_and(|other| one == other))
 }
 
 /// The installation that a link with this target leads to, if it is one.

@@ -39,6 +39,8 @@ pub(crate) enum Removal {
     InUse(Vec<u32>),
     /// Something in there is not from this installer.
     Left,
+    /// With the reason.
+    Failed(String),
 }
 
 /// A process that runs a program of this installation.
@@ -172,7 +174,8 @@ impl Versions<'_> {
     }
 
     /// Removes every version that is neither active nor used by a running
-    /// program. Returns what is still there.
+    /// program. Returns what is still there. One that cannot be removed does not
+    /// keep the others.
     pub fn prune(&self) -> Result<Vec<(String, Removal)>, Error> {
         // Otherwise a power failure could bring back a link to a version that
         // is deleted here.
@@ -181,9 +184,10 @@ impl Versions<'_> {
         let mut left = Vec::new();
         for name in self.names()? {
             if current.as_ref() != Some(&name) {
-                match self.remove(&name)? {
-                    Removal::Done => {}
-                    removal => left.push((name, removal)),
+                match self.remove(&name) {
+                    Ok(Removal::Done) => {}
+                    Ok(removal) => left.push((name, removal)),
+                    Err(error) => left.push((name, Removal::Failed(error.to_string()))),
                 }
             }
         }
@@ -200,7 +204,7 @@ impl Versions<'_> {
     }
 
     /// The names in the directory that this installer can have given.
-    fn names(&self) -> Result<Vec<String>, Error> {
+    pub fn names(&self) -> Result<Vec<String>, Error> {
         let directory = self.directory();
         let read = |source| Error::disk("read", &directory, source);
         let entries = match fs::read_dir(&directory) {
@@ -236,6 +240,9 @@ impl Versions<'_> {
                 let lock = File::options()
                     .write(true)
                     .open(&manifest_path)
+                    // Some network file systems need the right to write for this,
+                    // others do not.
+                    .or_else(|_| File::open(&manifest_path))
                     .map_err(failed)?;
                 let is_locked = match lock.try_lock() {
                     Ok(()) => false,
@@ -306,8 +313,31 @@ impl Versions<'_> {
         Ok(running)
     }
 
+    /// Refuses to go on while a program of any version runs.
+    pub fn check_nothing_runs(&self) -> Result<(), Error> {
+        let running = self.running()?;
+        let hidden = self.hidden(&running)?;
+        if running.is_empty() && hidden.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Running {
+            processes: running.iter().map(|running| running.process).collect(),
+            hidden: hidden
+                .iter()
+                .map(|name| self.path(name).join(MANIFEST))
+                .collect(),
+        })
+    }
+
+    /// The versions that a program uses which is not among the known ones.
+    pub fn hidden(&self, known: &[Running]) -> Result<Vec<String>, Error> {
+        let mut names = self.locked()?;
+        names.retain(|name| !known.iter().any(|running| running.version == *name));
+        Ok(names)
+    }
+
     /// The versions that a program has locked.
-    pub fn locked(&self) -> Result<Vec<String>, Error> {
+    fn locked(&self) -> Result<Vec<String>, Error> {
         let mut names = self.names()?;
         names.retain(|name| {
             File::open(self.path(name).join(MANIFEST)).is_ok_and(|file| {

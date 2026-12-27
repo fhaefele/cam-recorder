@@ -88,14 +88,26 @@ fn a_running_recorder_keeps_its_version() {
         for version in [NEW, "1.2.0"] {
             let change = installation.install(&scene.release(version), &Options::default());
             let notes = change.unwrap().notes;
-            let note = format!("{who} still runs {old}");
+            let note = format!("{who} still runs {old}. The first installation after");
             assert!(notes.iter().any(|text| text.contains(&note)), "{notes:?}");
             assert!(directory.join("cam-recorder").exists());
         }
         scene.assert_runs("1.2.0");
         let error = installation.uninstall().unwrap_err();
         let known: &[u32] = if is_hidden { &[] } else { &[process] };
-        assert!(matches!(&error, Error::Running(found) if found == known));
+        assert!(matches!(&error, Error::Running { processes, hidden }
+                if processes == known && hidden.is_empty() != is_hidden));
+        // The operator learns which one it is, or how to find it.
+        let status = installation.status().unwrap();
+        assert_eq!(status.running.len(), known.len());
+        assert_eq!(status.hidden.len(), usize::from(is_hidden));
+        if is_hidden {
+            assert!(error.to_string().contains("sudo fuser -v "), "{error}");
+            assert_eq!(status.hidden[0], old);
+        }
+        let others: Vec<_> = status.others.iter().map(|other| &other.directory).collect();
+        assert_eq!(others, [&directory]);
+        assert!(status.others[0].is_removable);
         scene.assert_runs("1.2.0");
 
         drop(recorder);

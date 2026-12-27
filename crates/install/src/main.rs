@@ -94,7 +94,9 @@ mod linux {
 
     pub fn run() -> ExitCode {
         cam_recorder_install::keep_version_in_use();
-        let result = match Program::parse().command {
+        let command = Program::parse().command;
+        let is_change = !matches!(command, Command::Status);
+        let result = match command {
             Command::Install {
                 release,
                 camera_program,
@@ -113,8 +115,9 @@ mod linux {
         };
         let (text, is_good) = result.unwrap_or_else(|error| {
             let unchanged = match error {
+                _ if !is_change => "",
                 Error::Incomplete { .. } => "",
-                _ => ". Nothing was changed",
+                _ => ". No program or command was changed",
             };
             let _ = writeln!(
                 io::stderr(),
@@ -148,11 +151,15 @@ mod linux {
     }
 
     fn status() -> Report {
+        let installation = Installation::of_this_user()?;
         let Status {
             active,
             commands,
             running,
-        } = Installation::of_this_user()?.status()?;
+            hidden,
+            others,
+            problem,
+        } = installation.status()?;
         let mut is_good = active.is_some();
         let mut text = active_line(active.as_ref().map(|version| &*version.name));
         if let Some(Version { manifest, .. }) = active {
@@ -170,16 +177,51 @@ mod linux {
                 }
             };
             let _ = writeln!(text, "  {detail}");
+        } else {
+            let directory = installation.directory().display();
+            let _ = writeln!(
+                text,
+                "  looked in {directory}. XDG_DATA_HOME can lead to another place"
+            );
+        }
+        if let Some(problem) = problem {
+            is_good = false;
+            let _ = writeln!(text, "commands: unknown, {problem}");
         }
         for (path, owner) in commands {
             is_good &= owner == Owner::ThisInstallation;
-            let _ = writeln!(text, "command: {} belongs to {owner}", path.display());
+            let path = path.display();
+            let _ = match owner {
+                Owner::Nobody => writeln!(
+                    text,
+                    "command: {path} is missing. Install the release again to restore it"
+                ),
+                owner => writeln!(text, "command: {path} belongs to {owner}"),
+            };
         }
         for running in running {
             let _ = writeln!(
                 text,
                 "running: process {} with {}",
                 running.process, running.version
+            );
+        }
+        for version in hidden {
+            let _ = writeln!(
+                text,
+                "running: a program with {version}, whose process Linux hides"
+            );
+        }
+        for version in others {
+            let end = if version.is_removable {
+                "The next installation removes it, unless a program still runs it"
+            } else {
+                "It was changed by somebody else. Delete it if you do not need it"
+            };
+            let _ = writeln!(
+                text,
+                "other version: {}. {end}",
+                version.directory.display()
             );
         }
         Ok((text, is_good))

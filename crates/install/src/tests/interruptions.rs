@@ -85,7 +85,7 @@ fn check_and_repeat(scene: &Scene, change: &str, context: &str) {
     check(scene, change, context);
     match make(change, &scene.installation(), scene.home.path()) {
         Ok(_) => {}
-        Err(Error::NotInstalled) if change == "uninstall" => {}
+        Err(Error::NotInstalled(_)) if change == "uninstall" => {}
         Err(error) => panic!("{context}: the next attempt failed: {error}"),
     }
     assert_eq!(printed(scene), [expected(change)[1]; 2], "{context}");
@@ -98,7 +98,7 @@ fn check_and_uninstall(scene: &Scene, change: &str, context: &str) {
     check(scene, change, context);
     match scene.installation().uninstall() {
         Ok(change) => assert_eq!(change.notes, [""; 0], "{context}"),
-        Err(Error::NotInstalled) => {}
+        Err(Error::NotInstalled(_)) => {}
         Err(error) => panic!("{context}: {error}"),
     }
     assert_eq!(everything(scene), [""; 0], "{context}");
@@ -179,9 +179,11 @@ fn a_failed_step_is_reported_and_leaves_everything_or_a_working_version() {
                 break;
             }
             match result {
-                // Only cleaning up afterwards may fail without an error.
+                // Only cleaning up may fail without an error. What failed at first
+                // can have worked at the end.
                 Ok(done) => assert!(
-                    done.notes.iter().any(|note| note.contains("not removed")),
+                    done.notes.iter().any(|note| note.contains("not removed"))
+                        || scene.versions().len() == 1,
                     "{context}: {done:?}"
                 ),
                 Err(Error::Incomplete { .. }) => {}

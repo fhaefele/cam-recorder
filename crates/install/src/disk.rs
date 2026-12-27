@@ -93,8 +93,16 @@ impl Disk {
         if path.is_dir() {
             // An installer that was killed may have created it without syncing.
             return match parent.map_or(Ok(()), |parent| self.sync_directory(parent)) {
-                // Then it is older than the first installation.
-                Err(Error::Disk { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
+                // No installer can have created something there, or the file system
+                // has no such thing, as some that are mounted when they are used.
+                Err(Error::Disk { source, .. })
+                    if matches!(
+                        source.kind(),
+                        ErrorKind::PermissionDenied
+                            | ErrorKind::InvalidInput
+                            | ErrorKind::Unsupported
+                    ) =>
+                {
                     Ok(())
                 }
                 result => result,

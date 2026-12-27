@@ -65,7 +65,7 @@ mod tests;
 pub use {
     commands::Owner,
     error::Error,
-    installation::{Change, Installation, Options, Status, Version},
+    installation::{Change, Installation, Options, OtherVersion, Status, Version},
     running::{InstalledVersion, keep_version_in_use},
     versions::Running,
 };
