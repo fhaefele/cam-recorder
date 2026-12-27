@@ -874,6 +874,49 @@ fn a_failed_camera_close_is_reported_even_with_both_outputs_low() {
 }
 
 #[test]
+fn a_rate_refusal_preserves_the_error_and_offers_a_measured_group_rate() {
+    let mut rig = Rig::recording();
+    rig.script.acquisition_limit_hz = Some((CameraName::Camera1, 100.0));
+    let last = rig.finish(rig.start(), 3);
+    let message = last["message"].as_str().unwrap();
+    assert!(
+        message.contains("camera1 cannot deliver 125 Hz"),
+        "{message}"
+    );
+    // A rate of 100 Hz needs the 0.5 percent camera margin.
+    assert!(
+        message.contains("Try 99.5 Hz for the whole group"),
+        "{message}"
+    );
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+    assert!(!rig.board().has_begun(Step::CleanUp));
+    let log = rig.log();
+    assert!(!log.iter().any(|event| event["event"] == "startup"));
+    assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
+}
+
+#[test]
+fn the_suggested_rate_uses_the_range_of_the_generator_by_serial() {
+    let mut rig = Rig::recording();
+    let mut found = inventory();
+    let first = found.cameras[0].state.as_mut().unwrap();
+    let rate = first.ranges.frame_rate_hz.as_mut().unwrap();
+    rate.lowest = 1.0;
+    rate.step = Some(1.0);
+    // The generator is the first serial, here the last in discovery order.
+    found.cameras.reverse();
+    rig.script.inventory = Some(found);
+    rig.script.acquisition_limit_hz = Some((CameraName::Camera2, 100.0));
+    let last = rig.finish(rig.start(), 3);
+    let message = last["message"].as_str().unwrap();
+    assert!(
+        message.contains("Try 99 Hz for the whole group"),
+        "{message}"
+    );
+    assert!(!rig.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
 fn a_rejected_readback_closes_the_cameras_and_keeps_the_reason() {
     let mut rig = Rig::recording();
     rig.script.different_settings.push(DifferentSetting {

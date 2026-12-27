@@ -2,6 +2,7 @@
 
 mod connected;
 mod log;
+mod readback;
 mod startup;
 
 pub(crate) use connected::record as connected;

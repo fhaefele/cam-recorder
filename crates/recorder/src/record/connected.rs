@@ -2,6 +2,7 @@
 
 use super::{
     log::Log,
+    readback,
     startup::{self, Space},
 };
 use crate::{
@@ -9,9 +10,9 @@ use crate::{
     check::compare,
     hardware::{problem, unknown_outputs},
 };
-use cam_recorder_camera_protocol::{OpenRequest, Opened};
+use cam_recorder_camera_protocol::{Inventory, OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
-use cam_recorder_config::{KeyboardBinding, LoadedSession};
+use cam_recorder_config::{KeyboardBinding, LoadedSession, RequestedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
 };
@@ -82,13 +83,18 @@ impl Controls<'_> {
     }
 }
 
+struct Preflight {
+    space: Space,
+    inventory: Inventory,
+}
+
 /// Keep the same board locked from discovery to the end of capture.
 fn search(
     cameras: ConnectedCameras,
     loaded: &LoadedSession,
     controls: &Controls<'_>,
     status: &mut RecordStatus,
-) -> Result<(Supervisor, Space)> {
+) -> Result<(Supervisor, Preflight)> {
     let search = Step::start("camera-search", move || {
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
@@ -125,10 +131,11 @@ fn search(
             .join("; ");
         return Err(error);
     }
-    let findings = compare(loaded.session.settings(), &found?);
+    let inventory = found?;
+    let findings = compare(loaded.session.settings(), &inventory);
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
-    Ok((supervisor, space))
+    Ok((supervisor, Preflight { space, inventory }))
 }
 
 pub(crate) fn record(
@@ -137,7 +144,7 @@ pub(crate) fn record(
     controls: Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<FinishedSession> {
-    let (mut supervisor, space) = search(cameras.clone(), &loaded, &controls, status)?;
+    let (mut supervisor, preflight) = search(cameras.clone(), &loaded, &controls, status)?;
     let directory = loaded.session.directory().to_owned();
     let (run, file) = controls.step("new-run", move || {
         let mut run = RunDirectory::create(&directory, SystemTime::now()).map_err(resources)?;
@@ -149,7 +156,7 @@ pub(crate) fn record(
         configuration_path: loaded.path.display().to_string(),
         run_directory: run.path().display().to_string(),
     }));
-    log.emit(space.event());
+    log.emit(preflight.space.event());
     let recovery = loaded.session.settings().recording.auto_recovery;
     // Retain the last evidence across an unwind, even after capture and before
     // the session has produced its summary.
@@ -158,7 +165,7 @@ pub(crate) fn record(
         capture(
             &mut supervisor,
             loaded,
-            space,
+            preflight,
             run,
             &controls,
             &mut log,
@@ -287,7 +294,7 @@ fn sentence(text: &mut String, next: &str) {
 fn capture(
     supervisor: &mut Supervisor,
     loaded: LoadedSession,
-    space: Space,
+    preflight: Preflight,
     run: RunDirectory,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
@@ -300,9 +307,10 @@ fn capture(
         .open(OpenRequest::from(loaded.session.settings()))
         .map_err(hardware)?;
     *outputs = Outputs::Unknown;
+    let Preflight { space, inventory } = preflight;
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
-    let opened = match wait_for_cameras(&mut process, controls) {
+    let opened = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
         Ok(opened) => opened,
         Err(error) => {
             // An unanswered open can wait for the full driver timeout. Dropping
@@ -463,12 +471,27 @@ fn prepare(
     })
 }
 
-fn wait_for_cameras(process: &mut CameraProcess<'_>, controls: &Controls<'_>) -> Result<Opened> {
+fn wait_for_cameras(
+    process: &mut CameraProcess<'_>,
+    controls: &Controls<'_>,
+    requested: &RequestedSession,
+    inventory: &Inventory,
+) -> Result<Opened> {
     loop {
         controls.check()?;
         let until = Instant::now() + Duration::from_millis(10);
         if let Some(Event::Opened(opened)) = process.next(until).map_err(hardware)? {
-            return opened.map_err(hardware);
+            let opened = opened.map_err(|error| {
+                let mut reason = error.to_string();
+                if let Some(refusal) = process.refusal()
+                    && let Some(rate) = readback::lower_rate(requested, inventory, refusal)
+                {
+                    reason.push_str(&format!(". Try {rate} Hz for the whole group"));
+                }
+                hardware(reason)
+            })?;
+            readback::verify(requested, inventory, &opened)?;
+            return Ok(opened);
         }
     }
 }
