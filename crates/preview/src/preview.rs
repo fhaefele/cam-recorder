@@ -1,6 +1,7 @@
 use crate::{
     board::{Board, End},
-    handover::{self, Feed},
+    configuration::{Configuration, Generation},
+    handover::{self, Feed, Handover},
     image_thread::ImageThread,
     limits,
     routes::Routes,
@@ -21,6 +22,8 @@ const TIME_FOR_LAST_PICTURE: Duration = Duration::from_millis(500);
 /// A running preview.
 pub struct Preview {
     board: Arc<Board>,
+    handover: Arc<Handover>,
+    limits: cam_recorder_config::Preview,
     server: Option<RunningServer>,
     ready: PreviewReady,
 }
@@ -82,13 +85,29 @@ impl Preview {
             ssh_forwarding: Some(format!("ssh -N -L {port}:127.0.0.1:{port} <camera-host>")),
         };
 
+        let (mut started, routes) = Self::start_live(settings, ready)?;
+        // If this fails, the drop of the preview ends the image thread.
+        let server = server
+            .start(move |request| services.answer(&routes, request))
+            .map_err(|error| format!("cannot start a thread: {error}"))?;
+        started.preview.server = Some(server);
+        Ok(started)
+    }
+
+    pub(crate) fn start_live(
+        settings: &Settings,
+        ready: PreviewReady,
+    ) -> Result<(Started, Routes), String> {
         let (reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(reports));
+        let board = Arc::new(Board::new(
+            reports,
+            Configuration::new(settings, &settings.preview),
+        ));
         let period = Duration::from_secs(1) / u32::from(settings.preview.frame_rate_hz.max(1));
         let (feed, handover) = handover::channel(period);
 
-        let images = ImageThread::new(settings, Arc::clone(&board), handover);
-        let routes = Routes::new(settings, run_directory, &images);
+        let images = ImageThread::new(settings, Arc::clone(&board), Arc::clone(&handover));
+        let routes = Routes::new(&ready.run_directory, &images);
         board.image_thread_runs(true);
         thread::Builder::new()
             .name("preview images".into())
@@ -97,21 +116,32 @@ impl Preview {
                 images.board.image_thread_runs(false);
             })
             .map_err(|error| format!("cannot start a thread: {error}"))?;
-        let mut preview = Self {
+        let preview = Self {
             board,
+            handover,
+            limits: settings.preview.clone(),
             server: None,
             ready,
         };
-        // If this fails, the drop of the preview ends the image thread.
-        let server = server
-            .start(move |request| services.answer(&routes, request))
-            .map_err(|error| format!("cannot start a thread: {error}"))?;
-        preview.server = Some(server);
-        Ok(Started {
-            preview,
-            feed,
-            reporter,
-        })
+        Ok((
+            Started {
+                preview,
+                feed,
+                reporter,
+            },
+            routes,
+        ))
+    }
+
+    /// Installs the verified cameras between acquisitions. The server and its
+    /// preview limits stay the same. Withdraw the old pool with [`Feed::withdraw`]
+    /// before releasing it. Use [`Feed::offer_for`] with the returned generation
+    /// for all groups of the new acquisition, including after a recovery.
+    pub fn replace(&mut self, settings: &Settings) -> Generation {
+        let config = Configuration::new(settings, &self.limits);
+        let generation = self.board.replace(config);
+        self.handover.switch_to(generation);
+        generation
     }
 
     pub fn url(&self) -> &str {

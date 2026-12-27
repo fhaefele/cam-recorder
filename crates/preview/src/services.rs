@@ -66,18 +66,26 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{board::Board, handover, image_thread::ImageThread, simulation, status};
+    use crate::{
+        Preview, Started,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_events::PreviewReady;
     use cam_recorder_model::PixelFormat;
     use cam_recorder_playback::{Collection, Player, Sources, page};
     use cam_recorder_web::Method;
-    use std::{sync::Arc, time::Duration};
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
 
-    fn live() -> Routes {
+    fn live() -> (Started, Routes) {
         let cameras = [(1, 16, 8, 0), (2, 16, 8, 0)];
-        let settings = simulation::settings(&cameras, PixelFormat::Mono8, 200, "");
-        let board = Arc::new(Board::new(status::channel().1));
-        let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
-        Routes::new(&settings, "/run".as_ref(), &images)
+        let settings = settings(&cameras, PixelFormat::Mono8, 200, "max_width = 16");
+        let ready = PreviewReady {
+            url: String::new(),
+            run_directory: "/run".into(),
+            ssh_forwarding: None,
+        };
+        Preview::start_live(&settings, ready).unwrap()
     }
 
     fn get(path: &str) -> Request {
@@ -95,7 +103,7 @@ mod tests {
 
     #[test]
     fn only_available_pages_have_links() {
-        let live = live();
+        let (_started, live) = live();
         let alone = Services::default();
         let home = get("/");
         let html = text(alone.answer(&live, &home));
@@ -116,7 +124,7 @@ mod tests {
 
     #[test]
     fn pages_files_and_commands_share_one_router() {
-        let live = live();
+        let (_started, live) = live();
         let collection = Collection::open(Sources {
             watch: true,
             ..Sources::default()
@@ -148,5 +156,97 @@ mod tests {
         assert_eq!(text(answer("/api/tuning")), "\"tuning\"");
         assert_eq!(answer("/api/selection").status(), 405);
         assert_eq!(answer("/unknown").status(), 404);
+    }
+
+    fn header(response: &Response) -> Value {
+        assert_eq!(response.status(), 200);
+        let body = response.body();
+        let (length, rest) = body.split_first_chunk().unwrap();
+        serde_json::from_slice(&rest[..u32::from_be_bytes(*length) as usize]).unwrap()
+    }
+
+    #[test]
+    fn one_session_replaces_its_cameras_and_shows_only_new_pixels() {
+        let (mut started, live) = live();
+        let services = Services::default();
+        let answer = |request| services.answer(&live, &request);
+        let state = || serde_json::from_slice::<Value>(&answer(get("/api/state")).body()).unwrap();
+        let first = state();
+        let session = first["session"].as_str().unwrap();
+        let display = |generation| Request {
+            method: Method::Post,
+            query: [
+                ("session", session),
+                ("generation", generation),
+                ("camera", "camera1"),
+                ("settings", r#"{"edges":true}"#),
+            ]
+            .into_iter()
+            .collect(),
+            ..get("/api/display")
+        };
+        assert_eq!(answer(display("1")).status(), 200);
+        let ask = |generation, crop| {
+            answer(Request {
+                query: [
+                    ("session", session),
+                    ("client", "live"),
+                    ("generation", generation),
+                    ("crop", crop),
+                    ("histogram", "camera1"),
+                ]
+                .into_iter()
+                .collect(),
+                ..get("/api/live")
+            })
+        };
+        let old = "camera2:0,0,16,8";
+        assert_eq!(header(&ask("1", old))["generation"], "1");
+        let cameras = [(1, 48, 24, 90), (3, 32, 16, 180), (4, 64, 32, 270)];
+        let settings = settings(&cameras, PixelFormat::Mono12, 100, "");
+        let next = started.preview.replace(&settings);
+        let second = state();
+        assert_eq!(second["session"], session);
+        assert_eq!(second["generation"], "2");
+        assert_eq!(second["display"], json!({}));
+        assert_eq!(second["frame_rate_hz"], 100.0);
+        assert_eq!(second["cameras"].as_array().unwrap().len(), 3);
+        for (index, (id, width, height, turn)) in cameras.into_iter().enumerate() {
+            let camera = &second["cameras"][index];
+            assert_eq!(camera["name"], format!("camera{id}"));
+            assert_eq!(camera["width"], width);
+            assert_eq!(camera["height"], height);
+            assert_eq!(camera["turn_clockwise"], turn);
+            assert_eq!(camera["pixel_format"], "Mono12");
+        }
+        let reset = header(&ask("1", old));
+        assert_eq!(reset["state"]["cameras"], second["cameras"]);
+        assert_eq!(reset["generation"], "2");
+        assert_eq!(reset["parts"], json!([]));
+        assert_eq!(ask("2", old).status(), 422);
+        assert_eq!(answer(display("1")).status(), 422);
+        let source = Cameras::new(&settings, 1);
+        let images = source.group(|_, x, _| (x as u16) << 4).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let response = loop {
+            started.feed.offer_for(next, &images);
+            let response = ask("2", "camera1:30,0,10,8");
+            if header(&response)["number"].is_number() {
+                break response;
+            }
+            assert!(Instant::now() < end, "no images: {}", state());
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let images = header(&response);
+        assert_eq!(images["generation"], "2");
+        assert_eq!(images["cameras"][0]["histogram"][3], 8);
+        assert_eq!(images["cameras"][0]["region"]["x"], 30);
+        assert_eq!(images["cameras"][1]["step"], 2);
+        // A slow reader keeps its place and its files count across replacements.
+        started.preview.replace(&settings);
+        assert_eq!(ask("2", old).status(), 503);
+        assert!(state()["image_file_bytes"].as_u64().unwrap() > 0);
+        drop(response);
+        assert_eq!(state()["image_file_bytes"], 0);
     }
 }

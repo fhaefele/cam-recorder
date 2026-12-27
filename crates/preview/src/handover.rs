@@ -19,6 +19,7 @@
 //! and on a busy computer the recorder can be suspended there for longer than the
 //! time between two images. The preview looks for an offer by itself.
 
+use crate::Generation;
 use cam_recorder_events::PreviewFailure;
 use cam_recorder_images::ImageLease;
 use std::{
@@ -44,6 +45,7 @@ const BUSY: u8 = 2;
 
 pub(crate) struct Handover {
     wish: AtomicU8,
+    generation: AtomicU64,
     /// Owned by the feed, and by the preview only while it looks into it. So what
     /// is in it is given back with the feed, whatever the preview does then.
     exchange: Weak<Mutex<Exchange>>,
@@ -61,6 +63,7 @@ struct Exchange {
 }
 
 struct Offered {
+    generation: Generation,
     images: ImageLease,
     since: Instant,
 }
@@ -90,6 +93,7 @@ pub(crate) fn channel(period: Duration) -> (Feed, Arc<Handover>) {
     let exchange = Arc::default();
     let handover = Arc::new(Handover {
         wish: AtomicU8::new(NOTHING),
+        generation: AtomicU64::new(Generation::INITIAL.0),
         exchange: Arc::downgrade(&exchange),
         has_returned: AtomicBool::new(false),
         dropped: AtomicU64::new(0),
@@ -107,6 +111,10 @@ pub(crate) fn channel(period: Duration) -> (Feed, Arc<Handover>) {
 }
 
 impl Handover {
+    pub(crate) fn switch_to(&self, generation: Generation) {
+        self.generation.store(generation.0, Ordering::Relaxed);
+    }
+
     /// Waits for an image. Nothing if `is_stopped`, which is asked again and again.
     pub(crate) fn take(&self, is_stopped: impl Fn() -> bool) -> Option<Borrowed<'_>> {
         self.wish.store(WANTED, Ordering::Relaxed);
@@ -121,10 +129,16 @@ impl Handover {
                 exchange.is_taken = true;
                 Some(offered)
             });
-            if let Some(Offered { images, since }) = offered {
+            if let Some(Offered {
+                images,
+                since,
+                generation,
+            }) = offered
+            {
                 self.wish.store(BUSY, Ordering::Relaxed);
                 return Some(Borrowed {
                     handover: self,
+                    generation,
                     images: Some(images),
                     since,
                 });
@@ -159,6 +173,7 @@ pub(crate) struct Borrowed<'a> {
     images: Option<ImageLease>,
     /// When the recorder offered it.
     pub(crate) since: Instant,
+    pub(crate) generation: Generation,
 }
 
 impl Borrowed<'_> {
@@ -197,13 +212,21 @@ pub struct Feed {
 }
 
 impl Feed {
-    /// Offers the newest group. The preview borrows it if it needs one now.
+    /// Offers the newest group of the initial acquisition. The preview borrows it if it needs one now.
     ///
     /// At most one group is borrowed at a time. It is given back by one of the
     /// next calls, by [`Self::withdraw`] or with the feed.
     pub fn offer(&mut self, images: &ImageLease) {
+        self.offer_for(Generation::INITIAL, images);
+    }
+
+    /// Use the generation of the acquisition that produced these images.
+    pub fn offer_for(&mut self, generation: Generation, images: &ImageLease) {
         if self.handover.has_returned.load(Ordering::Relaxed) {
             self.drop_returned();
+        }
+        if generation.0 != self.handover.generation.load(Ordering::Relaxed) {
+            return;
         }
         let wish = self.handover.wish.load(Ordering::Relaxed);
         if wish == NOTHING {
@@ -217,7 +240,7 @@ impl Feed {
         if !self.pace.is_due(now) {
             return;
         }
-        if wish == WANTED && self.hand_over(images, now) {
+        if wish == WANTED && self.hand_over(generation, images, now) {
             self.is_lent = true;
             self.pace.advance(now);
         } else if self.dropping.is_due(now) {
@@ -226,7 +249,7 @@ impl Feed {
         }
     }
 
-    fn hand_over(&self, images: &ImageLease, now: Instant) -> bool {
+    fn hand_over(&self, generation: Generation, images: &ImageLease, now: Instant) -> bool {
         let Some(mut exchange) = try_lock(&self.exchange) else {
             return false;
         };
@@ -235,6 +258,7 @@ impl Feed {
             return false;
         }
         let offered = Offered {
+            generation,
             images: images.clone(),
             since: now,
         };
@@ -317,6 +341,29 @@ mod tests {
     fn cameras(slots: u32) -> Cameras {
         let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         Cameras::new(&settings, slots)
+    }
+
+    #[test]
+    fn old_offers_cannot_displace_new_ones_or_borrow_another_slot() {
+        let cameras = cameras(2);
+        let (mut feed, handover) = channel(Duration::ZERO);
+        handover.wish.store(WANTED, Ordering::Relaxed);
+        feed.offer(&cameras.group(|_, _, _| 7).unwrap());
+        let next = Generation(2);
+        handover.switch_to(next);
+        let previous = handover.take(|| false).unwrap();
+        assert_eq!(previous.generation, Generation::INITIAL);
+        feed.offer_for(next, &cameras.group(|_, _, _| 8).unwrap());
+        assert_eq!(cameras.pool.usage().retained, 1);
+        drop(previous);
+        handover.wish.store(WANTED, Ordering::Relaxed);
+        feed.offer(&cameras.group(|_, _, _| 7).unwrap());
+        assert_eq!(cameras.pool.usage().retained, 0);
+        feed.offer_for(next, &cameras.group(|_, _, _| 8).unwrap());
+        feed.offer(&cameras.group(|_, _, _| 7).unwrap());
+        assert_eq!(handover.take(|| false).unwrap().generation, next);
+        assert!(feed.withdraw());
+        assert_eq!(cameras.pool.usage().retained, 0);
     }
 
     #[test]
