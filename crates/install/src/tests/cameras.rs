@@ -15,6 +15,7 @@ const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.99.0\"\n";
 /// Writes a program that says what it was built with, as the real one does.
 const CARGO: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 'cargo 1.99.0 (abc 2026-01-01)'; exit; fi
+[ "$RUSTUP_TOOLCHAIN" = 1.99.0 ] || exit 2
 echo "$PWD $*" >>LOG
 while [ "$1" != --manifest-path ]; do shift; done
 cd "${2%/Cargo.toml}" || exit 1
@@ -52,9 +53,11 @@ pub(super) fn with_cameras() -> Online {
 }
 
 pub(super) fn add_sdk(online: &Online, version: &str) -> PathBuf {
-    let sdk = online
-        .scene
-        .path(&format!("vendor/FramegrabberSDK{version}"));
+    sdk_in(&online.scene, version)
+}
+
+fn sdk_in(scene: &Scene, version: &str) -> PathBuf {
+    let sdk = scene.path(&format!("vendor/FramegrabberSDK{version}"));
     for file in ["include/basler_fg.h", "lib64/library"] {
         let file = sdk.join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -65,6 +68,11 @@ pub(super) fn add_sdk(online: &Online, version: &str) -> PathBuf {
 
 /// The source as GitHub gives it, with files that the test needs.
 fn set_source(online: &Online, version: &str, named: &str, files: &[(&str, &str)]) {
+    let path = format!("tarball/{}", commit(version));
+    online.server.set(&path, 200, source_archive(named, files));
+}
+
+fn source_archive(named: &str, files: &[(&str, &str)]) -> Vec<u8> {
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     let mut add = |name: &str, kind, content: &str| {
         let mut header = tar::Header::new_ustar();
@@ -81,9 +89,7 @@ fn set_source(online: &Online, version: &str, named: &str, files: &[(&str, &str)
         let name = format!("owner-cam-recorder-1/{name}");
         add(&name, tar::EntryType::Regular, content);
     }
-    let archive = archive.into_inner().unwrap().finish().unwrap();
-    let path = format!("tarball/{}", commit(version));
-    online.server.set(&path, 200, archive);
+    archive.into_inner().unwrap().finish().unwrap()
 }
 
 pub(super) fn set_good_source(online: &Online, version: &str) {
@@ -576,4 +582,35 @@ fn the_named_sdk_comes_before_the_installed_ones() {
     fs::rename(named, &plain).unwrap();
     assert_eq!(version(Some(plain)), Some(None));
     assert_eq!(version(Some(online.scene.path("nowhere"))), None);
+}
+
+#[test]
+fn the_camera_build_runs_with_the_toolchain_of_the_source() {
+    let scene = Scene::new();
+    sdk_in(&scene, "5.11");
+    let source = scene.path("source.tar.gz");
+    fs::write(
+        &source,
+        source_archive(OLD, &[("rust-toolchain.toml", TOOLCHAIN), ("version", OLD)]),
+    )
+    .unwrap();
+    scene.tool(
+        "curl",
+        &format!(
+            r#"#!/bin/sh
+while [ "$1" != --output ]; do shift; done
+cp '{}' "$2" || exit 1
+printf 200
+"#,
+            source.display()
+        ),
+    );
+    let log = scene.path("cargo.log");
+    let cargo = CARGO.replace("LOG", &format!("'{}'", log.display()));
+    scene.tool("cargo", &cargo);
+    scene
+        .installation()
+        .install(&scene.release(OLD), &cameras(Channel::Stable))
+        .unwrap();
+    assert!(log.exists());
 }

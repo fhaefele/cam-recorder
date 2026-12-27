@@ -1269,6 +1269,13 @@ impl Installation {
     /// the lock when this process ends, however that happens. Before that, nothing
     /// here can be judged, because another process may be changing it.
     fn lock(&self) -> Result<HeldLock, Error> {
+        self.lock_with(|path| self.disk.open_lock(path))
+    }
+
+    pub(crate) fn lock_with(
+        &self,
+        mut open: impl FnMut(&Path) -> Result<File, Error>,
+    ) -> Result<HeldLock, Error> {
         if !self.root.is_dir() {
             return Err(self.not_installed());
         }
@@ -1276,7 +1283,7 @@ impl Installation {
         let path = self.root.join(LOCK);
         let failed = |source| Error::disk("lock", &path, source);
         loop {
-            let file = self.disk.open_lock(&path)?;
+            let file = open(&path)?;
             match file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => return Err(Error::Busy(self.root.clone())),
