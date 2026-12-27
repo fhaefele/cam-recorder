@@ -499,6 +499,14 @@ mod installed {
         refused(&[], "there is no such release");
         refused(&["--channel", "beta"], "beta does not exist");
         refused(&["--channel"], "needs a value");
+        for empty in [
+            &["--version", ""][..],
+            &["--version="],
+            &["--channel", ""],
+            &["--channel="],
+        ] {
+            refused(empty, "needs a value");
+        }
         refused(
             &["--channel", "main", "--version", "1.0.0"],
             "names a release",

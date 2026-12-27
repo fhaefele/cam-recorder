@@ -97,7 +97,7 @@ main() {
         left=$((left - 1))
         case $option in
         --channel | --version)
-            [ "$left" -gt 0 ] || fail "$option needs a value"
+            [ "$left" -gt 0 ] && [ -n "$1" ] || fail "$option needs a value"
             case $option in
             --channel) channel=$1 ;;
             --version) version=$1 ;;
@@ -105,6 +105,7 @@ main() {
             shift
             left=$((left - 1))
             ;;
+        --channel= | --version=) fail "${option%=} needs a value" ;;
         --channel=*) channel=${option#*=} ;;
         --version=*) version=${option#*=} ;;
         *) set -- "$@" "$option" ;;
