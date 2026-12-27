@@ -217,6 +217,9 @@ impl History {
             }
         }
         history.faults.finish();
+        if history.faults.acquisitions_omitted {
+            problems.warning("The log has more acquisitions than can be compared");
+        }
         history.end = reader.session_end();
         for (path, result) in reader.recordings() {
             let id = EventId::new(path).ok();
@@ -279,7 +282,9 @@ impl History {
 
     /// The log has one whole session without a contradiction.
     pub(crate) fn is_whole(&self) -> bool {
-        matches!(self.end, SessionEnd::Stopped(_)) && self.lines_left_out == 0
+        matches!(self.end, SessionEnd::Stopped(_))
+            && self.lines_left_out == 0
+            && !self.faults.acquisitions_omitted
     }
 
     /// The request that reserved the name of a finished recording.

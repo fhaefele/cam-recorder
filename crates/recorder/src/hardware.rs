@@ -53,13 +53,56 @@ impl ConnectedCameras {
         }
     }
 
-    /// Opens the board for camera processes. The error is for the operator.
-    pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
-        let (program, board) = match &self.chosen {
+    fn program(&self) -> Result<(CameraProgram, PathBuf), String> {
+        let (mut program, board) = match &self.chosen {
             Some(chosen) => chosen.clone(),
             None => (own_program()?, BOARD.into()),
         };
-        Supervisor::new(program, Path::new(&board), Limits::default())
+        // Command searches PATH for a bare name. Resolve it in both
+        // processes so the keeper verifies the image the recorder starts.
+        if !program.path.as_os_str().as_encoded_bytes().contains(&b'/') {
+            use rustix::fs::{Access, AtFlags, CWD, accessat};
+            let path = program
+                .environment
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "PATH")
+                .map(|(_, value)| value.clone())
+                .or_else(|| env::var_os("PATH"))
+                .ok_or("cannot locate the camera program without PATH")?;
+            program.path = env::split_paths(&path)
+                .map(|directory| directory.join(&program.path))
+                .find(|candidate| {
+                    candidate.is_file()
+                        && accessat(CWD, candidate, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+                })
+                .and_then(|candidate| std::path::absolute(candidate).ok())
+                .ok_or("cannot find an executable camera program on PATH")?;
+        }
+        Ok((program, board))
+    }
+
+    /// Dispatch the private device holder before parsing recorder arguments.
+    pub fn run(&mut self, arguments: &[std::ffi::OsString]) -> std::process::ExitCode {
+        use cam_recorder_camera_supervisor::{KEEPER_ARGUMENT, keep_device};
+        use std::process::ExitCode;
+        if matches!(arguments, [arg] if arg == KEEPER_ARGUMENT) {
+            cam_recorder_cli::keep_version_in_use();
+            let Ok((program, board)) = self.program() else {
+                return ExitCode::FAILURE;
+            };
+            return match keep_device(program, board) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        crate::run(arguments, self)
+    }
+
+    /// Opens the board for camera processes. The error is for the operator.
+    pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
+        let (program, board) = self.program()?;
+        Supervisor::guarded(program, Path::new(&board), Limits::default())
             .map_err(|error| error_text(&error))
     }
 

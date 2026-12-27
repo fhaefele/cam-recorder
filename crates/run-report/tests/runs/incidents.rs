@@ -130,6 +130,34 @@ fn another_irregularity_camera_or_acquisition_is_news() {
 }
 
 #[test]
+fn link_errors_are_information_even_when_a_recording_is_valid() {
+    use cam_recorder_run_report::{Outcome, RequestState};
+
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let counters = &mut run.stop_acquisition()["transport_counters"];
+    counters["SYN-A"]["raw_diagnostics"] = json!({
+        "link_error_rise.Crc": 3, "link_error_rise.Other": 0,
+        "link_error_rise.Unknown": null, "packet_checksum_error_count": 7
+    });
+    counters["SYN-C"]["raw_diagnostics"] = json!({"link_error_rise.Lost": 1});
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
+    assert_eq!(states(&report), [("one", RequestState::Valid)]);
+    assert_eq!(report.incidents().by_camera().count(), 0);
+    let messages = [
+        "camera SYN-A counted 3 link errors (Crc)",
+        "camera SYN-C counted 1 link error (Lost)",
+    ];
+    assert_eq!(descriptions(&report, "acquisition-stopped"), messages);
+    for message in messages {
+        assert!(report.text().contains(message));
+        assert!(report.json(&()).contains(message));
+    }
+}
+
+#[test]
 fn the_same_problem_in_other_lines_is_one_entry() {
     let mut run = Run::start();
     let failed = |error: &str| json!({"error": error, "unavailable": {}, "unavailable_reasons": {}, "raw_diagnostics": {}});
