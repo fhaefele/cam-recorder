@@ -298,6 +298,43 @@ fn an_enlarged_image_does_not_pass_for_native_pixels() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_late_display_reply_does_not_undo_another_pages_change() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    browser.run(
+        "window.answer = async (url, next) => {
+           if (url.startsWith('/api/live')) {
+             window.version = Number(new URL(url, location.href).searchParams.get('version'));
+           }
+           const answer = await next();
+           if (url.startsWith('/api/display')) await new Promise(done => window.release = done);
+           return answer;
+         }; 0",
+    );
+    browser.click("[name=edges]");
+    browser.wait_for("Boolean(window.release)");
+    let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    let target =
+        format!("/api/display?session={session}&camera=camera1&settings={{%22clipping%22:true}}");
+    let version = post(recorder.port, &target).json()["version"]
+        .as_u64()
+        .unwrap();
+    // The next live request acknowledges the other page's change.
+    browser.wait_for(&format!("window.version >= {version}"));
+    browser.run("window.release(); 0");
+    browser.wait_for("document.querySelector('#display-progress').textContent === ''");
+    assert_eq!(
+        browser.run("document.querySelector('[name=edges]').checked"),
+        false
+    );
+    assert_eq!(
+        browser.run("document.querySelector('[name=clipping]').checked"),
+        true
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn images_without_the_last_display_settings_are_named() {
     let dark = |_: u64, _: CameraName, _: usize, _: usize| 5;
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", dark);
