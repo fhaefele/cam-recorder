@@ -5,7 +5,7 @@ use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
     Capacity, Decision, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
-    StopReason, Validity,
+    RejectionReason, StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
 use cam_recorder_preview::{Ending, Outcome, Preview, Started, Status};
@@ -150,6 +150,18 @@ impl Live {
                 status.capacity = request.capacity;
                 status.last_decline = match &request.decision {
                     Decision::Accepted { .. } => None,
+                    Decision::Rejected {
+                        reason: RejectionReason::WriterBusy,
+                        ..
+                    } => {
+                        let Capacity {
+                            outstanding_segments,
+                            recording_capacity,
+                        } = request.capacity;
+                        Some(format!(
+                            "writer busy ({outstanding_segments}/{recording_capacity} in flight at refusal)"
+                        ))
+                    }
                     Decision::Rejected { reason, .. } => {
                         Some(reason.as_str().replace(['_', '-'], " "))
                     }
@@ -499,9 +511,20 @@ mod tests {
             live.apply(&event.body);
             match event.body {
                 EventBody::Request(request) => {
-                    let rejected = matches!(request.decision, Decision::Rejected { .. });
-                    assert_eq!(live.status.last_decline.is_some(), rejected);
-                    refusals += usize::from(rejected);
+                    let expected = match request.decision {
+                        Decision::Accepted { .. } => None,
+                        Decision::Rejected {
+                            reason: RejectionReason::CapturingPost,
+                            ..
+                        } => Some("capturing post"),
+                        Decision::Rejected {
+                            reason: RejectionReason::FilenameUnavailable,
+                            ..
+                        } => Some("recording filename unavailable"),
+                        other => panic!("unexpected decision {other:?}"),
+                    };
+                    assert_eq!(live.status.last_decline.as_deref(), expected);
+                    refusals += usize::from(expected.is_some());
                     assert_eq!(live.status.capacity, request.capacity);
                 }
                 EventBody::WriterStart(_) => assert_eq!(live.status.publishing, 1),
