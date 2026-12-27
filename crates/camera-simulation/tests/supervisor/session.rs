@@ -120,7 +120,7 @@ pub fn started(process: &mut CameraProcess<'_>) -> Result<(), Failure> {
     loop {
         match next(process)? {
             Event::Started(Ok(_)) => return Ok(()),
-            Event::Group(_) | Event::Input(_) => {}
+            Event::Group(_) | Event::Input(_) | Event::InputPaused { .. } => {}
             other => panic!("unexpected {other:?}"),
         }
     }

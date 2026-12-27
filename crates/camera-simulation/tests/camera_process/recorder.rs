@@ -241,7 +241,8 @@ impl Recorder {
         loop {
             match self.next() {
                 FromCameras::Started(Ok(_)) => return,
-                FromCameras::Group(_) | FromCameras::Input(_) => {}
+                FromCameras::Group(_) | FromCameras::Input(_) | FromCameras::InputPaused { .. } => {
+                }
                 other => panic!("unexpected {other:?}"),
             }
         }
