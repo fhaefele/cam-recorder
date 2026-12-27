@@ -385,7 +385,49 @@ fn every_fact_that_differs_between_file_and_log_is_named() {
         let recording = video.group("recording").unwrap();
         recording.group(name).unwrap()
     }
-    let changes: [(Change, &str); 6] = [
+    let changes: [(Change, &str); 12] = [
+        (
+            |video| {
+                let trigger = at(video, "recording_trigger");
+                number(&trigger, "acknowledgement_high_started_ns", 8);
+            },
+            "acknowledgement_high_started_ns is 8 in the file",
+        ),
+        (
+            |video| {
+                let trigger = at(video, "recording_trigger");
+                number(&trigger, "acknowledgement_high_completed_ns", 8_000_000_000);
+            },
+            "acknowledgement_high_completed_ns is 8000000000 in the file",
+        ),
+        (
+            |video| {
+                let trigger = at(video, "recording_trigger");
+                number(&trigger, "acknowledgement_low_started_ns", 8);
+            },
+            "acknowledgement_low_started_ns is 8 in the file",
+        ),
+        (
+            |video| {
+                let trigger = at(video, "recording_trigger");
+                number(&trigger, "acknowledgement_low_completed_ns", 8_000_000_000);
+            },
+            "acknowledgement_low_completed_ns is 8000000000 in the file",
+        ),
+        (
+            |video| {
+                let trigger = at(video, "recording_trigger");
+                boolean(&trigger, "acknowledgement_route_startup_validated", false);
+            },
+            "acknowledgement_route_startup_validated is false in the file and true in the log",
+        ),
+        (
+            |video| {
+                let trigger = at(video, "recording_trigger");
+                text(&trigger, "acknowledgement_route_startup_json", "{}");
+            },
+            "acknowledgement_route_startup_json is missing in the file",
+        ),
         (
             |video| text(&at(video, "recording_trigger"), "configured_input", "F9"),
             "configured_input is F9 in the file and Ctrl+R in the log",

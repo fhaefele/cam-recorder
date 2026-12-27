@@ -2,6 +2,7 @@
 
 use crate::{
     Excerpt, Incidents, Tally,
+    acknowledgement::{LoggedPulse, LoggedRoute},
     clock::{Position, SinceStart},
     conflicts::{is_about_counts, is_about_one_recording, only_lacks_line},
     counters::{self, Moment, Named},
@@ -14,8 +15,8 @@ use crate::{
 };
 use cam_recorder_events::{
     AcquisitionStopped, Conflict, Decision, Decoded, EventBody, EventId, FaultEvidence, FrameLoss,
-    HostNanos, LineProblem, LogReader, PerCamera, Record, RecordingResult, Request, SegmentRef,
-    SessionEnd, ShutdownComplete, UnknownEnd, Validity, recording_name,
+    HostNanos, LineProblem, LogReader, PerCamera, Record, RecordingResult, Request, RequestRoute,
+    SegmentRef, SessionEnd, ShutdownComplete, UnknownEnd, Validity, recording_name,
 };
 use cam_recorder_recording::stored_text::{MAX_ATTRIBUTE_BYTES, MAX_CAUSE_BYTES};
 use std::{
@@ -38,6 +39,8 @@ pub(crate) struct History {
     pub(crate) rejected: Tally,
     pub(crate) sources: Tally,
     pub(crate) settings: LoggedSettings,
+    /// The route that the last `acknowledgement-startup` told, with its acquisition.
+    announced: Option<(NonZeroU64, LoggedRoute)>,
     /// The revision that each settings file must hold, by the name of the file.
     pub(crate) saved_settings: BTreeMap<String, u64>,
     pub(crate) incidents: Incidents,
@@ -77,8 +80,8 @@ pub(crate) struct LoggedRequest {
     pub(crate) cause: Option<LoggedText>,
     /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
-    /// When the acknowledgement output was switched on.
-    acknowledged_ns: Option<[HostNanos; 2]>,
+    pub(crate) uncompressed_bytes: Option<u64>,
+    pub(crate) pulse: LoggedPulse,
     /// When the capture ended.
     ended: Option<Moment>,
     pub(crate) doubt: Option<Doubt>,
@@ -92,6 +95,8 @@ pub(crate) struct Acceptance {
     pub(crate) detected_ns: HostNanos,
     pub(crate) decided_ns: HostNanos,
     pub(crate) committed_ns: HostNanos,
+    /// Nothing if the line that announced it cannot be read.
+    pub(crate) route: Option<LoggedRoute>,
 }
 
 /// The first line about a recording that contradicts the ones before it.
@@ -108,6 +113,59 @@ pub(crate) struct LoggedConflict {
 impl LoggedRequest {
     pub(crate) fn id(&self) -> &EventId {
         &self.segment.event_id
+    }
+
+    /// Takes what a line says about the recording. Returns whether it agrees about
+    /// the acknowledgement.
+    fn take(&mut self, line: u64, body: &EventBody) -> bool {
+        let counts = match body {
+            EventBody::CaptureComplete(complete) => Some(&complete.frame_counts),
+            EventBody::SegmentIncomplete(incomplete) => Some(&incomplete.frame_counts),
+            _ => None,
+        };
+        if let Some(counts) = counts.and_then(plausible) {
+            let first = self.frame_counts.get_or_insert_with(|| counts.clone());
+            if *first != counts {
+                let what = "has other frame counts than a line before it";
+                self.disagrees(line, &what, false);
+            }
+        }
+        match body {
+            EventBody::WriterComplete(complete) => {
+                self.called_valid = Some(complete.validity == Validity::Valid);
+                self.cause = match &complete.validity {
+                    Validity::Valid => None,
+                    Validity::Invalid { cause } => Some(LoggedText::whole(cause)),
+                };
+                self.uncompressed_bytes = Some(complete.uncompressed_bytes);
+            }
+            EventBody::WriterFailure(failure) => {
+                self.cause = Some(LoggedText::whole(&failure.error));
+            }
+            EventBody::SegmentIncomplete(incomplete) => {
+                let cause = &incomplete.failure_cause;
+                self.cause = Some(LoggedText::with_limit(cause, MAX_CAUSE_BYTES));
+            }
+            EventBody::Acknowledgement(event) => return self.pulse.take(event),
+            _ => {}
+        }
+        true
+    }
+
+    /// About how much memory it takes, with the entries that find it.
+    fn held_bytes(&self) -> usize {
+        let acceptance = self.acceptance.as_ref().map_or(0, |acceptance| {
+            acceptance.source.held_bytes()
+                + acceptance.configured_input.held_bytes()
+                + acceptance.route.as_ref().map_or(0, LoggedRoute::held_bytes)
+        });
+        let cameras = self.frame_counts.iter().flatten();
+        let counts = cameras.map(|(camera, _)| camera.len() + 2 * size_of::<(String, u64)>());
+        3 * self.id().as_str().len()
+            + 2 * size_of::<Self>()
+            + acceptance
+            + self.cause.as_ref().map_or(0, LoggedText::held_bytes)
+            + counts.sum::<usize>()
     }
 
     fn disagrees(&mut self, line: u64, what: &impl fmt::Display, only_lacks_line: bool) {
@@ -193,6 +251,7 @@ impl History {
             rejected: Tally::default(),
             sources: Tally::default(),
             settings: LoggedSettings::default(),
+            announced: None,
             saved_settings: BTreeMap::new(),
             incidents: Incidents::default(),
             faults: Faults::default(),
@@ -266,7 +325,12 @@ impl History {
         self.settings(line, revision, body, problems);
         self.compare_names(line, record, problems);
         match body {
-            EventBody::Request(request) => self.request(line, request),
+            EventBody::AcknowledgementStartup(route) => {
+                self.announced = Some((record.acquisition_index, LoggedRoute::new(Some(route))));
+            }
+            EventBody::Request(request) => {
+                self.request(line, record.acquisition_index, request, problems);
+            }
             EventBody::Startup(startup) => {
                 let path = &startup.effective_configuration_path;
                 self.saved(line, revision, path, problems);
@@ -398,7 +462,13 @@ impl History {
         }
     }
 
-    fn request(&mut self, line: u64, request: &Request) {
+    fn request(
+        &mut self,
+        line: u64,
+        acquisition: NonZeroU64,
+        request: &Request,
+        problems: &mut Problems,
+    ) {
         self.sources.add(request.source.as_str());
         let (segment, committed_ns) = match &request.decision {
             Decision::Rejected { reason, .. } => return self.rejected.add(reason.as_str()),
@@ -407,6 +477,17 @@ impl History {
                 boundary_committed_ns,
             } => (segment, *boundary_committed_ns),
         };
+        let announced = self.announced.as_ref();
+        let route = match &request.route {
+            RequestRoute::Changed(route) => Some(LoggedRoute::new(route.as_ref())),
+            RequestRoute::AsAnnounced => announced
+                .filter(|(index, _)| *index == acquisition)
+                .map(|(_, route)| route.clone()),
+        };
+        if route.is_none() && self.unreadable_lines == 0 {
+            let what = "refers to an acknowledgement route that no line before it tells";
+            self.contradicts(line, &what, problems);
+        }
         let Some(accepted) = self.about(line, segment) else {
             return;
         };
@@ -423,10 +504,11 @@ impl History {
             detected_ns: request.detected_ns,
             decided_ns: request.decision_timestamp_ns,
             committed_ns,
+            route,
         };
-        let held = acceptance.source.held_bytes() + acceptance.configured_input.held_bytes();
+        let before = accepted.held_bytes();
         accepted.acceptance = Some(acceptance);
-        self.held_bytes += held;
+        self.held_bytes += accepted.held_bytes() - before;
     }
 
     fn recording(
@@ -439,48 +521,14 @@ impl History {
         let Some(request) = self.about(line, segment) else {
             return;
         };
-        let counts = match body {
-            EventBody::CaptureComplete(complete) => Some(&complete.frame_counts),
-            EventBody::SegmentIncomplete(incomplete) => Some(&incomplete.frame_counts),
-            _ => None,
-        };
-        if let Some(counts) = counts.and_then(plausible) {
-            let first = request.frame_counts.get_or_insert_with(|| counts.clone());
-            if *first != counts {
-                let what = "has other frame counts than a line before it";
-                request.disagrees(line, &what, false);
-            }
+        let before = request.held_bytes();
+        let agrees = request.take(line, body);
+        let held = request.held_bytes();
+        self.held_bytes = self.held_bytes + held - before;
+        if !agrees {
+            let what = "tells another acknowledgement than a line before it";
+            self.contradicts(line, &what, problems);
         }
-        match body {
-            EventBody::WriterComplete(complete) => {
-                request.called_valid = Some(complete.validity == Validity::Valid);
-                request.cause = match &complete.validity {
-                    Validity::Valid => None,
-                    Validity::Invalid { cause } => Some(LoggedText::whole(cause)),
-                };
-            }
-            EventBody::WriterFailure(failure) => {
-                request.cause = Some(LoggedText::whole(&failure.error));
-            }
-            EventBody::SegmentIncomplete(incomplete) => {
-                let cause = &incomplete.failure_cause;
-                request.cause = Some(LoggedText::with_limit(cause, MAX_CAUSE_BYTES));
-            }
-            EventBody::CaptureComplete(_) => {}
-            EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => return,
-            EventBody::Acknowledgement(event) => {
-                let times = [event.high_started_ns, event.high_completed_ns];
-                if *request.acknowledged_ns.get_or_insert(times) != times {
-                    let what = "has another time of the acknowledgement than a line before it";
-                    self.contradicts(line, &what, problems);
-                }
-                return;
-            }
-            _ => return,
-        }
-        let counts = request.frame_counts.iter().flatten().count();
-        let cause = request.cause.as_ref().map_or(0, LoggedText::held_bytes);
-        self.held_bytes += cause + counts * MAX_ID_BYTES;
     }
 
     /// Notes when a capture ended. The first of these lines tells it.
@@ -515,9 +563,8 @@ impl History {
             self.lines_left_out += 1;
             return None;
         }
-        self.held_bytes += 3 * id.as_str().len() + 2 * size_of::<LoggedRequest>();
         let index = self.requests.len();
-        self.requests.push(LoggedRequest {
+        let request = LoggedRequest {
             line,
             segment: segment.clone(),
             result: None,
@@ -525,11 +572,14 @@ impl History {
             acceptance: None,
             cause: None,
             frame_counts: None,
-            acknowledged_ns: None,
+            uncompressed_bytes: None,
+            pulse: LoggedPulse::default(),
             ended: None,
             doubt: None,
             conflict: None,
-        });
+        };
+        self.held_bytes += request.held_bytes();
+        self.requests.push(request);
         // Two requests can never have one file.
         if let Some(name) = recording_name(id) {
             self.by_name.entry(name.into()).or_insert(index);

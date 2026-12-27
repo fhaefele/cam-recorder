@@ -201,9 +201,35 @@ fn no_line_names_other_cameras_or_settings() {
 #[test]
 fn both_lines_about_an_acknowledgement_have_its_times() {
     for key in ["high_started_ns", "high_completed_ns"] {
+        // The file agrees with one of them.
+        for (is_first, state) in [(true, Contradictory), (false, Doubtful)] {
+            let mut run = recorded();
+            let mut lines = run.events.iter_mut();
+            let is_it = |event: &&mut Value| event["event"] == "acknowledgement";
+            let line = if is_first {
+                lines.find(is_it)
+            } else {
+                lines.rfind(is_it)
+            };
+            line.unwrap()[key] = json!(77);
+            assert_contradicts(&run.report(), state, &(key, is_first));
+        }
+    }
+}
+
+/// The recorder repeats no line about the end of the pulse.
+#[test]
+fn a_second_end_of_an_acknowledgement_has_the_same_times() {
+    for (key, value) in [("low_completed_ns", json!(77)), ("failure", json!("late"))] {
         let mut run = recorded();
-        event(&mut run, "acknowledgement")[key] = json!(77);
-        assert_contradicts(&run.report(), Doubtful, &key);
+        let mut lines = run.events.iter();
+        let line = lines.rposition(|event| event["event"] == "acknowledgement");
+        let mut again = run.events[line.unwrap()].clone();
+        again[key] = value;
+        run.events.insert(line.unwrap() + 1, again);
+        let report = run.report();
+        let sentence = "tells another acknowledgement than a line before it";
+        assert!(report.errors().iter().any(|one| one.ends_with(sentence)));
     }
 }
 
@@ -584,4 +610,37 @@ fn a_recording_of_another_run_raises_doubt_about_all() {
     );
     let lines = |text: &&&String| text.starts_with("Line ");
     assert_eq!(errors.iter().filter(lines).count(), 1, "{errors:?}");
+}
+
+#[test]
+fn the_size_of_the_images_is_the_one_that_was_written() {
+    for bytes in [0, 12_509, 12_511] {
+        let mut run = recorded();
+        event(&mut run, "writer-complete")["uncompressed_bytes"] = json!(bytes);
+        let report = run.report();
+        assert_contradicts(&report, Contradictory, &bytes);
+        let reason = report.requests()[0].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("uncompressed_bytes is 12510 in"),
+            "{reason}"
+        );
+    }
+}
+
+/// The settings and the first request of an acquisition name its route.
+#[test]
+fn a_request_has_the_route_of_its_acquisition() {
+    let mut run = recorded();
+    run.events
+        .retain(|event| event["event"] != "acknowledgement-startup");
+    assert_contradicts(&run.report(), Doubtful, &"no route");
+
+    let mut run = recorded();
+    event(&mut run, "acknowledgement-startup")["details"]["input_bias"] = json!("pull-down");
+    assert_contradicts(&run.report(), Contradictory, &"details");
+
+    let mut run = recorded();
+    let route = route(true, true);
+    event(&mut run, "request")["acknowledgement_route_startup"] = route;
+    assert_eq!(run.report().outcome(), Outcome::Complete);
 }

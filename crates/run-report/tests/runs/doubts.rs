@@ -3,6 +3,7 @@
 use crate::run::*;
 use cam_recorder_run_report::{Outcome, RequestState::*, RunReport};
 use serde_json::{Value, json};
+use std::fs;
 
 const NO_COUNTERS: &str = "camera group does not expose transport counters";
 pub const SECOND_NS: u64 = 1_000_000_000;
@@ -44,13 +45,6 @@ pub fn timing(changes: &Value) -> Value {
         "drift_ppm": 0.05, "sustained_drift": false});
     change(&mut timing, changes);
     json!({"SYN-A": timing})
-}
-
-fn route(validated: bool, high: bool) -> Value {
-    json!({"validated": validated, "details": {"adapter": "synthetic",
-        "signal_mode": "single-ended", "input_bias": "pull-up",
-        "output_inversion": "not-inverted", "front_gpi1_high": high,
-        "front_gpo1_source": "GND"}})
 }
 
 /// One valid recording in a session that ends well.
@@ -370,36 +364,51 @@ fn a_failed_acknowledgement_contradicts_a_valid_recording() {
 /// The output only tells that a request was accepted if its route is sound.
 #[test]
 fn a_request_with_an_unusual_origin_or_route_counts() {
-    let changed = "acknowledgement_route_startup";
-    for (changes, state, outcome) in [
+    for (changes, stored, outcome) in [
         (
-            json!({changed: route(true, true)}),
-            Valid,
+            json!({"acknowledgement_route_startup": route(true, true)}),
+            ("request_source", "keyboard", true),
             Outcome::Complete,
         ),
         (
-            json!({changed: route(false, true)}),
-            Valid,
+            json!({"acknowledgement_route_startup": route(false, true)}),
+            ("request_source", "keyboard", false),
             Outcome::Explained,
         ),
-        (json!({changed: null}), Valid, Outcome::Explained),
-        // The file has another source.
+        (
+            json!({"acknowledgement_route_startup": null}),
+            ("acknowledgement_route_startup_json", "", false),
+            Outcome::Explained,
+        ),
         (
             json!({"source": "telepathy"}),
-            Contradictory,
-            Outcome::Inconsistent,
+            ("request_source", "telepathy", true),
+            Outcome::Explained,
         ),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
         run.stop();
+        let content = fs::read(run.file("one.h5")).unwrap();
+        let content = changed(&content, |video| {
+            let recording = video.group("recording").unwrap();
+            let trigger = recording.group("recording_trigger").unwrap();
+            let (name, value, validated) = stored;
+            text(&trigger, name, value);
+            boolean(
+                &trigger,
+                "acknowledgement_route_startup_validated",
+                validated,
+            );
+        });
+        run.write("one.h5", &content);
         let mut events = run.events.iter_mut();
         change(
             events.find(|one| one["event"] == "request").unwrap(),
             &changes,
         );
         let report = run.report();
-        assert_eq!(states(&report), [("one", state)], "{changes}");
+        assert_eq!(states(&report), [("one", Valid)], "{changes}");
         assert_eq!(report.outcome(), outcome, "{changes}");
     }
     for changes in [
@@ -422,7 +431,7 @@ fn a_sound_session_raises_no_doubt() {
         "frame_trigger_missed_count",
         "missing_camera_response_count",
     ];
-    let reasons = json!({followers[0]: "synthetic", followers[1]: "synthetic"});
+    let reasons = json!({followers[0]: FOLLOWS, followers[1]: FOLLOWS});
     let report = with_events(&[
         lifecycle("arming"),
         lifecycle("hardware-ready"),

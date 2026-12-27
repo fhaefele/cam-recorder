@@ -745,8 +745,8 @@ fn a_value_that_nobody_could_read_prevents_complete() {
 
     // A camera that follows another one has no events of the generator.
     let mut run = session();
-    let reasons = json!({"frame_trigger_missed_count": "follows SYN-A",
-        "missing_camera_response_count": "follows SYN-A"});
+    let reasons = json!({"frame_trigger_missed_count": FOLLOWS,
+        "missing_camera_response_count": FOLLOWS});
     for event in &mut run.events {
         if event["event"] == "integrity-counters" {
             event["unavailable"]["SYN-C"] = json!([

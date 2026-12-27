@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 /// Facts that no other line and no file repeats, or only at another time. Damage
 /// of them can go unnoticed, and none of them says whether a recording is valid.
-const TOLD_ONCE: [&str; 29] = [
+const TOLD_ONCE: [&str; 23] = [
     "monotonic_ns",
     // About the computer and the run.
     "run_id",
@@ -19,19 +19,11 @@ const TOLD_ONCE: [&str; 29] = [
     "resident_bytes",
     "preallocated_image_bytes",
     "write_duration_seconds",
-    "uncompressed_bytes",
     "preview_failure_message",
     "capture_timeout_ms",
     // These change with every request. Another thread can write the line.
     "outstanding_segments",
     "configuration_revision",
-    // Of a request that was not accepted.
-    "detected_ns",
-    "configured_input",
-    "decision_timestamp_ns",
-    // Only the second line about an acknowledgement has them.
-    "low_started_ns",
-    "low_completed_ns",
     // They count no faults.
     "trigger_input_count",
     "camera_trigger_output_count",
@@ -221,6 +213,7 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
         Damage::Changed(line, place, value) => {
             let line = line.index(events.len());
             let is_alone = tells_counters_alone(events, line);
+            let has_recording = events.iter().any(|one| one["decision"] == "accepted");
             let event = &mut events[line];
             let mut found = Vec::new();
             places(event, "", &mut found);
@@ -237,7 +230,16 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
             let is_requested = place.starts_with("/requested_configuration");
             let can_fall = place.starts_with("/transport_counters_before")
                 && ["period_limit_violations", "missing_camera_response_count"].contains(&key);
+            // No file has a request that was rejected at the end.
+            let is_of_rejected = event["event"] == "request"
+                && event["decision"] != "accepted"
+                && ["detected_ns", "configured_input", "decision_timestamp_ns"].contains(&key);
+            // The output was not switched back yet.
+            let is_early = event["phase"] == "command-issued" && key.starts_with("low_");
             let is_told_once = TOLD_ONCE.contains(&key)
+                || is_of_rejected
+                || is_early
+                || !has_recording && place.starts_with("/details/")
                 || can_fall
                 || is_alone && place.starts_with("/transport_counters/");
             let is_told_twice = says_something && is_other && !is_requested && !is_told_once;

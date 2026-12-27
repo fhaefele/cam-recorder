@@ -205,7 +205,7 @@ fn a_failure_has_its_first_and_last_time() {
     ];
     assert_eq!(
         keys.map(|key| failure[key].as_u64().unwrap()),
-        [5, 2040, 7, 4040, 3]
+        [6, 2050, 8, 4050, 3]
     );
 }
 

@@ -21,6 +21,12 @@ use tempfile::TempDir;
 /// a move.
 pub const RUN: &str = "/data/record-20300102T030405.000006Z";
 
+/// Why a camera that follows another one does not count the events of a generator.
+pub const FOLLOWS: &str = "CXP route CamAPulseGenerator0RisingEdge uses another process; local \
+                           PulseGenerator0 statistics for CamBPulseGenerator0RisingEdge cannot \
+                           establish missed Frame Triggers or missing camera responses on that \
+                           route";
+
 const DROPPED: &str = "kind=dropped_frame; source=framegrabber_sdk; camera=SYN-C; \
                        expected_position=3; frame_id=2003; reported_by_transport=True";
 
@@ -198,6 +204,7 @@ impl Run {
                 "requested_configuration_sha256": requested(self.revision).sha256,
                 "machine": {"node": "syn-host", "platform": "Linux-syn", "cpu_count": 8}}),
         );
+        self.event("acknowledgement-startup", route(true, true));
     }
 
     /// Applies other settings, for which the cameras are started again.
@@ -370,10 +377,12 @@ impl Run {
             }
             End::Valid | End::Invalid => {
                 let valid = end == End::Valid;
+                // Camera SYN-C lacks one image of 300 x 4 pixels otherwise.
+                let bytes = if valid { 12_510 } else { 12_510 - 2400 - 16 };
                 self.about(
                     name,
                     "writer-complete",
-                    json!({"path": path, "valid": valid, "uncompressed_bytes": 99,
+                    json!({"path": path, "valid": valid, "uncompressed_bytes": bytes,
                         "failure_cause": (!valid).then_some(DROPPED),
                         "write_duration_seconds": 0.5}),
                 );
@@ -411,12 +420,13 @@ impl Run {
     }
 
     pub fn acknowledge(&mut self, name: &str, phase: &str) {
+        let at = time_of(name);
         self.about(
             name,
             "acknowledgement",
             json!({"phase": phase, "failure": null, "repeated_failure": false,
-                "high_started_ns": 1, "high_completed_ns": 2, "low_started_ns": 3,
-                "low_completed_ns": 4}),
+                "high_started_ns": at + 3, "high_completed_ns": at + 4, "low_started_ns": at + 5,
+                "low_completed_ns": at + 6}),
         );
     }
 
@@ -551,6 +561,14 @@ pub fn no_faults() -> Value {
         "unavailable_reasons": {}, "raw_diagnostics": {}})
 }
 
+/// How requests are acknowledged, with the level of the reference input.
+pub fn route(validated: bool, high: bool) -> Value {
+    json!({"validated": validated, "details": {"adapter": "synthetic",
+        "signal_mode": "single-ended", "input_bias": "pull-up",
+        "output_inversion": "not-inverted", "front_gpi1_high": high,
+        "front_gpo1_source": "GND"}})
+}
+
 /// A fault that concerns no image.
 pub fn acquisition_error() -> Value {
     json!({"kind": "acquisition-error", "reason": "synthetic", "error_type": "TimeoutError"})
@@ -633,6 +651,16 @@ pub fn recording(fixture: &str, name: &str, revision: u64) -> Vec<u8> {
         number(&trigger, "request_detected_ns", at);
         number(&trigger, "decision_timestamp_ns", at + 1);
         number(&trigger, "boundary_committed_ns", at + 2);
+        for (name, after) in [
+            ("acknowledgement_high_started_ns", 3),
+            ("acknowledgement_high_completed_ns", 4),
+            ("acknowledgement_low_started_ns", 5),
+            ("acknowledgement_low_completed_ns", 6),
+        ] {
+            number(&trigger, name, at + after);
+        }
+        let details = route(true, true)["details"].to_string();
+        text(&trigger, "acknowledgement_route_startup_json", &details);
     });
     MADE.lock().unwrap().insert(key, made.clone());
     made

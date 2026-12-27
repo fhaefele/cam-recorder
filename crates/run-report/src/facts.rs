@@ -2,12 +2,14 @@
 
 use crate::{
     Excerpt,
+    acknowledgement::StoredAcknowledgement,
     directory::{is_same, state_of},
     logged_settings::SettingsHash,
     problems::shortened,
 };
 use cam_recorder_recording::{
-    Attributes, CompletionState, FileState, OpenProblem, Recording, Value,
+    Attributes, CompletionState, Contents, FileState, OpenProblem, Recording, Value,
+    layout::EVIDENCE_BYTES_PER_IMAGE,
 };
 use std::path::Path;
 
@@ -62,6 +64,9 @@ pub struct Facts {
     pub(crate) detected_ns: Option<i128>,
     pub(crate) decided_ns: Option<i128>,
     pub(crate) committed_ns: Option<i128>,
+    pub(crate) acknowledgement: StoredAcknowledgement,
+    /// Of all images with their evidence, as the writer counts them.
+    pub(crate) uncompressed_bytes: Option<u128>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +135,15 @@ fn sum_of_images(cameras: &[StoredCamera]) -> Option<u64> {
     images.try_fold(0_u64, |sum, images| sum.checked_add(images?))
 }
 
+fn uncompressed_bytes(contents: &Contents) -> Option<u128> {
+    let mut cameras = contents.cameras.iter();
+    cameras.try_fold(0_u128, |sum, camera| {
+        let images = camera.stored_images.as_ref()?;
+        let evidence = u128::from(images.count) * u128::from(EVIDENCE_BYTES_PER_IMAGE);
+        sum.checked_add(images.bytes?)?.checked_add(evidence)
+    })
+}
+
 impl Facts {
     fn of(recording: &Recording) -> Self {
         let contents = recording.contents();
@@ -186,6 +200,8 @@ impl Facts {
             detected_ns: trigger.integer("request_detected_ns"),
             decided_ns: trigger.integer("decision_timestamp_ns"),
             committed_ns: trigger.integer("boundary_committed_ns"),
+            acknowledgement: StoredAcknowledgement::of(trigger),
+            uncompressed_bytes: uncompressed_bytes(contents),
         }
     }
 
@@ -229,7 +245,8 @@ impl Facts {
             size_of::<StoredCamera>() + camera.hardware_id.as_ref().map_or(0, String::len)
         });
         let error = self.first_error.as_ref().map_or(0, String::len);
-        size_of::<Self>() + texts.sum::<usize>() + cameras.sum::<usize>() + error
+        let texts = texts.sum::<usize>() + self.acknowledgement.held_bytes();
+        size_of::<Self>() + texts + cameras.sum::<usize>() + error
     }
 }
 

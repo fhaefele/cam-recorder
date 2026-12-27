@@ -52,13 +52,13 @@ fn an_early_stall_does_not_hide_a_later_failure() {
     let [stall] = of(&report, "camera-timing")[..] else {
         panic!("{}", report.text());
     };
-    assert_eq!((stall.line, stall.last_line, stall.count), (5, 104, 100));
+    assert_eq!((stall.line, stall.last_line, stall.count), (6, 105, 100));
     assert_eq!(stall.last_time.0 - stall.time.0, 99 * SECOND_NS);
     assert_eq!(stall.cameras, ["SYN-A"]);
     assert_eq!(of(&report, "cleanup-failure").len(), 1);
     assert_eq!(report.incidents().omitted().count(), 0);
     let text = report.text();
-    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 5 to 104, acquisition 1): \
+    let sentence = "From 1.000 s to 1 min 40.000 s (100 lines from 6 to 105, acquisition 1): \
                     camera-timing: camera SYN-A has irregular frames: 1 stall\n";
     assert!(text.contains(sentence), "{text}");
     assert!(text.contains("the output stays high"), "{text}");
@@ -142,7 +142,7 @@ fn the_same_problem_in_other_lines_is_one_entry() {
     let entries: Vec<_> = entries
         .map(|one| (one.line, one.last_line, one.count))
         .collect();
-    assert_eq!(entries, [(5, 8, 3), (7, 7, 1)]);
+    assert_eq!(entries, [(6, 9, 3), (8, 8, 1)]);
 }
 
 /// The cameras were started again between them, so it came back.
@@ -192,9 +192,9 @@ fn no_kind_of_problem_displaces_another() {
     assert_eq!(of(&report, "integrity-fault")[0].count, 40);
     let text = report.text();
     let rest = [
-        ("integrity-fault acquisition-error", 163, 1630),
-        ("integrity-fault of an unknown kind", 164, 1640),
-        ("boundary-unavailable", 161, 1610),
+        ("integrity-fault acquisition-error", 164, 1640),
+        ("integrity-fault of an unknown kind", 165, 1650),
+        ("boundary-unavailable", 162, 1620),
     ];
     let omitted = &document(&report)["runtime"]["failures_omitted"];
     for (what, last_line, after_start) in rest {
@@ -222,7 +222,7 @@ fn a_repeated_problem_that_is_not_shown_counts_once() {
     let omitted: Vec<_> = report.incidents().omitted().collect();
     assert_eq!(omitted.len(), 1);
     // The reader of the report still learns how long it went on.
-    assert_eq!((omitted[0].count, omitted[0].last_line), (1, 39));
+    assert_eq!((omitted[0].count, omitted[0].last_line), (1, 40));
 }
 
 /// Two cameras can have the same trouble, one of them all the time.
@@ -252,7 +252,7 @@ fn a_camera_does_not_displace_another_one() {
         assert_eq!((by("SYN-A"), by("SYN-C")), (32, 1), "{event}");
     }
     let text = report.text();
-    let sentence = "Not shown: 8 more camera-timing of camera SYN-A, the last at 1 h 0 min 0.000 s (line 46)\n";
+    let sentence = "Not shown: 8 more camera-timing of camera SYN-A, the last at 1 h 0 min 0.000 s (line 47)\n";
     assert!(text.contains(sentence), "{text}");
     let sentence = "Not shown: 8 more integrity-fault skipped-frame-triggers of camera SYN-A, ";
     assert!(text.contains(sentence), "{text}");

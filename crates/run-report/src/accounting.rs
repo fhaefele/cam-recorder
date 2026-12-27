@@ -2,6 +2,7 @@
 
 use crate::{
     Condition, Excerpt, Facts,
+    acknowledgement::StoredAcknowledgement,
     history::{History, LoggedConflict, LoggedRequest},
     logged_settings::SettingsRevision,
     problems::{Problems, Severity, shortened},
@@ -628,8 +629,46 @@ impl Judge<'_> {
                 reserved.map(Excerpt::new).as_ref(),
             );
         }
+        self.compare_acknowledgement(&facts.acknowledgement, &mut found);
         self.compare_result(facts, &mut found);
         found.0
+    }
+
+    fn compare_acknowledgement(&self, stored: &StoredAcknowledgement, found: &mut Differences) {
+        let acceptance = self.request.acceptance.as_ref();
+        if let Some(route) = acceptance.and_then(|one| one.route.as_ref()) {
+            found.compare(
+                "acknowledgement_route_startup_validated",
+                stored.route_validated.as_ref(),
+                Some(&route.validated),
+            );
+            found.compare(
+                "acknowledgement_route_startup_json",
+                stored.route_details.as_ref(),
+                route.details.as_ref(),
+            );
+        }
+        let pulse = &self.request.pulse;
+        let high = pulse.high_ns.map(|times| times.map(Some));
+        let low = pulse.end.as_ref().map(|end| end.low_ns);
+        for (names, stored, logged) in [
+            (["high_started", "high_completed"], &stored.high_ns, high),
+            (["low_started", "low_completed"], &stored.low_ns, low),
+        ] {
+            let logged = logged.into_iter().flatten();
+            for ((name, stored), logged) in names.iter().zip(stored).zip(logged) {
+                let logged = logged.map(|time| i128::from(time.0));
+                let what = format!("acknowledgement_{name}_ns");
+                found.compare(&what, stored.as_ref(), logged.as_ref());
+            }
+        }
+        if let Some(end) = &pulse.end {
+            found.compare(
+                "acknowledgement_failure",
+                stored.has_failed.as_ref(),
+                Some(&end.has_failed),
+            );
+        }
     }
 
     fn compare_settings(
@@ -719,6 +758,10 @@ impl Judge<'_> {
             let cause = facts.failure_cause.as_ref();
             let logged = self.request.cause.as_ref();
             found.compare("failure_cause", cause, logged.map(|text| text.as_in(cause)));
+        }
+        if let Some(logged) = self.request.uncompressed_bytes {
+            let stored = facts.uncompressed_bytes.as_ref();
+            found.compare("uncompressed_bytes", stored, Some(&logged.into()));
         }
         if let Some(logged) = &self.request.frame_counts {
             let stored = facts.cameras.iter();
@@ -834,7 +877,7 @@ macro_rules! shown_as_displayed {
     };
 }
 
-shown_as_displayed!(Excerpt, i128, bool, f64);
+shown_as_displayed!(Excerpt, i128, u128, bool, f64);
 
 #[derive(PartialEq)]
 struct Window {
