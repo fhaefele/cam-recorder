@@ -92,10 +92,14 @@ impl Counter {
         FAULT_COUNTERS[self.0].1(values)
     }
 
-    /// Whether the recorder always reports a fault if it rises. Without an acknowledgement of
-    /// a trigger, the image can still have come. Older versions reported that as well.
+    /// Whether the recorder always reports a fault if it rises. If the board misses an
+    /// acknowledgement of a trigger or another answer of the camera, the image can still have
+    /// come. Older versions reported that as well.
     pub(crate) fn proves_loss(self) -> bool {
-        self.name() != "trigger_ack_missing_count"
+        !matches!(
+            self.name(),
+            "trigger_ack_missing_count" | "missing_camera_response_count"
+        )
     }
 
     /// It tells of the last moments only and can fall again.

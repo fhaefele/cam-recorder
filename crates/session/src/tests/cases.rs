@@ -736,3 +736,17 @@ fn damaged_images_of_all_cameras_end_an_open_window_at_once() {
         assert!(ended < 100_000_000, "{ended} ns");
     }
 }
+
+/// The report about the run may not doubt what the session calls valid.
+#[test]
+fn a_generator_that_misses_a_response_is_no_fault_if_the_images_came() {
+    let story = Story {
+        requests_ms: vec![400, 1000],
+        stop_ms: 1600,
+        troubles: vec![Trouble::NoResponse { ms: 700 }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    check(&story, &done);
+    assert_eq!(done.report.count(RequestState::Valid), 2);
+}

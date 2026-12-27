@@ -75,6 +75,10 @@ pub enum Trouble {
         camera: usize,
         ms: u64,
     },
+    /// From then on the generator says that a camera did not respond, but every image comes.
+    NoResponse {
+        ms: u64,
+    },
     /// The board gives no value for that counter in the reports of this time. From 0 on it
     /// never had one.
     Unreadable {
@@ -140,6 +144,7 @@ impl Trouble {
             | Self::SlowCopy { .. }
             | Self::Alternating { .. }
             | Self::Away { .. }
+            | Self::NoResponse { .. }
             | Self::NoBoundary => return None,
             Self::BoardLoss { ms, .. }
             | Self::Unreadable { ms, .. }
@@ -704,6 +709,13 @@ impl Cameras {
                     if *of == camera && origin + ms * MS <= at)
             });
             counters.trigger_acks_missing = CounterReading::Value(without_answers.into());
+            let without_response = self.troubles.iter().any(|trouble| {
+                matches!(trouble, Trouble::NoResponse { ms }
+                    if camera == 0 && origin.saturating_add(ms * MS) <= at)
+            });
+            if without_response {
+                counters.missing_response = CounterReading::Value(1);
+            }
             if is_unreadable {
                 let unavailable = CounterReading::unavailable("a synthetic failure", None);
                 counters.packet_buffer_overflows = unavailable;
