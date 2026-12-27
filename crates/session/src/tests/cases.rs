@@ -793,3 +793,25 @@ fn losses_without_a_gap_in_the_numbers_are_in_the_total() {
         "the driver lost images without a gap in their numbers"
     ));
 }
+
+/// The fault before has ended the acquisition already, but its images still come.
+#[test]
+fn an_image_that_is_lost_after_another_fault_is_told_as_well() {
+    let camera = 0;
+    for loss in [
+        Trouble::Corrupt { camera, pulse: 437 },
+        Trouble::Lose { camera, pulse: 436 },
+    ] {
+        let story = Story {
+            requests_ms: vec![400],
+            report_every_us: 243_838,
+            stop_ms: 2195,
+            pauses_us: vec![200],
+            troubles: vec![Trouble::BoardLoss { camera, ms: 1939 }, loss],
+            ..Story::default()
+        };
+        let done = play(&story);
+        check(&story, &done);
+        assert_eq!(done.outcome.summary.saved_valid, 1);
+    }
+}

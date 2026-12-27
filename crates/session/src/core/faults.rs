@@ -124,6 +124,28 @@ impl Core {
         self.stop(StopReason::IntegrityFault);
     }
 
+    /// The selector says nothing about the images that come after the first fault. They are
+    /// counted all the same, so the log has to tell which ones were lost.
+    pub(super) fn found_with_losses(&mut self, found: Vec<Found>, losses: Vec<ObservedLoss>) {
+        let is_told = |loss: &ObservedLoss| {
+            found.iter().any(|one| match &one.fault.evidence {
+                FaultEvidence::FailedObservation(frame)
+                | FaultEvidence::DeliveryIdDiscontinuity(frame) => {
+                    frame.camera_id == loss.camera_id
+                }
+                _ => false,
+            })
+        };
+        let untold: Vec<_> = losses.into_iter().filter(|loss| !is_told(loss)).collect();
+        self.found(found);
+        if !untold.is_empty() {
+            self.log_unconcerned_captures();
+        }
+        for loss in untold {
+            self.log(EventBody::FrameLoss(FrameLoss::Observed(loss)));
+        }
+    }
+
     /// A fault that speaks against everything that was ever recorded, at any time. The counts of
     /// the end can do that too, but only then.
     #[cfg(test)]

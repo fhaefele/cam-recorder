@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use cam_recorder_camera_protocol::{FailedImage, Frame, ImageStatus};
 use cam_recorder_camera_supervisor::Group;
-use cam_recorder_events::{CameraTimings, DeviceNanos, HostNanos};
+use cam_recorder_events::{
+    CameraTimings, DeviceNanos, FrameSource, FrameStatus, HostNanos, ObservedLoss,
+};
 use cam_recorder_model::CameraName;
 use cam_recorder_segments::{
     Damage, DamageKind, FailedFrame, Frame as GoodFrame, Group as SelectedGroup,
@@ -164,6 +166,52 @@ impl Deliveries {
         }
         timings
     }
+}
+
+/// The images that a group shows to be lost. Ask before [`Deliveries`] takes the group.
+///
+/// What was lost before the first image of a camera is a fault of its own.
+pub(crate) fn losses(
+    cameras: &Cameras,
+    before: &Deliveries,
+    frames: &BTreeMap<CameraName, Frame>,
+) -> Vec<ObservedLoss> {
+    let names = cameras.names.iter().enumerate();
+    let losses = names.filter_map(|(index, name)| {
+        let (frame_id, status, error_code, description) = match frames.get(name)? {
+            Frame::Failed(image) => {
+                let FailedFrame { damage, .. } = failed(image);
+                let status = FrameStatus::from(damage.kind);
+                (
+                    image.number,
+                    status,
+                    damage.error_code,
+                    damage.error_description,
+                )
+            }
+            Frame::Delivered(facts) if facts.missing_before > 0 => {
+                before.numbers[index]?;
+                let missing = format!("images lost before this one: {}", facts.missing_before);
+                (
+                    Some(facts.number),
+                    FrameStatus::Dropped,
+                    None,
+                    Some(missing),
+                )
+            }
+            Frame::Delivered(_) | Frame::Missing => return None,
+        };
+        Some(ObservedLoss {
+            camera_id: cameras.ids[index].clone(),
+            frame_id,
+            timestamp_ns: None,
+            status,
+            source: FrameSource::FramegrabberSdk,
+            error_code,
+            error_description: description,
+        })
+    });
+    losses.collect()
 }
 
 fn failed(image: &FailedImage) -> FailedFrame {

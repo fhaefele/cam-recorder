@@ -23,7 +23,11 @@ use cam_recorder_timing::{
 };
 
 use super::{CameraOrder, Core, Effect, faults::Found};
-use crate::{counters::Counters, groups::Deliveries, plan::Cameras};
+use crate::{
+    counters::Counters,
+    groups::{self, Deliveries},
+    plan::Cameras,
+};
 
 /// If a message is so old when it arrives, the camera process knows that the recorder is behind
 /// with reading. It leaves out readings of the pulse counter then.
@@ -421,6 +425,7 @@ impl Core {
         capture.counters.first_group_received();
         let is_delivered = |frame: &Frame| matches!(frame, Frame::Delivered(_));
         capture.is_last_group_known = !group.frames.values().all(is_delivered);
+        let losses = groups::losses(&self.cameras, &capture.deliveries, &group.frames);
         let group = capture.deliveries.take(&self.cameras, capture.id, group);
         // It has the name of this capture, so it is not refused.
         let Ok(observed) = selector.observe(group) else {
@@ -432,7 +437,7 @@ impl Core {
             recording.last_received = capture.deliveries.last_received;
         }
         found.extend(observed.faults.into_iter().map(Found::applied));
-        self.found(found);
+        self.found_with_losses(found, losses);
     }
 
     fn pulses(&mut self, reading: &RawPulses) {
@@ -498,9 +503,14 @@ impl Core {
         };
         let (cameras, id) = (&self.cameras, self.capture.id);
         let deliveries = &mut self.capture.deliveries;
+        let frames = images
+            .iter()
+            .map(|(&name, &image)| (name, Frame::Failed(image.clone())));
+        let losses = groups::losses(cameras, deliveries, &frames.collect());
         let group = deliveries.take_failed(cameras, id, &images, self.now);
         if let Ok(observed) = selector.observe(group) {
-            self.found(observed.faults.into_iter().map(Found::applied).collect());
+            let found = observed.faults.into_iter().map(Found::applied);
+            self.found_with_losses(found.collect(), losses);
         }
         true
     }
