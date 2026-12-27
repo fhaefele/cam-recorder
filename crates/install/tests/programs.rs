@@ -397,3 +397,34 @@ mod installed {
         text(&installer(command, &home).arg("status").output().unwrap());
     }
 }
+
+/// The script that tries an archive must not overlook a problem. Its function gets
+/// an installer here that prints the right commit.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_check_of_an_archive_fails_with_the_programs() {
+    let script = include_str!("../../../scripts/check-archive.sh");
+    let start = script.find("\nexpect() {").unwrap();
+    let end = start + script[start..].find("\n}\n").unwrap() + 3;
+    let release = tempfile::tempdir().unwrap();
+    fs::write(release.path().join("cam-recorder-viewer"), "").unwrap();
+    let is_accepted = |status: i32, version: i32, commit: &str| {
+        let text = format!(
+            "set -eu\nfail() {{ echo \"error: $1\"; exit 1; }}\n\
+             commit_of() {{ echo '{commit}'; }}\n\
+             show() {{ printf 'active: example\\n  commit abc, no camera program\\n'; return {status}; }}\n\
+             cam-recorder-viewer() {{ echo 'cam-recorder-viewer 1.0.0'; return {version}; }}\n\
+             installer=show release=$1\n{}\nexpect archive\n",
+            &script[start..end]
+        );
+        // Not every sh accepts the name of the viewer for a function.
+        let mut check = Command::new("bash");
+        check.args(["-c", &text, "bash"]).arg(release.path());
+        check.output().unwrap().status.success()
+    };
+    assert!(is_accepted(0, 0, "abc"));
+    assert!(!is_accepted(1, 0, "abc"), "status failed");
+    assert!(!is_accepted(0, 1, "abc"), "a program failed");
+    assert!(!is_accepted(0, 0, "abd"), "another commit");
+    assert!(!is_accepted(0, 0, ""), "no commit");
+}

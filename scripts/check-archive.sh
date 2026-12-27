@@ -35,15 +35,13 @@ release=$(echo "$work"/old/*)
 # Names the files that match. Without -F, because that option of busybox ignores
 # everything after a zero byte.
 find_text() {
-    grep -r -l -e "$@"
+    grep -r -l "$@"
 }
 printf 'program\000 /home/somebody/\n' >"$work/sample"
 find_text /home/ "$work/sample" >/dev/null || fail "grep cannot search programs here"
-for name in fglib5 siso_genicam Fg_Init; do
-    if find_text "$name" "$release"; then
-        fail "these files use the camera SDK"
-    fi
-done
+if find_text -i -e fglib5 -e siso_genicam "$release" || find_text Fg_Init "$release"; then
+    fail "these files use the camera SDK"
+fi
 # The home directory of this computer, and those of the usual build computers. In
 # a container the first one is not where the programs were built.
 for path in "$home/" /home/ /Users/ "\\\\Users\\\\"; do
@@ -57,11 +55,17 @@ commit_of() {
 
 # The name of a command must lead to the version from this archive.
 expect() {
-    "$installer" status | grep -A 1 '^active:' | grep -q "$(commit_of "$1")" ||
-        fail "the active version is not that of $1"
+    commit=$(commit_of "$1")
+    [ -n "$commit" ] || fail "$1 does not name its commit"
+    status=$("$installer" status) || fail "status finds a problem: $status"
+    case $status in
+    *"  commit $commit,"*) ;;
+    *) fail "the active version is not that of $1" ;;
+    esac
     for command in "$release"/cam-recorder*; do
         command=$(basename "$command")
-        case $("$command" --version) in
+        version=$("$command" --version) || fail "$command fails"
+        case $version in
         "$command "*) ;;
         *) fail "$command does not print its version" ;;
         esac
