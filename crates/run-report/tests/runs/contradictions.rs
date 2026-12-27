@@ -796,3 +796,23 @@ fn an_acquisition_has_at_least_the_images_of_each_recording() {
         }
     }
 }
+
+/// The log itself holds no settings, and neither does a recording.
+#[test]
+fn only_a_file_with_settings_stands_for_the_settings() {
+    for name in [
+        "runtime.jsonl",
+        "one.h5",
+        "effective-session-0009.toml.incomplete",
+    ] {
+        let mut run = recorded();
+        run.remove("effective-session.toml");
+        if name.ends_with(".incomplete") {
+            run.write(name, settings(0).toml.as_bytes());
+        }
+        event(&mut run, "startup")["effective_configuration_path"] = json!(format!("{RUN}/{name}"));
+        let report = run.report();
+        assert!(report.has_errors(), "{name}");
+        assert_eq!(report.outcome(), Outcome::Inconsistent, "{name}");
+    }
+}

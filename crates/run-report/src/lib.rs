@@ -615,7 +615,9 @@ fn check_settings(
     if !has_all_names {
         return;
     }
-    let names: HashSet<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    let is_settings = |file: &&OtherFile| matches!(file.role, OtherRole::Settings(_));
+    let files = files.iter().filter(is_settings);
+    let names: HashSet<&str> = files.map(|file| file.name.as_str()).collect();
     for (name, revision) in &history.saved_settings {
         if !names.contains(name.as_str()) {
             problems.error(format!(
