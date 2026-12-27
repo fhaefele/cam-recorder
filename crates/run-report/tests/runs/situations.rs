@@ -644,3 +644,26 @@ fn an_obstacle_at_the_unfinished_name_is_no_rest_of_a_recording() {
         );
     }
 }
+
+/// Whoever sees the finished name takes the recording for a whole one.
+#[cfg(unix)]
+#[test]
+fn an_incomplete_recording_must_not_have_a_finished_name_as_well() {
+    let run = stored(End::Incomplete);
+    fs::hard_link(run.file("one.incomplete.h5"), run.file("one.h5")).unwrap();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Incomplete)]);
+    assert_eq!(report.outcome(), Outcome::Inconsistent);
+    assert_eq!(
+        report.errors(),
+        [
+            "one.h5 is the name of a finished recording, but it is a second name of \
+          one.incomplete.h5, which is incomplete"
+        ]
+    );
+    // This one says what it is.
+    run.rename("one.h5", "copy.incomplete.h5");
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Explained);
+    assert!(!report.has_errors());
+}

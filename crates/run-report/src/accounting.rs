@@ -141,8 +141,8 @@ pub(crate) struct Accounts {
     pub(crate) requests: Vec<Judged>,
     /// One for each file.
     pub(crate) files: Vec<FileRole>,
-    /// For each file the one before it in this order that is the same file with
-    /// another name.
+    /// For each file another one of them, if it is the same file and that name
+    /// comes first.
     pub(crate) first_names: Vec<Option<usize>>,
 }
 
@@ -277,8 +277,19 @@ fn finish_roles(
         };
         roles[index] = Some(role);
         let name = &file.shown_name;
+        let is_incomplete = |facts: &Facts| facts.is_state(CompletionState::Incomplete);
+        let looks_finished =
+            !has_unfinished_name(name) && file.condition.facts().is_some_and(is_incomplete);
         let (severity, sentence) = match role {
             FileRole::OfRequest(_) => continue,
+            FileRole::SecondName(first) if looks_finished => (
+                Severity::Error,
+                format!(
+                    "{name} is the name of a finished recording, but it is a second name of {}, \
+                     which is incomplete",
+                    files[first].shown_name
+                ),
+            ),
             FileRole::SecondName(first) => (
                 Severity::Note,
                 format!("{name} is a second name of {}", files[first].shown_name),
