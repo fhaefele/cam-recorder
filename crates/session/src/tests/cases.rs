@@ -195,6 +195,36 @@ fn no_image_from_before_the_request_comes_after_the_boundary() {
     assert!(done.accepted[0].boundary >= 80, "{:?}", done.accepted);
 }
 
+/// The copy stalls after the key press, while the disk looks for a name.
+#[test]
+fn groups_queued_during_reservation_are_drained_before_commit() {
+    let story = Story {
+        requests_ms: vec![400],
+        disk: vec![DiskTurn {
+            before_ms: 20,
+            ..DiskTurn::PROMPT
+        }],
+        troubles: vec![Trouble::SlowCopy {
+            pulse: 80,
+            us: 35_000,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert!(!done.accepted[0].group_waiting, "{:?}", done.accepted);
+    check(&story, &done);
+
+    // Reserving the name does not restart the deadline.
+    let done = play(&Story {
+        boundary_timeout_ms: 30,
+        ..story
+    });
+    assert_eq!(rejections(&done), [RejectionReason::BoundaryUnavailable]);
+    assert_eq!(done.count("acknowledgement"), 0);
+    assert_eq!(done.usage.retained, 0);
+}
+
 #[test]
 fn a_request_is_refused_if_nobody_knows_its_boundary() {
     let done = play(&Story {

@@ -169,6 +169,8 @@ pub struct Accepted {
     pub path: String,
     /// The pulse of the newest image that the session had when it accepted this.
     pub boundary: u64,
+    /// Another complete group was still waiting for a copy at commit.
+    pub group_waiting: bool,
 }
 
 /// A session that is over.
@@ -494,6 +496,7 @@ impl Bench {
             self.accepted.push(Accepted {
                 path: segment.event_id.as_str().to_owned(),
                 boundary: self.cameras.groups[self.groups_taken - 1].0,
+                group_waiting: self.cameras.keeps_group_from(event.monotonic_ns.0),
             });
         }
         let _ = self.log.append(&event);

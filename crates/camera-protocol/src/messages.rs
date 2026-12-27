@@ -48,7 +48,7 @@ pub enum ToCameras {
     /// Ends the current pulse early. It has no answer of its own, and does nothing
     /// if the pulse has ended in the meantime.
     LowerAcknowledgement,
-    /// Asks for a sign that every group whose images had all arrived by now was sent.
+    /// Asks for a sign that the driver has no complete group left to send.
     /// Answered by [`FromCameras::BoundaryFound`] with the same number, unless a newer one of
     /// these comes first or no capture delivers groups.
     FindBoundary { request: u64 },
@@ -89,9 +89,8 @@ pub enum FromCameras {
     Closed(Option<ReleaseReport>),
 
     Group(CompletedGroup),
-    /// No group is on its way any more whose images had all arrived when the process read
-    /// [`ToCameras::FindBoundary`]. They were sent before this, also those that the driver
-    /// still had.
+    /// After [`ToCameras::FindBoundary`], every group in hand was sent and the driver
+    /// reported no complete group waiting. New images can arrive after that check.
     ///
     /// The thread that takes the images answers between two groups, so this comes after the
     /// group that it has in hand, and without images after some milliseconds. It does not come

@@ -27,10 +27,9 @@
 //! # When a request is accepted
 //!
 //! The newest group is its boundary, and the next one has the first images after it. An empty
-//! queue does not prove that no group from before the request is on its way, because the
-//! driver can still have it or the camera process can be copying it. So the session asks that
-//! process once for each request, and the answer comes in the same queue as the groups.
-//! Without an answer until the deadline the request is refused.
+//! queue can hide groups still in the driver or being copied. Once the file name is reserved,
+//! the session asks the camera process to drain those groups. The answer follows them in the
+//! same queue. The original deadline covers both the reservation and the drain.
 //!
 //! # When a recording gets its final name
 //!

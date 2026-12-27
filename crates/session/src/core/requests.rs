@@ -13,9 +13,7 @@ use cam_recorder_segments::{Admission, Commitment, Obstacle, Route, Ticket, Trig
 use super::{CameraOrder, Core, Effect, publication::Recording};
 use crate::files::FilesOrder;
 
-/// The one request that is being decided. It waits for its file name and for the images from
-/// before it. An image can still be in the driver or be copied by the camera process, so only
-/// that process can tell when they were all sent.
+/// The one request being decided. Its file name and the subsequent drain share a deadline.
 pub(crate) struct Pending {
     ticket: Ticket,
     facts: Facts,
@@ -23,7 +21,7 @@ pub(crate) struct Pending {
     number: u64,
     admitted: HostNanos,
     name: Option<Result<SegmentReservation, String>>,
-    /// Every group from before the request was observed.
+    /// The camera process drained the driver after the name was reserved.
     has_boundary: bool,
 }
 
@@ -95,8 +93,6 @@ impl Core {
                     name: None,
                     has_boundary: false,
                 });
-                let order = CameraOrder::FindBoundary(self.asked);
-                self.effects.push_back(Effect::Cameras(order));
                 self.effects.push_back(Effect::Files(FilesOrder::Reserve {
                     request: self.asked,
                     recording: recording.unwrap_or(NonZeroU64::MIN),
@@ -108,11 +104,16 @@ impl Core {
     }
 
     pub(super) fn reserved(&mut self, request: u64, name: Result<SegmentReservation, String>) {
-        match &mut self.pending {
-            Some(pending) if pending.number == request => pending.name = Some(name),
-            // It came too late.
-            _ => self.release_name(name.ok()),
+        let Some(pending) = self.pending.as_mut().filter(|p| p.number == request) else {
+            self.release_name(name.ok());
+            return;
+        };
+        // Groups can accumulate in the driver while the disk looks for a name.
+        if name.is_ok() {
+            self.effects
+                .push_back(Effect::Cameras(CameraOrder::FindBoundary(request)));
         }
+        pending.name = Some(name);
     }
 
     fn release_name(&mut self, name: Option<SegmentReservation>) {

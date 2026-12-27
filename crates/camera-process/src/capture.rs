@@ -99,7 +99,7 @@ impl BoundaryRequest {
 #[derive(Debug)]
 struct Boundary {
     request: u64,
-    /// Complete in the driver when the request was seen, and not sent yet.
+    /// Complete in the driver at the last check, and not sent yet.
     groups: u64,
 }
 
@@ -854,23 +854,31 @@ impl<C: Cameras> Context<C> {
         Ok(group)
     }
 
-    /// Answers a request for the boundary once nothing from before it is left. Call this only
-    /// while no image is in hand. Then every group that is complete and was not sent waits in
-    /// the driver.
+    /// Called between groups, with no image in hand. After sending a batch, check again
+    /// for groups that arrived while it was being copied. Never wait here for a drain.
     fn find_boundary(&self, boundary: &mut Option<Boundary>) {
-        if let Some(request) = self.shared.boundary.take() {
-            let waiting = self.names.iter();
-            let waiting = waiting.map(|&camera| self.cameras.waiting_images(camera));
-            // A group is complete if every camera has an image for it. If the driver does not
-            // answer, nothing is known, and the recorder gives the request up.
-            let groups = waiting.collect::<Result<Vec<_>, _>>().ok();
-            let groups = groups.and_then(|waiting| waiting.into_iter().min());
-            *boundary = groups.map(|groups| Boundary { request, groups });
-        }
-        if let Some(found) = boundary.take_if(|boundary| boundary.groups == 0) {
-            let request = found.request;
-            self.send(FromCameras::BoundaryFound { request });
-        }
+        let request = self.shared.boundary.take().or_else(|| {
+            boundary
+                .take_if(|batch| batch.groups == 0)
+                .map(|batch| batch.request)
+        });
+        let Some(request) = request else {
+            return;
+        };
+        // If a driver cannot answer, leave the recorder to time out the request.
+        let groups = self.names.iter().try_fold(u64::MAX, |fewest, &camera| {
+            self.cameras
+                .waiting_images(camera)
+                .map(|count| fewest.min(count))
+        });
+        *boundary = match groups {
+            Ok(0) => {
+                self.send(FromCameras::BoundaryFound { request });
+                None
+            }
+            Ok(groups) => Some(Boundary { request, groups }),
+            Err(_) => None,
+        };
     }
 
     fn take_in_hand(&self, camera: CameraName) -> MonotonicNanos {

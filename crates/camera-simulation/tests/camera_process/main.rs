@@ -694,6 +694,7 @@ fn the_boundary_is_found_after_every_group_that_the_driver_had() {
     recorder.grant(&pool);
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let mut is_found = false;
+    let mut resumed = None;
     while after.len() < 3 {
         match recorder.next() {
             FromCameras::Group(group) => {
@@ -704,6 +705,11 @@ fn the_boundary_is_found_after_every_group_that_the_driver_had() {
                     .map(|frame| facts(frame).transferred_ns);
                 let groups = if is_found { &mut after } else { &mut before };
                 groups.push(arrivals.max().unwrap());
+                // Hold the only slot again, after the first batch was counted.
+                if before.len() == 3 && !is_found {
+                    std::thread::sleep(Duration::from_millis(30));
+                    resumed = Some(MonotonicNanos::now().0);
+                }
                 drop(images);
                 recorder.grant(&pool);
             }
@@ -717,7 +723,11 @@ fn the_boundary_is_found_after_every_group_that_the_driver_had() {
     }
     let is_old = |at: &&u64| **at <= asked;
     assert!(before.iter().filter(is_old).count() >= 3, "{before:?}");
-    assert!(!after.iter().any(|at| *at <= asked), "{asked} {after:?}");
+    let resumed = resumed.unwrap();
+    assert!(
+        !after.iter().any(|at| *at <= resumed),
+        "{resumed} {after:?}"
+    );
 }
 
 /// Messages of a recorder in any order, with a part of them destroyed.

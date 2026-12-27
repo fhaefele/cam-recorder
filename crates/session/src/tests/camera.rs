@@ -208,8 +208,8 @@ struct Running {
     has_fault: bool,
     /// When the images of the group before were copied.
     copied: u64,
-    /// The number of a request, and how many groups come before its answer.
-    boundary: Option<(u64, usize)>,
+    /// The newest request that is waiting for the driver to drain.
+    boundary: Option<u64>,
     /// When the pulses were stopped.
     stopped: Option<u64>,
 }
@@ -330,9 +330,7 @@ impl Cameras {
             }
             CameraOrder::FindBoundary(request) => {
                 if let Some(running) = &mut self.running {
-                    let arrived = running.complete_groups();
-                    let is_old = |received: &u64| *received <= now;
-                    running.boundary = Some((request, arrived.filter(is_old).count()));
+                    running.boundary = Some(request);
                 }
             }
             CameraOrder::LowerAcknowledgement => {
@@ -532,18 +530,17 @@ impl Cameras {
                 return;
             }
             running.copied = at;
-            if let Some((_, groups)) = &mut running.boundary {
-                *groups = groups.saturating_sub(1);
-            }
             self.send_group(running, at);
         }
     }
 
     fn answer_boundary(&mut self, running: &mut Running, now: u64) {
         let is_silent = running.has_fault || self.troubles.contains(&Trouble::NoBoundary);
-        if let Some((request, _)) = running.boundary.take_if(|(_, groups)| *groups == 0)
-            && !is_silent
+        if !is_silent
+            && let Some(request) = running.boundary
+            && !running.complete_groups().any(|received| received <= now)
         {
+            running.boundary = None;
             self.send(now, CameraEvent::BoundaryFound { request });
         }
     }
