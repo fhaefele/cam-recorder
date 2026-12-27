@@ -38,7 +38,6 @@ mod cameras;
 mod capture;
 mod contact;
 mod copying;
-mod first_pulses;
 mod front_input;
 mod outbox;
 mod outputs;
