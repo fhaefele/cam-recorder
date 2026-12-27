@@ -281,7 +281,6 @@ const CAUSES: &[(&[&str], &[&str])] = &[
             "writer-start",
             "segment-incomplete-queued",
             "acquisition-stopped",
-            "lifecycle frame-triggers-stopped",
         ],
     ),
     (

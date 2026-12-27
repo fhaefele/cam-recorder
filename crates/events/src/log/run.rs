@@ -29,12 +29,11 @@ use std::{
 /// | `session-start` | the first line | | |
 /// | `front-gpio-startup`, `camera-timing`, `integrity-counters` | cameras not `Stopped` | | cameras `Opening`, if they were `Unopened` |
 /// | `startup` | cameras `Unopened` or `Opening` | the same run and the same settings as before; cameras and windows that agree with them | cameras `Running` |
-/// | `hardware-configuration` | | the cameras of the settings | |
+/// | `hardware-configuration` | | the cameras of the settings, also if those come later | |
 /// | `acknowledgement-startup` | | validated | |
 /// | `configuration-applied` | cameras `Running` | a later revision, the same cameras | |
 /// | `request` accepted | cameras `Running` | the running acquisition and settings, a new file in the directory of the others | |
-/// | `integrity-fault`, `frame-loss` observed | | | recovery `Fault` |
-/// | `lifecycle` frame-triggers-stopped | | | cameras `Stopping` |
+/// | `integrity-fault`, `frame-loss` observed, `shutdown-requested` for a fault | cameras not `Stopped` | | recovery `Fault` |
 /// | `acquisition-stopped` | | the Frame Triggers stopped, no new fault | cameras `Stopped` |
 /// | `recovery-started` | recovery `Fault` | | recovery `Started` |
 /// | `recovery-acquisition-stopped` | recovery `Started`, cameras `Stopped` | output low, Frame Triggers stopped | recovery `Closed` |
@@ -48,7 +47,8 @@ use std::{
 ///
 /// The events of an accepted recording have their own table, see [`Recording`].
 /// A fault makes every recording of its acquisition doubtful that is accepted
-/// after it or whose `capture-complete` is still missing.
+/// after it or whose `capture-complete` is still missing, also if it names
+/// another one.
 ///
 /// Every event also needs the running acquisition, the running settings and a
 /// time after the start. A rejected request can have older settings, because
@@ -56,9 +56,9 @@ use std::{
 ///
 /// `resource-preflight`, `preview-ready` (with the run directory of the others),
 /// `preview-failure`, `trigger-eligibility`, `boundary-unavailable`,
-/// `publication-monitor`, `shutdown-requested`, every other `lifecycle`, all
-/// other events of tuning and everything that this version does not know prove
-/// nothing. They are allowed anywhere.
+/// `publication-monitor`, `shutdown-requested` for another reason, `lifecycle`,
+/// all other events of tuning and everything that this version does not know
+/// prove nothing. They are allowed anywhere.
 ///
 /// `failure`, `recovery-failed`, `cleanup-failure` except for the terminal and
 /// everything that says that the hardware, a recording or the log could not be
@@ -81,6 +81,8 @@ pub(super) struct Run {
     is_faulty: bool,
     /// Of the last `startup` or change of settings.
     settings: Option<Settings>,
+    /// What the hardware says before the first `startup`.
+    hardware: Option<Vec<String>>,
     rejected: u64,
     /// The directory of the recordings, exactly as the first one spells it.
     recordings_directory: Option<String>,
@@ -96,7 +98,6 @@ enum Cameras {
     Unopened,
     Opening,
     Running,
-    Stopping,
     Stopped,
 }
 
@@ -171,6 +172,7 @@ impl Run {
             is_recovering: false,
             is_faulty: false,
             settings: None,
+            hardware: None,
             rejected: 0,
             recordings_directory: None,
             accepted: HashMap::new(),
@@ -221,8 +223,11 @@ impl Run {
                 fits(self.cameras != Cameras::Stopped)
             }
             EventBody::HardwareConfiguration(hardware) => {
-                let settings = self.settings.as_ref();
-                let is_same = settings.is_none_or(|it| it.has_cameras(hardware.camera_ids.iter()));
+                let ids = &hardware.camera_ids;
+                let is_same = match &self.settings {
+                    Some(settings) => settings.has_cameras(ids.iter()),
+                    None => self.hardware.get_or_insert_with(|| ids.clone()) == ids,
+                };
                 agree(is_same, Conflict::Settings)
             }
             EventBody::AcknowledgementStartup(route) => fits(route.validated),
@@ -239,13 +244,13 @@ impl Run {
                 }
             },
             EventBody::IntegrityFault(fault) => {
-                let judged = self.fail(&fault.fault.reason);
+                let judged = self.lose(&fault.fault.reason);
                 match &fault.segment {
                     Some(segment) => judged.and(self.observe_recording(segment, body)),
                     None => judged,
                 }
             }
-            EventBody::FrameLoss(FrameLoss::Observed(_)) => self.fail("a frame was lost"),
+            EventBody::FrameLoss(FrameLoss::Observed(_)) => self.lose("a frame was lost"),
             EventBody::AcquisitionStopped(stopped) => self.stop_cameras(stopped),
             EventBody::RecoveryStarted(recovery) => {
                 let is_due = self.recovery == Recovery::Fault;
@@ -330,7 +335,7 @@ impl Run {
             EventBody::ShutdownRequested(stop) => {
                 self.troubles.stop_with(&stop.reason);
                 if stop.reason == StopReason::IntegrityFault {
-                    return self.fail("the reason to stop was a fault");
+                    return self.lose("the reason to stop was a fault");
                 }
                 Ok(())
             }
@@ -386,17 +391,18 @@ impl Run {
         let run_id = self.run_id.get_or_insert_with(|| startup.run_id.clone());
         agree(*run_id == startup.run_id, Conflict::RunId)?;
         fits(is_due)?;
-        let is_same = before.is_none() || before == self.settings;
-        agree(is_same && self.settings.is_some(), Conflict::Settings)
+        let hardware = self.hardware.as_ref();
+        let is_same = self.settings.as_ref().is_some_and(|settings| {
+            before.is_none_or(|before| before == *settings)
+                && hardware.is_none_or(|ids| settings.has_cameras(ids.iter()))
+        });
+        agree(is_same, Conflict::Settings)
     }
 
     fn pass(&mut self, lifecycle: &Lifecycle) -> Result<(), Conflict> {
         match lifecycle.state {
             LifecycleState::FrameTriggersStopped => {
                 self.has_used_cameras = true;
-                if self.cameras != Cameras::Stopped {
-                    self.cameras = Cameras::Stopping;
-                }
             }
             LifecycleState::FrameTriggerStopFailed => {
                 self.has_used_cameras = true;
@@ -432,6 +438,12 @@ impl Run {
         let settings = self.settings.as_ref();
         self.cameras == Cameras::Running
             && settings.is_some_and(|it| it.pre_trigger_frames == frames)
+    }
+
+    /// A fault comes from running cameras.
+    fn lose(&mut self, reason: &str) -> Result<(), Conflict> {
+        let is_due = fits(self.cameras != Cameras::Stopped);
+        self.fail(reason).and(is_due)
     }
 
     /// Notes a fault. It starts a new recovery, unless one is on its way that

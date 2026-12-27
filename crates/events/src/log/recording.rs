@@ -21,13 +21,13 @@ use std::{mem, num::NonZeroU64};
 /// A fact that says something else is doubt. So are an `integrity-fault` that
 /// names the recording, a low-failed `acknowledgement`,
 /// `segment-incomplete-queued` and a fault of its acquisition before
-/// `capture-complete`. No event may call a doubtful recording valid, neither
-/// before nor after the doubt. The results are:
+/// `capture-complete`, whatever recording it names. No event may call a doubtful
+/// recording valid, neither before nor after the doubt. The results are:
 ///
 /// | Event | What it needs |
 /// |---|---|
 /// | `writer-complete` | all five facts, the accepted path and the verdict of the summary |
-/// | `segment-incomplete` | both facts of the acknowledgement, the path of the unfinished file and no summary |
+/// | `segment-incomplete` | both facts of the acknowledgement, the path of the unfinished file, no `capture-complete` and no summary |
 /// | `writer-failure` | both facts of the acknowledgement |
 ///
 /// Everything else contradicts the other events. A file is only known to exist if
@@ -167,13 +167,16 @@ impl Recording {
                 self.is_answered()
             }
             EventBody::SegmentIncompleteQueued(event) => {
+                let is_open = self.is_open();
                 self.doubt()?;
+                is_open?;
                 self.has_incomplete_path(&event.path)
             }
             EventBody::SegmentIncomplete(event) => {
                 let has_path = self.has_incomplete_path(&event.path);
                 self.settle(RecordingResult::Incomplete, has_path)?;
                 agree(self.verdict.is_none(), Conflict::Verdict)?;
+                agree(!self.known[Fact::Captured as usize], Conflict::Place)?;
                 self.is_answered()
             }
             _ => Ok(()),

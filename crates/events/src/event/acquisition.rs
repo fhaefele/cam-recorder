@@ -181,10 +181,11 @@ pub struct CorrespondenceFault {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Fields")]
 pub struct IntegrityFault {
-    /// The segment that the fault spoils, if it is known. Without it, that is the
-    /// one whose `capture-complete` is still missing, if there is one. A fault
-    /// that is found later must name the segment, and one that spoils none must
-    /// not. See [the rules for a recorder](crate#what-a-recorder-has-to-write).
+    /// The segment that the fault spoils, if it is known. With or without it, the
+    /// fault also spoils every other one of its acquisition whose request or
+    /// `capture-complete` is written after it. A fault that is found later must
+    /// name the segment that it spoils, and one that spoils none must not name
+    /// one. See [the rules for a recorder](crate#what-a-recorder-has-to-write).
     #[serde(flatten)]
     pub segment: Option<SegmentRef>,
     #[serde(flatten)]

@@ -359,6 +359,39 @@ fn an_unfinished_recording_has_no_summary() {
     }
 }
 
+#[test]
+fn a_whole_capture_does_not_end_unfinished() {
+    for has_fault in [false, true] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        let recording = recorder.accept();
+        recorder.deliver();
+        if has_fault {
+            recorder.emit_for(&recording, "integrity-fault", json!({}));
+        }
+        recorder.start_writing(recording, "incomplete");
+        recorder.finish(None);
+        let place = recorder.place("segment-incomplete");
+        let expected = contradiction(place + 1, Conflict::Place);
+        assert_eq!(end_of_events(&recorder.stop().events), expected);
+    }
+}
+
+#[test]
+fn nothing_is_queued_after_a_result() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    let recording = recorder.accept();
+    recorder.capture(false);
+    recorder.finish(None);
+    let place = recorder.events.len();
+    let path = recording.path.replace(".h5", ".incomplete.h5");
+    let facts = json!({"path": path});
+    recorder.emit_for(&recording, "segment-incomplete-queued", facts);
+    let expected = contradiction(place + 1, Conflict::Place);
+    assert_eq!(end_of_events(&recorder.stop().events), expected);
+}
+
 /// Only the operator changes them, and that has an event of its own.
 #[test]
 fn a_recovery_goes_on_with_the_same_settings() {
@@ -382,6 +415,29 @@ fn a_recovery_goes_on_with_the_same_settings() {
     let startup = &mut other_camera[place];
     startup["resolved_configuration"]["camera2"]["hardware_id"] = json!("SYN-TOP");
     assert_eq!(end_of_events(&other_camera), expected);
+}
+
+/// Its line can come before the `startup` that has the settings.
+#[test]
+fn the_hardware_has_the_cameras_of_the_settings() {
+    for is_early in [false, true] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        if is_early {
+            recorder.move_before("hardware-configuration", "startup");
+        }
+        let place = recorder.place("hardware-configuration");
+        let noticed = if is_early {
+            recorder.place("startup")
+        } else {
+            place
+        };
+        let mut events = recorder.stop().events;
+        assert!(matches!(end_of_events(&events), SessionEnd::Stopped(_)));
+        events[place]["camera_ids"] = json!(["SYN-LEFT", "SYN-TOP"]);
+        let expected = contradiction(noticed + 1, Conflict::Settings);
+        assert_eq!(end_of_events(&events), expected, "{is_early}");
+    }
 }
 
 #[test]
