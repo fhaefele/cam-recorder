@@ -121,6 +121,12 @@ export class SharedView {
     const native = document.getElementById('native');
     const fit = document.getElementById('fit');
     native.disabled = fit.disabled = Boolean(this.following);
+    // A held pointer belongs to the controller that pressed it. A follower
+    // must not start a pan that could become active on taking control.
+    for (const card of this.cards) {
+      card.stopPan();
+      card.canPan = !this.following;
+    }
     if (!this.current) return;
 
     const {stage, current} = this;
