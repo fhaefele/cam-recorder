@@ -17,7 +17,10 @@ use crate::{
 /// Replaces the contents of an existing file by the recording of a segment. The
 /// file says of itself that it is incomplete.
 ///
-/// Also after a failure, `images` says where the file has nothing but images and
+/// After a failure `spare` is given back to the disk before the library ends the
+/// file, so that the images so far can be found also if the disk is full.
+///
+/// Also then, `images` says where the file has nothing but images and
 /// their index. The other functions here need that.
 pub(crate) fn write(
     path: &Path,
@@ -25,14 +28,18 @@ pub(crate) fn write(
     threads: NonZeroUsize,
     probe: &dyn Probe,
     images: &mut Range<u64>,
+    spare: Option<fs::File>,
 ) -> Result<(), Failure> {
     *images = 0..0;
     let file = File::create(path)?;
     let datasets = metadata::write_metadata(&file, content)?;
+    // What was declared last is dropped first.
+    let spare = spare;
     file.flush()?;
     *images = fs::metadata(path)?.len()..u64::MAX;
     probe.reached(Step::MetadataWritten)?;
     images::write_images(content, &file, &datasets, threads, probe)?;
+    drop(spare);
     for dataset in datasets {
         dataset.close()?;
     }

@@ -1,6 +1,8 @@
 use std::{
     any::Any,
     fmt,
+    fs::File,
+    io::{self, Write as _},
     num::NonZeroUsize,
     ops::Range,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -97,7 +99,9 @@ pub(crate) fn write_segment_with(
         let mut images = 0..0;
         let written = contained(|| {
             probe.reached(Step::Created)?;
-            write::write(file.library_path(), &content, threads, &*probe, &mut images)
+            let spare = spare_room(&file).ok();
+            let path = file.library_path();
+            write::write(path, &content, threads, &*probe, &mut images, spare)
         });
         let file = match written {
             Ok(()) => check(file, &images, &content, threads, &*probe)?,
@@ -335,6 +339,17 @@ fn check(
             None => problem,
         }
     })
+}
+
+/// A file without a name on the disk of the recording, which takes the room that
+/// the end of a recording needs if the disk is full until then.
+fn spare_room(file: &SegmentFile) -> io::Result<File> {
+    /// The index of the images since it was written last takes less than half.
+    const BYTES: usize = 64 << 10;
+    let path = file.incomplete_path();
+    let mut spare = tempfile::tempfile_in(path.parent().unwrap_or(&path))?;
+    spare.write_all(&vec![0; BYTES])?;
+    Ok(spare)
 }
 
 /// Makes a file say that it is not good, and keeps it under its temporary name.
