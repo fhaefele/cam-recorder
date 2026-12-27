@@ -383,6 +383,26 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
     end(&bench, recorder);
 }
 
+/// Its pulse would never end, because its length counts from the return of the call. No
+/// message is missing, so the recorder has no reason to do anything.
+#[test]
+fn raising_the_acknowledgement_that_hangs_ends_the_process() {
+    let bench = Bench::new();
+    let hang = PlannedFault::new(Step::RaiseAcknowledgement, Fault::Hang);
+    let mut recorder = with_faults(&bench, [hang.after_effect()]);
+    recorder.open(&request(2));
+    recorder.raise_acknowledgement(Duration::from_millis(1));
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    let begin = Instant::now();
+    while recorder.receive_if_any().is_some() {
+        let limit = SWITCH_OFF_LIMIT + ENDING_LIMIT + Duration::from_secs(5);
+        assert!(begin.elapsed() < limit, "the process goes on");
+    }
+    assert!(bench.board().is_safe());
+    // The call that hangs could still raise it.
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
+}
+
 /// The call that hangs keeps its thread, and with it the capture, although the output is off.
 #[test]
 fn a_switch_off_that_succeeds_does_not_hide_one_that_hangs() {

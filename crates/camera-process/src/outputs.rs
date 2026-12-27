@@ -18,8 +18,8 @@ use crate::{
 /// How often an output is switched off before the process gives up and ends.
 const ATTEMPTS: u32 = 5;
 const RETRY_PAUSE: Duration = Duration::from_millis(10);
-/// How long it may take altogether until an output is off. A call takes milliseconds, so
-/// one that takes longer hangs.
+/// How long it may take altogether until an output is off, and how long a call may take that
+/// switches one on. It takes milliseconds, so one that takes longer hangs.
 pub const SWITCH_OFF_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +35,8 @@ pub enum Output {
 /// [`Switch`] decides what counts as evidence that an output is off. It never stays
 /// without once somebody wants it off: either that succeeds after some attempts and within
 /// [`SWITCH_OFF_LIMIT`], or the alarm is raised and the process ends. This goes for every
-/// caller, also if the call never returns, because the watch looks at the time. If an
+/// caller, also if the call never returns, because the watch looks at the time. It does the
+/// same for a call that switches an output on, which can have its effect and hang. If an
 /// output may still be on at the end, the exit reason is [`ExitReason::OutputsUnknown`],
 /// and the recorder starts a cleanup. An output is switched on only while it is known to
 /// be off, and never after the alarm.
@@ -61,7 +62,7 @@ struct State {
 #[derive(Debug, Default)]
 struct Line {
     switch: Switch,
-    /// When each attempt to switch it off began that has not ended. One that succeeds says
+    /// When each attempt to switch it began that has not ended. One that succeeds says
     /// nothing about a thread that hangs in another one.
     attempts: Vec<Instant>,
 }
@@ -210,7 +211,7 @@ impl Outputs {
     }
 
     pub fn turn_on(&self, output: Output) -> Result<Switched, NotOn> {
-        let cameras = {
+        let (cameras, began) = {
             let mut state = self.state();
             let cameras = state.cameras().map_err(NotOn::Refused)?;
             let refused =
@@ -231,12 +232,16 @@ impl Outputs {
                     }
                 });
             }
-            cameras
+            (cameras, state.line(output).begin_attempt())
         };
         let started = MonotonicNanos::now();
         let result = cameras.switch(output, true);
         let completed = MonotonicNanos::now();
-        self.state().line(output).switch.end_raising();
+        {
+            let mut state = self.state();
+            state.line(output).switch.end_raising();
+            state.line(output).end_attempt(began);
+        }
         match result {
             Ok(()) => Ok(Switched { started, completed }),
             Err(error) => Err(NotOn::Failed {
@@ -289,8 +294,7 @@ impl Outputs {
         }
     }
 
-    /// Whether a thread tries to switch an output off for too long already. Never blocks for
-    /// long.
+    /// Whether a thread tries to switch an output for too long already. Never blocks for long.
     pub fn is_overdue(&self) -> bool {
         let state = self.state();
         state.pulses.is_overdue() || state.acknowledgement.is_overdue()
