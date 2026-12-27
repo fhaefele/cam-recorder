@@ -12,7 +12,7 @@ use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
     FileContent, FileProblem, FileState, LastingAction, LastingTask, Lease, NoReport, NotStarted,
-    Phase, RecoveryId, RefusalReason, Request, RunId, Status, SuggestionKind, Trial, Version,
+    Phase, RecoveryId, RefusalReason, Request, Status, SuggestionKind, Trial, Version,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -195,7 +195,7 @@ impl Earlier {
         };
         // Each kind of action has the odd numbers in one run and the even ones in another.
         for is_shifted in [false, true] {
-            let (mut rig, start) = Rig::starting_as(RunId(0xdead));
+            let (mut rig, start) = Rig::starting_as(OLD_RUN);
             earlier.actions.push(Action::Cameras(start));
             rig.take_over(TAB);
             if is_shifted {
@@ -398,7 +398,7 @@ impl World {
                     assert_eq!(tuning.recovered(*id, &trial), None);
                 }
                 let version = Version {
-                    run: RunId(0xdead),
+                    run: OLD_RUN,
                     ..before.version
                 };
                 let late = tuning.command(TABS[0], "late", Command::TakeOver { version });

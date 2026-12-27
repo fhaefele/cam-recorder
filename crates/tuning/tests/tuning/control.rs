@@ -6,8 +6,8 @@ use cam_recorder_model::CameraName::*;
 use cam_recorder_tuning::{
     Action, ApplyResult, CameraAction, CameraField, CameraOutcome, CameraState, CameraTask,
     Command, Committed, Field, FileContent, FileProblem, FileState, LastingTask, NoReport,
-    NotStarted, OperationState, Phase, RefusalReason, Request, RunId, SuggestionKind, Trial,
-    Tuning, Version, changes,
+    NotStarted, OperationState, Phase, RefusalReason, Request, SuggestionKind, Trial, Tuning,
+    Version, changes,
 };
 
 use crate::support::*;
@@ -1063,7 +1063,7 @@ fn a_delayed_or_repeated_takeover_changes_nothing() {
 
 #[test]
 fn nothing_from_an_earlier_run_counts() {
-    let (mut old, old_restart) = Rig::starting_as(RunId(7));
+    let (mut old, old_restart) = Rig::starting_as(OLD_RUN);
     let (mut rig, restart) = Rig::starting();
     assert!(!rig.tuning.ready(old_restart.id, HostNanos(2000)));
     assert!(!rig.can_record());

@@ -7,11 +7,11 @@ use cam_recorder_config::{
     TunedValues,
 };
 use cam_recorder_events::HostNanos;
-use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_model::{CameraName, PixelFormat, RunId};
 use cam_recorder_tuning::{
     Accepted, Action, CameraAction, CameraRanges, CameraReport, CameraSpeed, CameraTask, Command,
     Committed, FileContent, FileProblem, LastingAction, LastingTask, Lease, Limits, RecoveryId,
-    Refusal, RefusalReason, Request, RunId, SettingRange, Trial, TriggerReadback, Tuning, judge,
+    Refusal, RefusalReason, Request, SettingRange, Trial, TriggerReadback, Tuning, judge,
 };
 
 pub const SESSION: &str = r#"
@@ -149,7 +149,9 @@ pub struct Rig {
 }
 
 pub const TAB: &str = "tab-a";
-pub const RUN: RunId = RunId(0x5eed);
+pub const RUN: RunId = RunId::from_bytes(0x5eed_u128.to_be_bytes());
+// Even if the low 64 bits agree, the runs are different.
+pub const OLD_RUN: RunId = RunId::from_bytes(((1_u128 << 64) | 0x5eed).to_be_bytes());
 
 impl Rig {
     /// Just started, with the action that makes recording possible.

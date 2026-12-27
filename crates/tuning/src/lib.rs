@@ -108,8 +108,8 @@
 //!   128 are kept.
 //! - Send a new [`Status`] whenever its version changes. A tab sends the version with every
 //!   command. After [`RefusalReason::OtherRun`] it has to load the state again.
-//! - The numbers in a [`Lease`] and a [`Version`] have 64 bits, but a number in a browser
-//!   has 53. So send them as text.
+//! - Send the [`RunId`] as 32 hexadecimal digits. Send the 64-bit counters in a
+//!   [`Lease`] and a [`Version`] as text too, because a number in a browser has 53 bits.
 //! - Keep all digits of a number in JSON. A draft that comes back with another last digit
 //!   counts as changed.
 
