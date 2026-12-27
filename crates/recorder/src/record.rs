@@ -30,7 +30,11 @@ use std::{
 /// Record segments with the cameras and settings of a session TOML
 ///
 /// The terminal says when a Recording Trigger can be accepted. Press Ctrl+C to
-/// finish the recordings that were accepted and stop.
+/// finish the recordings that were accepted and stop. If a writer stalls after
+/// the cameras stop, press Ctrl+C again to end the wait. The command then fails
+/// and names the unfinished recordings.
+///
+/// An acquisition fault ends the session even with auto_recovery enabled.
 ///
 /// Showing the status never delays the recording. If nobody reads the output,
 /// the recording goes on and its exit code stays the same. At the end, stderr
@@ -59,7 +63,7 @@ Output with --json:
   An event that is too long for a pipe is shortened and has the key `details_omitted`.
   If stderr did not take every message of the recorder itself, such as an internal error, the
   last one has the key `stderr_incomplete`. Lines of the camera library do not count for that.
-  `run_directory` is null if nothing was requested, because the directory is then removed.";
+  `run_directory` is null if the recorder removed an unused run after a routine stop.";
 
 /// How long a stop waits to learn where the final event can go.
 const GRACE: Duration = Duration::from_millis(250);

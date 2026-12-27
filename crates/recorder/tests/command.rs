@@ -89,6 +89,10 @@ fn help_can_be_asked_for_in_every_usual_way() {
         if ["check", "list"].contains(&command) {
             assert!(shown.contains("any other program has"), "{shown}");
         }
+        if command == "record" {
+            assert!(shown.contains("Ctrl+C again"), "{shown}");
+            assert!(shown.contains("auto_recovery"), "{shown}");
+        }
         assert!(shown.contains(&format!("Usage: cam-recorder {command} ")));
         assert!(shown.contains(option), "{shown}");
         for other in [["help", command], [command, "help"], [command, "-h"]] {
