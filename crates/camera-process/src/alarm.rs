@@ -153,6 +153,19 @@ pub fn exit(reason: ExitReason) -> ! {
     unsafe { libc::_exit(reason.code()) }
 }
 
+/// Lets no program that this process starts have its files. One of them is the locked device
+/// file of the board, which shall be free as soon as this process has ended.
+pub fn keep_files() -> io::Result<()> {
+    const ALL: libc::c_uint = libc::c_uint::MAX;
+    // SAFETY: The call takes no pointer and closes nothing now.
+    let result = unsafe { libc::close_range(3, ALL, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Duplicates the standard input, which is the socket, and puts nothing in its
 /// place, so that no library and no child can read from the recorder.
 pub fn take_socket() -> io::Result<UnixStream> {

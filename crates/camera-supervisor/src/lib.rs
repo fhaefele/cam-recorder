@@ -60,6 +60,11 @@
 //! a transfer, the driver can free memory that the board still writes to. The
 //! supervisor therefore has the file open for its whole life, and after an unclear
 //! end for some time longer.
+//!
+//! The driver lets any number of programs open the board, and each opening stops the pulses
+//! of the others. So the supervisor locks the file, and its processes share the lock. It
+//! ends with the last of them, also after the recorder was killed. The recorder that was
+//! written in Python and the tools of the vendor do not know this lock.
 
 mod child;
 mod clean_up;
@@ -73,10 +78,11 @@ mod pulses;
 use std::{
     error::Error,
     fmt,
-    fs::File,
+    fs::{File, TryLockError},
     io,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -160,8 +166,8 @@ impl Default for Limits {
 pub struct Supervisor {
     program: CameraProgram,
     limits: Limits,
-    /// Present until this is dropped.
-    device: Option<File>,
+    /// Open and locked.
+    device: Arc<File>,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
@@ -172,17 +178,25 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// Opens the device file of the board and keeps it open.
+    /// Opens the device file of the board and keeps it open and locked. Fails if another
+    /// supervisor or one of its processes has it.
     pub fn new(program: CameraProgram, device: &Path, limits: Limits) -> Result<Self, DeviceError> {
-        let file = File::options().read(true).write(true).open(device);
-        let file = file.map_err(|source| DeviceError {
+        let failed = |problem| DeviceError {
             path: device.to_owned(),
-            source,
+            problem,
+        };
+        let file = File::options().read(true).write(true).open(device);
+        let file = file.map_err(|error| failed(DeviceProblem::Open(error)))?;
+        file.try_lock().map_err(|error| {
+            failed(match error {
+                TryLockError::WouldBlock => DeviceProblem::InUse,
+                TryLockError::Error(error) => DeviceProblem::Lock(error),
+            })
         })?;
         Ok(Self {
             program,
             limits,
-            device: Some(file),
+            device: Arc::new(file),
             clean_up: None,
             last_clean_up: None,
             stuck: None,
@@ -247,7 +261,7 @@ impl Supervisor {
             return Err(StartError::PreviousStillRuns { id: child.id() });
         }
 
-        let started = Child::start(&self.program, role);
+        let started = Child::start(&self.program, role, &self.device);
         let (mut child, socket) = started.map_err(StartError::Program)?;
         let deadline = Instant::now() + self.limits.hello;
         let error = match child.greet(&socket, deadline) {
@@ -324,7 +338,7 @@ impl Supervisor {
 
     /// The previous process has ended.
     fn begin_clean_up(&mut self) {
-        match CleanUp::start(&self.program, &self.limits) {
+        match CleanUp::start(&self.program, &self.limits, &self.device) {
             Ok(clean_up) => self.clean_up = Some(clean_up),
             Err(end) => self.last_clean_up = Some(*end),
         }
@@ -336,7 +350,7 @@ impl Drop for Supervisor {
         self.settle();
         if self.stuck.is_some() {
             // The file stays open until the recorder ends.
-            std::mem::forget(self.device.take());
+            std::mem::forget(Arc::clone(&self.device));
         }
         if let Some(at) = self.settled_at {
             thread::sleep(at.saturating_duration_since(Instant::now()));
@@ -344,27 +358,52 @@ impl Drop for Supervisor {
     }
 }
 
-/// The device file of the board cannot be opened, so no session is possible.
+/// The board cannot be used, and nothing was done with it.
 #[derive(Debug)]
 pub struct DeviceError {
     path: PathBuf,
-    source: io::Error,
+    problem: DeviceProblem,
+}
+
+#[derive(Debug)]
+enum DeviceProblem {
+    Open(io::Error),
+    Lock(io::Error),
+    InUse,
+}
+
+impl DeviceError {
+    /// Whether another recorder or search has the board. It can be free a moment later.
+    pub fn is_in_use(&self) -> bool {
+        matches!(self.problem, DeviceProblem::InUse)
+    }
 }
 
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cannot open the frame grabber {}, check that its driver is loaded and that you \
-             have access",
-            self.path.display()
-        )
+        let path = self.path.display();
+        match self.problem {
+            DeviceProblem::Open(_) => write!(
+                f,
+                "cannot open the frame grabber {path}, check that its driver is loaded and \
+                 that you have access"
+            ),
+            DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
+            DeviceProblem::InUse => write!(
+                f,
+                "the frame grabber {path} is in use by another recording or another search \
+                 for cameras, try again when it has ended"
+            ),
+        }
     }
 }
 
 impl Error for DeviceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
+        match &self.problem {
+            DeviceProblem::Open(error) | DeviceProblem::Lock(error) => Some(error),
+            DeviceProblem::InUse => None,
+        }
     }
 }
 

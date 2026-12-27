@@ -166,7 +166,9 @@ struct Hardware {
 impl Hardware {
     fn connect(script: Script) -> Result<Self, CameraError> {
         let board = Connection::new(script.board.as_deref()).map_err(CameraError::failed)?;
-        board.claim().map_err(CameraError::failed)?;
+        if !script.board_is_shared {
+            board.claim().map_err(CameraError::failed)?;
+        }
         Ok(Self {
             happened: script.faults.iter().map(|_| AtomicU32::new(0)).collect(),
             script,

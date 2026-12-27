@@ -78,8 +78,8 @@ impl Connection {
         Ok(Self(path.map(open).transpose()?))
     }
 
-    /// Only one process can use a board. The system ends the claim with the
-    /// process.
+    /// Notices that two processes use the board, which none should. The system ends the
+    /// claim with the process.
     pub fn claim(&self) -> io::Result<()> {
         match self.0.as_ref().map(File::try_lock) {
             None | Some(Ok(())) => Ok(()),

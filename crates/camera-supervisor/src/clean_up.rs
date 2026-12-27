@@ -1,4 +1,6 @@
 use std::{
+    fs::File,
+    sync::Arc,
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -46,11 +48,15 @@ pub struct CleanUp(JoinHandle<(CleanUpEnd, Option<Child>)>);
 
 impl CleanUp {
     /// Returns at once.
-    pub fn start(program: &CameraProgram, limits: &Limits) -> Result<Self, Box<CleanUpEnd>> {
-        let (program, limits) = (program.clone(), limits.clone());
+    pub fn start(
+        program: &CameraProgram,
+        limits: &Limits,
+        device: &Arc<File>,
+    ) -> Result<Self, Box<CleanUpEnd>> {
+        let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let thread = thread::Builder::new().name("camera cleanup".to_owned());
         thread
-            .spawn(move || clean_up(&program, &limits))
+            .spawn(move || clean_up(&program, &limits, &device))
             .map(Self)
             .map_err(|error| {
                 Box::new(CleanUpEnd::failed(format!(
@@ -67,9 +73,13 @@ impl CleanUp {
     }
 }
 
-fn clean_up(program: &CameraProgram, limits: &Limits) -> (CleanUpEnd, Option<Child>) {
+fn clean_up(
+    program: &CameraProgram,
+    limits: &Limits,
+    device: &Arc<File>,
+) -> (CleanUpEnd, Option<Child>) {
     let deadline = Instant::now() + limits.clean_up;
-    let (mut child, socket) = match Child::start(program, Role::CleanUp) {
+    let (mut child, socket) = match Child::start(program, Role::CleanUp, device) {
         Ok(started) => started,
         Err(error) => {
             let error = StartError::Program(error);

@@ -13,7 +13,7 @@ use cam_recorder_camera_supervisor::{
 };
 use cam_recorder_images::ImagePool;
 
-use crate::support::{Bench, PATIENCE, PROGRAM, assert_images, pool};
+use crate::support::{Bench, PATIENCE, PROGRAM, assert_images, eventually, pool};
 
 /// Limits for steps that never end. Steps that work take far less, also on a busy
 /// computer.
@@ -73,7 +73,14 @@ impl Bench {
     pub fn supervisor(&self, program: CameraProgram, limits: Limits) -> Supervisor {
         let device = self.path("device");
         std::fs::write(&device, "").unwrap();
-        Supervisor::new(program, &device, limits).unwrap()
+        // A process that another test is just starting has all files for a moment.
+        eventually(
+            "the end of an earlier supervisor",
+            || match Supervisor::new(program.clone(), &device, limits.clone()) {
+                Err(error) if error.is_in_use() => None,
+                result => Some(result.unwrap()),
+            },
+        )
     }
 }
 

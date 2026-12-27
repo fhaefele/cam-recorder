@@ -92,7 +92,7 @@ pub fn run(driver: impl CameraDriver) -> ! {
     let role = env::args().next_back();
     let role = role.and_then(|argument| Role::from_argument(&argument));
     // Before any thread and before anything that must not be left half done.
-    let signals = signals::block();
+    let signals = alarm::keep_files().and_then(|()| signals::block());
     let failure = match (role, alarm::take_socket(), signals) {
         (_, _, Err(error)) => error,
         (Some(Role::Serve), Ok(socket), Ok(signals)) => serve(driver, socket, signals),

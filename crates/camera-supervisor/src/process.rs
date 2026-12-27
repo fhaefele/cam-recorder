@@ -966,7 +966,8 @@ mod tests {
         };
         let mut supervisor =
             Supervisor::new(program, Path::new("/dev/null"), Limits::default()).unwrap();
-        let (child, _) = Child::start(&supervisor.program, Role::Serve).unwrap();
+        let (child, _) =
+            Child::start(&supervisor.program, Role::Serve, &supervisor.device).unwrap();
         let (socket, theirs) = UnixStream::pair().unwrap();
         let mut process = CameraProcess::new(&mut supervisor, child, socket).unwrap();
 

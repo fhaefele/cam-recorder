@@ -1,6 +1,7 @@
 use std::{
     ffi::{OsString, c_int},
     fmt,
+    fs::File,
     io::{self, ErrorKind, Read, pipe},
     os::{
         fd::OwnedFd,
@@ -11,6 +12,7 @@ use std::{
     },
     path::PathBuf,
     process::{Command, ExitStatus},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -20,7 +22,7 @@ use cam_recorder_camera_protocol::{
     send_all,
 };
 use rustix::{
-    io::Errno,
+    io::{Errno, FdFlags, fcntl_setfd},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, setsid, waitid},
 };
 
@@ -93,7 +95,14 @@ pub struct Child {
 
 impl Child {
     /// Returns the recorder's end of the socket as well.
-    pub fn start(program: &CameraProgram, role: Role) -> io::Result<(Self, UnixStream)> {
+    ///
+    /// The process gets the very same open `device`. So the lock on it lasts until the
+    /// process has ended, also if the recorder is killed before.
+    pub fn start(
+        program: &CameraProgram,
+        role: Role,
+        device: &Arc<File>,
+    ) -> io::Result<(Self, UnixStream)> {
         let (socket, theirs) = UnixStream::pair()?;
         let (reader, writer) = pipe()?;
         let output = OutputReader::start(reader)?;
@@ -105,9 +114,14 @@ impl Child {
             .stdin(OwnedFd::from(theirs))
             .stdout(writer.try_clone()?)
             .stderr(writer);
+        let device = Arc::clone(device);
+        let prepare = move || {
+            separate()?;
+            Ok(fcntl_setfd(&*device, FdFlags::empty())?)
+        };
         // SAFETY: The closure only makes system calls, which are allowed between
         // fork and exec.
-        unsafe { command.pre_exec(separate) };
+        unsafe { command.pre_exec(prepare) };
         let process = command.spawn()?;
         // It has no copy of the pipe or the socket after this.
         drop(command);
@@ -321,8 +335,9 @@ mod tests {
             arguments: ["-c", "exec sleep 1000"].map(Into::into).into(),
             environment: vec![],
         };
+        let device = Arc::new(File::open("/dev/null").unwrap());
         let begin = Instant::now();
-        let (mut child, _socket) = Child::start(&program, Role::Serve).unwrap();
+        let (mut child, _socket) = Child::start(&program, Role::Serve, &device).unwrap();
         assert_eq!(child.wait(Duration::ZERO), Exit::StillRunning);
         assert_eq!(child.wait(Duration::from_millis(100)), Exit::StillRunning);
         assert!(begin.elapsed() < Duration::from_secs(10));

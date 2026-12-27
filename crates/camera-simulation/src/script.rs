@@ -27,6 +27,8 @@ pub struct Script {
     pub inventory: Option<Inventory>,
     /// A file that stands for the board, see [`Board`](crate::Board).
     pub board: Option<String>,
+    /// Lets several processes use the board at once, as the driver of a real board does.
+    pub board_is_shared: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -221,6 +223,7 @@ wire_struct!(Script {
     front_input_flutter,
     inventory,
     board,
+    board_is_shared,
 });
 wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime });
 wire_struct!(DifferentSetting {
