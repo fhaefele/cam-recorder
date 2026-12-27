@@ -627,6 +627,29 @@ fn a_camera_without_a_report_may_have_been_set() {
 }
 
 #[test]
+fn a_shorter_exposure_is_shorter_than_the_requested_one_although_it_was_rounded_up() {
+    let values = changed(|values| {
+        values.frame_rate_hz = 300.0;
+        camera(values, Camera1).exposure_time_us = 3054.6;
+    });
+    let requested = session().with_tuned_values(&values).unwrap();
+    let mut limits = limits();
+    for ranges in limits.cameras.values_mut() {
+        ranges.exposure_time_us.step = None;
+    }
+    let mut trial = trial(&requested);
+    let report = report(&mut trial, Camera1);
+    // A period has 3316.7 us.
+    report.readback.settings.exposure_time_us = 3055.5;
+    let hz = 1e6 / 3317.0;
+    (report.speed.sensor_hz, report.speed.link_hz) = (hz, hz);
+    let conflict = judge(&requested, &trial, &limits).unwrap_err().conflict;
+    // It has to be at least 0.3 us shorter, so 3055 us without the rounding.
+    let shorter = Suggestion::ShorterExposure(by_camera([(Camera1, 3054.0)]));
+    assert_eq!(conflict.suggestions[1..], [shorter]);
+}
+
+#[test]
 fn values_are_compared_with_the_rounding_of_real_cameras() {
     type Setting = fn(&mut cam_recorder_config::CameraSettings) -> &mut f64;
     let exposure: Setting = |settings| &mut settings.exposure_time_us;

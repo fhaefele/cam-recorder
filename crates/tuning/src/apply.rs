@@ -223,7 +223,7 @@ pub fn judge(
     match fits {
         Ok(()) => Ok(applied),
         Err(conflict) => {
-            rejected.conflict = conflict;
+            rejected.conflict = conflict.for_request(settings, applied.settings(), limits);
             Err(rejected)
         }
     }

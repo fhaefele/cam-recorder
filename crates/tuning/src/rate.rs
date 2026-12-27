@@ -50,6 +50,47 @@ pub struct Conflict {
     pub suggestions: Vec<Suggestion>,
 }
 
+impl Conflict {
+    /// Changes suggestions for the settings that were read back into those for the
+    /// requested ones.
+    ///
+    /// The hardware will round a new value like the old one. If it made one larger, a
+    /// value just below that could be higher than what the operator asked for.
+    pub(crate) fn for_request(
+        mut self,
+        requested: &Settings,
+        reported: &Settings,
+        limits: &Limits,
+    ) -> Self {
+        let wanted_hz = requested.hardware.frame_rate_hz;
+        let share = wanted_hz / reported.hardware.frame_rate_hz;
+        let adapt = |suggestion| match suggestion {
+            Suggestion::LowerRate(rate) if share < 1.0 => {
+                lower_rate(rate * share, wanted_hz, limits)
+            }
+            Suggestion::LowerRate(rate) if rate >= wanted_hz => None,
+            Suggestion::ShorterExposure(exposures) => {
+                let shorter = exposures.into_iter().map(|(name, exposure_us)| {
+                    let exposure_of = |settings: &Settings| {
+                        Some(settings.cameras.get(&name)?.settings.exposure_time_us)
+                    };
+                    let longer_us = exposure_of(reported)? - exposure_of(requested)?;
+                    if longer_us <= 0.0 {
+                        return Some((name, exposure_us));
+                    }
+                    let range = &limits.cameras.get(&name)?.exposure_time_us;
+                    Some((name, range.at_most(exposure_us - longer_us, 1.0)?))
+                });
+                let shorter: Option<BTreeMap<_, _>> = shorter.collect();
+                shorter.map(Suggestion::ShorterExposure)
+            }
+            other => Some(other),
+        };
+        self.suggestions = self.suggestions.into_iter().filter_map(adapt).collect();
+        self
+    }
+}
+
 /// Other values for a draft. Only an Apply shows whether the cameras accept them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Suggestion {
@@ -148,7 +189,8 @@ pub fn check_exposure(settings: &Settings, limits: &Limits) -> Result<(), Confli
         .hardware
         .pulse_width_us
         .max(longest_exposure_us + AFTER_EXPOSURE_US);
-    let lower = lower_rate(1e6 / shortest_us / share, limits);
+    let rate = settings.hardware.frame_rate_hz;
+    let lower = lower_rate(1e6 / shortest_us / share, rate, limits);
     conflict.suggestions.extend(lower);
     let shorter = shorter.map(Suggestion::ShorterExposure);
     conflict.suggestions.extend(shorter);
@@ -243,7 +285,7 @@ pub fn check_rate(
         conflict.highest_rate_hz = Some(highest_rate_hz);
         conflict
             .suggestions
-            .extend(lower_rate(highest_rate_hz, limits));
+            .extend(lower_rate(highest_rate_hz, rate, limits));
         if !only_rate_helps {
             let shorter = shorter.map(Suggestion::ShorterExposure);
             let smaller = smaller.map(Suggestion::SmallerRegion);
@@ -267,7 +309,8 @@ fn collect<T>(all: &mut Option<BTreeMap<CameraName, T>>, name: CameraName, value
     }
 }
 
-fn lower_rate(highest_hz: f64, limits: &Limits) -> Option<Suggestion> {
+/// A rate that is possible and lower than `now_hz`.
+fn lower_rate(highest_hz: f64, now_hz: f64, limits: &Limits) -> Option<Suggestion> {
     let rate = limits.frame_rate_hz.at_most(highest_hz, 0.01)?;
-    (rate > 0.0).then_some(Suggestion::LowerRate(rate))
+    (rate > 0.0 && rate < now_hz).then_some(Suggestion::LowerRate(rate))
 }

@@ -359,6 +359,20 @@ fn settings_that_are_too_fast_are_taken_back_and_a_suggestion_helps() {
 }
 
 #[test]
+fn a_lower_rate_is_lower_than_the_requested_one_although_the_board_rounds_up() {
+    let mut rig = rig_with_change();
+    let configure = rig.begin(Request::Apply);
+    let restore = rig.configure(configure, |trial| {
+        trial.trigger.as_mut().unwrap().frame_rate_hz = 80.0625;
+        trial.board_hz = Some(80.05);
+    });
+    assert_restored(&mut rig, restore.unwrap());
+    rig.accept(Request::UseSuggestion(SuggestionKind::LowerRate));
+    // 80.05 Hz * 80 / 80.0625
+    assert_eq!(rig.tuning.status().draft.frame_rate_hz, 79.98);
+}
+
+#[test]
 fn a_conflict_is_forgotten_when_the_same_settings_work() {
     let mut rig = rig_with_change();
     let configure = rig.begin(Request::Apply);
