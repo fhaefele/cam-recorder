@@ -74,6 +74,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-budget",
+ "cam-recorder-cli",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-requests",
+ "clap",
+ "libc",
+ "num-bigint",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-budget"
 version = "1.0.0-dev"
 dependencies = [
@@ -123,6 +142,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-cli"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-events",
+ "cam-recorder-recording",
+ "clap",
+ "clap_complete",
+ "libc",
+]
+
+[[package]]
 name = "cam-recorder-config"
 version = "1.0.0-dev"
 dependencies = [
@@ -139,6 +169,8 @@ dependencies = [
 name = "cam-recorder-events"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-model",
+ "libc",
  "proptest",
  "rustix",
  "serde",
@@ -158,6 +190,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-install"
+version = "1.0.0-dev"
+dependencies = [
+ "clap",
+ "flate2",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-model"
 version = "1.0.0-dev"
 
@@ -173,6 +220,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-recording"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-model",
+ "flate2",
+ "proptest",
+ "rust-hdf5",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "cam-recorder-requests"
 version = "1.0.0-dev"
 dependencies = [
@@ -183,10 +246,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-simulated"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder",
+ "cam-recorder-config",
+ "cam-recorder-events",
+ "cam-recorder-model",
+ "cam-recorder-output",
+ "cam-recorder-requests",
+ "rustix",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cam-recorder-viewer"
 version = "1.0.0-dev"
 dependencies = [
+ "cam-recorder-cli",
+ "cam-recorder-events",
  "clap",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -226,6 +308,16 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
+ "terminal_size",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
@@ -314,6 +406,25 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
+name = "flate2"
+version = "1.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+dependencies = [
+ "zlib-rs",
+]
 
 [[package]]
 name = "getrandom"
@@ -500,6 +611,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rust-hdf5"
+version = "0.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "378fc293e308396c94f64223ed0dfc58f206f2e8a509e4d87d5263f196e5b40a"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -593,6 +713,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -601,6 +731,16 @@ dependencies = [
  "fastrand",
  "getrandom",
  "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "terminal_size"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
+dependencies = [
  "rustix",
  "windows-sys 0.61.2",
 ]
@@ -703,6 +843,12 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
