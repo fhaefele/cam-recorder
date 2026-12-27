@@ -8,6 +8,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::OnceLock,
 };
 
 const INSTALLER: &str = env!("CARGO_BIN_EXE_cam-recorder-install");
@@ -22,17 +23,69 @@ fn package(output: &Path, commit: &str, programs: &[&Path]) -> Output {
         .unwrap()
 }
 
+/// The installer as a release has it, without what only a debugger needs. Packing
+/// that would take most of the time of these tests.
+fn small_installer() -> &'static [u8] {
+    static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let small = directory.path().join("small");
+        let mut strip = Command::new("strip");
+        let is_done = cfg!(target_os = "linux")
+            && strip
+                .arg("-o")
+                .args([small.as_os_str(), INSTALLER.as_ref()])
+                .status()
+                .is_ok_and(|status| status.success());
+        fs::read(if is_done {
+            &small
+        } else {
+            Path::new(INSTALLER)
+        })
+        .unwrap()
+    })
+}
+
+/// The installer as if it was built from another commit. In a build for tests, it
+/// contains 40 zeros in the place of the commit.
+fn installer_from(directory: &Path, commit: &str) -> PathBuf {
+    let mut content = small_installer().to_vec();
+    let mut zeros = 0;
+    for at in 0..content.len() {
+        zeros = if content[at] == b'0' { zeros + 1 } else { 0 };
+        if zeros == 40 {
+            content[at - 39..=at].copy_from_slice(commit.repeat(40).as_bytes());
+            zeros = 0;
+        }
+    }
+    let program = directory
+        .join(format!("built-from-{commit}"))
+        .join(Path::new(INSTALLER).file_name().unwrap());
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    // The permissions of the program itself.
+    fs::copy(INSTALLER, &program).unwrap();
+    fs::write(&program, content).unwrap();
+    program
+}
+
 /// The path of a new archive with the installer.
 fn archive(output: &Path, commit: &str) -> PathBuf {
-    let done = package(output, commit, &[Path::new(INSTALLER)]);
+    let done = package(output, commit, &[&installer_from(output, commit)]);
     assert!(done.status.success(), "{done:?}");
     PathBuf::from(String::from_utf8(done.stdout).unwrap().trim())
 }
 
+#[test]
+fn programs_of_another_commit_are_not_packed() {
+    let directory = tempfile::tempdir().unwrap();
+    let error = error(&package(directory.path(), "a", &[Path::new(INSTALLER)]));
+    let expected = format!("was built from commit {} and not from", "0".repeat(40));
+    assert!(error.contains(&expected), "{error}");
+}
+
 /// A copy of the installer with something at its end.
 fn with_addition(directory: &Path, addition: &str) -> PathBuf {
-    let program = directory.join(Path::new(INSTALLER).file_name().unwrap());
-    fs::copy(INSTALLER, &program).unwrap();
+    let program = installer_from(directory, "0");
     let mut file = fs::OpenOptions::new().append(true).open(&program).unwrap();
     file.write_all(addition.as_bytes()).unwrap();
     program
@@ -49,7 +102,7 @@ fn equal_programs_give_equal_archives() {
     let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let [first, second] = directories
         .each_ref()
-        .map(|directory| fs::read(archive(directory.path(), "a")).unwrap());
+        .map(|directory| fs::read(archive(directory.path(), "0")).unwrap());
     assert!(first == second);
 }
 
@@ -122,7 +175,8 @@ fn no_path_of_the_build_computer_gets_into_an_archive() {
 fn the_installer_prints_its_version() {
     let output = Command::new(INSTALLER).arg("--version").output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    let expected = concat!("cam-recorder-install ", env!("CARGO_PKG_VERSION"), "\n");
+    let version = concat!("cam-recorder-install ", env!("CARGO_PKG_VERSION"));
+    let expected = format!("{version}\ncommit {}\n", "0".repeat(40));
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }
 
@@ -443,7 +497,7 @@ mod installed {
         );
         let directory = tempfile::tempdir().unwrap();
         let program = with_addition(directory.path(), "\0/home/somebody/source.rs\0");
-        let done = package(directory.path(), "a", &[&program]);
+        let done = package(directory.path(), "0", &[&program]);
         let archive = String::from_utf8(done.stdout).unwrap();
         let busybox = directory.path().join("busybox");
         fs::create_dir(&busybox).unwrap();
@@ -519,6 +573,24 @@ mod installed {
         (checksum, path.metadata().unwrap().len().to_string())
     }
 
+    #[test]
+    fn an_archive_has_the_licences_of_everything_in_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = archive(directory.path(), "a");
+        let read = |name: &str| {
+            let mut tar = Command::new("tar");
+            tar.args(["-xzOf"]).arg(&archive).arg("--wildcards");
+            text(&tar.arg(format!("*/{name}")).output().unwrap())
+        };
+        let packages = read("LICENSE-DEPENDENCIES");
+        for name in ["clap ", "serde_json ", "zlib-rs ", "LLVM-exception, which"] {
+            assert!(packages.contains(&format!("\n{name}")), "{name}");
+        }
+        // Only the tests need it.
+        assert!(!packages.contains("\nproptest "));
+        assert!(read("LICENSE-RUST-LIBRARY.html").contains("Rust Standard Library"));
+    }
+
     /// Ctrl+C reaches only the installer, and nothing can react to a kill.
     #[test]
     fn a_program_that_hangs_ends_with_the_installer() {
@@ -531,10 +603,12 @@ mod installed {
             // The packager also asks for the version.
             let script = format!(
                 "#!/bin/sh\n\
-                 [ -n \"$HANGS\" ] || {{ echo 'cam-recorder-install 1.0.0'; exit; }}\n\
+                 [ -n \"$HANGS\" ] || {{ echo 'cam-recorder-install 1.0.0'; \
+                 echo 'commit {}'; exit; }}\n\
                  echo $$ >'{shown}.new'\n\
                  mv '{shown}.new' '{shown}'\n\
-                 exec sleep 600\n"
+                 exec sleep 600\n",
+                "a".repeat(40)
             );
             fs::write(&program, script).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

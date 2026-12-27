@@ -23,8 +23,13 @@ pub const MANIFEST: &str = "manifest.json";
 /// cameras and added there, so a release never contains it.
 pub const CAMERA_PROGRAM: &str = "cam-recorder-framegrabber";
 
-/// The texts of the licences in a release.
-pub const LICENSES: [&str; 3] = ["LICENSE", "LICENSE-APACHE", "LICENSE-MIT"];
+/// The licences of cam-recorder itself.
+pub const OWN_LICENSES: [&str; 3] = ["LICENSE", "LICENSE-APACHE", "LICENSE-MIT"];
+
+/// The licences of the packages of others in the programs, and those of the Rust
+/// library.
+pub const DEPENDENCY_LICENSES: &str = "LICENSE-DEPENDENCIES";
+pub const RUST_LICENSES: &str = "LICENSE-RUST-LIBRARY.html";
 
 const FORMAT: u32 = 1;
 
@@ -233,9 +238,11 @@ pub fn version_name(manifest: &Manifest, bytes: &[u8]) -> String {
 }
 
 /// Whether a file of this name can belong to a release. No recording, session
-/// file or log has a name like this, because those have extensions.
+/// file or log has a name like this.
 pub fn is_release_name(name: &str) -> bool {
-    name == MANIFEST || LICENSES.contains(&name) || is_program(name)
+    [MANIFEST, DEPENDENCY_LICENSES, RUST_LICENSES].contains(&name)
+        || OWN_LICENSES.contains(&name)
+        || is_program(name)
 }
 
 /// Whether a file of a release is a program.

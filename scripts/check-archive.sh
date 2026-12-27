@@ -24,6 +24,7 @@ for archive in "$old" "$new"; do
     for name in $(tar -tzf "$archive" | sed 's,^[^/]*/,,'); do
         case $name in
         manifest.json | LICENSE | LICENSE-APACHE | LICENSE-MIT) ;;
+        LICENSE-DEPENDENCIES | LICENSE-RUST-LIBRARY.html) ;;
         cam-recorder | cam-recorder-viewer | cam-recorder-install) ;;
         *) fail "$archive contains $name" ;;
         esac
@@ -32,6 +33,11 @@ done
 tar -xzf "$old" -C "$work/old"
 tar -xzf "$new" -C "$work/new"
 release=$(echo "$work"/old/*)
+for directory in "$work"/old/* "$work"/new/*; do
+    for name in LICENSE LICENSE-DEPENDENCIES LICENSE-RUST-LIBRARY.html; do
+        [ -s "$directory/$name" ] || fail "an archive has no $name"
+    done
+done
 # Names the files that match. Without -F, because that option of busybox ignores
 # everything after a zero byte.
 find_text() {

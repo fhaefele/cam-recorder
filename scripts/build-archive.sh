@@ -24,6 +24,9 @@ path_of() {
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 mkdir -p "$cargo_home" "${CARGO_TARGET_DIR:=target}"
 export CARGO_TARGET_DIR
+# Every program prints it, and the installer only accepts programs of one commit.
+CAM_RECORDER_COMMIT=$(git rev-parse HEAD)
+export CAM_RECORDER_COMMIT
 private=("$HOME" "$cargo_home" . "$CARGO_TARGET_DIR")
 # Programs contain the paths of their source, for messages about errors. Those of
 # this computer would tell the name of its user, and make every archive different.
@@ -62,4 +65,5 @@ for path in "${private[@]}"; do
 done
 mkdir -p "$directory"
 "$release/cam-recorder-package$suffix" \
-    --commit "$(git rev-parse HEAD)" --output "$directory" "${options[@]}" "${files[@]}"
+    --commit "$CAM_RECORDER_COMMIT" --target "$target" --output "$directory" \
+    "${options[@]}" "${files[@]}"
