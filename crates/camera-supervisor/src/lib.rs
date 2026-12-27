@@ -94,7 +94,7 @@ use std::{
 use cam_recorder_camera_protocol::{CameraError, FromCameras, Inventory, Role, WrongHello};
 
 use crate::{
-    child::{Child, GreetError, LAST_ATTEMPT},
+    child::{Child, GreetError, Stuck},
     clean_up::CleanUp,
 };
 
@@ -178,8 +178,8 @@ pub struct Supervisor {
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
     last_clean_up: Option<CleanUpEnd>,
-    /// A process that did not end when it was killed.
-    stuck: Option<Child>,
+    /// A process still starting or ending after its deadline.
+    stuck: Option<Stuck>,
     /// When the board has surely stopped writing.
     settled_at: Option<Instant>,
 }
@@ -262,7 +262,7 @@ impl Supervisor {
             self.last_clean_up = None;
         }
         if report.exit == Exit::StillRunning {
-            self.stuck = Some(child);
+            self.stuck = Some(Stuck::Running(child));
         } else if !given_back {
             self.begin_clean_up();
         }
@@ -282,13 +282,19 @@ impl Supervisor {
     /// Starts a process for `role` and exchanges the versions with it.
     fn launch(&mut self, role: Role) -> Result<(Child, UnixStream), StartError> {
         self.settle();
-        if let Some(child) = &self.stuck {
-            return Err(StartError::PreviousStillRuns { id: child.id() });
+        if let Some(stuck) = &self.stuck {
+            return Err(stuck.error());
         }
 
-        let started = Child::start(&self.program, role, &self.device);
-        let (mut child, socket) = started.map_err(StartError::Program)?;
         let deadline = Instant::now() + self.limits.hello;
+        let started = Child::start_until(&self.program, role, &self.device, deadline);
+        let (mut child, socket) = started.map_err(|(error, stuck)| {
+            if stuck.is_some() {
+                self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                self.stuck = stuck;
+            }
+            StartError::Program(error)
+        })?;
         let mut may_have_begun = false;
         let error = match child.greet(&socket, deadline) {
             Ok(()) => return Ok((child, socket)),
@@ -318,7 +324,7 @@ impl Supervisor {
             }
         };
         if child.wait(Duration::ZERO) == Exit::StillRunning {
-            self.stuck = Some(child);
+            self.stuck = Some(Stuck::Running(child));
         } else if may_have_begun {
             self.begin_clean_up();
         }
@@ -330,17 +336,15 @@ impl Supervisor {
     /// none was necessary.
     pub fn settle(&mut self) -> Option<&CleanUpEnd> {
         self.wait_for_clean_up();
-        if let Some(mut child) = self.stuck.take() {
-            if child.wait(LAST_ATTEMPT) == Exit::StillRunning {
+        if let Some(mut stuck) = self.stuck.take() {
+            if !stuck.ended() {
                 // What a cleanup could not do says more than that it still runs.
                 let end = self.last_clean_up.take();
                 let end = end.filter(|end| !end.outputs_are_safe());
-                self.last_clean_up = Some(end.unwrap_or_else(|| {
-                    let error = StartError::PreviousStillRuns { id: child.id() };
-                    CleanUpEnd::failed(error.to_string())
-                }));
-                self.stuck = Some(child);
-            } else {
+                self.last_clean_up =
+                    Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
+                self.stuck = Some(stuck);
+            } else if matches!(stuck, Stuck::Running(_)) {
                 self.begin_clean_up();
                 self.wait_for_clean_up();
             }
@@ -381,7 +385,7 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.settle();
-        if self.stuck.is_some() {
+        if matches!(self.stuck, Some(Stuck::Running(_))) {
             // The file stays open until the recorder ends.
             mem::forget(Arc::clone(&self.device));
         }
@@ -529,3 +533,54 @@ impl fmt::Display for DiscoverError {
 }
 
 impl Error for DiscoverError {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, mpsc};
+
+    use super::*;
+
+    #[test]
+    fn a_stalled_spawn_does_not_hold_up_a_start_or_cleanup() {
+        for cleanup in [false, true] {
+            let device = tempfile::NamedTempFile::new().unwrap();
+            let gate = Arc::new(Mutex::new(()));
+            let blocked = gate.lock().unwrap();
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", "exec sleep 60"].map(Into::into).into(),
+                before_spawn: Some(Arc::clone(&gate)),
+                ..CameraProgram::default()
+            };
+            let limits = Limits {
+                hello: Duration::from_millis(50),
+                clean_up: Duration::from_millis(50),
+                ..Limits::default()
+            };
+            let mut supervisor = Supervisor::new(program, device.path(), limits).unwrap();
+            let (done, ended) = mpsc::channel();
+            let work = thread::spawn(move || {
+                if cleanup {
+                    supervisor.begin_clean_up();
+                } else {
+                    assert!(supervisor.start().is_err());
+                }
+                assert!(!supervisor.settle().unwrap().outputs_are_safe());
+                assert!(supervisor.start().is_err());
+                drop(supervisor);
+                done.send(()).unwrap();
+            });
+            let result = ended.recv_timeout(Duration::from_secs(5));
+            let locked = device.as_file().try_lock();
+            drop(blocked);
+            work.join().unwrap();
+            result.unwrap();
+            assert!(matches!(locked, Err(TryLockError::WouldBlock)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while device.as_file().try_lock().is_err() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
