@@ -517,6 +517,7 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
 /// again. Here a second reading would call them settled, which the first one could not.
 #[test]
 fn another_stop_repeats_the_last_counts() {
+    let bench = Bench::new();
     let skipped = Incident::SkippedPulse {
         camera: Camera1,
         pulse: 2,
@@ -524,13 +525,17 @@ fn another_stop_repeats_the_last_counts() {
     let fail = Fault::Fail("still acquiring".to_owned());
     let mut recorder = Recorder::start(Script {
         incidents: vec![skipped],
-        faults: vec![PlannedFault::new(Step::StopAcquisition, fail).times(1)],
-        ..Script::default()
+        faults: vec![
+            PlannedFault::new(Step::StopAcquisition, fail).times(1),
+            fail_second_reading(Camera1),
+        ],
+        ..bench.script()
     });
     let pool = recorder.default_capture(&request(1));
     for _ in 0..3 {
         recorder.group(&pool);
     }
+    let before_stop = Instant::now();
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let first = loop {
         match recorder.next() {
@@ -550,6 +555,9 @@ fn another_stop_repeats_the_last_counts() {
         ..first
     };
     assert_eq!(second, stopped);
+    // A successful retry still has the first stop's unproven transfer.
+    assert!(!second.boundaries.is_none_on_its_way);
+    check_delayed_restart(&bench, recorder, pool, before_stop);
 }
 
 /// Nobody can ask for a stop of a capture that did not start.
@@ -732,7 +740,16 @@ fn stop_with_a_missing_image(bench: &Bench) -> (Recorder, ImagePool, Instant) {
 #[test]
 fn no_errors_are_read_while_an_image_may_still_come() {
     let bench = Bench::new();
-    let (mut recorder, pool, before_stop) = stop_with_a_missing_image(&bench);
+    let (recorder, pool, before_stop) = stop_with_a_missing_image(&bench);
+    check_delayed_restart(&bench, recorder, pool, before_stop);
+}
+
+fn check_delayed_restart(
+    bench: &Bench,
+    mut recorder: Recorder,
+    pool: ImagePool,
+    before_stop: Instant,
+) {
     recorder.grant(&pool);
     recorder.begin_capture(START);
 
@@ -766,6 +783,18 @@ fn a_stop_while_waiting_for_the_previous_transfer_cancels_the_restart() {
         recorder.next(),
         FromCameras::Stopped(2, Err(CameraError::NotPossibleNow(_)))
     ));
+    close(recorder);
+    let board = bench.board();
+    assert_eq!(board.calls(Step::StartAcquisition), 1);
+    assert_eq!(board.calls(Step::ReadLinkErrors { camera: Camera1 }), 1);
+}
+
+#[test]
+fn close_cancels_the_restart_before_a_new_link_reading() {
+    let bench = Bench::new();
+    let (mut recorder, pool, _) = stop_with_a_missing_image(&bench);
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
     close(recorder);
     let board = bench.board();
     assert_eq!(board.calls(Step::StartAcquisition), 1);
