@@ -117,36 +117,79 @@ impl WrongBoundary {
 
 /// A group that a [`PulseRun`] has taken.
 ///
-/// Take it apart with `let ReceivedGroup { group, status, contradiction } = …`. Then the
-/// compiler warns if the contradiction is not used.
+/// A fault or a contradiction is lost if nobody looks at it, so there is no way to take only
+/// one part.
+///
+/// ```compile_fail,E0616
+/// # use cam_recorder_timing::{CaptureGroups, ReceivedGroup};
+/// # fn name(received: ReceivedGroup) -> CaptureGroups {
+/// received.group
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct ReceivedGroup {
-    /// Names the group when a segment with it is [judged](PulseRun::judge).
-    pub group: CaptureGroups,
-    pub status: Result<GroupStatus, PairingFault>,
-    /// Only if this group is the first to show it.
-    pub contradiction: Option<Contradiction>,
+    group: CaptureGroups,
+    status: Result<GroupStatus, PairingFault>,
+    contradiction: Option<Contradiction>,
 }
 
-/// A pulse count that a [`PulseRun`] has taken.
+impl ReceivedGroup {
+    /// The name of the group for [judging](PulseRun::judge) a segment with it, what the
+    /// timestamps show, and a contradiction if this group is the first to show it.
+    #[must_use = "a contradiction is only returned once"]
+    pub fn into_parts(
+        self,
+    ) -> (
+        CaptureGroups,
+        Result<GroupStatus, PairingFault>,
+        Option<Contradiction>,
+    ) {
+        (self.group, self.status, self.contradiction)
+    }
+}
+
+/// A pulse count that a [`PulseRun`] has taken. Like [`ReceivedGroup`], it only comes apart as
+/// a whole.
+///
+/// ```compile_fail,E0616
+/// # use cam_recorder_timing::{PulseReading, PulseRun};
+/// # fn count(run: &mut PulseRun, reading: PulseReading) -> u64 {
+/// run.read_pulses(reading).unwrap().pulses
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct CountedPulses {
-    /// Pulses since the baseline.
-    pub pulses: u64,
-    /// Only if this reading is the first to show it.
-    pub contradiction: Option<Contradiction>,
+    pulses: u64,
+    contradiction: Option<Contradiction>,
 }
 
-/// What the comparison at the stop says.
+impl CountedPulses {
+    /// The pulses since the baseline, and a contradiction if this reading is the first to
+    /// show it.
+    #[must_use = "a contradiction is only returned once"]
+    pub fn into_parts(self) -> (u64, Option<Contradiction>) {
+        (self.pulses, self.contradiction)
+    }
+}
+
+/// What the comparison at the stop says. Like [`ReceivedGroup`], it only comes apart as a
+/// whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct RunEnd {
-    /// It never says that the counts agree if there is any contradiction.
-    pub audit: AuditDecision,
-    /// Only if these counts are the first to show it.
-    pub contradiction: Option<Contradiction>,
+    audit: AuditDecision,
+    contradiction: Option<Contradiction>,
+}
+
+impl RunEnd {
+    /// The result, which never says that the counts agree if there is any contradiction, and a
+    /// contradiction if these counts are the first to show it.
+    #[must_use = "a contradiction is only returned once"]
+    pub fn into_parts(self) -> (AuditDecision, Option<Contradiction>) {
+        (self.audit, self.contradiction)
+    }
 }
 
 /// Everything that is known about the frames between one start of the pulses and
@@ -166,7 +209,8 @@ pub struct RunEnd {
 ///    later ones.
 /// 2. A segment is proven if the [comparison while pulses
 ///    run](#comparison-while-pulses-run) covers it and the timestamps confirm it. This
-///    cannot be lost through a later fault, and no count at the stop is needed for it.
+///    cannot be lost through a later fault, and no count at the stop is needed for it. The
+///    last group that can add to it is the one that shows the fault.
 /// 3. At a stop without any fault, complete counts that agree prove all other segments.
 /// 4. After a fault, or if frames are missing at the stop, all other segments are refuted.
 /// 5. Counts that [cannot be true](Self::contradiction) refute every segment.
@@ -193,11 +237,12 @@ pub struct RunEnd {
 ///
 /// # Comparison while pulses run
 ///
-/// A reading that finds `n` pulses shows that pulse `n`, counted from 0, had not come
-/// when the reading began. It counts as soon as a later reading finds that this pulse has
-/// come. The last group received ties the moment to the clock of the transfers: its
-/// transfers had ended when the program had its frames. From there the earliest time of
-/// any other pulse follows, because the pulses are regular.
+/// A reading that finds `n` pulses shows that the counter had not shown pulse `n`, counted
+/// from 0, when the reading began. It counts as soon as a later reading finds that this pulse
+/// has come. The last group received ties the moment to the clock of the transfers: its
+/// transfers had ended when the program had its frames. From there the earliest time at which
+/// the counter can have shown any other pulse follows, because the pulses are regular. The
+/// counter does not show all of them equally soon, which costs 10 us.
 ///
 /// A camera that has skipped a pulse shows a later pulse than its group from then on.
 /// So if its frame of group `g` ended before a frame of pulse `g + 1` could have, the
@@ -205,9 +250,11 @@ pub struct RunEnd {
 /// sooner, so it can postpone this proof but not fake it, however long it lasts.
 ///
 /// The comparison covers a segment if every camera has shown this in the last group of the
-/// segment or a later one. If a frame ended before its own pulse could have caused it, or
-/// a reading does not count a pulse whose frames had ended long enough before, that is a
-/// [contradiction](Self::contradiction).
+/// segment or a later one. Lost or repeated deliveries and missing timestamps do not disturb
+/// it: a frame says nothing if its camera may have sent an earlier pulse than that of its
+/// group, or if its time is missing or cannot be true. If a frame ended before its own pulse
+/// could have caused it, or a reading does not count a pulse whose frames had ended long
+/// enough before, that is a [contradiction](Self::contradiction).
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///
@@ -216,15 +263,21 @@ pub struct RunEnd {
 /// - The counter counts the *start* of a pulse. With one that counts the end, a wide pulse
 ///   could give a wrong proof. Measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths
 ///   up to 150 ms.
+/// - The counter shows one pulse at most 10 us later after its start than another one. On the
+///   hardware all pulses but the first were within 3.1 us of an even grid. The first one was
+///   shown about 0.1 ms late, so the time at which it is shown is never used.
 /// - Every reading that can be true is true. One that is too low, such as a repeated old
 ///   value, could give a wrong proof. One that is too high could do so only after the
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
-///   be missing.
-/// - All cameras share one transfer clock.
+///   be missing. A count that rose by more pulses than the rate allows since the reading before
+///   cannot be true.
+/// - All cameras share one transfer clock. A timestamp is true, or it is missing or not later
+///   than the one before.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
 /// - No frame ends sooner after the counter shows its pulse than exposure plus readout less
-///   0.2 ms. On the hardware no frame ended more than 0.1 ms sooner.
+///   0.2 ms, except for the first pulse. On the hardware no frame ended more than 0.1 ms
+///   sooner.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
 ///   not before the program had the last frame of the group. An earlier `began` or a later
@@ -237,7 +290,7 @@ pub struct RunEnd {
 /// - the time from exposure plus readout to the end of the transfer,
 /// - the time until the program had the frames of the group before the reading,
 /// - the time from the reading to the next pulse, and
-/// - 0.2 ms and the tolerances of both clocks, an eighth of the time between receiving the
+/// - 0.21 ms and the tolerances of both clocks, an eighth of the time between receiving the
 ///   group and the reading for that of the host.
 ///
 /// Two things decide whether that ever happens, and both are up to the caller:
@@ -343,7 +396,8 @@ impl PulseRun {
     /// comparison while pulses run has not covered.
     ///
     /// The group is counted and named even if it shows a fault. After a fault the same one
-    /// is returned for every further group.
+    /// is returned for every further group. Such groups prove nothing more, but their frames can
+    /// still show a contradiction.
     ///
     /// # Panics
     ///
@@ -355,10 +409,13 @@ impl PulseRun {
         received: HostNanos,
     ) -> Result<ReceivedGroup, OtherCapture> {
         self.capture.accept(capture)?;
-        let group = CaptureGroups::one(self.capture, self.received);
+        let number = self.received;
+        let group = CaptureGroups::one(self.capture, number);
         self.received += 1;
         let is_first_fault = self.pairing.fault().is_none();
         let mut status = self.pairing.observe(deliveries);
+        // Before a fault ends all proofs, its own frames may still show what is right.
+        self.running.observe(number, deliveries, received);
         if let Err(fault) = &mut status {
             if is_first_fault {
                 self.pairing.trust_only(self.running.frames());
@@ -370,13 +427,6 @@ impl PulseRun {
         }
         for (observed, delivery) in self.observed.iter_mut().zip(deliveries) {
             *observed += u64::from(delivery.is_some());
-        }
-        // A group without a fault has a timestamp for every camera.
-        let ended = deliveries
-            .iter()
-            .map(|frame| Some(frame.as_ref()?.timestamp_ns?.0));
-        if let (Ok(status), Some(ended_ns)) = (&status, ended.collect()) {
-            self.running.observe(status.group, ended_ns, received);
         }
         Ok(ReceivedGroup {
             group,

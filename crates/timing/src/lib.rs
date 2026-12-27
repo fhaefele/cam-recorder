@@ -19,6 +19,7 @@ mod contradiction;
 mod pairing;
 mod pulses;
 mod run;
+mod tolerances;
 mod transport;
 
 pub use applied::{CameraTiming, FrameRate, InvalidTiming, capture_deadline};

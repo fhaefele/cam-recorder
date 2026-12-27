@@ -2,7 +2,10 @@ use std::{fmt, time::Duration};
 
 use cam_recorder_events::HostNanos;
 
-use crate::{CaptureId, Contradiction, FrameRate, OtherCapture};
+use crate::{
+    CaptureId, Contradiction, FrameRate, OtherCapture,
+    tolerances::{COUNTER_SPREAD_NS, at_most, signed_ns},
+};
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
 /// 30001 pulses after 37475 read 1940.
@@ -103,19 +106,30 @@ impl PulseCounter {
         let (last, last_began) = *self.last.get_or_insert((value, began));
         let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
-        // Twice the applied rate leaves room for the time a read itself takes.
-        let possible = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
-        let possible = possible.saturating_add(2);
+        let possible = self.possible(signed_ns(ended, last_began));
         if pulses > possible {
             return Err(PulseCountError::TooManyPulses { pulses, possible });
         }
         self.pulses += pulses;
         self.last = Some((value, began));
-        if possible >= PULSE_COUNT_MODULUS {
+        // A wrap must not go unnoticed even if the generator runs at twice its rate.
+        let most = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
+        if most.saturating_add(2) >= PULSE_COUNT_MODULUS {
             let ambiguous = PulseCountError::AmbiguousGap { elapsed };
             self.uncertain.get_or_insert(ambiguous);
         }
         Ok(())
+    }
+
+    /// The most pulses that the counter can show in a time that the host measured. Every rise
+    /// confirms the reading before it, so more must not be accepted than the rate allows.
+    fn possible(&self, elapsed_ns: i128) -> u64 {
+        let shortest_ns = self.rate.period_ns() - self.rate.drift_ns();
+        let longest_ns = at_most(elapsed_ns.max(0)) + COUNTER_SPREAD_NS;
+        let periods = longest_ns / i128::from(shortest_ns.max(1));
+        // One pulse needs no time, and the first one can be shown right before the second.
+        let more = if self.pulses == 0 { 2 } else { 1 };
+        u64::try_from(periods).map_or(u64::MAX, |periods| periods.saturating_add(more))
     }
 }
 
@@ -168,30 +182,22 @@ pub enum UnsettledReason {
     NoCameras,
 }
 
-impl fmt::Display for UnsettledReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FramesQueued { camera } => {
-                write!(f, "frames of camera {} are still queued", camera + 1)
+impl Unsettled {
+    /// What was not quiet, in words. `names` holds one name per camera.
+    pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
+        match self.reason {
+            UnsettledReason::FramesQueued { camera } => {
+                let name = names[camera].as_ref();
+                format!("frames of camera {name} are still queued")
             }
-            Self::CountsChanged => f.write_str("pulse or frame counts still change"),
-            Self::DifferentCaptures { .. } => {
-                f.write_str("the counts belong to different captures")
+            UnsettledReason::CountsChanged => "pulse or frame counts still change".into(),
+            UnsettledReason::DifferentCaptures { .. } => {
+                "the counts belong to different captures".into()
             }
-            Self::NoCameras => f.write_str("no camera was read"),
+            UnsettledReason::NoCameras => "no camera was read".into(),
         }
     }
-}
 
-impl fmt::Display for Unsettled {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.reason.fmt(f)
-    }
-}
-
-impl std::error::Error for Unsettled {}
-
-impl Unsettled {
     /// Whether both readings belong to this capture.
     pub(crate) fn accepted_by(&self, capture: CaptureId) -> Result<(), OtherCapture> {
         if let UnsettledReason::DifferentCaptures { earlier } = self.reason {
@@ -260,16 +266,17 @@ pub enum Inconclusive {
     NothingToAudit,
 }
 
-impl fmt::Display for Inconclusive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Inconclusive {
+    /// The reason in words. `names` holds one name per camera.
+    pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self {
-            Self::PulseCount(error) => error.fmt(f),
+            Self::PulseCount(error) => error.to_string(),
             Self::FramesNotComparable => {
-                f.write_str("the frame counts do not continue those of the baseline")
+                "the frame counts do not continue those of the baseline".into()
             }
-            Self::Unsettled(reason) => reason.fmt(f),
+            Self::Unsettled(unsettled) => unsettled.summary(names),
             Self::NothingToAudit => {
-                f.write_str("no Frame Trigger was generated, so there is nothing to audit")
+                "no Frame Trigger was generated, so there is nothing to audit".into()
             }
         }
     }
@@ -316,6 +323,7 @@ impl AuditDecision {
                 )
             }
             Self::Inconclusive(reason) => {
+                let reason = reason.summary(names);
                 format!("Frame Triggers and frames could not be compared: {reason}")
             }
             Self::Contradicted(contradiction) => contradiction.reason(names),
@@ -593,7 +601,7 @@ mod tests {
             audit.sample(499, SECOND),
             Err(PulseCountError::TooManyPulses {
                 pulses: 65_535,
-                possible: 402
+                possible: 227
             })
         );
         let mut audit = begin(200.0, quiet(65_535, &[0]));
@@ -689,8 +697,9 @@ mod tests {
 
     #[test]
     fn a_value_that_cannot_be_true_is_left_out() {
-        // Outside of the range, back by some pulses, and more than twice the rate.
-        for wrong in [70_000, 150, 1100] {
+        // Outside of the range, back by some pulses, and one pulse more than fits into the
+        // time with all tolerances.
+        for wrong in [70_000, 150, 200 + 227] {
             let mut audit = begin(200.0, quiet(0, &[0, 0]));
             assert_eq!(audit.sample(200, SECOND), Ok(200));
             assert!(audit.sample(wrong, SECOND).is_err());
@@ -714,7 +723,7 @@ mod tests {
         for pulses in 1..39_000 {
             let error = PulseCountError::TooManyPulses {
                 pulses: 14_537,
-                possible: 4,
+                possible: 2,
             };
             assert_eq!(audit.sample(pulses, reading), Err(error));
         }
@@ -809,7 +818,8 @@ mod tests {
 
     #[test]
     fn every_result_has_a_sentence_for_the_operator() {
-        let names = ["left", "right"];
+        // A name can be the position of another camera.
+        let names = ["2", "1"];
         let run = |end| {
             begin(200.0, quiet(0, &[0, 0]))
                 .finish(end, SECOND)
@@ -821,12 +831,12 @@ mod tests {
         );
         assert_eq!(
             run(Ok(quiet(200, &[199, 201]))),
-            "200 Frame Triggers were generated, but camera left delivered 199 frames \
-             and camera right delivered 201 frames"
+            "200 Frame Triggers were generated, but camera 2 delivered 199 frames \
+             and camera 1 delivered 201 frames"
         );
         assert_eq!(
             run(unsettled(UnsettledReason::FramesQueued { camera: 1 })),
-            "Frame Triggers and frames could not be compared: frames of camera 2 are still queued"
+            "Frame Triggers and frames could not be compared: frames of camera 1 are still queued"
         );
         assert_eq!(
             run(Ok(quiet(0, &[0, 0]))),

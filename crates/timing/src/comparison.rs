@@ -2,11 +2,15 @@ use std::time::Duration;
 
 use cam_recorder_events::HostNanos;
 
-use crate::{CameraTiming, Contradiction, FrameRate, pairing::saturate};
+use crate::{
+    CameraTiming, Contradiction, Delivery, FrameRate,
+    pairing::saturate,
+    tolerances::{COUNTER_SPREAD_NS, at_least, signed_ns},
+};
 
 /// A frame may end this much sooner than exposure and readout after the counter
-/// showed its pulse. This covers the read-back values, the way of the pulse to the
-/// camera and the time until the counter shows the start of a pulse.
+/// showed its pulse, except for the first one. This covers the read-back values, the way of
+/// the pulse to the camera and the time until the counter shows the start of a pulse.
 ///
 /// The width of the pulse does not matter, because the counter counts the start. That was
 /// measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths up to 150 ms.
@@ -20,12 +24,6 @@ use crate::{CameraTiming, Contradiction, FrameRate, pairing::saturate};
 /// 700 Hz and exposures from 0.1 ms to nearly the whole period, no frame ended more than
 /// 0.1 ms sooner than exposure and readout after its pulse.
 const EARLIEST_END_NS: i128 = 200_000;
-
-/// This part of a time that the host measured from a frame to a reading is given up. It
-/// covers a clock that is up to a seventh too fast or a ninth too slow. The kernel lets a
-/// program that sets the clock change its rate by up to 10.05 %. So much tolerance costs
-/// little, because this time is short whenever the comparison is tight.
-const HOST_CLOCK_TOLERANCE: i128 = 8;
 
 /// Part of a period by which readings move from pulse to pulse. The golden ratio
 /// spreads any number of them evenly, so that some come just before a pulse.
@@ -42,8 +40,7 @@ pub(crate) struct RunningComparison {
     period_ns: i128,
     /// Most by which the time between two pulses differs from the period.
     drift_ns: i128,
-    /// Exposure and readout of each camera.
-    frame_ends_ns: Vec<i64>,
+    cameras: Vec<Camera>,
     latest: Option<Transfers>,
     next_pulse: Option<NextPulse>,
     /// The last reading, until a later one shows that the pulses went on.
@@ -52,22 +49,52 @@ pub(crate) struct RunningComparison {
     has_ended: bool,
     /// After a fault only contradictions are looked for.
     has_fault: bool,
-    /// See [`frames`](Self::frames).
-    shown: Vec<u64>,
     /// The first one. Nothing that is shown after it can be trusted.
     contradiction: Option<Contradiction>,
 }
 
-/// The last complete group.
+#[derive(Debug)]
+struct Camera {
+    /// Exposure and readout.
+    frame_end_ns: i64,
+    /// Number of first frames that show one pulse after the other.
+    shown: u64,
+    last_number: Option<u64>,
+    last_end_ns: Option<u64>,
+    /// A frame may show an earlier pulse than its group, or the timestamps cannot be true.
+    is_lost: bool,
+}
+
+impl Camera {
+    /// The end of the transfer of the next frame, if it is known and the frame shows the pulse
+    /// of its group or a later one. Frames come in the order of their pulses, so this only
+    /// needs one new frame in every group. The driver may have lost some in between.
+    fn end_ns(&mut self, delivery: Option<Delivery>) -> Option<u64> {
+        let number = delivery.map(|delivery| delivery.number);
+        let end_ns = delivery.and_then(|delivery| delivery.timestamp_ns);
+        let end_ns = end_ns.map(|end| end.0).filter(|&ns| ns > 0);
+        // No frame counts as the lowest number.
+        self.is_lost |= number <= self.last_number;
+        self.is_lost |= end_ns.is_some() && end_ns <= self.last_end_ns;
+        self.last_number = number;
+        self.last_end_ns = end_ns.or(self.last_end_ns);
+        end_ns.filter(|_| !self.is_lost)
+    }
+}
+
+/// The last group with a frame that says something about its pulse.
 #[derive(Debug)]
 struct Transfers {
     group: u64,
-    ended_ns: Vec<u64>,
+    /// One entry per camera, see [`Camera::end_ns`].
+    ended_ns: Vec<Option<u64>>,
     /// When the program had all frames.
     received: HostNanos,
 }
 
-/// A pulse that had not come yet at a time on the clock of the transfers.
+/// The earliest time on the clock of the transfers at which the counter can have shown a
+/// pulse. It also holds for all others if whole periods are added, because it leaves room for
+/// one that the counter shows sooner than this one.
 #[derive(Clone, Copy, Debug)]
 struct NextPulse {
     number: u64,
@@ -95,13 +122,21 @@ impl RunningComparison {
         Self {
             period_ns: rate.period_ns().into(),
             drift_ns: rate.drift_ns().into(),
-            frame_ends_ns: cameras.iter().map(|camera| camera.frame_end_ns()).collect(),
+            cameras: cameras
+                .iter()
+                .map(|camera| Camera {
+                    frame_end_ns: camera.frame_end_ns(),
+                    shown: 0,
+                    last_number: None,
+                    last_end_ns: None,
+                    is_lost: false,
+                })
+                .collect(),
             latest: None,
             next_pulse: None,
             unconfirmed: None,
             has_ended: false,
             has_fault: false,
-            shown: vec![0; cameras.len()],
             contradiction: None,
         }
     }
@@ -113,13 +148,13 @@ impl RunningComparison {
     }
 
     /// Number of first frames of each camera that show one pulse after the other.
-    pub fn frames(&self) -> &[u64] {
-        &self.shown
+    pub fn frames(&self) -> impl Iterator<Item = u64> + Clone {
+        self.cameras.iter().map(|camera| camera.shown)
     }
 
     /// Groups from the first one in which every camera shows its own pulse.
     pub fn groups(&self) -> u64 {
-        self.shown.iter().copied().min().unwrap_or_default()
+        self.frames().min().unwrap_or_default()
     }
 
     /// Whether there were fewer pulses than groups, or a frame ended before its pulse can
@@ -135,14 +170,21 @@ impl RunningComparison {
         self.has_fault = true;
     }
 
-    /// Adds a group without a fault. `ended_ns` holds the transfer timestamps.
-    pub fn observe(&mut self, group: u64, ended_ns: Vec<u64>, received: HostNanos) {
-        self.latest = Some(Transfers {
-            group,
-            ended_ns,
-            received,
-        });
-        self.compare();
+    /// Adds the next group, also after a fault. Frames that say nothing about their pulse are
+    /// left out.
+    pub fn observe(&mut self, group: u64, deliveries: &[Option<Delivery>], received: HostNanos) {
+        let cameras = self.cameras.iter_mut().zip(deliveries);
+        let ended_ns: Vec<_> = cameras
+            .map(|(camera, &delivery)| camera.end_ns(delivery))
+            .collect();
+        if ended_ns.iter().any(Option::is_some) {
+            self.latest = Some(Transfers {
+                group,
+                ended_ns,
+                received,
+            });
+            self.compare();
+        }
     }
 
     /// Adds a reading that took place between `began` and `ended` and found that many
@@ -151,32 +193,35 @@ impl RunningComparison {
         let Some(latest) = &self.latest else {
             return;
         };
-        let Some(&ended_ns) = latest.ended_ns.iter().max() else {
+        let Some(&ended_ns) = latest.ended_ns.iter().flatten().max() else {
             return;
         };
         // All transfers of the group had ended when the program had its frames.
         let since_ns = signed_ns(began, latest.received);
         let read_ns = i128::from(ended_ns) + at_least(since_ns);
-        // Each of these groups needed a pulse of its own.
-        let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
-        let pulse_ns = cameras.map(|(&ended, &frame_end)| latest_pulse_ns(ended, frame_end));
+        // Each of these groups needed a pulse of its own, and one camera is enough to show it.
+        let cameras = latest.ended_ns.iter().zip(&self.cameras);
+        let pulse_ns = cameras.filter_map(|(&ended_ns, camera)| {
+            Some(latest_pulse_ns(ended_ns?, camera.frame_end_ns))
+        });
         let is_counted = pulse_ns.min().is_some_and(|pulse_ns| pulse_ns <= read_ns);
-        if is_counted && pulses <= latest.group {
+        // The counter shows the first pulse late, maybe only after its frames have ended.
+        if is_counted && pulses <= latest.group && latest.group > 0 {
             let group = latest.group;
             let fewer = Contradiction::FewerPulsesThanGroups { group, pulses };
             self.contradiction.get_or_insert(fewer);
         }
-        if self.has_ended {
+        if self.has_ended || pulses == 0 {
             return;
         }
         let next_pulse = NextPulse {
             number: pulses,
-            not_before_ns: read_ns,
+            not_before_ns: read_ns - COUNTER_SPREAD_NS,
         };
         match self.unconfirmed.take() {
             Some(last) if last.next_pulse.number == pulses => {
                 let pause_ns = at_least(signed_ns(began, last.ended));
-                if pause_ns > self.period_ns + self.drift_ns {
+                if pause_ns > self.period_ns + self.drift_ns + COUNTER_SPREAD_NS {
                     self.has_ended = true;
                     return;
                 }
@@ -210,27 +255,29 @@ impl RunningComparison {
         let Some(latest) = &self.latest else {
             return;
         };
-        // Frames come in the order of their pulses, so a frame shows the pulse of its
-        // group or, if its camera has skipped any, at least the next one.
+        // A frame shows the pulse of its group or, if its camera has skipped any, at least the
+        // next one.
         let (Some(own_ns), Some(next_ns)) = (
             self.not_before_ns(latest.group),
             self.not_before_ns(latest.group + 1),
         ) else {
             return;
         };
-        let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
-        let cameras = self.shown.iter_mut().zip(cameras).enumerate();
-        for (camera, (shown, (&ended_ns, &frame_end_ns))) in cameras {
-            let latest_pulse_ns = latest_pulse_ns(ended_ns, frame_end_ns);
+        let cameras = self.cameras.iter_mut().zip(&latest.ended_ns);
+        for (index, (camera, &ended_ns)) in cameras.enumerate() {
+            let Some(ended_ns) = ended_ns else {
+                continue;
+            };
+            let latest_pulse_ns = latest_pulse_ns(ended_ns, camera.frame_end_ns);
             if latest_pulse_ns < own_ns {
                 let early = Contradiction::FrameBeforePulse {
-                    camera,
+                    camera: index,
                     group: latest.group,
                     early_ns: saturate(own_ns - latest_pulse_ns),
                 };
                 self.contradiction.get_or_insert(early);
             } else if !self.has_fault && latest_pulse_ns < next_ns {
-                *shown = latest.group + 1;
+                camera.shown = latest.group + 1;
             }
         }
     }
@@ -241,18 +288,10 @@ fn latest_pulse_ns(ended_ns: u64, frame_end_ns: i64) -> i128 {
     i128::from(ended_ns) - i128::from(frame_end_ns) + EARLIEST_END_NS
 }
 
-/// The least time on the clock of the transfers if the host measured this one. Both
-/// times and the tolerance are rounded to 1 ns.
-const fn at_least(host_ns: i128) -> i128 {
-    host_ns - host_ns.abs() / HOST_CLOCK_TOLERANCE - 2
-}
-
-fn signed_ns(time: HostNanos, reference: HostNanos) -> i128 {
-    i128::from(time.0) - i128::from(reference.0)
-}
-
 #[cfg(test)]
 mod tests {
+    use cam_recorder_events::DeviceNanos;
+
     use super::*;
 
     #[test]
@@ -267,7 +306,11 @@ mod tests {
         let mut shown = Vec::new();
         for group in 0..20 {
             let ended_ns = pulse_ns(group) + 2 * MS;
-            comparison.observe(group, vec![ended_ns], host(ended_ns));
+            let delivery = Delivery {
+                number: group,
+                timestamp_ns: Some(DeviceNanos(ended_ns + 1)),
+            };
+            comparison.observe(group, &[Some(delivery)], host(ended_ns));
             let next_ns = pulse_ns(group + 1);
             for read_ns in [ended_ns + MS, next_ns - 1000] {
                 comparison.read(group + 1, host(read_ns), host(read_ns));

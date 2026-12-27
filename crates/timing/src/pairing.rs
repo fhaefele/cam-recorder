@@ -49,9 +49,9 @@ pub enum PairingFaultCause {
     DifferentFrameTriggers {
         cameras: Vec<usize>,
     },
-    /// All cameras are late and may have moved by the same number of pulses, or a
-    /// camera was late and an incomplete group ends the run before the reason is
-    /// known.
+    /// All cameras are late and may have moved by the same number of pulses, which can also be
+    /// if the last frame of some has no usable timestamp. Or a camera was late and an
+    /// incomplete group ends the run before the reason is known.
     UnexplainedInterval,
     /// A frame arrived before its pulse could have caused it, so the expected
     /// time was wrong. That can have any camera as its origin, and nothing that
@@ -84,7 +84,7 @@ pub struct FrameEvidence {
     pub lag_ns: Option<i64>,
     /// The frame is known to show the pulse of its group. `false` also covers frames
     /// about which nothing is known, which are all while settling. It needs the comparison
-    /// with the pulse counter for all earlier frames of the camera.
+    /// with the pulse counter for this frame or a later one of the camera.
     pub on_time: bool,
 }
 
@@ -399,14 +399,14 @@ impl PairingMonitor {
         self.fault.as_ref()
     }
 
-    /// Takes the word of the timestamps back that a frame shows the pulse of its group, if
-    /// one before it from the same camera has not been compared. `shown` holds the number
-    /// of first frames of each camera that have.
-    pub(crate) fn trust_only(&mut self, shown: &[u64]) {
+    /// Takes the word of the timestamps back that a frame shows the pulse of its group, unless
+    /// the comparison has shown it too. `shown` holds the number of first frames of each camera
+    /// for which it has.
+    pub(crate) fn trust_only(&mut self, shown: impl Iterator<Item = u64> + Clone) {
         let groups = self.fault.iter_mut().flat_map(|fault| &mut fault.groups);
         for group in groups {
-            for (frame, &shown) in group.frames.iter_mut().zip(shown) {
-                frame.on_time &= shown >= group.group;
+            for (frame, shown) in group.frames.iter_mut().zip(shown.clone()) {
+                frame.on_time &= shown > group.group;
             }
         }
     }
@@ -570,15 +570,19 @@ impl PairingMonitor {
             .collect();
         if !cameras.is_empty() {
             // All cameras may have skipped the same pulses if one number fits them all. A
-            // camera that is only delayed may be further behind.
-            let all_late =
-                (0..runs.len()).all(|camera| group.position(camera) == Some(Position::Late));
-            let late = || runs.iter().flatten();
-            let least = late()
-                .filter(is_skip)
-                .map(|run| *run.periods_behind.start());
-            let most = late().map(|run| *run.periods_behind.end());
-            let together = all_late && least.max() <= most.min();
+            // camera that is only delayed may be further behind, and one whose last frame says
+            // nothing may have skipped any number.
+            let has_kept_up = |camera| {
+                let position = group.position(camera);
+                matches!(position, Some(Position::OnTime | Position::Early))
+            };
+            let is_known = |camera| group.position(camera).is_some();
+            let least = runs.iter().flatten().filter(is_skip);
+            let least = least.map(|run| *run.periods_behind.start());
+            let known = (0..runs.len()).filter(|&camera| is_known(camera));
+            let most =
+                known.filter_map(|camera| Some(*runs[camera].as_ref()?.periods_behind.end()));
+            let together = !(0..runs.len()).any(has_kept_up) && least.max() <= most.min();
             return Some(if together {
                 PairingFaultCause::UnexplainedInterval
             } else {
