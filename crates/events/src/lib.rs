@@ -47,13 +47,13 @@
 //!    that the lines before it lead to, not those of the moment at which
 //!    something happened. Only an event about a recording keeps the
 //!    `configuration_revision` and the `capture_acquisition_index` of its
-//!    request, and a rejected request can have older settings, but not later
-//!    ones. So a thread sets both and queues the event in one step, under one
-//!    lock, and in the same order for the log and for [`RecordStatus`].
+//!    request, and a rejected request can have settings that were applied before.
+//!    So a thread sets both and queues the event in one step, under one lock, and
+//!    in the same order for the log and for [`RecordStatus`].
 //! 3. `startup` comes before the accepted requests of its acquisition. After a
 //!    recovery it has the same cameras and the same window as before.
-//!    `hardware-configuration` has exactly the cameras of the settings. Every
-//!    window is one that a `SegmentWindow` can have.
+//!    `hardware-configuration` has exactly the cameras of the settings, which name
+//!    each camera once. Every window is one that a `SegmentWindow` can have.
 //! 4. `configuration-applied` comes after `startup`, and after a recovery also
 //!    after `recovery-complete`. It comes after the accepted requests with older
 //!    settings and before those with its own, and the revisions rise.
@@ -63,7 +63,9 @@
 //!    `hardware-configuration`, `acknowledgement-startup`, `camera-timing`,
 //!    `integrity-counters`, `configuration-applied`, the accepted requests,
 //!    `recovery-history-ready`, `recovery-complete` and all faults. It repeats the
-//!    faults of its acquisition.
+//!    faults of its acquisition. A `lifecycle` hardware-ready, armed,
+//!    capturing_post, writer_busy or frame-triggers-stopped and an eligible
+//!    `trigger-eligibility` can come at any time, but only if a camera was opened.
 //!
 //! A recording:
 //!
@@ -103,8 +105,9 @@
 //!     `acquisition-stopped` comes before `recovery-acquisition-stopped`.
 //!     `recovery-retry` comes after the `front-gpio-startup` of the attempt that
 //!     it ends, and before the `recovery-complete` or `recovery-cancelled` of its
-//!     recovery. After a new fault, all steps come again, after those that the
-//!     recovery before it still writes.
+//!     recovery. An attempt that ends like that has no `startup`. After a new
+//!     fault, all steps come again, after those that the recovery before it still
+//!     writes.
 //! 14. `recovery-cancelled` comes only after `recovery-started`, as the last step
 //!     of a recovery that is not complete. The session has failed if the reason is
 //!     not the operator, or if the operator stops it after a fault and before the

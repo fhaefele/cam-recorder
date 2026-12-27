@@ -794,6 +794,54 @@ fn a_recording_from_other_cameras_than_configured_is_not_proven_valid() {
     }
 }
 
+/// An event that comes in the wrong acquisition still tells about its own.
+#[test]
+fn late_hardware_disputes_the_recordings_of_its_own_acquisition() {
+    let mut recorder = Recorder::new();
+    recorder.open();
+    recorder.accept();
+    recorder.capture(true);
+    recorder.finish(None);
+    recorder.recover();
+    let other = json!({"acquisition_index": 1, "camera_ids": ["SYN-LEFT", "SYN-TOP"]});
+    recorder.emit("hardware-configuration", other);
+    recorder.accept();
+    let (summary, errors) = totals(&events(&recorder.stop().log()));
+    assert_eq!(summary["saved_valid"], 1);
+    assert!(
+        errors.contains("clip-000001.h5: not proven valid"),
+        "{errors}"
+    );
+    assert!(!errors.contains("clip-000002.h5: "), "{errors}");
+}
+
+#[test]
+fn settings_that_cannot_apply_prove_no_recording() {
+    // In a recovery that needs more frames, or with two sections for one camera.
+    let mut early = Recorder::new();
+    early.open();
+    early.fail();
+    early.restart();
+    early.emit_startup();
+    early.emit_settings([0, 1]);
+    let history = early.history();
+    early.emit("recovery-history-ready", history.clone());
+    early.emit("recovery-complete", history);
+    let mut twice = Recorder::new();
+    twice.open();
+    let place = twice.place("startup");
+    twice.events[place]["resolved_configuration"]["camera3"] = json!({"hardware_id": "SYN-LEFT"});
+    for mut recorder in [early, twice] {
+        recorder.accept();
+        let (summary, errors) = totals(&events(&recorder.stop().log()));
+        assert_eq!(summary["saved_valid"], 0);
+        assert!(
+            errors.contains("clip-000001.h5: not proven valid"),
+            "{errors}"
+        );
+    }
+}
+
 #[test]
 fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
     // The writer never said what became of the first one.

@@ -185,12 +185,17 @@ const RULES: &[Rule] = &[
     // The sessions keep it.
     Rule {
         number: 3,
-        text: "`hardware-configuration` has exactly the cameras of the settings.",
+        text: "`hardware-configuration` has exactly the cameras of the settings,",
         orders: None,
     },
     Rule {
         number: 5,
         text: "It repeats the faults of its acquisition.",
+        orders: None,
+    },
+    Rule {
+        number: 5,
+        text: "can come at any time, but only if a camera was opened.",
         orders: None,
     },
     Rule {
@@ -309,6 +314,12 @@ const RULES: &[Rule] = &[
                 && second.is(&["recovery-complete", "recovery-cancelled"])
                 && first.acquisition <= second.acquisition
         }),
+    },
+    // The sessions keep it.
+    Rule {
+        number: 13,
+        text: "An attempt that ends like that has no `startup`.",
+        orders: None,
     },
     Rule {
         number: 13,

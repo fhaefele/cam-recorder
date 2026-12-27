@@ -947,6 +947,37 @@ fn a_session_that_lacks_a_proof_is_no_success() {
     rejected.reject();
     let rejected = set(rejected, "request", "configuration_revision", json!(1));
 
+    // The revisions go from 0 to 2.
+    let mut never_applied = opened();
+    never_applied.emit_settings([20, 30]);
+    never_applied.reject();
+    let mut never_applied = never_applied.stop();
+    for event in &mut never_applied.events {
+        if event["configuration_revision"] == 1 && event["event"] != "request" {
+            event["configuration_revision"] = json!(2);
+        }
+    }
+
+    let mut section_twice = opened();
+    let place = section_twice.place("startup");
+    section_twice.events[place]["resolved_configuration"]["camera3"] =
+        json!({"hardware_id": "SYN-LEFT"});
+    section_twice.accept();
+
+    // They say that a camera was opened, and nothing says that its acquisition ended.
+    let not_stopped = |name: &str, facts: Value| {
+        let mut recorder = Recorder::new();
+        recorder.emit(name, facts);
+        recorder.end(json!({}))
+    };
+
+    let mut two_startups = opened();
+    two_startups.fail();
+    two_startups.restart();
+    two_startups.emit_startup();
+    two_startups.emit("recovery-retry", json!({}));
+    two_startups.open();
+
     for (reason, session) in [
         ("one camera twice", same_camera.stop()),
         ("a fault ended the recovery", recovered.stop()),
@@ -972,6 +1003,21 @@ fn a_session_that_lacks_a_proof_is_no_success() {
         ("no frame after the trigger", window([200, 0]).stop()),
         ("too many frames", window([0, 100_001]).stop()),
         ("later settings", rejected.stop()),
+        ("settings that never were", never_applied),
+        ("a camera with two sections", section_twice.stop()),
+        (
+            "ready and not stopped",
+            not_stopped("lifecycle", json!({"state": "hardware-ready"})),
+        ),
+        (
+            "triggers stopped and nothing else",
+            not_stopped("lifecycle", json!({"state": "frame-triggers-stopped"})),
+        ),
+        (
+            "eligible and not stopped",
+            not_stopped("trigger-eligibility", json!({"eligible": true})),
+        ),
+        ("two startups of one acquisition", two_startups.stop()),
     ] {
         assert_eq!(judge_log(&session.events), None, "{reason}");
         let events: Vec<_> = session.events.iter().filter_map(read).collect();
@@ -981,6 +1027,23 @@ fn a_session_that_lacks_a_proof_is_no_success() {
         judge_log(&window([0, 100_000]).stop().events),
         Some(Outcome::Ok)
     );
+}
+
+/// Another thread can tell the operator later what the cameras did.
+#[test]
+fn a_late_notice_that_cameras_were_used_is_no_harm() {
+    for (name, facts) in [
+        ("lifecycle", json!({"state": "hardware-ready"})),
+        ("lifecycle", json!({"state": "armed"})),
+        ("trigger-eligibility", json!({"eligible": true})),
+    ] {
+        let mut recorder = Recorder::new();
+        recorder.open();
+        recorder.close(false);
+        recorder.emit(name, facts);
+        let events = recorder.end_closed().events;
+        assert_eq!(judge_log(&events), Some(Outcome::Ok), "{name}");
+    }
 }
 
 /// The hardware can list its cameras in any order.
