@@ -160,9 +160,13 @@ impl Rig {
     }
 
     pub fn starting_as(run: RunId) -> (Self, CameraAction) {
+        Self::starting_with(run, limits())
+    }
+
+    pub fn starting_with(run: RunId, limits: Limits) -> (Self, CameraAction) {
         let requested = session();
         let (tuning, action) =
-            Tuning::new(run, requested.clone(), &trial(&requested), limits()).unwrap();
+            Tuning::new(run, requested.clone(), &trial(&requested), limits).unwrap();
         let rig = Self {
             tuning,
             lease: Lease { run, number: 0 },
@@ -318,6 +322,7 @@ pub fn end_with(tuning: &mut Tuning, action: &Action, requested: &RequestedSessi
     match action {
         Action::Cameras(CameraAction { id, .. }) => {
             assert_eq!(tuning.configured(*id, Ok(trial.clone())), None);
+            assert_eq!(tuning.preview_started(*id, Ok(())), None);
             assert_eq!(tuning.committed(*id, Ok(1000)), Committed::Ignored);
             tuning.resumed(*id, Ok(()));
             tuning.waiting_for_input(*id);

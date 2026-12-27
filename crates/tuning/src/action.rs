@@ -5,6 +5,7 @@
 //! called, a [`LastingAction`] always has to be reported.
 
 use cam_recorder_config::{AppliedSession, RequestedSession};
+use cam_recorder_model::CameraName;
 
 pub use cam_recorder_model::RunId;
 
@@ -58,6 +59,12 @@ pub enum CameraTask {
     /// everything back and call [`configured`](crate::Tuning::configured). The images
     /// stay stopped.
     Configure(Box<RequestedSession>),
+    /// Start live images with these verified temporary settings. Show the
+    /// whole sensor of `camera` and call [`preview_started`](crate::Tuning::preview_started).
+    Preview {
+        camera: CameraName,
+        settings: Box<AppliedSession>,
+    },
     /// Store these settings as a new file in the run directory, start live images with
     /// them and call [`committed`](crate::Tuning::committed).
     Commit(Box<Revision>),

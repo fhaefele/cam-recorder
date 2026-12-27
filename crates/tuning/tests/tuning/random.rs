@@ -125,6 +125,8 @@ fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
         4 => Just(Request::Unlock),
         4 => values,
+        2 => Just(Request::EditRegion(Camera2)),
+        2 => Just(Request::EndRegionEdit),
         6 => Just(Request::Apply),
         4 => Just(Request::Lock),
         2 => Just(Request::Discard),
@@ -601,6 +603,11 @@ impl World {
                 }
                 next.or(self.behind.take())
             }
+            CameraTask::Preview { settings, .. } => {
+                assert_eq!(self.hardware, Some(settings.tuned_values()));
+                let result = works.then_some(()).ok_or_else(|| "no preview".to_owned());
+                tuning.preview_started(action.id, result)
+            }
             CameraTask::Commit(revision) => {
                 // Sometimes the next numbers are taken already.
                 let stored = works.then_some(revision.number + self.now as u32 % 3);
@@ -686,6 +693,9 @@ impl World {
         self.step(Step::TakeOver(0, 0));
         if self.status.phase != Phase::Unlocked {
             self.request(Request::Unlock);
+        }
+        if matches!(self.status.cameras, CameraState::Previewing(_)) {
+            self.request(Request::EndRegionEdit);
         }
         self.request(Request::Discard);
         if self.status.cameras != CameraState::Verified {
