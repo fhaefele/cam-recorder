@@ -291,6 +291,7 @@ export class FocusPanel {
   end(event) {
     if (event.pointerId !== this.drag?.event.pointerId) return;
     this.move(event);
+    if (!this.drag) return; // A resize can cancel the drag during the final move.
     const {original, region} = this.drag;
     this.stopDrag();
     if (region.join() !== original.join()) this.change(region);

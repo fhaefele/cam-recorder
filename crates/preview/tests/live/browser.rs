@@ -962,6 +962,26 @@ fn focus_box_tracks_stored_pixels_in_fit_and_native_views() {
     tab.wait_for(ready);
     assert_eq!(region(), saved);
 
+    // A resize can also be detected by the last move inside pointerup,
+    // before ResizeObserver has run.
+    tab.run(
+        "document.querySelector('.focus-box').addEventListener('pointerup', () => {
+           const canvas = document.querySelector('.card[data-selected] canvas');
+           canvas.style.width = '48px';
+           canvas.style.height = '80px';
+         }, {capture:true, once:true}); 0",
+    );
+    let center = tab.run(
+        "(() => {
+           const rect = document.querySelector('.focus-box').getBoundingClientRect();
+           return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+         })()",
+    );
+    let [x, y] = [0, 1].map(|i: usize| center[i].as_f64().unwrap());
+    tab.drag([x, y], [x + 4.0, y + 3.0]);
+    tab.wait_for(ready);
+    assert_eq!(region(), saved);
+
     tab.click("#fit");
     tab.click(".card:nth-child(2) .view");
     tab.wait_for(ready);
