@@ -179,7 +179,12 @@ impl Installation {
                 Ok(Order::Newer) => false,
                 Ok(Order::Older) => true,
                 // Whoever names a release gets it even if GitHub cannot compare it.
-                _ if matches!(wanted, Wanted::Version(_)) => false,
+                _ if matches!(wanted, Wanted::Version(_)) => {
+                    return Ok(Found::Other {
+                        note: Some(may_be_older(&build.commit, old_commit)),
+                        build,
+                    });
+                }
                 Ok(Order::Diverged) => {
                     let advice = match channel {
                         Channel::Main => {
@@ -396,15 +401,18 @@ fn replaces_newer(new: &str, before: &str) -> String {
     format!("{new} is older than version {before}, which it replaces")
 }
 
+fn may_be_older(new: &str, old: &str) -> String {
+    format!("commit {} replaces {old} and may be older", &new[..12])
+}
+
 /// Files can be installed offline, so only their version numbers tell the order.
 pub(super) fn older_note(new: &Manifest, before: &str) -> Option<String> {
     let (version, commit) = parts_of_name(before);
     match precedence(&new.version, version)? {
         Ordering::Less => Some(replaces_newer(&format!("version {}", new.version), before)),
-        Ordering::Equal if !new.commit.starts_with(commit) => Some(format!(
-            "commit {} replaces {commit} of the same version and may be older",
-            &new.commit[..12]
-        )),
+        Ordering::Equal if !new.commit.starts_with(commit) => {
+            Some(may_be_older(&new.commit, commit))
+        }
         _ => None,
     }
 }

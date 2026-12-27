@@ -910,6 +910,20 @@ printf 200
 }
 
 #[test]
+fn a_named_release_may_be_older_when_the_commits_cannot_be_compared() {
+    let scene = Scene::with_old();
+    offer_release(&scene, OLD, &commit(NEW));
+    let plan = scene
+        .installation()
+        .plan_update(Some(OLD.to_owned()), &Options::default())
+        .unwrap();
+    assert!(
+        plan.iter().any(|line| line.contains("may be older")),
+        "{plan:?}"
+    );
+}
+
+#[test]
 fn a_named_older_release_is_announced_without_a_comparison() {
     let scene = Scene::new();
     let installation = scene.installation();
