@@ -1,7 +1,10 @@
 //! What a call has to do: which build it wants, how that relates to the installed
 //! version, and whether the installed one has everything that is wanted.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cmp::Ordering,
+    path::{Path, PathBuf},
+};
 
 use semver::Version as Semver;
 
@@ -93,8 +96,16 @@ impl Installation {
         before: Option<&str>,
     ) -> Result<Decision, Error> {
         let settings = self.chosen_settings(options)?;
+        let installed = self.installed(before)?;
+        let before = match installed.as_slice() {
+            [] => None,
+            [only] => Some(only.as_str()),
+            _ if matches!(wanted, Wanted::Version(_)) => None,
+            _ => return Err(super::ambiguous_version()),
+        };
         let (build, reason) = match self.find(github, wanted, &settings, before)? {
             Found::Other { build, note } => {
+                build.check_available(&self.computer)?;
                 return Ok(Decision::Install {
                     build,
                     problem: None,
@@ -118,6 +129,7 @@ impl Installation {
                         self.build_of(github, &version, channel)?
                     }
                 };
+                build.check_available(&self.computer)?;
                 Ok(Decision::Install {
                     note: Some(format!(
                         "{} was installed again, because {problem}",
@@ -156,26 +168,44 @@ impl Installation {
         if build.commit.starts_with(old_commit) {
             return Ok(Found::Installed(build));
         }
-        let is_lower = build
+        let order = build
             .version
             .as_deref()
-            .is_some_and(|new| is_lower(new, old_version));
-        let is_older = is_lower
-            || match github.order(&build.commit, old_commit) {
+            .and_then(|new| precedence(new, old_version));
+        let is_older = match order {
+            Some(Ordering::Less) => true,
+            Some(Ordering::Greater) => false,
+            _ => match github.order(&build.commit, old_commit) {
                 Ok(Order::Newer) => false,
                 Ok(Order::Older) => true,
-                Ok(Order::Unrelated) if channel == Channel::Stable => false,
-                Ok(Order::Unrelated) => {
+                // Whoever names a release gets it even if GitHub cannot compare it.
+                _ if matches!(wanted, Wanted::Version(_)) => {
+                    return Ok(Found::Other {
+                        note: Some(may_be_older(&build.commit, old_commit)),
+                        build,
+                    });
+                }
+                Ok(Order::Diverged) => {
+                    let advice = match channel {
+                        Channel::Main => {
+                            "Uninstall first to change to the main branch, or install from a file"
+                        }
+                        Channel::Stable => "Name a release with --version or install from a file",
+                    };
                     return Err(Error::Choice(format!(
-                        "the installed commit {old_commit} is not part of the main branch, so \
-                         nothing can be said about what is newer. Uninstall first to change to \
-                         the main branch"
+                        "the history of {} has diverged from {old_commit}. {advice}",
+                        build.name()
                     )));
                 }
-                // Whoever names a version gets it anyway.
-                Err(_) if matches!(wanted, Wanted::Version(_)) => false,
+                Ok(Order::Unknown) => {
+                    return Err(Error::Choice(format!(
+                        "GitHub cannot compare {} with {old_commit}. Try again or name a release with --version",
+                        build.name()
+                    )));
+                }
                 Err(error) => return Err(error),
-            };
+            },
+        };
         Ok(match wanted {
             Wanted::Version(_) => Found::Other {
                 note: is_older.then(|| replaces_newer(&build.name(), name)),
@@ -330,7 +360,11 @@ impl Installation {
         options: &Options,
     ) -> Vec<ShellSetup> {
         let mut setups = options.shells.clone();
-        let is_moved = saved.is_some_and(|saved| saved.commands != settings.commands);
+        let is_moved = saved.is_some_and(|saved| saved.commands != settings.commands)
+            || settings
+                .previous_commands
+                .as_ref()
+                .is_some_and(|old| *old != settings.commands);
         for block in &settings.shells {
             let old = block.setup();
             match setups.iter_mut().find(|setup| setup.shell == old.shell) {
@@ -367,13 +401,26 @@ fn replaces_newer(new: &str, before: &str) -> String {
     format!("{new} is older than version {before}, which it replaces")
 }
 
-/// Says that a file has an older version than the installed one, as far as the numbers
-/// tell.
-pub(super) fn older_note(new: &str, before: &str) -> Option<String> {
-    is_lower(new, parts_of_name(before).0)
-        .then(|| replaces_newer(&format!("version {new}"), before))
+fn may_be_older(new: &str, old: &str) -> String {
+    format!("commit {} replaces {old} and may be older", &new[..12])
 }
 
-fn is_lower(new: &str, old: &str) -> bool {
-    matches!((Semver::parse(new), Semver::parse(old)), (Ok(new), Ok(old)) if new < old)
+/// Files can be installed offline, so only their version numbers tell the order.
+pub(super) fn older_note(new: &Manifest, before: &str) -> Option<String> {
+    let (version, commit) = parts_of_name(before);
+    match precedence(&new.version, version)? {
+        Ordering::Less => Some(replaces_newer(&format!("version {}", new.version), before)),
+        Ordering::Equal if !new.commit.starts_with(commit) => {
+            Some(may_be_older(&new.commit, commit))
+        }
+        _ => None,
+    }
+}
+
+fn precedence(new: &str, old: &str) -> Option<Ordering> {
+    Some(
+        Semver::parse(new)
+            .ok()?
+            .cmp_precedence(&Semver::parse(old).ok()?),
+    )
 }

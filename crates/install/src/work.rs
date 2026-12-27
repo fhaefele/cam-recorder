@@ -74,6 +74,7 @@ fn is_own(path: &Path) -> bool {
     is_directory(path)
         && (read_text(&mark).is_ok_and(|text| text == MARK_TEXT.as_bytes())
             // It was killed before it could write that.
-            || is_incomplete(&mark)
-            || path.read_dir().is_ok_and(|mut entries| entries.next().is_none()))
+            || path.read_dir().is_ok_and(|mut entries| entries.all(|entry| {
+                entry.is_ok_and(|entry| entry.file_name() == MARK && is_incomplete(&mark))
+            })))
 }
