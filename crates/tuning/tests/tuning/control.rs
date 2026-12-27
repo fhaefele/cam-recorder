@@ -359,6 +359,43 @@ fn settings_that_are_too_fast_are_taken_back_and_a_suggestion_helps() {
 }
 
 #[test]
+fn a_conflict_is_forgotten_when_the_old_settings_are_confirmed() {
+    let slow = |trial: &mut Trial| report(trial, Camera2).speed.link_hz = 50.0;
+    // The current settings are applied again, because those of the cameras are unknown.
+    let rejected = || {
+        let mut rig = Rig::unlocked();
+        let recovery = rig.lose();
+        let silent = Trial::unknown("no camera");
+        assert_eq!(rig.tuning.recovered(recovery, &silent), None);
+        let configure = rig.begin(Request::Apply);
+        let restore = rig.configure(configure, slow).unwrap();
+        assert!(rig.tuning.status().conflict.is_some());
+        (rig, restore)
+    };
+    let (mut rig, restore) = rejected();
+    let resume = rig.configure(restore, |_| ()).unwrap();
+    rig.tuning.resumed(resume.id, Ok(()));
+    let status = rig.tuning.status();
+    assert_eq!(status.cameras, CameraState::Verified);
+    assert_eq!((status.draft, status.conflict), (status.applied, None));
+
+    // Or after a fault. If the cameras are still slow, the conflict stays.
+    let (mut rig, restore) = rejected();
+    assert_eq!(rig.configure(restore, slow), None);
+    assert!(rig.tuning.status().conflict.is_some());
+    let recovery = rig.lose();
+    assert!(rig.recover(recovery).is_some());
+    assert_eq!(rig.tuning.status().conflict, None);
+
+    // This proves nothing about other settings.
+    let mut rig = rig_with_change();
+    let configure = rig.begin(Request::Apply);
+    let restore = rig.configure(configure, slow).unwrap();
+    assert_restored(&mut rig, restore);
+    assert!(rig.tuning.status().conflict.is_some());
+}
+
+#[test]
 fn a_lower_rate_is_lower_than_the_requested_one_although_the_board_rounds_up() {
     let mut rig = rig_with_change();
     let configure = rig.begin(Request::Apply);

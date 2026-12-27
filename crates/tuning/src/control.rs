@@ -746,11 +746,16 @@ impl Tuning {
         }
     }
 
-    /// Whether the cameras confirm the settings of the current revision.
-    fn check_current(&self, trial: &Trial) -> Result<(), String> {
+    /// Whether the cameras confirm the settings of the current revision. If so, an older
+    /// attempt that says that these cannot work is out of date.
+    fn check_current(&mut self, trial: &Trial) -> Result<(), String> {
         let applied = judge(&self.current.requested, trial, &self.limits)
             .map_err(|rejected| rejected.to_string())?;
         if applied.has_same_settings(&self.current.applied) {
+            let is_disproved = |(tried, _): &mut (RequestedSession, Conflict)| {
+                changes(&self.current.applied, tried).is_empty()
+            };
+            self.tried.take_if(is_disproved);
             return Ok(());
         }
         Err(format!(
