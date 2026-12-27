@@ -200,6 +200,9 @@ fn without_an_alignment_the_reason_is_shown_and_the_recorded_order_is_a_choice()
         true
     );
 
+    browser.click("#try-again");
+    browser.wait_for("!document.querySelector('#try-again').disabled");
+    status(&mut browser, "Nothing is shown");
     browser.click("#show-recorded");
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
     let expected = "Recorded positions · diagnostic";
@@ -771,6 +774,27 @@ fn nothing_comes_from_elsewhere_and_nothing_is_out_of_reach() {
             assert_eq!(browser.run(hidden), json!([]), "{width} {layout}");
         }
     }
+}
+
+/// Copying a session can bring the recording first and the log later.
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_log_that_arrives_later_can_be_used_without_a_reload() {
+    let recording = Recording::simple(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let url = serve(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    });
+    let mut browser = Chromium::start();
+    browser.open(&url);
+    status(&mut browser, "Nothing is shown");
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    browser.click("#try-again");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
 }
 
 /// Somebody looks at the tab again before it knows its recording.

@@ -127,7 +127,7 @@ main { grid-area: main; position: relative; min-width: 0; overflow: auto; paddin
   text-align: center;
 }
 #notice p { max-width: 62ch; overflow-wrap: anywhere; }
-#show-recorded { padding: 8px 14px; }
+#notice button { padding: 8px 14px; }
 
 #stage { display: grid; gap: var(--gap); height: 100%; }
 #stage[data-layout="grid"] { grid-auto-rows: minmax(220px, 1fr); }

@@ -120,6 +120,21 @@ async function changeOrder(order) {
   if (problem) complain(`Cannot change playback alignment: ${problem.message}`);
 }
 
+/** The log of the session can have been copied since. */
+async function tryAgain() {
+  const {collection_id, recording_id} = recording;
+  const isStillNeeded = () => recording.recording_id === recording_id && playhead.source === null;
+  $('try-again').disabled = true;
+  try {
+    const again = await getJson('/api/recording', {collection_id, recording_id});
+    if (isStillNeeded()) openRecording(again);
+  } catch (problem) {
+    if (isStillNeeded()) complain(`Cannot open recording: ${problem.message}`);
+    collection.refresh();
+  }
+  $('try-again').disabled = false;
+}
+
 /** Everything about the recording but the position. */
 function showRecording() {
   const order = playhead.source?.order ?? null;
@@ -222,6 +237,7 @@ $('fps').addEventListener('input', event => {
   const rate = event.target.valueAsNumber;
   if (event.target.validity.valid && rate) playhead.setRate(rate);
 });
+$('try-again').addEventListener('click', tryAgain);
 $('show-recorded').addEventListener('click', () => changeOrder('recorded'));
 $('align').addEventListener('change', event => changeOrder(event.target.checked ? 'timestamps' : 'recorded'));
 $('hdr-level').addEventListener('input', () => { $('hdr').checked = true; });
