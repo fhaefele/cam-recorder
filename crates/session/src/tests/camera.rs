@@ -893,9 +893,7 @@ impl Cameras {
                 errors.insert(self.names[camera], Ok(rises));
             }
         }
-        if !errors.is_empty() {
-            self.send(now + 300_000, CameraEvent::LinkErrors(errors));
-        }
+        self.send(now + 300_000, CameraEvent::LinkErrors(errors));
         true
     }
 }
