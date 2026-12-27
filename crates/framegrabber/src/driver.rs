@@ -171,6 +171,7 @@ impl<I: Installation> Driver<I> {
                 &applied,
                 hardware.frame_rate_hz,
             )?;
+            opened.warnings.extend(slow_link(name, &facts));
             opened.cameras.insert(name, facts);
             let hardware_id = camera.request.hardware_id.clone();
             opened.applied.cameras.insert(hardware_id, applied);
@@ -328,6 +329,14 @@ fn inspect(
         highest_transfer_rate_hz: limits.link_hz,
         // A camera without this setting works as well.
         link: link.map_err(|error| channels.error(error)),
+    })
+}
+
+/// The camera works also with a slower link, but it can carry fewer images.
+fn slow_link(name: CameraName, facts: &CameraFacts) -> Option<String> {
+    let link = facts.link.as_ref().ok()?;
+    (!link.starts_with("CXP12_")).then(|| {
+        format!("{name} is connected with {link}, which is not CXP-12, check its cable and plugs")
     })
 }
 

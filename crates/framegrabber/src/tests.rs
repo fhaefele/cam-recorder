@@ -334,6 +334,20 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
 }
 
 #[test]
+fn a_camera_link_that_is_slower_than_it_could_be_is_a_warning() {
+    let fake = Fake::new(&SERIALS);
+    fake.put(1, p::LINK_CONFIGURATION_STATUS, "CXP6_X1".to_owned());
+    let (_, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
+    let [warning] = &opened.warnings[..] else {
+        panic!("{:?}", opened.warnings);
+    };
+    assert!(
+        warning.starts_with("camera2 is connected with CXP6_X1"),
+        "{warning}"
+    );
+}
+
+#[test]
 fn a_board_that_was_not_opened_reports_what_is_known_of_its_outputs() {
     let cause = Error::MissingCameras {
         missing: vec!["10001".to_owned()],
