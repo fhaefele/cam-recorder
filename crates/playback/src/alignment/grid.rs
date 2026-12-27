@@ -2,11 +2,16 @@
 
 use super::{AlignmentError, CameraFrames, Limits};
 
-/// How much of its distance to a steady frame the expected time follows. This
-/// averages the jitter and still keeps up with a clock that is 200 ppm off.
+/// How much of its distance to a steady frame the expected time follows at least.
+/// This averages the jitter.
 const FOLLOW: f64 = 0.125;
+/// Pulses without a steady frame after which they can be counted at any rate.
+const COUNTABLE: f64 = 4.0;
 /// Neighbours on each side with which a frame is compared to find the start.
 const NEIGHBOURS: usize = 32;
+
+/// Anchors of which every two are compared to measure the clock.
+const MAX_COMPARED: usize = 64;
 
 /// Pulses on each side whose anchors give the expected time of a pulse.
 const WINDOW: i64 = 8;
@@ -116,14 +121,16 @@ fn measure_again(arrivals: &[Arrival], readings: &mut [Vec<Reading>], limits: &L
 }
 
 /// How much longer the pulses are apart than configured, as far as that is
-/// possible. It matters at low rates only.
+/// possible. It matters at low rates only. The median of many pairs is exact
+/// even for a few frames.
 fn rise_per_pulse(anchors: &[(i64, f64)], limits: &Limits) -> f64 {
-    let half = anchors.len() / 2;
-    let pairs = anchors.iter().zip(&anchors[half..]);
-    let mut rises: Vec<_> = pairs
-        .filter(|(a, b)| a.0 < b.0)
-        .map(|(a, b)| (b.1 - a.1) / (b.0 - a.0) as f64)
-        .collect();
+    let step = anchors.len().div_ceil(MAX_COMPARED).max(1);
+    let compared: Vec<_> = anchors.iter().step_by(step).collect();
+    let mut rises = Vec::new();
+    for (index, a) in compared.iter().enumerate() {
+        let later = compared[index..].iter().filter(|b| b.0 > a.0);
+        rises.extend(later.map(|b| (b.1 - a.1) / (b.0 - a.0) as f64));
+    }
     rises.sort_unstable_by(f64::total_cmp);
     let largest = limits.drift_ns(1.0);
     let middle = rises.get(rises.len() / 2);
@@ -161,19 +168,23 @@ struct Pulses {
 impl Pulses {
     fn read(&mut self, arrival: &Arrival, limits: &Limits) -> Result<Reading, AlignmentError> {
         let periods = ((arrival.time_ns - self.time_ns) / limits.period_ns).round();
-        // The expected time follows a clock that is off, but stays behind it.
-        let tolerance_ns = limits.tolerance_ns + limits.drift_ns(1.0 / FOLLOW);
-        if limits.drift_ns(periods.abs()) > tolerance_ns / 2.0 {
+        let drift_ns = limits.drift_ns(periods.abs());
+        if drift_ns > limits.tolerance_ns / 2.0 + limits.drift_ns(COUNTABLE) {
             return Err(AlignmentError::Pause);
         }
         let expected_ns = self.time_ns + periods * limits.period_ns;
         let phase_ns = arrival.time_ns - expected_ns;
         let slot = self.slot + periods as i64;
+        // Following this much, the expected time stays behind a clock that is off
+        // by no more than the tolerance.
+        let follow = (drift_ns / limits.tolerance_ns).clamp(FOLLOW, 1.0);
+        let behind_ns = limits.drift_ns(1.0 / FOLLOW).min(limits.tolerance_ns);
+        let tolerance_ns = limits.tolerance_ns + behind_ns + drift_ns;
         let is_anchor = arrival.is_steady && phase_ns.abs() <= tolerance_ns;
         if is_anchor {
             *self = Self {
                 slot,
-                time_ns: expected_ns + phase_ns * FOLLOW,
+                time_ns: expected_ns + phase_ns * follow,
             };
         }
         Ok(Reading {

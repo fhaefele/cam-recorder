@@ -118,13 +118,14 @@ impl Lasting {
     fn is_level(&self, levels: &[f64]) -> bool {
         let mut found = 0;
         for (distance, level) in levels.iter().enumerate().take(8 * self.frames) {
-            let waver_ns = self.waver_ns + self.limits.drift_ns(distance as f64);
+            let period_ns = self.limits.period_ns;
             let risen_ns = level - levels[0];
+            let skipped = (risen_ns / period_ns).round();
+            let pulses = distance as f64 + skipped.max(0.0);
+            let waver_ns = self.waver_ns + self.limits.drift_ns(pulses);
             if risen_ns < -waver_ns {
                 return false;
             }
-            let period_ns = self.limits.period_ns;
-            let skipped = (risen_ns / period_ns).round();
             let is_same = (risen_ns - skipped * period_ns).abs() <= waver_ns;
             found += usize::from(is_same);
             if found >= self.frames {
