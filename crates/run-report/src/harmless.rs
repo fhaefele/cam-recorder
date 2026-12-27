@@ -165,6 +165,7 @@ impl Meaning {
                     problem => problem,
                 }
             }
+            EventBody::TuningRestarting(event) => objections(stopped(&event.stopped)),
             EventBody::RecoveryRestarting(event) => Self::Trouble(format!(
                 "acquisition {} is started",
                 event.next_acquisition_index

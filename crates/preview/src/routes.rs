@@ -63,6 +63,7 @@ pub(crate) struct Routes {
     memory: Memory,
     /// Differs between any two sessions, so that no page mixes them up.
     session: String,
+    pub(crate) player_id: Option<String>,
     run_directory: String,
 }
 
@@ -94,6 +95,7 @@ impl Routes {
             memory: images.memory.clone(),
             run_directory: run_directory.to_owned(),
             session,
+            player_id: None,
         }
     }
 
@@ -215,6 +217,9 @@ impl Routes {
     fn state(&self, _: &Query) -> Result<Response> {
         let mut document = self.board.page(|page| self.document(page));
         document["session"] = self.session.as_str().into();
+        if let Some(id) = &self.player_id {
+            document["player_id"] = id.as_str().into();
+        }
         document["clients"] = self.board.clients().into();
         document["max_clients"] = MAX_CLIENTS.into();
         document["dropped"] = self.handover.dropped().into();

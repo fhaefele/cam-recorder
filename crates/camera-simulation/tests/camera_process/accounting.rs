@@ -82,7 +82,7 @@ impl Seen {
         message: FromCameras,
     ) {
         match message {
-            FromCameras::Group(group) => {
+            FromCameras::Group(_, group) => {
                 let (group, images) = accept(pool, group);
                 for (camera, frame) in group.frames {
                     match frame {
@@ -98,9 +98,9 @@ impl Seen {
                     recorder.grant(pool);
                 }
             }
-            FromCameras::Fault(fault) => assert!(self.fault.replace(fault).is_none()),
-            FromCameras::Stopped(end) => self.end = Some(end.unwrap()),
-            FromCameras::Counters(_) | FromCameras::Pulses(_) | FromCameras::LinkErrors(_) => {}
+            FromCameras::Fault(_, fault) => assert!(self.fault.replace(fault).is_none()),
+            FromCameras::Stopped(_, end) => self.end = Some(end.unwrap()),
+            FromCameras::Counters(..) | FromCameras::Pulses(..) | FromCameras::LinkErrors(..) => {}
             other => panic!("unexpected {other:?}"),
         }
     }

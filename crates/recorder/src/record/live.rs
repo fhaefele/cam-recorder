@@ -4,11 +4,12 @@ use crate::{FinishedSession, RecordError, RecordProblem};
 use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
-    Capacity, Decision, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
-    RejectionReason, StopReason, Validity,
+    Capacity, Decision, Event, EventBody, EventId, LifecycleState, PreviewFailure, RecordStatus,
+    RejectionReason, SegmentRef, StopReason, Validity,
 };
 use cam_recorder_images::ImageLease;
-use cam_recorder_preview::{Ending, Generation, Outcome, Preview, Started, Status};
+use cam_recorder_playback::{Player, Publications, page as player_page};
+use cam_recorder_preview::{Ending, Generation, Outcome, Preview, Services, Started, Status};
 use cam_recorder_requests::Step;
 use cam_recorder_session::Disposition;
 use std::{
@@ -30,12 +31,14 @@ enum Phase {
 
 pub(super) struct Live {
     started: Option<Started>,
+    publications: Option<Publications>,
     generation: Generation,
     status: Status,
     publishing: HashSet<EventId>,
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
+    retiring: bool,
     recovery_failed: bool,
     withdrawing: bool,
     failed: bool,
@@ -46,6 +49,7 @@ impl Live {
     pub fn new() -> Self {
         Self {
             started: None,
+            publications: None,
             generation: Generation::INITIAL,
             status: Status {
                 state: "arming",
@@ -62,6 +66,7 @@ impl Live {
             changed: false,
             last: None,
             phase: Phase::Recording,
+            retiring: false,
             recovery_failed: false,
             withdrawing: false,
             failed: false,
@@ -74,6 +79,7 @@ impl Live {
         settings: Settings,
         directory: &Path,
         warning: Option<String>,
+        player_enabled: bool,
         events: &mut Vec<EventBody>,
     ) {
         if !settings.preview.enabled {
@@ -83,8 +89,22 @@ impl Live {
             return events.push(EventBody::PreviewFailure(PreviewFailure { message }));
         }
         let directory = directory.to_owned();
-        let start = move || Preview::start(&settings, &directory);
-        let started = match bounded("start preview", start) {
+        let start = move || {
+            let (services, publications) = if player_enabled {
+                let (player, feed) = Player::embedded();
+                let services = Services::default().player(
+                    player.collection_id().to_owned(),
+                    player_page,
+                    move |request| player.answer(request),
+                );
+                (services, Some(feed))
+            } else {
+                (Services::default(), None)
+            };
+            let started = Preview::start_with(&settings, &directory, services)?;
+            Ok((started, publications))
+        };
+        let (started, publications) = match bounded("start preview", start) {
             Ok(started) => started,
             Err(failure) => return events.push(EventBody::PreviewFailure(failure)),
         };
@@ -101,6 +121,13 @@ impl Live {
             *command = command.replace("<camera-host>", host);
         }
         self.changed = false;
+        if let Some(message) = started.preview.player_warning() {
+            events.push(EventBody::Notice(cam_recorder_events::Notice {
+                message: message.into(),
+            }));
+        } else {
+            self.publications = publications;
+        }
         self.started = Some(started);
         events.push(EventBody::PreviewReady(ready));
     }
@@ -110,6 +137,9 @@ impl Live {
     fn guard(&mut self, work: impl FnOnce(&mut Self)) {
         if !self.failed && catch_unwind(AssertUnwindSafe(|| work(self))).is_err() {
             self.failed = true;
+            if let Some(feed) = &self.publications {
+                feed.pause(true);
+            }
             if let Some(started) = &self.started {
                 started.reporter.fail();
             }
@@ -131,12 +161,31 @@ impl Live {
         });
     }
 
-    pub fn observe(&mut self, event: &EventBody) {
+    pub fn observe(&mut self, event: &Event) {
         // The camera and pool warnings precede startup.
-        if self.started.is_none() && !matches!(event, EventBody::Notice(_)) {
+        if self.started.is_none() && !matches!(event.body, EventBody::Notice(_)) {
             return;
         }
-        self.guard(|live| live.apply(event));
+        self.guard(|live| {
+            live.apply(&event.body);
+            if let Some(feed) = &mut live.publications {
+                feed.pause(
+                    live.retiring
+                        || live.status.capacity.outstanding_segments > 0
+                        || live.status.publishing > 0
+                        || !matches!(live.phase, Phase::Recording),
+                );
+                feed.observe(event);
+            }
+        });
+    }
+
+    pub fn published(&mut self, path: &Path, metadata: &std::fs::Metadata, segment: &SegmentRef) {
+        self.guard(|live| {
+            if let Some(feed) = &mut live.publications {
+                feed.published(path, metadata, segment);
+            }
+        });
     }
 
     fn apply(&mut self, event: &EventBody) {
@@ -213,6 +262,7 @@ impl Live {
             }
             EventBody::RecoveryComplete(complete) => {
                 self.phase = Phase::Recording;
+                self.retiring = false;
                 status.capacity.outstanding_segments = complete.outstanding_segments;
                 status.state = if complete.trigger_eligible {
                     "armed"
@@ -268,6 +318,10 @@ impl Live {
     /// have supplied a shutdown event at all.
     pub fn retiring(&mut self, disposition: Disposition) {
         self.guard(|live| {
+            if let Some(feed) = &live.publications {
+                feed.pause(true);
+            }
+            live.retiring = true;
             // The same pool serves the next acquisition. A stalled worker
             // may keep one slot, but neither close nor restart can wait for it.
             if let Some(started) = &mut live.started {
@@ -422,7 +476,7 @@ mod tests {
         settings.preview.enabled = true;
         let mut events = Vec::new();
         let directory = tempfile::tempdir().unwrap();
-        live.start(settings, directory.path(), None, &mut events);
+        live.start(settings, directory.path(), None, false, &mut events);
         let [EventBody::PreviewReady(ready)] = events.as_slice() else {
             panic!("preview unavailable: {events:?}")
         };

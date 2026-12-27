@@ -3,13 +3,25 @@
 import {byName, decodeAll, unpack} from '/shared/packet.js';
 
 const LONGEST_WAIT_MS = 10_000;
+
+// Embedded tabs keep their first collection even when a new recorder
+// takes over the same port. Reloading the tab starts a new binding.
+let bound = null;
+export function bindCollection(id) {
+  if (!id || (bound && id !== bound)) throw Error('Reload the Player for the new session.');
+  bound = id;
+}
 /** Why a camera can have no image. */
 const GAPS = ['missing', 'uncertain', 'unreadable'];
 
 /** The answer as JSON. */
 export async function getJson(path, fields = {}, {method, signal} = {}) {
   const response = await request(path, fields, {method, signal: limited(signal)});
-  return response.json();
+  const answer = await response.json();
+  if (bound && answer?.collection_id && answer.collection_id !== bound) {
+    throw Error('Recorder restarted. Reload the Player.');
+  }
+  return answer;
 }
 
 /** What the viewer says about one recording. Fails if that is another one. */
@@ -70,6 +82,12 @@ function limited(signal) {
 
 /** Asks again for a while if the viewer is busy, for example with another tab. */
 async function request(path, fields, {method = 'GET', signal}) {
+  if (bound && path !== '/api/state') {
+    if (fields?.collection_id && fields.collection_id !== bound) {
+      throw Error('Recorder restarted. Reload the Player.');
+    }
+    fields = {...fields, collection_id: bound};
+  }
   const url = `${path}?${new URLSearchParams(fields)}`;
   for (let pause = 40; ; pause = Math.min(2 * pause, 500)) {
     let response;
@@ -81,7 +99,9 @@ async function request(path, fields, {method = 'GET', signal}) {
     if (response.ok) return whole(response, signal);
     if (response.status !== 503 || signal.aborted) {
       const {error} = await response.json().catch(() => ({}));
-      throw Error(error ?? `the viewer answered with ${response.status}`);
+      const problem = Error(error ?? `the viewer answered with ${response.status}`);
+      problem.status = response.status;
+      throw problem;
     }
     await new Promise(resolve => setTimeout(resolve, pause));
   }

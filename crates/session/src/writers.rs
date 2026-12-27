@@ -16,7 +16,9 @@ use std::{
 use cam_recorder_events::WriterFailure;
 use cam_recorder_output::SegmentReservation;
 use cam_recorder_segments::{Segment, SegmentOutcome};
-use cam_recorder_writer::{CapturedImage, Publication, SessionRecord, Written, write_segment};
+use cam_recorder_writer::{
+    CapturedImage, Publication, PublishedFile, SessionRecord, Written, write_segment,
+};
 
 use crate::permission::Permission;
 
@@ -48,7 +50,7 @@ pub(crate) enum WriterAnswer {
     /// This comes again if a permission was withdrawn.
     Stored,
     /// The permission was used, and this became of the recording. Its images are released.
-    Finished(Publication),
+    Finished(Publication, Option<Box<PublishedFile>>),
     /// There is no recording. Its images are released.
     Failed(WriterFailure),
 }
@@ -119,7 +121,7 @@ pub(crate) fn work(job: WriteJob, orders: &Receiver<WriterOrder>, answer: &dyn F
             };
             match follow(written, order)? {
                 Followed::Stored(again) => written = *again,
-                Followed::Finished(publication) => return Ok(Some(publication)),
+                Followed::Finished(publication, file) => return Ok(Some((publication, file))),
             }
         }
     }));
@@ -131,7 +133,7 @@ pub(crate) fn work(job: WriteJob, orders: &Receiver<WriterOrder>, answer: &dyn F
         })
     });
     match result {
-        Ok(Some(publication)) => answer(WriterAnswer::Finished(publication)),
+        Ok(Some((publication, file))) => answer(WriterAnswer::Finished(publication, file)),
         Ok(None) => {}
         Err(failure) => answer(WriterAnswer::Failed(failure)),
     }
@@ -149,7 +151,7 @@ pub(crate) fn write(job: WriteJob) -> Result<Written, WriterFailure> {
 
 pub(crate) enum Followed {
     Stored(Box<Written>),
-    Finished(Publication),
+    Finished(Publication, Option<Box<PublishedFile>>),
 }
 
 pub(crate) fn follow(written: Written, order: WriterOrder) -> Result<Followed, WriterFailure> {
@@ -160,7 +162,8 @@ pub(crate) fn follow(written: Written, order: WriterOrder) -> Result<Followed, W
             };
             let published = written.publish(clearance);
             drop(permission);
-            Ok(Followed::Finished(published.finish()))
+            let (publication, file) = published.finish_with_metadata();
+            Ok(Followed::Finished(publication, file.map(Box::new)))
         }
         WriterOrder::Rewrite(outcome) => {
             let written = written.rewrite(outcome)?;

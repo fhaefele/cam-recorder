@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, MonotonicNanos, OpenRequest,
-    Opened, ReleaseReport,
+    Opened, RejectedSettings, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -47,6 +47,8 @@ pub trait CameraDriver: Send + 'static {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenFailure {
     pub error: CameraError,
+    /// Available only after a complete settings readback.
+    pub readback: Option<Box<RejectedSettings>>,
     /// The state of pulses and outputs, or `None` if the board was not opened. Its
     /// outputs are as somebody else left them then, which can also be on.
     pub released: Option<Box<ReleaseReport>>,

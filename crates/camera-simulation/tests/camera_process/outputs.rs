@@ -35,8 +35,8 @@ fn with_faults(bench: &Bench, faults: impl Into<Vec<PlannedFault>>) -> Recorder 
 fn start_error(recorder: &mut Recorder) -> String {
     loop {
         match recorder.next() {
-            FromCameras::Started(Err(error)) => return error.to_string(),
-            FromCameras::Group(_) => {}
+            FromCameras::Started(_, Err(error)) => return error.to_string(),
+            FromCameras::Group(..) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -120,8 +120,8 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         let pool = recorder.capture(&request(2), 4, start);
         let error = loop {
             match recorder.next() {
-                FromCameras::Started(Err(error)) => break error.to_string(),
-                FromCameras::Group(group) => {
+                FromCameras::Started(_, Err(error)) => break error.to_string(),
+                FromCameras::Group(_, group) => {
                     drop(pool.accept(group.slot).unwrap());
                     recorder.grant(&pool);
                 }
@@ -213,8 +213,8 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
         let _pool = recorder.default_capture(&request(2));
         let error = loop {
             match recorder.next() {
-                FromCameras::Started(started) => break started.err(),
-                FromCameras::Group(_) => {}
+                FromCameras::Started(_, started) => break started.err(),
+                FromCameras::Group(..) => {}
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -303,7 +303,7 @@ fn a_missing_camera_does_not_leave_the_outputs_on() {
     let missing = vec!["synthetic-2".to_owned()];
     assert_eq!(
         recorder.next(),
-        FromCameras::Opened(Err(CameraError::CamerasMissing { missing }))
+        FromCameras::Opened(Err(CameraError::CamerasMissing { missing }.into()))
     );
     close(recorder);
     assert!(bench.board().is_safe());
@@ -326,7 +326,7 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
     assert!(board.log.contains(&"pulses on".to_owned()));
     assert!(!board.pulses_running);
     // Everything is known again, so the session goes on.
-    recorder.send(ToCameras::Start(START));
+    recorder.begin_capture(START);
     recorder.wait_until_started();
     close(recorder);
 }
@@ -358,7 +358,7 @@ fn an_opening_that_leaves_the_outputs_unknown_ends_the_process() {
     recorder.send(ToCameras::Open(request(2)));
     let messages = recorder.until_end();
     let error = CameraError::Failed("lost".to_owned());
-    assert_eq!(messages[0], FromCameras::Opened(Err(error)));
+    assert_eq!(messages[0], FromCameras::Opened(Err(error.into())));
     assert!(!closed(&messages).outputs_are_safe());
     assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
 }
@@ -387,7 +387,7 @@ fn pulses_that_cannot_be_stopped_end_the_process_with_that_reason() {
     recorder.send(ToCameras::Stop(STOP));
     let messages = recorder.until_end();
     let end = messages.into_iter().find_map(|message| match message {
-        FromCameras::Stopped(result) => result.ok(),
+        FromCameras::Stopped(_, result) => result.ok(),
         _ => None,
     });
     let end = end.unwrap();
@@ -489,7 +489,7 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
             match message {
                 FromCameras::AcknowledgementRaised(Ok(_)) => acknowledgements.push("raised"),
                 FromCameras::AcknowledgementLowered(Ok(_)) => acknowledgements.push("lowered"),
-                FromCameras::Started(Ok(_)) | FromCameras::Group(_) => {}
+                FromCameras::Started(_, Ok(_)) | FromCameras::Group(..) => {}
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -513,7 +513,10 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     let mut rest = recorder.until_end();
     rest.retain(|message| {
         use FromCameras::{Closed, Counters, LinkErrors, Pulses};
-        !matches!(message, Counters(_) | Pulses(_) | LinkErrors(_) | Closed(_))
+        !matches!(
+            message,
+            Counters(..) | Pulses(..) | LinkErrors(..) | Closed(_)
+        )
     });
     note(rest);
     assert_eq!(acknowledgements, ["raised", "lowered"].repeat(3));
@@ -524,9 +527,9 @@ fn fault_after_the_start(recorder: &mut Recorder, pool: &ImagePool) {
     let mut has_started = false;
     loop {
         match recorder.next() {
-            FromCameras::Fault(_) => return,
-            FromCameras::Started(Ok(_)) => has_started = true,
-            FromCameras::Group(group) => drop(accept(pool, group)),
+            FromCameras::Fault(..) => return,
+            FromCameras::Started(_, Ok(_)) => has_started = true,
+            FromCameras::Group(_, group) => drop(accept(pool, group)),
             other => panic!("unexpected {other:?}"),
         }
         if has_started {

@@ -69,6 +69,8 @@ pub struct ResourcePreflight {
     pub preview_worker_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_worker_cpu_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_bytes: Option<u64>,
     pub safety_margin_bytes: u64,
     pub peak_memory_bytes: u64,
     pub disk_artifact_bytes: u64,
@@ -145,6 +147,30 @@ pub struct Lifecycle {
 pub struct TriggerEligibility {
     pub eligible: bool,
     pub outstanding_segments: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningLocked {
+    #[serde(flatten)]
+    pub capacity: Capacity,
+    /// Fresh history available before accepting requests. Absent in older logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_trigger_frames: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningUnlocked {
+    /// Older sessions can restart cameras without changing the acquisition index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_restarts: bool,
+}
+
+/// Written on the retiring acquisition, with its revision and actual output state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuningRestarting {
+    pub next_acquisition_index: NonZeroU64,
+    #[serde(flatten)]
+    pub stopped: Stopped,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

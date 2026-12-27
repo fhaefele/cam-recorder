@@ -7,6 +7,7 @@ use crate::{
     clip::{self, Clip},
     labels::labels,
     listing::Directory,
+    publications::Run,
 };
 use entries::{Entries, Found};
 use std::{
@@ -46,7 +47,12 @@ pub struct Collection {
     /// Held while a recording is opened, because that can take much memory. A
     /// recording that is open already does not wait for it.
     opening: Mutex<()>,
-    wake: mpsc::SyncSender<()>,
+    source: Source,
+}
+
+enum Source {
+    Files(mpsc::SyncSender<()>),
+    Run(Arc<Run>),
 }
 
 impl Collection {
@@ -66,7 +72,7 @@ impl Collection {
             watch: sources.watch,
             entries: Arc::new(Mutex::new(entries)),
             opening: Mutex::new(()),
-            wake,
+            source: Source::Files(wake),
         };
         if let Err(problem) = collection.select_first()
             && !sources.watch
@@ -81,6 +87,23 @@ impl Collection {
         Ok(collection)
     }
 
+    pub(crate) fn published(run: Arc<Run>) -> Self {
+        Self {
+            id: new_id().into(),
+            watch: true,
+            entries: Arc::default(),
+            opening: Mutex::new(()),
+            source: Source::Run(run),
+        }
+    }
+
+    pub(crate) fn run(&self) -> Option<&Arc<Run>> {
+        match &self.source {
+            Source::Run(run) => Some(run),
+            Source::Files(_) => None,
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -91,8 +114,13 @@ impl Collection {
 
     /// The list as far as it is known, and a reason to look for changes.
     pub fn overview(&self) -> Overview {
-        // This fails only if the thread has a reason already.
-        let _ = self.wake.try_send(());
+        match &self.source {
+            Source::Files(wake) => {
+                // This fails only if the thread has a reason already.
+                let _ = wake.try_send(());
+            }
+            Source::Run(run) => lock(&self.entries).include_publications(run),
+        }
         lock(&self.entries).overview()
     }
 
@@ -114,6 +142,9 @@ impl Collection {
     /// changes all the time, so this is not for every image.
     pub fn clip_with_log(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
         let clip = self.clip(id)?;
+        if self.run().is_some() {
+            return Ok(clip);
+        }
         let path = lock(&self.entries).path(id);
         let Some(path) = path.filter(|path| clip.has_new_log(path)) else {
             return Ok(clip);
@@ -138,11 +169,22 @@ impl Collection {
     /// The recording with this ID, and never another one that has its name now. It
     /// stays open only if there is room for it, so that this closes no other one.
     pub fn clip(&self, id: RecordingId) -> Result<Arc<Clip>, String> {
+        if let Some(run) = self.run() {
+            lock(&self.entries).include_publications(run);
+        }
         let open_clip = || lock(&self.entries).open_clip(id);
         if let Some(clip) = open_clip().filter(|clip| clip.is_untouched()) {
             return Ok(clip);
         }
         let _opening = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(run) = self.run() {
+            // The browser sees exactly one version of a published file. Even
+            // a replacement before the first visit cannot get a new ID.
+            lock(&self.entries).forget_open();
+            let opened = run.clip(Arc::clone(&self.id), id).map(Arc::new);
+            lock(&self.entries).checked_publication(id, &opened);
+            return opened;
+        }
         // Another request can have opened it in the meantime.
         if let Some(clip) = open_clip() {
             if clip.is_untouched() {

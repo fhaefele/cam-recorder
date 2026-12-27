@@ -1,6 +1,6 @@
 //! From stored images to files for the browser.
 
-use crate::{alignment::Cell, clip::Clip};
+use crate::{alignment::Cell, clip::Clip, publications::Run};
 use cam_recorder_display::{Image, Reduction, Samples, Settings, png};
 use cam_recorder_recording::Samples as Stored;
 use std::{
@@ -23,14 +23,17 @@ const ADJUSTED_BYTES_PER_PIXEL: u64 = 19;
 /// How long a request waits for its turn.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
+type Rendered = Result<Option<Vec<u8>>, String>;
+
 /// The images of all cameras at one position as PNG files, or why one cannot be
-/// read. `reductions` has one for each camera. Each camera has its own thread.
+/// read. Only standalone playback starts one thread per camera.
 pub(crate) fn images(
     clip: &Clip,
     cells: &[Cell],
     settings: &Settings,
     reductions: &[Reduction],
-) -> Vec<Result<Option<Vec<u8>>, String>> {
+    run: Option<&Run>,
+) -> Option<Vec<Rendered>> {
     let render = |(camera, cell): (usize, &Cell)| {
         let Cell::Image(image) = *cell else {
             return Ok(None);
@@ -54,7 +57,17 @@ pub(crate) fn images(
         };
         Ok(Some(png(&image, settings, reduction)))
     };
-    thread::scope(|scope| {
+    if let Some(run) = run {
+        let mut images = Vec::with_capacity(cells.len());
+        for cell in cells.iter().enumerate() {
+            if run.paused() {
+                return None;
+            }
+            images.push(render(cell));
+        }
+        return Some(images);
+    }
+    Some(thread::scope(|scope| {
         let threads: Vec<_> = cells
             .iter()
             .enumerate()
@@ -70,7 +83,7 @@ pub(crate) fn images(
             Err(error) => Err(format!("cannot start a thread: {error}")),
         });
         results.collect()
-    })
+    }))
 }
 
 /// What decides how much memory an image of a camera needs.

@@ -38,6 +38,7 @@ pub struct Recorder {
     reader: MessageReader,
     /// How many pools it has handed over.
     pub handovers: u64,
+    attempts: u64,
     life: Arc<Life>,
 }
 
@@ -115,6 +116,7 @@ impl Recorder {
             socket,
             reader: MessageReader::new(),
             handovers: 0,
+            attempts: 0,
         }
     }
 
@@ -185,7 +187,9 @@ impl Recorder {
         loop {
             match self.receive() {
                 Some(
-                    FromCameras::Counters(_) | FromCameras::Pulses(_) | FromCameras::LinkErrors(_),
+                    FromCameras::Counters(..)
+                    | FromCameras::Pulses(..)
+                    | FromCameras::LinkErrors(..),
                 ) => {
                     assert!(Instant::now() < give_up, "nothing but counters arrives");
                 }
@@ -227,8 +231,13 @@ impl Recorder {
         let pool = pool(request.slot_layout(&opened.applied).unwrap(), slots);
         self.hand_over(&pool);
         self.grant(&pool);
-        self.send(ToCameras::Start(start));
+        self.begin_capture(start);
         pool
+    }
+
+    pub fn begin_capture(&mut self, start: StartCapture) {
+        self.attempts += 1;
+        self.send(ToCameras::Start(self.attempts, start));
     }
 
     pub fn default_capture(&mut self, request: &OpenRequest) -> ImagePool {
@@ -240,9 +249,10 @@ impl Recorder {
     pub fn wait_until_started(&mut self) {
         loop {
             match self.next() {
-                FromCameras::Started(Ok(_)) => return,
-                FromCameras::Group(_) | FromCameras::Input(_) | FromCameras::InputPaused { .. } => {
-                }
+                FromCameras::Started(_, Ok(_)) => return,
+                FromCameras::Group(..)
+                | FromCameras::Input(..)
+                | FromCameras::InputPaused { .. } => {}
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -253,8 +263,8 @@ impl Recorder {
         self.grant(pool);
         loop {
             match self.next() {
-                FromCameras::Group(group) => return accept(pool, group),
-                FromCameras::Started(Ok(_)) => {}
+                FromCameras::Group(_, group) => return accept(pool, group),
+                FromCameras::Started(_, Ok(_)) => {}
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -265,8 +275,8 @@ impl Recorder {
     pub fn fault(&mut self) -> CaptureFault {
         loop {
             match self.next() {
-                FromCameras::Fault(fault) => return fault,
-                FromCameras::Started(Ok(_)) => {}
+                FromCameras::Fault(_, fault) => return fault,
+                FromCameras::Started(_, Ok(_)) => {}
                 other => panic!("unexpected {other:?}"),
             }
         }

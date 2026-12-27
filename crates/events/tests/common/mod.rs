@@ -37,7 +37,14 @@ pub fn read_stream() -> (JoinHandle<String>, StatusStream) {
     (text, stream)
 }
 
-/// A session with every kind of event. It was not written by this crate.
+/// A synthetic example of the explicit restart added after this legacy session.
+pub const RESTART: &str = concat!(
+    r#"{"event":"tuning-restarting","event_version":2,"monotonic_ns":20,"acquisition_index":1,"#,
+    r#""configuration_revision":0,"next_acquisition_index":2,"acknowledgement_output":"low","#,
+    r#""frame_triggers_stopped":true,"outstanding_segments":0}"#,
+);
+
+/// A legacy session. It was not written by this crate.
 pub const SESSION: &str = include_str!("../session.jsonl");
 
 pub fn records(log: &str) -> Vec<Record> {
