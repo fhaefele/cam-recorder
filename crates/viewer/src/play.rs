@@ -1,55 +1,104 @@
-use crate::{
-    browser,
-    outcome::{Failure, Outcome, deliver_failure, deliver_report},
-};
-use cam_recorder_playback::{Collection, Directory, Player, Sources, page};
+//! Playing recordings in the browser.
+
+use crate::browser;
+use cam_recorder_cli::{ColorArgument, console, path};
+use cam_recorder_events::{Failure, Outcome};
+use cam_recorder_playback::{self as playback, Collection, Directory, Player, page};
 use cam_recorder_web::{Response, Server};
-use clap::Args;
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use clap::{ArgGroup, Args};
+use std::{convert::Infallible, path::PathBuf, process::ExitCode};
 
 #[derive(Args)]
+#[group(skip)]
 pub(crate) struct Arguments {
-    /// Recordings to play, in this order
-    #[arg(value_name = "FILE")]
-    files: Vec<PathBuf>,
-    /// Play all .h5 and .hdf5 files of a directory
-    #[arg(long, value_name = "DIR")]
-    directory: Option<PathBuf>,
-    /// Include the directories below
-    #[arg(long, requires = "directory")]
-    recursive: bool,
-    /// Add recordings that are finished later
-    #[arg(long, requires = "directory")]
-    watch: bool,
-    /// Port of the address, 0 for any free one
-    #[arg(long, value_name = "PORT")]
-    port: Option<u16>,
-    /// Only print the address
-    #[arg(long)]
-    no_browser: bool,
+    #[command(flatten)]
+    sources: Sources,
+    #[command(flatten)]
+    access: Access,
+    #[command(flatten)]
+    color: ColorArgument,
 }
 
-impl Arguments {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.directory.is_none() && self.port.is_none() && !self.no_browser
+/// The recordings to play.
+#[derive(Args)]
+#[group(skip)]
+#[command(group = ArgGroup::new("recordings")
+    .args(["files", "directory"])
+    .required(true)
+    .multiple(true))]
+pub(crate) struct Sources {
+    /// Recordings to play, in this order
+    #[arg(value_name = "FILE", value_parser = path())]
+    pub(crate) files: Vec<PathBuf>,
+    /// Play all .h5 and .hdf5 files of a directory
+    #[arg(long, value_name = "DIR", value_parser = path())]
+    pub(crate) directory: Option<PathBuf>,
+    /// Include the directories below --directory
+    #[arg(long, requires = "directory")]
+    pub(crate) recursive: bool,
+    /// Add recordings that are finished later in --directory
+    #[arg(long, requires = "directory")]
+    pub(crate) watch: bool,
+}
+
+/// How the player can be reached.
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct Access {
+    /// Port of the address, 0 for any free one
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = 0,
+        hide_default_value = true
+    )]
+    pub(crate) port: u16,
+    /// Only print the address
+    #[arg(long)]
+    pub(crate) no_browser: bool,
+}
+
+pub(crate) fn run(arguments: &Arguments) -> ExitCode {
+    let Arguments {
+        sources,
+        access,
+        color,
+    } = arguments;
+    let Err(failure) = check(sources).and_then(|()| serve(sources, access));
+    console::fail(&failure, false, color.color)
+}
+
+fn check(sources: &Sources) -> Result<(), Failure> {
+    match sources.files.iter().find(|path| path.is_dir()) {
+        None => Ok(()),
+        Some(path) => {
+            let path = path.display();
+            let reason = format!("{path} is a directory, use --directory {path}");
+            Err(Failure::new(Outcome::UsageError, "Error", reason))
+        }
     }
 }
 
 /// Serves the recordings until the process is stopped from outside.
-pub(crate) fn run(
-    arguments: Arguments,
-    output: &mut impl Write,
-    errors: &mut impl Write,
-) -> ExitCode {
-    let opens_browser = !arguments.no_browser;
-    let (server, player) = match prepare(arguments) {
-        Ok(prepared) => prepared,
-        Err(failure) => return deliver_failure(&failure, false, output, errors),
-    };
+fn serve(sources: &Sources, access: &Access) -> Result<Infallible, Failure> {
+    end_when_stopped().map_err(|error| failed(format!("cannot listen for signals: {error}")))?;
+    let directory = sources.directory.clone().map(|path| Directory {
+        path,
+        recursive: sources.recursive,
+    });
+    let collection = Collection::open(playback::Sources {
+        files: sources.files.clone(),
+        directory,
+        watch: sources.watch,
+    });
+    let player = Player::new(collection.map_err(failed)?);
+    let port = access.port;
+    let server = Server::bind(port)
+        .map_err(|error| failed(format!("cannot listen on port {port}: {error}")))?;
     let url = server.url();
     // Whoever started this may have closed the output, but can still use it.
-    let _ = deliver_report(Outcome::Ok, format!("{url}\n").as_bytes(), output, errors);
-    if opens_browser {
+    let _ = console::report(Outcome::Ok, &format!("{url}\n"));
+    if !access.no_browser {
         browser::open(&url);
     }
     server.serve(move |request| {
@@ -61,38 +110,8 @@ pub(crate) fn run(
     })
 }
 
-fn prepare(arguments: Arguments) -> Result<(Server, Player), Failure> {
-    let usage = |message: String| Failure {
-        outcome: Outcome::UsageError,
-        message,
-    };
-    let failed = |message: String| Failure {
-        outcome: Outcome::PlaybackFailed,
-        message,
-    };
-    if arguments.files.is_empty() && arguments.directory.is_none() {
-        return Err(usage("name a recording or use --directory".into()));
-    }
-    if let Some(path) = arguments.files.iter().find(|path| path.is_dir()) {
-        let path = path.display();
-        return Err(usage(format!(
-            "{path} is a directory, use --directory {path}"
-        )));
-    }
-    end_when_stopped().map_err(|error| failed(format!("cannot listen for signals: {error}")))?;
-    let recursive = arguments.recursive;
-    let collection = Collection::open(Sources {
-        files: arguments.files,
-        directory: arguments
-            .directory
-            .map(|path| Directory { path, recursive }),
-        watch: arguments.watch,
-    });
-    let collection = collection.map_err(failed)?;
-    let port = arguments.port.unwrap_or(0);
-    let server = Server::bind(port)
-        .map_err(|error| failed(format!("cannot listen on port {port}: {error}")))?;
-    Ok((server, Player::new(collection)))
+fn failed(reason: String) -> Failure {
+    Failure::new(Outcome::PlaybackFailed, env!("CARGO_BIN_NAME"), reason)
 }
 
 /// Nothing has to be finished or saved, so the process can just end.

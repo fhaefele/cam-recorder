@@ -138,7 +138,7 @@ impl Checked {
                 if !recording.is_untouched() {
                     return Err("the file changed while it was opened".into());
                 }
-                let content = ContentKey::of(recording.contents(), &observed);
+                let content = ContentKey::of(&recording, &observed);
                 Ok(Self {
                     recording,
                     observed,

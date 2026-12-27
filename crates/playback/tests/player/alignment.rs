@@ -95,8 +95,8 @@ fn a_lost_image_leaves_a_hole_in_both_orders() {
 #[test]
 fn exposure_and_readout_times_are_taken_out_first() {
     let mut recording = Recording::simple(0);
-    recording.cameras[1].exposure_us += 1500.0;
-    recording.cameras[1].readout_us += PERIOD_NS as f64 / 1000.0 - 1500.0;
+    recording.cameras[1].exposure_us += 2200.0;
+    recording.cameras[1].readout_us += PERIOD_NS as f64 / 1000.0 - 2200.0;
     let (_directory, browser) = written(&recording);
     let both = "0 1 2 3 4 5 6 7 8 9";
     assert_eq!(shown(&browser, &recording, "timestamps"), [both, both]);
@@ -139,6 +139,73 @@ fn without_a_usable_log_the_reason_is_given_and_nothing_is_guessed() {
         assert_eq!(browser.frame(id, 0, "timestamps").err().unwrap(), error);
         assert_eq!(shown(&browser, &recording, "recorded").len(), 2);
     }
+}
+
+/// The log says how fast the camera can be as well. Wrong pairs would look right
+/// here, because the images of one camera only seem to be a pulse older.
+#[test]
+fn a_readout_time_that_contradicts_the_rate_of_its_camera_is_no_evidence() {
+    let read_out_in = |exposure_us: f64, readout_us: [f64; 2]| {
+        let cameras = (1..).zip(readout_us).map(|(slot, readout_us)| {
+            let mut camera = Camera::new(slot, 0..60);
+            (camera.exposure_us, camera.readout_us) = (exposure_us, readout_us);
+            // A smaller region is read out in less time.
+            camera.height = if readout_us < 2000.0 { 3 } else { 5 };
+            camera
+        });
+        Recording::new(cameras.collect())
+    };
+    let one_bit = |time: f64, bit: u32| f64::from_bits(time.to_bits() ^ 1 << bit);
+    let short = read_out_in(500.0, [4680.0; 2]);
+    let long = read_out_in(4500.0, [4680.0; 2]);
+    let of_two_kinds = read_out_in(3000.0, [2611.0, 1577.0]);
+    let maximum = "contradicts the maximum rate";
+    let equal = "differs from that of an equal camera";
+    let cases = [
+        (&short, 4680.0, None),
+        (&short, one_bit(4680.0, 54), Some(maximum)),
+        (&short, one_bit(4680.0, 55), Some(maximum)),
+        (&short, 9680.0, Some(maximum)),
+        (&short, 4180.0, Some(maximum)),
+        (&long, 4680.0, None),
+        (&long, one_bit(4680.0, 54), Some(equal)),
+        (&long, 680.0, Some(equal)),
+        (&of_two_kinds, 1577.0, None),
+        (&of_two_kinds, 6577.0, Some(maximum)),
+    ];
+    for (recording, readout_us, reason) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.h5");
+        recording.write(&path);
+        let mut log = recording.log(&path);
+        let stored = format!(
+            "\"sensor_readout_time_us\":{:?}",
+            recording.cameras[1].readout_us
+        );
+        let last = log.rfind(&stored).unwrap();
+        let logged = format!("\"sensor_readout_time_us\":{readout_us:?}");
+        log.replace_range(last..last + stored.len(), &logged);
+        fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+        let described = Browser::of_files(&[&path]).recording();
+        let error = described["timestamps"]["error"].as_str();
+        match reason {
+            None => assert_eq!(error, None, "{readout_us}"),
+            Some(reason) => {
+                let error = error.unwrap_or_else(|| panic!("{readout_us} is believed"));
+                assert!(error.contains(reason), "{readout_us}: {error}");
+            }
+        }
+    }
+
+    // Both values fit each other, but not the pulses.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    short.write(&path);
+    let log = read_out_in(500.0, [4680.0, 9680.0]).log(&path);
+    fs::write(directory.path().join("runtime.jsonl"), log).unwrap();
+    let described = Browser::of_files(&[&path]).recording();
+    let error = described["timestamps"]["error"].as_str().unwrap();
+    assert!(error.contains("longer than the period"), "{error}");
 }
 
 /// Its images cannot be paired, so nobody knows whether its trigger was the

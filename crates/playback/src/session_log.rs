@@ -24,6 +24,13 @@ const HARDWARE_NAMES: [(&str, &str); 6] = [
     ("reverse_vertical", "reverse_y"),
 ];
 
+/// How long the cameras of the recorder need between the end of an exposure and
+/// the start of the next one if the readout does not take longer: 263 µs, as
+/// measured with several regions and exposures.
+const PAUSE_US: std::ops::RangeInclusive<f64> = 200.0..=300.0;
+/// Less than this moves no image to another pulse.
+const ROUNDING_US: f64 = 1.0;
+
 /// The request that made a recording. All three together identify it, even if
 /// the files of several sessions were moved around.
 struct AcceptedRequest<'a> {
@@ -83,6 +90,17 @@ impl Configured {
         is_current.then_some((self.hardware.get(id)?.get("camera")?, false))
     }
 
+    /// Whether a camera of the same model with the same region and format needs
+    /// another time to read out its sensor.
+    fn has_other_readout(&self, camera: &Value) -> bool {
+        let mut others = self.hardware.values().map(|other| &other["camera"]);
+        others.any(|other| {
+            let is_same = |key: &&str| other[*key] == camera[*key];
+            ["model", "roi", "pixel_format"].iter().all(is_same)
+                && !is_same(&"sensor_readout_time_us")
+        })
+    }
+
     /// The first setting that the recording and the log both have, but not with
     /// the same value.
     fn contradiction(&self, id: &str, stored: &Attributes) -> Option<&'static str> {
@@ -108,6 +126,7 @@ pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f
         format!("there is no readable {FILE_NAME} beside the recording: {error}")
     })?;
     let configured = configuration_at(&request, log)?;
+    let period_us = contents.configuration.frame_rate().map(|rate| 1e6 / rate);
     let mut times = Vec::new();
     for camera in &contents.cameras {
         let id = camera.hardware_id.as_deref().unwrap_or_default();
@@ -118,6 +137,12 @@ pub(crate) fn readout_times_us(path: &Path, contents: &Contents) -> Result<Vec<f
             let hardware = hardware.and_then(|hardware| hardware.get("camera"));
             let hardware = hardware.ok_or("the session log does not describe this camera")?;
             let time = readout_time_us(hardware, settings)?;
+            if !is_confirmed(hardware, time)? && configured.has_other_readout(hardware) {
+                return Err("the sensor readout time differs from that of an equal camera".into());
+            }
+            if period_us.is_some_and(|period| time > period) {
+                return Err("the sensor readout time is longer than the period".into());
+            }
             match configured.contradiction(id, settings) {
                 Some(name) => Err(format!("settings/{name} contradicts the session log")),
                 None => Ok(time),
@@ -211,6 +236,27 @@ fn readout_time_us(hardware: &Value, settings: &Attributes) -> Result<f64, Strin
     let time = hardware["sensor_readout_time_us"].as_f64();
     time.filter(|time| time.is_finite() && *time > 0.0)
         .ok_or_else(|| "the session log has no sensor readout time".into())
+}
+
+/// Compares the readout time with the maximum rate of the camera, which depends
+/// either on it or on the exposure, whatever takes longer. Fails if neither
+/// explains the rate. Says whether it was the readout time.
+fn is_confirmed(hardware: &Value, readout_us: f64) -> Result<bool, String> {
+    let maximum_hz = hardware["maximum_acquisition_rate_hz"].as_f64();
+    let maximum_hz = maximum_hz.filter(|rate| rate.is_finite() && *rate > 0.0);
+    let shortest_us = 1e6
+        / maximum_hz.ok_or(
+            "the session log has no maximum rate that the sensor readout time can be compared with",
+        )?;
+    if (shortest_us - readout_us).abs() <= ROUNDING_US {
+        return Ok(true);
+    }
+    let exposure_us = hardware["exposure_us"].as_f64();
+    let is_exposure = exposure_us.is_some_and(|time| PAUSE_US.contains(&(shortest_us - time)));
+    if is_exposure && readout_us < shortest_us {
+        return Ok(false);
+    }
+    Err("the sensor readout time contradicts the maximum rate of the camera".into())
 }
 
 #[cfg(test)]

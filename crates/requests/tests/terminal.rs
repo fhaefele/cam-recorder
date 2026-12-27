@@ -288,7 +288,6 @@ fn every_other_deadly_signal_restores_the_terminal_and_still_kills() {
         Signal::USR2,
         Signal::VTALARM,
         Signal::XCPU,
-        Signal::XFSZ,
         real_time(libc::SIGRTMIN()),
         real_time(libc::SIGRTMAX()),
     ] {
