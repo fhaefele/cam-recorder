@@ -242,7 +242,9 @@ fn another_release_than_the_named_one_is_refused() {
     let options = from(Channel::Stable);
     let install = |version: &str| {
         let version = Some(version.to_owned());
-        online.installation().install_from_channel(version, &options)
+        online
+            .installation()
+            .install_from_channel(version, &options)
     };
     let wrong = online.publish(OLD).to_string();
     let tag = format!("releases/tags/v{NEW}");
@@ -252,6 +254,39 @@ fn another_release_than_the_named_one_is_refused() {
     install(OLD).unwrap();
     assert_says(install(NEW), "instead of");
     online.scene.assert_runs(OLD);
+}
+
+/// Without the options, the command would install something else than what was found.
+#[test]
+fn a_check_names_the_command_for_what_it_found() {
+    #[derive(clap::Parser)]
+    struct Program {
+        #[command(flatten)]
+        arguments: UpdateArguments,
+    }
+    let online = Online::new();
+    online.publish(OLD);
+    online.publish_newest(NEW);
+    online.build(&["1.2.0"]);
+    online.set_order(NEW, "1.2.0", "ahead");
+    let installation = online.installation();
+    let stable = from(Channel::Stable);
+    installation.install_from_channel(None, &stable).unwrap();
+    for options in [
+        &["--version", OLD][..],
+        &["--channel", "stable", "--version", OLD, "--no-cameras"],
+        &["--channel", "main"],
+        &["--channel", "main", "--cameras"],
+        // The installed version has no camera program.
+        &["--cameras"],
+    ] {
+        let words = ["update", "--check"].iter().chain(options);
+        let arguments = <Program as clap::Parser>::parse_from(words).arguments;
+        let (text, _) =
+            maintenance::update(&installation, &arguments, "cam-recorder self").unwrap();
+        let expected = format!("`cam-recorder self update {}`", options.join(" "));
+        assert!(text.contains(&expected), "{expected}: {text}");
+    }
 }
 
 #[test]

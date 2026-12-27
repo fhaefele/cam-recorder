@@ -101,6 +101,8 @@ impl Maintenance {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::update;
 #[cfg(target_os = "linux")]
 pub use linux::{Report, ask, finish, plan};
 
@@ -187,7 +189,11 @@ mod linux {
         }
     }
 
-    fn update(installation: &Installation, arguments: &UpdateArguments, program: &str) -> Report {
+    pub(crate) fn update(
+        installation: &Installation,
+        arguments: &UpdateArguments,
+        program: &str,
+    ) -> Report {
         let options = Options {
             channel: arguments.channel,
             cameras: arguments.cameras.choice(),
@@ -199,19 +205,40 @@ mod linux {
         }
         let found = installation.find_update(version.as_deref(), &options)?;
         if arguments.check {
-            return Ok((update_line(&found, program), true));
+            return Ok((update_line(&found, &arguments.command(program)), true));
         }
         let source = crate::Source::Channel(version);
         Ok(plan(&installation.plan_install(&source, &options)?))
     }
 
-    fn update_line(found: &Update, program: &str) -> String {
+    impl UpdateArguments {
+        /// The command that does what these arguments only look for.
+        fn command(&self, program: &str) -> String {
+            let mut command = format!("{program} update");
+            if let Some(channel) = self.channel {
+                let _ = write!(command, " --channel {channel}");
+            }
+            if let Some(version) = &self.version {
+                let _ = write!(command, " --version {version}");
+            }
+            if self.cameras.cameras {
+                command.push_str(" --cameras");
+            }
+            if self.cameras.no_cameras {
+                command.push_str(" --no-cameras");
+            }
+            command
+        }
+    }
+
+    /// `command` installs what was found.
+    fn update_line(found: &Update, command: &str) -> String {
         match found {
             Update::Available(build) => {
-                format!("update: {build} is available. Install it with `{program} update`\n")
+                format!("update: {build} is available. Install it with `{command}`\n")
             }
             Update::Again { build, problem } => format!(
-                "update: none, but `{program} update` would install {build} again, because \
+                "update: none, but `{command}` would install {build} again, because \
                  {problem}\n"
             ),
             Update::None(reason) => format!("update: none, {reason}\n"),
@@ -426,7 +453,7 @@ mod linux {
         if is_installed && channel.is_some() {
             // Without a network this is no problem of the installation.
             text.push_str(&match installation.find_update_quickly() {
-                Ok(found) => update_line(&found, program),
+                Ok(found) => update_line(&found, &format!("{program} update")),
                 Err(error) => format!("update: unknown, {error}\n"),
             });
         }
