@@ -682,6 +682,17 @@ fn a_counter_that_is_lost_at_the_end_is_reported_once() {
     assert_eq!(clearance.unwrap().outcome(), &SegmentOutcome::Valid);
 }
 
+/// The same counts show that a frame is missing.
+#[test]
+fn a_contradiction_comes_before_the_loss_of_the_counter() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let pulses = rig.pulses();
+    assert!(rig.try_reading(pulses + 1000).is_err());
+    rig.silent[0] += 1;
+    let fault = rig.end_showing(pulses + 1000, pulses).unwrap();
+    assert!(fault.reason.starts_with(CONTRADICTION));
+}
+
 /// A fault during tuning is one like any other, also after the stop command.
 #[test]
 fn a_lost_counter_during_tuning_leads_to_a_recovery_or_ends_the_session() {
