@@ -46,9 +46,8 @@ pub struct Frame<H> {
     /// delays every proof. The newest one of a [`Boundary`] is also stored with the
     /// trigger.
     ///
-    /// `frame_id` alone gives the order of the frames. So two frames of a camera may
-    /// have the same time, but an earlier one than before ends the session, because then
-    /// the clock or the origin of the frames is wrong.
+    /// Every frame of a camera has a later time than the one before. Another one ends the
+    /// session, because then the clock or the origin of the frames is wrong.
     pub received_ns: HostNanos,
     pub image: H,
 }
@@ -184,7 +183,7 @@ pub(crate) enum InvalidGroup {
         expected: usize,
         actual: usize,
     },
-    /// The receive time of these cameras went back.
+    /// The receive time of these cameras is not later than before.
     ReceiveTime {
         cameras: Vec<usize>,
     },
@@ -199,7 +198,7 @@ impl InvalidGroup {
             Self::ReceiveTime { cameras } => {
                 let ids: Vec<&str> = cameras.iter().map(|&c| camera_ids[c].as_str()).collect();
                 format!(
-                    "the receive time of frames went back for {}",
+                    "the receive time of frames did not advance for {}",
                     ids.join(", ")
                 )
             }

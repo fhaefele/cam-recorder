@@ -233,14 +233,14 @@ impl<H> Acquisition<H> {
             });
         }
         let pairs = group.frames.iter().zip(&self.last_frames).enumerate();
-        let went_back = pairs.filter(|(_, (frame, last))| {
+        let is_old = pairs.filter(|(_, (frame, last))| {
             let time = frame
                 .as_ref()
                 .and_then(|frame| Facts::of(frame).received_ns);
             time.zip(last.received_ns)
-                .is_some_and(|(time, last)| time < last)
+                .is_some_and(|(time, last)| time <= last)
         });
-        let cameras: Vec<_> = went_back.map(|(camera, _)| camera).collect();
+        let cameras: Vec<_> = is_old.map(|(camera, _)| camera).collect();
         (!cameras.is_empty()).then_some(InvalidGroup::ReceiveTime { cameras })
     }
 

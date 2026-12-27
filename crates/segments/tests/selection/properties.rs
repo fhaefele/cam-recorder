@@ -124,7 +124,8 @@ enum Incident {
     },
     /// The camera delivers nothing before the deadline.
     Silence,
-    /// The frame seems to have been received before the last one of the camera.
+    /// The frame seems to have been received before the last one of the camera or together
+    /// with it.
     OldReceiveTime {
         is_far: bool,
     },
@@ -456,7 +457,7 @@ impl Session {
                 if comes_with_next(index) {
                     frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
                 }
-                frame.received_ns.0 = frame.received_ns.0.max(incidents.received[camera]);
+                frame.received_ns.0 = frame.received_ns.0.max(incidents.received[camera] + 1);
             }
             match what {
                 Incident::Damage {
@@ -474,11 +475,11 @@ impl Session {
                     let time = time.then_some(DeviceNanos(1));
                     good_frame(slot).timestamp_ns = time;
                 }
-                Incident::OldReceiveTime { is_far } if incidents.received[camera] > 1 => {
+                Incident::OldReceiveTime { is_far } if incidents.received[camera] > 0 => {
                     let time = if is_far {
                         1
                     } else {
-                        incidents.received[camera] - 1
+                        incidents.received[camera]
                     };
                     good_frame(slot).received_ns = HostNanos(time);
                     went_back.push(camera_id(camera));

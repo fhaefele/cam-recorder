@@ -235,7 +235,7 @@ impl<H> Selector<H> {
     /// group cannot show is reported with [`fault`](Self::fault). A damaged frame
     /// counts as received, so it has to be in the counts of the end too.
     ///
-    /// A group with another number of cameras, or with a frame that seems to be older
+    /// A group with another number of cameras, or with a frame that was not received later
     /// than the one before it, ends the session. Once a fault or the end has stopped the
     /// use of the frames, such a group is not reported any more and a recovery goes on.
     ///
