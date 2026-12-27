@@ -248,10 +248,21 @@ impl<S: EventSink> Session<S> {
     ///
     /// `clean_up` is what the supervisor has [done](cam_recorder_camera_supervisor::Supervisor::settle)
     /// after the camera process could not leave the outputs safe.
-    pub fn finish(mut self, ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Report {
+    pub fn finish(self, ended: &Ended, clean_up: Option<&CleanUpEnd>) -> Report {
+        self.finish_until(ended, clean_up, || false)
+    }
+
+    /// Like [`finish`](Self::finish), but lets the caller end a stalled writer wait.
+    /// Only the session can withdraw publication permissions and count the unfinished files.
+    pub fn finish_until(
+        mut self,
+        ended: &Ended,
+        clean_up: Option<&CleanUpEnd>,
+        stop_waiting: impl FnMut() -> bool,
+    ) -> Report {
         self.core.cameras_closed(closed(ended, clean_up), now());
         self.perform(None);
-        self.wait_for_writers();
+        self.wait_for_writers(stop_waiting);
         self.check_location();
         let outcome = self.core.finish(now());
         self.perform(None);
@@ -261,9 +272,9 @@ impl<S: EventSink> Session<S> {
         Report { outcome, run }
     }
 
-    fn wait_for_writers(&mut self) {
+    fn wait_for_writers(&mut self, mut stop_waiting: impl FnMut() -> bool) {
         let mut progress = Instant::now();
-        while !self.core.is_drained() {
+        while !self.core.is_drained() && !stop_waiting() {
             let bytes = self.core.unwritten_bytes();
             let own = Duration::from_secs(bytes / self.limits.written_bytes_per_second.max(1));
             let Some(rest) = (self.limits.writers + own).checked_sub(progress.elapsed()) else {
