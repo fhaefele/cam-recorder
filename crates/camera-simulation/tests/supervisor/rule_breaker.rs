@@ -72,7 +72,6 @@ fn is_started_as_a_camera_process() {
     let group = FromCameras::Group(CompletedGroup {
         slot: slot.finish(),
         frames: [(Camera1, delivered)].into_iter().chain(second).collect(),
-        pulse_count: None,
         finished: MonotonicNanos::now(),
     });
     send_all(&socket, &encode(group).unwrap()).unwrap();

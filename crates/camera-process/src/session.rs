@@ -11,7 +11,8 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, Deliveries, ExitReason, FromCameras, MOST_IMAGE_BYTES, MessageReader,
-    OpenRequest, Opened, ReadError, ReleaseReport, StartCapture, StopCapture, ToCameras,
+    OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture,
+    ToCameras,
 };
 use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
 
@@ -85,7 +86,10 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
     loop {
         let message = reader.read(socket);
         if let Ok(Some(message)) = &message {
-            match shared.out.contact().received(message, Instant::now()) {
+            // A `match` on the call itself would hold the lock while the text is
+            // written, which can block. The watch needs this lock.
+            let accepted = shared.out.contact().received(message, Instant::now());
+            match accepted {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(text) => return wrong(&text),
@@ -280,6 +284,16 @@ impl<D: CameraDriver> Session<D> {
                      {shortest:?}"
                 )));
             }
+        }
+        let (interval, shortest) = (
+            request.pulse_reading_interval,
+            PulseReading::SHORTEST_INTERVAL,
+        );
+        if interval < shortest {
+            return Err(CameraError::failed(format_args!(
+                "a time of {interval:?} between two readings of the pulses is too short, \
+                 {shortest:?} is the shortest"
+            )));
         }
         let started = open.start_capture(&shared, pool, request);
         started.map_err(|error| match open.end_capture() {
