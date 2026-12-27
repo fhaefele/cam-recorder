@@ -37,6 +37,7 @@ pub(super) struct Live {
     changed: bool,
     last: Option<Instant>,
     phase: Phase,
+    retiring: bool,
     failed: bool,
     failure: Option<PreviewFailure>,
 }
@@ -61,6 +62,7 @@ impl Live {
             changed: false,
             last: None,
             phase: Phase::Recording,
+            retiring: false,
             failed: false,
             failure: None,
         }
@@ -113,8 +115,14 @@ impl Live {
             *command = command.replace("<camera-host>", host);
         }
         self.changed = false;
+        if let Some(message) = started.preview.player_warning() {
+            events.push(EventBody::Notice(cam_recorder_events::Notice {
+                message: message.into(),
+            }));
+        } else {
+            self.publications = publications;
+        }
         self.started = Some(started);
-        self.publications = publications;
         events.push(EventBody::PreviewReady(ready));
     }
 
@@ -154,7 +162,8 @@ impl Live {
             live.apply(&event.body);
             if let Some(feed) = &mut live.publications {
                 feed.pause(
-                    live.status.capacity.outstanding_segments > 0
+                    live.retiring
+                        || live.status.capacity.outstanding_segments > 0
                         || live.status.publishing > 0
                         || !matches!(live.phase, Phase::Recording),
                 );
@@ -228,6 +237,7 @@ impl Live {
             }
             EventBody::RecoveryComplete(complete) => {
                 self.phase = Phase::Recording;
+                self.retiring = false;
                 status.capacity.outstanding_segments = complete.outstanding_segments;
                 status.state = if complete.trigger_eligible {
                     "armed"
@@ -279,6 +289,10 @@ impl Live {
     /// have supplied a shutdown event at all.
     pub fn retiring(&mut self, disposition: Disposition) {
         self.guard(|live| {
+            if let Some(feed) = &live.publications {
+                feed.pause(true);
+            }
+            live.retiring = true;
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
                 _ if live.status.publishing > 0 => "saving",

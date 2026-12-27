@@ -25,6 +25,7 @@ pub struct Preview {
     handover: Arc<Handover>,
     limits: cam_recorder_config::Preview,
     server: Option<RunningServer>,
+    player_warning: Option<String>,
     ready: PreviewReady,
 }
 
@@ -54,9 +55,15 @@ impl Preview {
         let start = || {
             limits::lower_priority()
                 .map_err(|error| format!("cannot lower the priority: {error}"))?;
-            limits::check_file_descriptors(settings.recording.writer_workers)?;
-            limits::check_tasks(settings.recording.writer_workers)?;
-            Self::start_threads(settings, run_directory, services)
+            let writers = settings.recording.writer_workers;
+            let mut services = services;
+            let warning = services.fit_player(|player| {
+                limits::check_file_descriptors(writers, player)?;
+                limits::check_tasks(writers, player)
+            })?;
+            let mut started = Self::start_threads(settings, run_directory, services)?;
+            started.preview.player_warning = warning;
+            Ok(started)
         };
         let result = thread::scope(|scope| {
             let thread = thread::Builder::new().name("preview start".into());
@@ -124,6 +131,7 @@ impl Preview {
             handover,
             limits: settings.preview.clone(),
             server: None,
+            player_warning: None,
             ready,
         };
         Ok((
@@ -154,6 +162,11 @@ impl Preview {
     /// The event for a preview that has started.
     pub fn ready(&self) -> &PreviewReady {
         &self.ready
+    }
+
+    /// Why the Player could not start alongside Live.
+    pub fn player_warning(&self) -> Option<&str> {
+        self.player_warning.as_deref()
     }
 
     /// Shows the outcome of the session on all pages and ends the preview, within

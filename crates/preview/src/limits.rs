@@ -16,12 +16,12 @@ use std::{
 /// directory scans and the pipes and sockets of a fresh camera or cleanup process.
 /// Each writer can hold the staged file, reopen it and use both a memory file and
 /// an HDF5 handle for a rewrite. Allow twice that many per writer.
-pub(crate) fn check_file_descriptors(writers: u64) -> Result<(), String> {
+pub(crate) fn check_file_descriptors(writers: u64, player: bool) -> Result<(), String> {
     let Some(limit) = process::getrlimit(process::Resource::Nofile).current else {
         return Ok(());
     };
     let sockets = cam_recorder_web::Server::MAX_OPEN_SOCKETS as u64;
-    let needed = (sockets + 24).saturating_add(writers.saturating_mul(8));
+    let needed = (sockets + 24 + u64::from(player)).saturating_add(writers.saturating_mul(8));
     let shortage = || {
         format!(
             "preview and recording need at least {needed} free file descriptors under the open file limit of {limit}"
@@ -43,8 +43,10 @@ pub(crate) fn check_file_descriptors(writers: u64) -> Result<(), String> {
 /// recorder assigns at most eight helpers total, or one per writer if more.
 /// Reserve another 32 tasks for capture (four readers and three copy helpers),
 /// the keyboard, replacement and cleanup processes, their guards and supervision.
-pub(crate) fn check_tasks(writers: u64) -> Result<(), String> {
-    let preview = cam_recorder_web::Server::MAX_THREADS as u64 + 1; // Image thread.
+pub(crate) fn check_tasks(writers: u64, player: bool) -> Result<(), String> {
+    // The Player renders on a web worker. Opening one recording also
+    // starts one reader with a larger stack and needs one file descriptor.
+    let preview = cam_recorder_web::Server::MAX_THREADS as u64 + 1 + u64::from(player);
     let needed = writers.max(8).saturating_add(preview + 32);
     let measure = || -> io::Result<()> {
         if let Some(limit) = process::getrlimit(process::Resource::Nproc).current {

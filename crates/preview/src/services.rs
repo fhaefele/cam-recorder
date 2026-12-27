@@ -32,6 +32,27 @@ impl Services {
         self
     }
 
+    /// If only the extra file handle and loading thread would put the
+    /// recorder over a limit, keep Live and any settings handler.
+    pub(crate) fn fit_player(
+        &mut self,
+        check: impl Fn(bool) -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        if self.player.is_some() {
+            match check(true) {
+                Ok(()) => return Ok(None),
+                Err(message) => {
+                    check(false)?;
+                    self.player = None;
+                    self.player_id = None;
+                    return Ok(Some(format!("Player unavailable: {message}")));
+                }
+            }
+        }
+        check(false)?;
+        Ok(None)
+    }
+
     /// The settings panel belongs to Live. Its handler answers only its own requests.
     pub fn settings(
         mut self,
@@ -124,6 +145,33 @@ mod tests {
             assert_eq!(response.status(), 404);
             assert!(String::from_utf8(response.body()).unwrap().contains(name));
         }
+    }
+
+    #[test]
+    fn only_player_is_left_out_when_the_open_reader_would_exhaust_a_limit() {
+        let (_started, live) = live();
+        let mut services = Services::default().player("session".into(), page, |_| None);
+        let warning = services
+            .fit_player(|player| {
+                if player {
+                    Err("no spare task".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            warning.as_deref(),
+            Some("Player unavailable: no spare task")
+        );
+        assert!(services.player_id.is_none());
+        assert_eq!(services.answer(&live, &get("/")).status(), 200);
+        assert_eq!(services.answer(&live, &get("/player")).status(), 404);
+        assert!(
+            services
+                .fit_player(|_| Err("no free sockets".into()))
+                .is_err()
+        );
     }
 
     #[test]
