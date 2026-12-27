@@ -3,6 +3,7 @@
 use cam_recorder_playback::alignment::{
     Alignment, AlignmentError, CameraFrames, Cell, Frame, align,
 };
+use std::time::{Duration, Instant};
 
 /// Cameras with one frame before the trigger and arrival times in ms.
 fn cameras<const N: usize>(times_ms: [&[f64]; N]) -> Vec<CameraFrames> {
@@ -33,13 +34,37 @@ fn shown(alignment: &Alignment, camera: usize) -> String {
     texts.collect::<Vec<_>>().join(" ")
 }
 
-/// The cameras run at 200 Hz.
+/// Frames on time before the times of a situation. That many prove a level at
+/// 200 Hz.
+const BEFORE: u64 = 7;
+
+/// Times after some that prove when the pulses come.
+fn after_a_start(times_ms: &[f64]) -> Vec<f64> {
+    let before = (1..=BEFORE).rev().map(|n| times_ms[0] - 5.0 * n as f64);
+    before.chain(times_ms.iter().copied()).collect()
+}
+
+/// The cameras run at 200 Hz and start on time. Positions and images count from
+/// the first given time.
 #[track_caller]
 fn expect<const N: usize>(times_ms: [&[f64]; N], first: i64, expected: [&str; N]) {
-    let alignment = align(200.0, &cameras(times_ms)).unwrap();
-    let found: Vec<_> = (0..N).map(|camera| shown(&alignment, camera)).collect();
-    assert_eq!(found, expected);
-    assert_eq!(alignment.first_trigger_relative(), Some(first));
+    let times_ms = times_ms.map(after_a_start);
+    let mut cameras = cameras(times_ms.each_ref().map(Vec::as_slice));
+    for camera in &mut cameras {
+        camera.trigger_id += BEFORE;
+        for image in camera.frames.iter_mut().filter_map(|f| f.image.as_mut()) {
+            *image = image.wrapping_sub(BEFORE);
+        }
+    }
+    let alignment = align(200.0, &cameras).unwrap();
+    let after_the_start = |camera| {
+        let shown = shown(&alignment, camera);
+        let cells = shown.split(' ').skip(BEFORE as usize);
+        cells.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(std::array::from_fn(after_the_start), expected);
+    let relative = alignment.first_trigger_relative();
+    assert_eq!(relative, Some(first - BEFORE as i64));
 }
 
 /// Arrival times in ms of frames that answer these pulses, in periods.
@@ -54,12 +79,15 @@ fn images(from: u64, to: u64) -> String {
     images.join(" ")
 }
 
-const STEADY: &[f64] = &[0.0, 5.0, 10.0, 15.0, 20.0, 25.0];
+const STEADY: [f64; 6] = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0];
 
 #[test]
 fn a_camera_that_started_one_pulse_later_is_moved() {
-    let late = &[5.0, 10.0, 15.0, 20.0, 25.0, 30.0];
-    expect([STEADY, late], -1, ["0 1 2 3 4 5 -", "- 0 1 2 3 4 5"]);
+    let late = STEADY.map(|time| time + 5.0);
+    let alignment = align(200.0, &cameras([&STEADY, &late])).unwrap();
+    assert_eq!(shown(&alignment, 0), "0 1 2 3 4 5 -");
+    assert_eq!(shown(&alignment, 1), "- 0 1 2 3 4 5");
+    assert_eq!(alignment.first_trigger_relative(), Some(-1));
 }
 
 #[test]
@@ -73,36 +101,51 @@ fn a_skipped_pulse_leaves_a_hole() {
 #[test]
 fn images_have_to_arrive_within_half_a_millisecond_of_each_other() {
     let just = &[0.0, 5.0, 10.5, 15.0, 20.0, 25.0];
-    expect([STEADY, just], -1, ["0 1 2 3 4 5", "0 1 2 3 4 5"]);
+    expect([&STEADY, just], -1, ["0 1 2 3 4 5", "0 1 2 3 4 5"]);
     let more = &[0.0, 5.0, 10.500_001, 15.0, 20.0, 25.0];
-    expect([STEADY, more], -1, ["0 1 2 3 4 5", "0 1 ? 3 4 5"]);
+    expect([&STEADY, more], -1, ["0 1 2 3 4 5", "0 1 ? 3 4 5"]);
 }
 
 #[test]
 fn a_stretch_of_late_images_is_uncertain_and_ends() {
     let late = &[0.0, 5.0, 11.6, 16.7, 21.4, 25.0];
-    expect([STEADY, late], -1, ["0 1 2 3 4 5", "0 1 ? ? ? 5"]);
+    expect([&STEADY, late], -1, ["0 1 2 3 4 5", "0 1 ? ? ? 5"]);
+}
+
+/// Neither do the images before it have enough others behind them.
+#[test]
+fn a_late_image_near_the_start_leaves_the_others_known() {
+    let every = times(200.0, (0..12).map(f64::from));
+    let mut late = every.clone();
+    late[3] += 1.6;
+    let alignment = align(200.0, &cameras([&every, &late])).unwrap();
+    assert_eq!(shown(&alignment, 1), "0 1 2 ? 4 5 6 7 8 9 10 11");
+    assert_eq!(alignment.first_trigger_relative(), Some(-1));
 }
 
 /// Images 2 and 3 arrive when images 3 and 4 are expected.
 #[test]
 fn images_that_are_late_by_a_whole_period_are_not_shown_at_the_next_pulse() {
     let late = &[0.0, 5.0, 15.0, 19.8, 21.0, 25.0];
-    expect([STEADY, late], -1, ["0 1 2 3 4 5", "0 1 ? ? ? 5"]);
+    expect([&STEADY, late], -1, ["0 1 2 3 4 5", "0 1 ? ? ? 5"]);
 }
 
 #[test]
 fn a_recording_that_ends_too_early_to_tell_a_delay_from_a_skipped_pulse_stays_open() {
     let one = &[0.0, 5.0, 10.0, 15.0, 20.0, 30.0];
-    expect([STEADY, one], -1, ["0 1 2 3 4 5 -", "0 1 2 3 4 ? ?"]);
+    expect([&STEADY, one], -1, ["0 1 2 3 4 5 -", "0 1 2 3 4 ? ?"]);
     let getting_closer = &[0.0, 5.0, 10.0, 15.0, 25.0, 29.7];
     expect(
-        [STEADY, getting_closer],
+        [&STEADY, getting_closer],
         -1,
         ["0 1 2 3 4 5 -", "0 1 2 3 ? ? ?"],
     );
     let not_closer = &[0.0, 5.0, 10.0, 15.0, 25.0, 30.0];
-    expect([STEADY, not_closer], -1, ["0 1 2 3 4 5 -", "0 1 2 3 ? ? ?"]);
+    expect(
+        [&STEADY, not_closer],
+        -1,
+        ["0 1 2 3 4 5 -", "0 1 2 3 ? ? ?"],
+    );
 }
 
 /// A camera that is late until the end, by about one period, looks as if it had
@@ -159,11 +202,11 @@ fn a_camera_that_is_late_in_the_whole_of_a_short_recording_has_no_certain_image(
 fn images_are_known_again_right_after_a_skipped_pulse() {
     for rate_hz in [60.0, 200.0, 210.0, 700.0] {
         let every = times(rate_hz, (0..60).map(f64::from));
-        let after = (21..60).map(f64::from);
-        let skipped = (0..19).map(f64::from).chain([20.02]).chain(after);
+        let after = (31..60).map(f64::from);
+        let skipped = (0..29).map(f64::from).chain([30.02]).chain(after);
         let alignment = align(rate_hz, &cameras([&every, &times(rate_hz, skipped)])).unwrap();
         assert_eq!(shown(&alignment, 0), images(0, 60), "{rate_hz} Hz");
-        let expected = format!("{} - {}", images(0, 19), images(19, 59));
+        let expected = format!("{} - {}", images(0, 29), images(29, 59));
         assert_eq!(shown(&alignment, 1), expected, "{rate_hz} Hz");
     }
 }
@@ -189,7 +232,7 @@ fn very_low_rates_are_aligned() {
 
 #[test]
 fn images_that_are_late_together_are_shown_together() {
-    let paused = &[0.0, 5.0, 10.0, 16.2, 21.2, 26.2];
+    let paused = &[0.0, 5.0, 10.0, 15.9, 20.9, 25.9];
     expect([paused, paused], -1, ["0 1 2 3 4 5", "0 1 2 3 4 5"]);
 }
 
@@ -198,12 +241,16 @@ fn one_camera_that_disagrees_does_not_spoil_the_others() {
     let [b, c, d] = [10.1, 10.45, 10.7].map(|late| [0.0, 5.0, late, 15.0, 20.0, 25.0]);
     let clean = "0 1 2 3 4 5";
     expect(
-        [STEADY, &b, &c, &d],
+        [&STEADY, &b, &c, &d],
         -1,
         [clean, clean, clean, "0 1 ? 3 4 5"],
     );
     let always = STEADY.iter().map(|time| time + 1.0).collect::<Vec<_>>();
-    expect([STEADY, STEADY, &always], -1, [clean, clean, "? ? ? ? ? ?"]);
+    expect(
+        [&STEADY, &STEADY, &always],
+        -1,
+        [clean, clean, "? ? ? ? ? ?"],
+    );
 }
 
 /// The third camera seems to be early, for example because its readout time is
@@ -212,7 +259,11 @@ fn one_camera_that_disagrees_does_not_spoil_the_others() {
 fn a_camera_without_known_pulses_adds_no_positions_and_no_trigger() {
     let early = STEADY.iter().map(|time| time - 3.0).collect::<Vec<_>>();
     let clean = "0 1 2 3 4 5";
-    expect([STEADY, STEADY, &early], -1, [clean, clean, "? ? ? ? ? ?"]);
+    expect(
+        [&STEADY, &STEADY, &early],
+        -1,
+        [clean, clean, "? ? ? ? ? ?"],
+    );
 }
 
 /// The end of the delay left no time, and a pulse was skipped right after it.
@@ -260,55 +311,60 @@ fn a_short_recording_with_a_slow_recovery_is_not_shown_one_pulse_off() {
 #[test]
 fn the_trigger_is_known_only_from_images_that_are() {
     let first = |times_ms: [&[f64]; 2], trigger: u64| {
-        let mut cameras = cameras(times_ms);
+        let times_ms = times_ms.map(after_a_start);
+        let mut cameras = cameras([&times_ms[0], &times_ms[1]]);
         for (camera, first_id) in cameras.iter_mut().zip([1000, 2000]) {
-            camera.trigger_id = first_id + trigger;
+            camera.trigger_id = first_id + BEFORE + trigger;
         }
         let alignment = align(200.0, &cameras).unwrap();
-        alignment.first_trigger_relative()
+        let relative = alignment.first_trigger_relative();
+        relative.map(|first| first + BEFORE as i64)
     };
     // One pulse was skipped somewhere around the late images 2 to 4.
     let after = |pulse: f64| (0..10).map(move |pulses| 5.0 * (pulse + f64::from(pulses)));
-    let late: Vec<_> = [0.0, 5.0, 15.0, 19.8, 21.0]
+    let late: Vec<_> = [0.0, 5.0, 15.0, 19.8, 21.4]
         .into_iter()
         .chain(after(6.0))
         .collect();
-    assert_eq!(first([STEADY, &late], 1), Some(-1));
-    assert_eq!(first([STEADY, &late], 5), Some(-5));
+    assert_eq!(first([&STEADY, &late], 1), Some(-1));
+    assert_eq!(first([&STEADY, &late], 5), Some(-5));
     // Image 2 may belong to pulse 3, but the first camera answered pulse 2.
-    assert_eq!(first([STEADY, &late], 2), Some(-2));
+    assert_eq!(first([&STEADY, &late], 2), Some(-2));
     // Here only the second camera can tell whether pulse 2 or 3 is the earliest.
     let started_later: Vec<_> = after(1.0).collect();
     assert_eq!(first([&started_later, &late], 2), None);
     assert_eq!(first([&late, &late], 2), None);
 
     // The frame itself can be lost if those around it leave only one pulse.
-    let mut cameras = cameras([&started_later, STEADY]);
+    let [every, later] = [0, 1].map(|from| times(200.0, (from..from + 20).map(f64::from)));
+    let mut cameras = cameras([&later, &every]);
     for camera in &mut cameras {
-        camera.trigger_id += 1;
+        camera.trigger_id += 9;
     }
-    cameras[1].frames.remove(2);
+    cameras[1].frames.remove(10);
     let alignment = align(200.0, &cameras).unwrap();
-    assert_eq!(alignment.first_trigger_relative(), Some(-2));
+    assert_eq!(alignment.first_trigger_relative(), Some(-10));
 }
 
 #[test]
-fn a_lost_image_with_a_time_leaves_a_hole_at_its_pulse() {
-    let mut cameras = cameras([STEADY, STEADY]);
-    cameras[1].frames[2].image = None;
+fn a_lost_image_leaves_a_hole_at_its_pulse() {
+    let every = times(200.0, (0..20).map(f64::from));
+    let mut cameras = cameras([&every, &every]);
+    let expected = format!("{} - {}", images(0, 10), images(11, 20));
+    cameras[1].frames[10].image = None;
     let alignment = align(200.0, &cameras).unwrap();
-    assert_eq!(shown(&alignment, 1), "0 1 - 3 4 5");
+    assert_eq!(shown(&alignment, 1), expected);
     // The number is missing if the frame has no time either.
-    cameras[1].frames.remove(2);
+    cameras[1].frames.remove(10);
     let alignment = align(200.0, &cameras).unwrap();
-    assert_eq!(shown(&alignment, 1), "0 1 - 3 4 5");
+    assert_eq!(shown(&alignment, 1), expected);
 }
 
 #[test]
 fn constant_differences_are_not_explained_away() {
     let error = |later_ms: f64| {
         let later: Vec<_> = STEADY.iter().map(|time| time + later_ms).collect();
-        align(200.0, &cameras([STEADY, &later])).map(|_| ())
+        align(200.0, &cameras([&STEADY, &later])).map(|_| ())
     };
     assert_eq!(error(0.15), Ok(()));
     // 4.7 ms would look like a camera that started one pulse later.
@@ -325,7 +381,7 @@ fn constant_differences_are_not_explained_away() {
 #[test]
 fn recordings_that_cannot_be_judged_are_refused() {
     type Change = fn(&mut [CameraFrames]);
-    let good = cameras([STEADY, STEADY]);
+    let good = cameras([&STEADY, &STEADY]);
     let refused = |rate_hz: f64, change: Change| {
         let mut cameras = good.clone();
         change(&mut cameras);
@@ -356,4 +412,64 @@ fn recordings_that_cannot_be_judged_are_refused() {
         assert_eq!(refused(200.0, change), expected);
     }
     assert_eq!(align(200.0, &[]), Err(AlignmentError::NoMatch));
+}
+
+/// The delay ends by 1.1 % of a period per frame. Its last image comes one pulse
+/// late, thousands of frames after the last one on time.
+#[test]
+fn a_long_recovery_does_not_move_an_image_to_the_next_pulse() {
+    let every = times(200.0, (0..3010).map(f64::from));
+    let mut recorded = cameras([&every, &every]);
+    for (frame, left) in recorded[1].frames[7..].iter_mut().zip((-1..=3001).rev()) {
+        frame.time_ns += 5_000_000 + left * 55_000;
+    }
+    let alignment = align(200.0, &recorded).unwrap();
+    assert_eq!(shown(&alignment, 0), format!("{} -", images(0, 3010)));
+    let late = vec!["?"; 3004].join(" ");
+    assert_eq!(shown(&alignment, 1), format!("{} {late}", images(0, 7)));
+}
+
+/// The clock is off by 200 ppm as well.
+#[test]
+fn the_slowest_possible_recovery_is_not_a_level() {
+    let recorded = cameras([&[0.0, 2.0004], &[2.0, 3.9004]]);
+    assert_eq!(align(500.0, &recorded), Err(AlignmentError::NoMatch));
+}
+
+/// The end of the delay left no time.
+#[test]
+fn a_gap_proves_no_level_at_the_start_either() {
+    let every = times(200.0, (0..9).map(f64::from));
+    let late = [4.95, 5.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0];
+    let mut recorded = cameras([&every, &late]);
+    recorded[1].frames.remove(1);
+    let alignment = align(200.0, &recorded).unwrap();
+    assert_eq!(shown(&alignment, 1), "? ? ? 2 3 4 5 6 7 8");
+}
+
+#[test]
+fn extreme_times_are_refused() {
+    let every = times(200.0, (0..20).map(f64::from));
+    let mut recorded = cameras([&every, &every]);
+    recorded[0].frames[0].time_ns = i64::MIN;
+    recorded[1].frames[19].time_ns = i64::MAX;
+    assert_eq!(align(200.0, &recorded), Err(AlignmentError::Pause));
+    let mut recorded = cameras([&STEADY, &STEADY]);
+    recorded[1].trigger_id = u64::MAX;
+    let alignment = align(200.0, &recorded).unwrap();
+    assert_eq!(alignment.first_trigger_relative(), Some(-1));
+}
+
+/// Every image could be compared with all later ones.
+#[test]
+fn a_delay_in_a_large_recording_takes_no_longer_than_its_frames() {
+    let every = times(200.0, (0..100_000).map(f64::from));
+    let mut recorded = cameras([&every, &every]);
+    for (frame, late) in recorded[1].frames[7..].iter_mut().zip(0..) {
+        frame.time_ns += 5_000_000 + late * 250_000;
+    }
+    let started = Instant::now();
+    let _ = align(200.0, &recorded);
+    let taken = started.elapsed();
+    assert!(taken < Duration::from_secs(2), "{taken:?}");
 }

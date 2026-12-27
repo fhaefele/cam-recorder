@@ -220,7 +220,8 @@ fn a_deleted_recording_goes_on_while_it_is_open() {
     assert_eq!(shade(&browser, &id), Ok(1));
 }
 
-/// The recorder never does this, but a copy over an existing file does.
+/// The recorder never does this, but a copy over an existing file does. Many
+/// programs that copy give the file the time of the original.
 #[test]
 fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     let directory = tempfile::tempdir().unwrap();
@@ -234,10 +235,34 @@ fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     // Clocks of file systems can stand still for some milliseconds.
     thread::sleep(Duration::from_millis(30));
     let content = fs::read(&other).unwrap();
-    assert_eq!(content.len() as u64, fs::metadata(&path).unwrap().len());
+    let before = fs::metadata(&path).unwrap();
+    assert_eq!(content.len() as u64, before.len());
     fs::write(&path, content).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    // Nothing else than the length and this time is known on other systems.
+    if cfg!(unix) {
+        file.set_modified(before.modified().unwrap()).unwrap();
+    }
+    drop(file);
     assert!(shade(&browser, &id).is_err());
     assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
+}
+
+/// That counts as a change, but nobody has to do anything about it.
+#[test]
+fn a_renamed_recording_is_listed_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    Recording::simple(1).write(&path);
+    let browser = Browser::watching(directory.path());
+    let old = browser.ids("a.h5").remove(0);
+    assert_eq!(shade(&browser, &old), Ok(1));
+    thread::sleep(Duration::from_millis(30));
+    fs::rename(&path, directory.path().join("b.h5")).unwrap();
+    wait_until("the new name is ready", || {
+        browser.names().contains(&("b.h5".into(), "ready".into()))
+    });
+    assert_eq!(shade(&browser, &browser.ids("b.h5")[0]), Ok(1));
 }
 
 /// Two files are replaced and overwritten all the time while the browser shows

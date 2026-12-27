@@ -1,4 +1,4 @@
-use crate::edit::{Copy, Edit, RECORDING, fixture};
+use crate::edit::{CAMERA_3, Copy, Edit, RECORDING, fixture};
 use cam_recorder_model::{Orientation, PixelFormat};
 use cam_recorder_recording::{CompletionState, Contents, Playback, Recording, Samples, Timeline};
 
@@ -144,6 +144,22 @@ fn observed_frames_say_when_each_image_arrived_and_which_one_was_lost() {
     let frames = recording.observed_frames(1, "another-clock").unwrap();
     assert!(frames.iter().all(|f| f.device_timestamp_ns.is_none()));
     assert!(recording.observed_frames(2, "sdk-dma-transfer").is_err());
+}
+
+#[test]
+fn device_timestamps_that_are_not_their_ticks_are_refused() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let observations = root.at(CAMERA_3).at("observations");
+        let ticks = (0..5).map(|row| 7_000_000_340 + row * 10_000_000 + u64::from(row == 3));
+        observations.column("raw_ticks", &ticks.collect::<Vec<_>>());
+    });
+    let recording = copy.open();
+    let error = recording
+        .observed_frames(1, "sdk-dma-transfer")
+        .unwrap_err();
+    assert!(error.contains("contradict their own ticks"), "{error}");
+    // They are not used then.
+    assert!(recording.observed_frames(1, "another-clock").is_ok());
 }
 
 #[test]

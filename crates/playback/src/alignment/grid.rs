@@ -2,11 +2,12 @@
 
 use super::{AlignmentError, CameraFrames, Limits};
 
-/// How much of its distance to a steady frame the expected time follows at least.
+/// How much of its distance to a frame on time the expected time follows at least.
 /// This averages the jitter.
 const FOLLOW: f64 = 0.125;
-/// Pulses without a steady frame after which they can be counted at any rate.
-const COUNTABLE: f64 = 4.0;
+/// Pulses that can be counted without a frame on time. The clock can be off by a
+/// twentieth of a period then.
+const LONGEST_PAUSE: f64 = 250.0;
 /// Neighbours on each side with which a frame is compared to find the start.
 const NEIGHBOURS: usize = 32;
 
@@ -23,8 +24,7 @@ pub(super) struct Reading {
     pub(super) slot: i64,
     /// Distance from this time. Positive is late.
     pub(super) phase_ns: f64,
-    pub(super) is_steady: bool,
-    /// Steady and within the tolerance.
+    /// Proven to be on time and within the tolerance.
     pub(super) is_anchor: bool,
 }
 
@@ -32,25 +32,25 @@ struct Arrival {
     time_ns: f64,
     camera: usize,
     frame: usize,
-    is_steady: bool,
+    is_on_time: bool,
 }
 
 /// Finds the pulse next to every frame of every camera. The first pulse has an
 /// arbitrary number.
 pub(super) fn place(
     cameras: &[CameraFrames],
-    steady: &[Vec<bool>],
+    on_time: &[Vec<bool>],
     origin_ns: i64,
     limits: &Limits,
 ) -> Result<Vec<Vec<Reading>>, AlignmentError> {
     let mut arrivals: Vec<Arrival> = Vec::new();
-    for (camera, (frames, steady)) in cameras.iter().zip(steady).enumerate() {
-        let frames = frames.frames.iter().zip(steady).enumerate();
-        arrivals.extend(frames.map(|(index, (frame, &is_steady))| Arrival {
-            time_ns: (frame.time_ns - origin_ns) as f64,
+    for (camera, (frames, on_time)) in cameras.iter().zip(on_time).enumerate() {
+        let frames = frames.frames.iter().zip(on_time).enumerate();
+        arrivals.extend(frames.map(|(index, (frame, &is_on_time))| Arrival {
+            time_ns: frame.time_ns.abs_diff(origin_ns) as f64,
             camera,
             frame: index,
-            is_steady,
+            is_on_time,
         }));
     }
     arrivals.sort_by(|a, b| a.time_ns.total_cmp(&b.time_ns));
@@ -115,7 +115,7 @@ fn measure_again(arrivals: &[Arrival], readings: &mut [Vec<Reading>], limits: &L
         }
         if let Some((_, expected)) = measured {
             reading.phase_ns = offset(arrival, slot) - expected;
-            reading.is_anchor = reading.is_steady && reading.phase_ns.abs() <= limits.tolerance_ns;
+            reading.is_anchor = arrival.is_on_time && reading.phase_ns.abs() <= limits.tolerance_ns;
         }
     }
 }
@@ -137,16 +137,16 @@ fn rise_per_pulse(anchors: &[(i64, f64)], limits: &Limits) -> f64 {
     middle.map_or(0.0, |rise| rise.clamp(-largest, largest))
 }
 
-/// The steady frame that has the same phase as most of its neighbours. A single
+/// The frame on time that has the same phase as most of its neighbours. A single
 /// frame that is late would put all others in the wrong place.
 fn best_start(arrivals: &[Arrival], limits: &Limits) -> Option<usize> {
-    let steady: Vec<usize> = (0..arrivals.len())
-        .filter(|&index| arrivals[index].is_steady)
+    let on_time: Vec<usize> = (0..arrivals.len())
+        .filter(|&index| arrivals[index].is_on_time)
         .collect();
     let agreeing = |place: usize| {
         let from = place.saturating_sub(NEIGHBOURS);
-        let neighbours = &steady[from..steady.len().min(place + NEIGHBOURS + 1)];
-        let time_ns = arrivals[steady[place]].time_ns;
+        let neighbours = &on_time[from..on_time.len().min(place + NEIGHBOURS + 1)];
+        let time_ns = arrivals[on_time[place]].time_ns;
         let agreeing = neighbours.iter().map(|&neighbour| {
             let distance = arrivals[neighbour].time_ns - time_ns;
             let periods = (distance / limits.period_ns).round();
@@ -155,8 +155,8 @@ fn best_start(arrivals: &[Arrival], limits: &Limits) -> Option<usize> {
         });
         agreeing.filter(|agrees| *agrees).count()
     };
-    let places = (0..steady.len()).rev();
-    Some(steady[places.max_by_key(|&place| agreeing(place))?])
+    let places = (0..on_time.len()).rev();
+    Some(on_time[places.max_by_key(|&place| agreeing(place))?])
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +169,7 @@ impl Pulses {
     fn read(&mut self, arrival: &Arrival, limits: &Limits) -> Result<Reading, AlignmentError> {
         let periods = ((arrival.time_ns - self.time_ns) / limits.period_ns).round();
         let drift_ns = limits.drift_ns(periods.abs());
-        if drift_ns > limits.tolerance_ns / 2.0 + limits.drift_ns(COUNTABLE) {
+        if periods.abs() > LONGEST_PAUSE {
             return Err(AlignmentError::Pause);
         }
         let expected_ns = self.time_ns + periods * limits.period_ns;
@@ -180,7 +180,7 @@ impl Pulses {
         let follow = (drift_ns / limits.tolerance_ns).clamp(FOLLOW, 1.0);
         let behind_ns = limits.drift_ns(1.0 / FOLLOW).min(limits.tolerance_ns);
         let tolerance_ns = limits.tolerance_ns + behind_ns + drift_ns;
-        let is_anchor = arrival.is_steady && phase_ns.abs() <= tolerance_ns;
+        let is_anchor = arrival.is_on_time && phase_ns.abs() <= tolerance_ns;
         if is_anchor {
             *self = Self {
                 slot,
@@ -190,7 +190,6 @@ impl Pulses {
         Ok(Reading {
             slot,
             phase_ns,
-            is_steady: arrival.is_steady,
             is_anchor,
         })
     }

@@ -217,6 +217,13 @@ impl Recording {
         }
     }
 
+    /// How large the parts of the file are, uncompressed, that have to be read as a
+    /// whole for an image of a camera. While one is decoded, it is in memory twice.
+    pub fn chunk_bytes(&self, camera: usize) -> Option<u64> {
+        let images = self.contents.cameras.get(camera)?.images.as_ref()?;
+        Some(images.chunk_bytes())
+    }
+
     /// The frames that the recorder waited for from a camera, in the order of
     /// their arrival. `clock` names the source of the wanted timestamps.
     pub fn observed_frames(

@@ -165,3 +165,20 @@ fn a_request_that_never_ends_loses_its_connection() {
     }
     assert!(start.elapsed() < Duration::from_secs(10));
 }
+
+/// The end arrives together with the byte that is too much.
+#[test]
+fn a_long_request_is_refused_wherever_it_is_split() {
+    let port = start(&Arc::default(), &Arc::default());
+    let value = "a".repeat(16 << 10);
+    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nA: {value}\r\n\r\n");
+    for split in [100, 16 << 10, request.len() - 1] {
+        let (first, rest) = request.split_at(split);
+        let mut stream = send(port, first);
+        thread::sleep(Duration::from_millis(50));
+        // The answer can be on its way already.
+        let _ = stream.write_all(rest.as_bytes());
+        let answer = answer(stream);
+        assert!(answer.starts_with("HTTP/1.1 431 "), "{split}: {answer}");
+    }
+}

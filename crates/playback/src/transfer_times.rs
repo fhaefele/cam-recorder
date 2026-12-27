@@ -56,7 +56,7 @@ pub(crate) fn comparable(recording: &Recording, path: &Path) -> Result<Vec<Camer
         let frames = observed.and_then(|observed| {
             let frames = frames(&observed, delay)?;
             let trigger_id = trigger_id(contents, camera)?;
-            check_window(contents, &frames, trigger_id)?;
+            check_window(contents, &observed, trigger_id)?;
             Ok(CameraFrames { frames, trigger_id })
         });
         cameras.push(frames.map_err(|problem| format!("{}: {problem}", camera.name))?);
@@ -130,15 +130,24 @@ fn trigger_id(contents: &Contents, camera: &Camera) -> Result<u64, String> {
     find().ok_or_else(|| "the first frame after the request is unknown".into())
 }
 
-/// Without a loss, the recording starts exactly as many frames before the
-/// trigger as it was meant to. Otherwise the numbers of the positions could be
-/// wrong although the images belong together.
-fn check_window(contents: &Contents, frames: &[Frame], trigger_id: u64) -> Result<(), String> {
-    let before = frames
-        .first()
-        .and_then(|first| trigger_id.checked_sub(first.id));
-    let expected = contents.configuration.window().map(|window| window.pre);
-    if contents.valid() == Some(true) && before != expected {
+/// A camera without a loss starts exactly as many frames before the trigger as it
+/// was meant to, whatever happened to the others. Otherwise the numbers of the
+/// positions could be wrong although the images belong together.
+fn check_window(
+    contents: &Contents,
+    observed: &[ObservedFrame],
+    trigger_id: u64,
+) -> Result<(), String> {
+    let window = contents.configuration.window();
+    let window = window.ok_or("the recording window is unknown")?;
+    let first = observed.first().and_then(|frame| frame.frame_id);
+    let is_whole = observed.len() as u64 == window.frames()
+        && (0..).zip(observed).all(|(place, frame)| {
+            let id = first.and_then(|first| first.checked_add(place));
+            frame.image.is_some() && frame.frame_id == id
+        });
+    let before = first.and_then(|first| trigger_id.checked_sub(first));
+    if is_whole && before != Some(window.pre) {
         return Err("the first frame after the request contradicts the recording window".into());
     }
     Ok(())

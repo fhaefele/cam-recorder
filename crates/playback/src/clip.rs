@@ -3,6 +3,7 @@
 use crate::{
     alignment::{Alignment, Cell, align},
     file_state::FileState,
+    render::{self, Size},
     session_log, transfer_times,
 };
 use cam_recorder_model::{Orientation, PixelFormat};
@@ -106,6 +107,7 @@ pub struct Clip {
     /// recording was copied first.
     log: Option<FileState>,
     cameras: Vec<ClipCamera>,
+    sizes: Vec<Size>,
     timestamps: Result<Arc<Positions>, String>,
     recorded: Result<Arc<Positions>, String>,
 }
@@ -127,7 +129,8 @@ pub(crate) fn check(path: &Path) -> Result<Checked, String> {
         Playback::Unpublished(problem) => Err((*problem).into()),
         Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
         Playback::Ready(_) | Playback::PositionsUnknown(_) => {
-            cameras(recording.contents())?;
+            let cameras = cameras(recording.contents())?;
+            render::check_memory(&sizes(&recording, &cameras))?;
             Ok(Checked { recording, file })
         }
     }
@@ -139,6 +142,7 @@ impl Clip {
     pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
         let Checked { recording, file } = checked;
         let cameras = cameras(recording.contents())?;
+        let sizes = sizes(&recording, &cameras);
         let recorded = match recording.playback() {
             Playback::Ready(timeline) => Ok(Arc::new(Positions::Recorded(timeline.clone()))),
             Playback::PositionsUnknown(problem) | Playback::Refused(problem) => {
@@ -153,23 +157,26 @@ impl Clip {
             file,
             log,
             cameras,
+            sizes,
             timestamps,
             recorded,
         })
     }
 
-    /// The same recording aligned with the log that is beside `path` now, or
-    /// nothing if that can make no difference.
-    pub(crate) fn with_new_log(&self, path: &Path) -> Option<Self> {
-        let log = session_log::state(path);
-        if self.timestamps.is_ok() || log == self.log {
-            return None;
-        }
-        Some(Self {
-            log,
+    /// Whether the log beside `path` can align the images although the earlier one
+    /// could not.
+    pub(crate) fn has_new_log(&self, path: &Path) -> bool {
+        self.cameras.len() > 1 && self.timestamps.is_err() && session_log::state(path) != self.log
+    }
+
+    /// The same recording aligned with the log that is beside `path` now.
+    pub(crate) fn with_new_log(&self, path: &Path) -> Self {
+        Self {
+            // From before it is read, so that a change during it is noticed.
+            log: session_log::state(path),
             timestamps: align_cameras(&self.recording, path),
             ..self.clone()
-        })
+        }
     }
 
     pub fn cameras(&self) -> &[ClipCamera] {
@@ -178,6 +185,10 @@ impl Clip {
 
     pub fn contents(&self) -> &Contents {
         self.recording.contents()
+    }
+
+    pub(crate) fn sizes(&self) -> &[Size] {
+        &self.sizes
     }
 
     /// What is damaged or contradicts itself in the file. This can concern single
@@ -211,17 +222,21 @@ impl Clip {
         self.file
     }
 
-    /// Nobody has written to the open file. It can have another name by now.
+    /// Nobody has written to the open file. It can be deleted by now.
     pub(crate) fn is_unchanged(&self) -> bool {
         let metadata = self.recording.file_metadata();
-        metadata.is_ok_and(|metadata| FileState::of(&metadata) == self.file)
+        metadata.is_ok_and(|metadata| self.file.is_still(&metadata))
     }
 
     /// Fails rather than return samples of another file or damaged ones.
     pub(crate) fn read_image(&self, camera: usize, image: u64) -> Result<Samples, String> {
-        self.recording
-            .read_image(camera, image)
-            .map_err(|error| error.to_string())
+        let samples = self.recording.read_image(camera, image);
+        let samples = samples.map_err(|error| error.to_string())?;
+        // The reader notices fewer changes.
+        if !self.is_unchanged() {
+            return Err("the recording changed after it was opened".into());
+        }
+        Ok(samples)
     }
 }
 
@@ -234,6 +249,18 @@ fn align_cameras(recording: &Recording, path: &Path) -> Result<Arc<Positions>, S
     let rate = rate.ok_or("the frame rate is unknown")?;
     let alignment = align(rate, &cameras).map_err(|error| error.to_string())?;
     Ok(Arc::new(Positions::Timestamps(alignment)))
+}
+
+fn sizes(recording: &Recording, cameras: &[ClipCamera]) -> Vec<Size> {
+    let cameras = cameras.iter().enumerate();
+    cameras
+        .map(|(index, camera)| Size {
+            pixels: camera.width * camera.height,
+            bytes_per_sample: camera.format.bytes_per_sample() as u64,
+            // Images that cannot be read are not decoded either.
+            chunk_bytes: recording.chunk_bytes(index).unwrap_or(0),
+        })
+        .collect()
 }
 
 fn cameras(contents: &Contents) -> Result<Vec<ClipCamera>, String> {

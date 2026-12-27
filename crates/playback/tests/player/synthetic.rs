@@ -41,6 +41,8 @@ pub struct Frame {
     pub late_ns: u64,
     /// It arrived damaged and has no image.
     pub is_lost: bool,
+    /// Bits of the stored timestamp that are not those of the clock.
+    pub flipped_bits: u64,
 }
 
 #[derive(Clone)]
@@ -63,6 +65,7 @@ impl Camera {
             pulse,
             late_ns: 0,
             is_lost: false,
+            flipped_bits: 0,
         };
         Self {
             slot,
@@ -393,7 +396,11 @@ impl Recording {
         write_ids(&seen, &ids);
         seen.column("timestamp_ns", &received);
         seen.column("received_timestamp_ns", &received);
-        seen.column("device_timestamp_ns", &times);
+        let stored_times = camera.frames.iter().zip(&times);
+        let stored_times: Vec<_> = stored_times
+            .map(|(frame, time)| time ^ frame.flipped_bits)
+            .collect();
+        seen.column("device_timestamp_ns", &stored_times);
         seen.column("raw_ticks", &times);
         for name in [
             "frame_id_available",

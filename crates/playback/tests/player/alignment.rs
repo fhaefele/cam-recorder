@@ -60,17 +60,17 @@ fn a_camera_that_is_one_frame_behind_is_paired_by_time_and_its_gap_stays_visible
 
 #[test]
 fn a_skipped_pulse_and_a_late_stretch_are_marked_and_not_filled() {
-    let mut late = Camera::new(2, (0..4).chain(5..19));
-    for (frame, late_ns) in [(6, 1_600_000), (7, 1_200_000), (8, 700_000)] {
+    let mut late = Camera::new(2, (0..8).chain(9..26));
+    for (frame, late_ns) in [(15, 1_600_000), (16, 1_200_000), (17, 700_000)] {
         late.frames[frame].late_ns = late_ns;
     }
-    let recording = Recording::new(vec![Camera::new(1, 0..18), late]);
+    let recording = Recording::new(vec![Camera::new(1, 0..25), late]);
     let (_directory, browser) = written(&recording);
     assert_eq!(
         shown(&browser, &recording, "timestamps"),
         [
-            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 -",
-            "0 1 2 3 - 4 5 ? ? ? 9 10 11 12 13 14 15 16 17"
+            "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 -",
+            "0 1 2 3 4 5 6 7 - 8 9 10 11 12 13 14 ? ? ? 18 19 20 21 22 23 24"
         ]
     );
 }
@@ -201,6 +201,36 @@ fn a_trigger_that_contradicts_the_window_is_refused_in_both_orders() {
         let error = described[order]["error"].as_str().unwrap();
         assert!(error.contains("contradicts"), "{order}: {error}");
     }
+}
+
+#[test]
+fn the_trigger_is_checked_for_a_whole_camera_although_another_one_lost_an_image() {
+    let mut recording = Recording::simple(0);
+    recording.boundary_error = 1;
+    recording.cameras[1].frames[4].is_lost = true;
+    let (_directory, browser) = written(&recording);
+    let timestamps = &browser.recording()["timestamps"];
+    assert_eq!(timestamps["first_trigger_relative"], json!(null));
+    let error = timestamps["error"].as_str().unwrap();
+    assert!(error.contains("contradicts"), "{error}");
+}
+
+/// The changed time moves the first image of camera 2 to a pulse that it skipped.
+#[test]
+fn a_timestamp_that_contradicts_its_ticks_is_refused() {
+    let skipped = Camera::new(2, [0].into_iter().chain(2..11));
+    let mut recording = Recording::new(vec![Camera::new(1, 0..10), skipped]);
+    recording.cameras[1].frames[0].late_ns = 805_696;
+    recording.cameras[1].frames[0].flipped_bits = 1 << 22;
+    let (_directory, browser) = written(&recording);
+    assert_eq!(browser.recording()["alignment"], json!(null));
+    let error = &browser.recording()["timestamps"]["error"];
+    let error = error.as_str().unwrap();
+    assert!(error.contains("contradict their own ticks"), "{error}");
+    assert_eq!(
+        shown(&browser, &recording, "recorded"),
+        ["0 1 2 3 4 5 6 7 8 9"; 2]
+    );
 }
 
 #[test]

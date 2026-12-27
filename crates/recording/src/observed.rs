@@ -26,7 +26,10 @@ pub(crate) fn read(
     let has_id = loader.booleans(group, "frame_id_available")?;
     let times = loader.unsigned(group, "device_timestamp_ns")?;
     let has_time = loader.booleans(group, "device_timestamp_available")?;
+    let ticks = loader.unsigned(group, "raw_ticks")?;
+    let has_ticks = loader.booleans(group, "raw_ticks_available")?;
     let clocks = loader.dictionary(group, "device_clock_source")?;
+    let clocks: Vec<_> = clocks.iter().collect();
     let frequencies = loader.floats(group, "tick_frequency_hz")?;
     let rows = statuses.len();
     if [
@@ -34,6 +37,8 @@ pub(crate) fn read(
         has_id.len(),
         times.len(),
         has_time.len(),
+        ticks.len(),
+        has_ticks.len(),
         clocks.len(),
         frequencies.len(),
     ]
@@ -42,22 +47,24 @@ pub(crate) fn read(
     {
         return Err("the observation columns have different lengths".into());
     }
+    let is_comparable =
+        |row: usize| has_time[row] && clocks[row] == clock && frequencies[row] == NANOSECONDS_HZ;
+    // Both are the same reading of the clock, so one of them was damaged.
+    if (0..rows).any(|row| is_comparable(row) && has_ticks[row] && ticks[row] != times[row]) {
+        return Err("the device timestamps contradict their own ticks".into());
+    }
     let mut images = 0..;
     Ok(statuses
         .iter()
-        .zip(clocks.iter())
         .enumerate()
-        .map(|(row, (status, source))| {
-            let comparable = has_time[row] && source == clock && frequencies[row] == NANOSECONDS_HZ;
-            ObservedFrame {
-                image: if status == "accepted" {
-                    images.next()
-                } else {
-                    None
-                },
-                frame_id: has_id[row].then_some(ids[row]),
-                device_timestamp_ns: comparable.then_some(times[row]),
-            }
+        .map(|(row, status)| ObservedFrame {
+            image: if status == "accepted" {
+                images.next()
+            } else {
+                None
+            },
+            frame_id: has_id[row].then_some(ids[row]),
+            device_timestamp_ns: is_comparable(row).then_some(times[row]),
         })
         .collect())
 }

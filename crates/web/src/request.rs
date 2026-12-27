@@ -90,6 +90,7 @@ pub(crate) enum Refusal {
 }
 
 const MALFORMED: Refusal = Refusal::Status(400, "malformed request");
+const TOO_LONG: Refusal = Refusal::Status(431, "request is too long");
 
 pub(crate) fn read(stream: &mut TcpStream) -> Result<Request, Refusal> {
     let end = Instant::now() + READ_TIME;
@@ -111,9 +112,6 @@ pub(crate) fn read(stream: &mut TcpStream) -> Result<Request, Refusal> {
         if let Some(request) = parse(&head)? {
             return Ok(request);
         }
-        if head.len() > MAX_HEAD_BYTES {
-            return Err(Refusal::Status(431, "request is too long"));
-        }
     }
 }
 
@@ -122,7 +120,7 @@ fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut parsed = httparse::Request::new(&mut headers);
     let status = parsed.parse(head).map_err(|error| match error {
-        httparse::Error::TooManyHeaders => Refusal::Status(431, "request is too long"),
+        httparse::Error::TooManyHeaders => TOO_LONG,
         _ => MALFORMED,
     })?;
     if parsed
@@ -130,6 +128,13 @@ fn parse(head: &[u8]) -> Result<Option<Request>, Refusal> {
         .is_some_and(|path| path.len() > MAX_TARGET_BYTES)
     {
         return Err(Refusal::Status(414, "address is too long"));
+    }
+    let length = match status {
+        httparse::Status::Complete(length) => length,
+        httparse::Status::Partial => head.len(),
+    };
+    if length > MAX_HEAD_BYTES {
+        return Err(TOO_LONG);
     }
     if status.is_partial() {
         return Ok(None);
@@ -230,5 +235,19 @@ mod tests {
         assert_eq!(status(parse(b"\x16\x03\x01\x02\x00\x01\x00")), 400);
         assert!(get("/", "Content-Length: 0\r\n").unwrap().is_some());
         assert_eq!(parse(b"GET / HTTP/1.1\r\nHost: 127").unwrap(), None);
+    }
+
+    /// It can arrive in one piece or in many.
+    #[test]
+    fn the_length_of_a_request_is_limited_whether_it_is_complete_or_not() {
+        let without_value = "GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\nA: \r\n\r\n";
+        let value = "a".repeat(MAX_HEAD_BYTES - without_value.len());
+        assert!(get("/", &format!("A: {value}\r\n")).unwrap().is_some());
+        let too_long = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\nA: {value}a\r\n\r\n");
+        assert_eq!(too_long.len(), MAX_HEAD_BYTES + 1);
+        assert_eq!(status(parse(too_long.as_bytes())), 431);
+        assert_eq!(parse(&too_long.as_bytes()[..MAX_HEAD_BYTES]).unwrap(), None);
+        let longer = too_long.replace("a\r", "aaaaaaaa\r");
+        assert_eq!(status(parse(&longer.as_bytes()[..MAX_HEAD_BYTES + 1])), 431);
     }
 }

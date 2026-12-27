@@ -155,7 +155,9 @@ impl Player {
             .collect();
         let cells = cells.ok_or("frame position outside recording")?;
         let reductions = reductions(query.get("reduction"), cells.len())?;
-        let turn = self.turns.take(render::needed_bytes(&clip, &settings));
+        let turn = self
+            .turns
+            .take(render::needed_bytes(clip.sizes(), &settings));
         let turn = turn.ok_or(Problem::Busy)?;
         let images = render::images(&clip, &cells, &settings, &reductions);
         if images.iter().any(|image| image.is_err()) {
