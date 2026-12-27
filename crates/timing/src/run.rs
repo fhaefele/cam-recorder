@@ -117,36 +117,79 @@ impl WrongBoundary {
 
 /// A group that a [`PulseRun`] has taken.
 ///
-/// Take it apart with `let ReceivedGroup { group, status, contradiction } = …`. Then the
-/// compiler warns if the contradiction is not used.
+/// A fault or a contradiction is lost if nobody looks at it, so there is no way to take only
+/// one part.
+///
+/// ```compile_fail,E0616
+/// # use cam_recorder_timing::{CaptureGroups, ReceivedGroup};
+/// # fn name(received: ReceivedGroup) -> CaptureGroups {
+/// received.group
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct ReceivedGroup {
-    /// Names the group when a segment with it is [judged](PulseRun::judge).
-    pub group: CaptureGroups,
-    pub status: Result<GroupStatus, PairingFault>,
-    /// Only if this group is the first to show it.
-    pub contradiction: Option<Contradiction>,
+    group: CaptureGroups,
+    status: Result<GroupStatus, PairingFault>,
+    contradiction: Option<Contradiction>,
 }
 
-/// A pulse count that a [`PulseRun`] has taken.
+impl ReceivedGroup {
+    /// The name of the group for [judging](PulseRun::judge) a segment with it, what the
+    /// timestamps show, and a contradiction if this group is the first to show it.
+    #[must_use = "a contradiction is only returned once"]
+    pub fn into_parts(
+        self,
+    ) -> (
+        CaptureGroups,
+        Result<GroupStatus, PairingFault>,
+        Option<Contradiction>,
+    ) {
+        (self.group, self.status, self.contradiction)
+    }
+}
+
+/// A pulse count that a [`PulseRun`] has taken. Like [`ReceivedGroup`], it only comes apart as
+/// a whole.
+///
+/// ```compile_fail,E0616
+/// # use cam_recorder_timing::{PulseReading, PulseRun};
+/// # fn count(run: &mut PulseRun, reading: PulseReading) -> u64 {
+/// run.read_pulses(reading).unwrap().pulses
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct CountedPulses {
-    /// Pulses since the baseline.
-    pub pulses: u64,
-    /// Only if this reading is the first to show it.
-    pub contradiction: Option<Contradiction>,
+    pulses: u64,
+    contradiction: Option<Contradiction>,
 }
 
-/// What the comparison at the stop says.
+impl CountedPulses {
+    /// The pulses since the baseline, and a contradiction if this reading is the first to
+    /// show it.
+    #[must_use = "a contradiction is only returned once"]
+    pub fn into_parts(self) -> (u64, Option<Contradiction>) {
+        (self.pulses, self.contradiction)
+    }
+}
+
+/// What the comparison at the stop says. Like [`ReceivedGroup`], it only comes apart as a
+/// whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct RunEnd {
-    /// It never says that the counts agree if there is any contradiction.
-    pub audit: AuditDecision,
-    /// Only if these counts are the first to show it.
-    pub contradiction: Option<Contradiction>,
+    audit: AuditDecision,
+    contradiction: Option<Contradiction>,
+}
+
+impl RunEnd {
+    /// The result, which never says that the counts agree if there is any contradiction, and a
+    /// contradiction if these counts are the first to show it.
+    #[must_use = "a contradiction is only returned once"]
+    pub fn into_parts(self) -> (AuditDecision, Option<Contradiction>) {
+        (self.audit, self.contradiction)
+    }
 }
 
 /// Everything that is known about the frames between one start of the pulses and

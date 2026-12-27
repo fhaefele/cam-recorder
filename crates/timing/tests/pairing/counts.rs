@@ -64,7 +64,8 @@ proptest! {
                 began: now,
                 ended: now,
             });
-            prop_assert_eq!(counted.ok().map(|counted| counted.pulses), (is_known && !is_wrong).then_some(pulses));
+            let counted = counted.ok().map(|counted| counted.into_parts().0);
+            prop_assert_eq!(counted, (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;
             }
@@ -78,15 +79,15 @@ proptest! {
             frames.map(|(before, missing)| (before + pulses).saturating_sub(*missing)).collect();
         let fewer: Vec<_> = received.iter().zip(&before).map(|(end, before)| end.checked_sub(*before)).collect();
         let end = boundary((baseline + pulses) % WRAP, &received);
-        let end = run.stop(Ok(end), now).unwrap();
-        prop_assert_eq!(run.contradiction(), end.contradiction.as_ref());
-        let agreed = matches!(end.audit, AuditDecision::Agreed { .. });
+        let (audit, contradiction) = run.stop(Ok(end), now).unwrap().into_parts();
+        prop_assert_eq!(run.contradiction(), contradiction.as_ref());
+        let agreed = matches!(audit, AuditDecision::Agreed { .. });
         let is_complete = fewer.iter().all(|&frames| frames == Some(pulses));
         prop_assert!(!agreed || is_complete);
         prop_assert!(!is_known || pulses == 0 || agreed == is_complete);
         // Right counts are never doubted, and frames of a single camera never disappear.
-        prop_assert!(!(is_complete && end.contradiction.is_some()));
+        prop_assert!(!(is_complete && contradiction.is_some()));
         let differ = fewer.iter().any(|frames| *frames != fewer[0]);
-        prop_assert!(!(differ || is_known && !is_complete) || end.contradiction.is_some());
+        prop_assert!(!(differ || is_known && !is_complete) || contradiction.is_some());
     }
 }

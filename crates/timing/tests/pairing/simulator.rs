@@ -178,9 +178,10 @@ impl Run {
         self.pass_readings();
         let (capture, received) = (self.capture, self.clock.at(self.received));
         let received = PulseRun::observe(self, capture, deliveries, received).unwrap();
-        self.groups.push(received.group);
-        self.report(received.contradiction);
-        received.status
+        let (name, status, contradiction) = received.into_parts();
+        self.groups.push(name);
+        self.report(contradiction);
+        status
     }
 
     pub fn received_groups(&self) -> u64 {
@@ -304,8 +305,9 @@ impl Run {
     }
 
     fn report_end(&mut self, end: RunEnd) {
-        assert_eq!(Some(&end.audit), self.audit());
-        self.report(end.contradiction);
+        let (audit, contradiction) = end.into_parts();
+        assert_eq!(Some(&audit), self.audit());
+        self.report(contradiction);
     }
 
     /// Returns a time after which the program has every reading.
@@ -354,7 +356,8 @@ impl Run {
             Refused::Failed(error) => error,
             Refused::OtherCapture(_) => unreachable!("the reading is of this capture"),
         })?;
-        self.report(counted.contradiction);
+        let (_, contradiction) = counted.into_parts();
+        self.report(contradiction);
         Ok(())
     }
 }
