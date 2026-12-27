@@ -9,6 +9,9 @@
 //!    produces it from a file.
 //! 3. [`AppliedSession`] holds what the cameras report after they were set up.
 //!
+//! [`TunedValues`] are the settings that can change during a session, and
+//! [`Session::with_tuned_values`] checks them like a session file.
+//!
 //! The last two share the canonical JSON, its SHA-256, the effective TOML and
 //! the names of recordings through [`Session`].
 
@@ -24,11 +27,13 @@ mod render;
 mod session;
 mod settings;
 mod table;
+mod tuned;
 
 pub use error::{Bounds, ConfigError, Diagnostic};
 pub use filename::FilenameTemplate;
 pub use load::{LoadError, LoadProblem, LoadedSession, load};
 pub use number::Actual;
+pub use render::Tables;
 pub use session::{
     AppliedSession, CameraReadback, DeclaredSession, Readback, ReadbackError, RequestedSession,
     Session,
@@ -37,6 +42,7 @@ pub use settings::{
     Camera, CameraSettings, GpioEdge, Hardware, KeyboardBinding, Preview, Recording, Settings,
     TimingLimit,
 };
+pub use tuned::{TunedCamera, TunedValues};
 
 /// The most bytes a session file, its canonical JSON or its effective TOML may
 /// have, comments included.

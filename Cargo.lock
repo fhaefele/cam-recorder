@@ -374,6 +374,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cam-recorder-session-file"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-model",
+ "libc",
+ "proptest",
+ "rustix",
+ "tempfile",
+ "toml_parser",
+]
+
+[[package]]
 name = "cam-recorder-simulated"
 version = "1.0.0-dev"
 dependencies = [
