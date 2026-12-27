@@ -11,14 +11,19 @@ use std::{
 };
 
 /// As low as possible, except for work that is only done on an idle computer.
-const NICENESS: i32 = 15;
+fn preview_niceness(current: i32) -> i32 {
+    current.max(15)
+}
 
 /// Gives this thread, and all that it starts, a low priority.
 ///
 /// On Linux every thread has its own.
 pub(crate) fn lower_priority() -> io::Result<()> {
     let current = process::getpriority_process(None)?;
-    Ok(process::setpriority_process(None, current.max(NICENESS))?)
+    Ok(process::setpriority_process(
+        None,
+        preview_niceness(current),
+    )?)
 }
 
 /// The share of one processor that this thread may use.
@@ -123,6 +128,24 @@ impl Drop for Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_preview_threads_inherit_the_low_priority() {
+        // The test runner itself can already have the lowest priority.
+        assert_eq!(preview_niceness(0), 15);
+        assert_eq!(preview_niceness(19), 19);
+        let priority = || process::getpriority_process(None).unwrap();
+        let recorder = priority();
+        let worker = std::thread::spawn(move || {
+            lower_priority().unwrap();
+            let child = std::thread::spawn(priority).join().unwrap();
+            (priority(), child)
+        });
+        let expected = recorder.max(15);
+        assert_eq!(worker.join().unwrap(), (expected, expected));
+        assert_eq!(priority(), recorder);
+    }
 
     #[test]
     fn work_is_followed_by_enough_rest() {

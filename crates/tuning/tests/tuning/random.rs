@@ -12,7 +12,7 @@ use cam_recorder_model::CameraName::{self, *};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraField, CameraState, CameraTask, Command, Committed, Field,
     FileContent, FileProblem, FileState, LastingAction, LastingTask, Lease, NoReport, NotStarted,
-    Phase, RecoveryId, RefusalReason, Request, RunId, Status, SuggestionKind, Trial, Version,
+    Phase, RecoveryId, RefusalReason, Request, Status, SuggestionKind, Trial, Version,
 };
 use proptest::{prelude::*, sample::select};
 
@@ -125,6 +125,8 @@ fn request() -> impl Strategy<Value = Request> {
     prop_oneof![
         4 => Just(Request::Unlock),
         4 => values,
+        2 => Just(Request::EditRegion(Camera2)),
+        2 => Just(Request::EndRegionEdit),
         6 => Just(Request::Apply),
         4 => Just(Request::Lock),
         2 => Just(Request::Discard),
@@ -195,7 +197,7 @@ impl Earlier {
         };
         // Each kind of action has the odd numbers in one run and the even ones in another.
         for is_shifted in [false, true] {
-            let (mut rig, start) = Rig::starting_as(RunId(0xdead));
+            let (mut rig, start) = Rig::starting_as(OLD_RUN);
             earlier.actions.push(Action::Cameras(start));
             rig.take_over(TAB);
             if is_shifted {
@@ -398,7 +400,7 @@ impl World {
                     assert_eq!(tuning.recovered(*id, &trial), None);
                 }
                 let version = Version {
-                    run: RunId(0xdead),
+                    run: OLD_RUN,
                     ..before.version
                 };
                 let late = tuning.command(TABS[0], "late", Command::TakeOver { version });
@@ -601,6 +603,11 @@ impl World {
                 }
                 next.or(self.behind.take())
             }
+            CameraTask::Preview { settings, .. } => {
+                assert_eq!(self.hardware, Some(settings.tuned_values()));
+                let result = works.then_some(()).ok_or_else(|| "no preview".to_owned());
+                tuning.preview_started(action.id, result)
+            }
             CameraTask::Commit(revision) => {
                 // Sometimes the next numbers are taken already.
                 let stored = works.then_some(revision.number + self.now as u32 % 3);
@@ -686,6 +693,9 @@ impl World {
         self.step(Step::TakeOver(0, 0));
         if self.status.phase != Phase::Unlocked {
             self.request(Request::Unlock);
+        }
+        if matches!(self.status.cameras, CameraState::Previewing(_)) {
+            self.request(Request::EndRegionEdit);
         }
         self.request(Request::Discard);
         if self.status.cameras != CameraState::Verified {
