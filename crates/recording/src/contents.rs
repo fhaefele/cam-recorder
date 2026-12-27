@@ -1,6 +1,6 @@
 //! What a recording says about itself, whether or not it is right.
 
-use crate::{json::Object, value::Attributes};
+use crate::{json::Object, session_file, value::Attributes};
 use cam_recorder_model::{Orientation, PixelFormat};
 use std::collections::BTreeMap;
 
@@ -72,6 +72,7 @@ pub struct Configuration {
     pub requested: StoredJson,
     /// `None` if the whole configuration is missing.
     pub has_effective_toml: Option<bool>,
+    pub(crate) session_file: Option<Result<String, session_file::Problem>>,
 }
 
 impl Configuration {

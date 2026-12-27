@@ -28,7 +28,7 @@ use rust_hdf5::{
     },
 };
 use std::{collections::BTreeMap, fmt, sync::Arc};
-use structure::{Link, Object, Reader};
+use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
 pub(crate) use chunks::{Chunk, Index, MAX_CHUNKS};
 
@@ -349,8 +349,16 @@ struct Node {
 }
 
 enum Content {
-    Group { members: Vec<String> },
+    Group {
+        members: Vec<String>,
+        has_more: bool,
+    },
     Dataset(Dataset),
+}
+
+fn is_inside(path: &str, group: &str) -> bool {
+    let rest = path.strip_prefix(group);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// An HDF5 file. Paths start with `/` and have no final `/`.
@@ -358,24 +366,38 @@ pub(crate) struct Container {
     file: Arc<PinnedFile>,
     /// The members of the root group.
     root: Vec<(String, Link)>,
+    group_blocks: Option<GroupBlocks>,
     nodes: BTreeMap<String, Node>,
 }
 
 impl Container {
     pub(crate) fn open(file: &Arc<PinnedFile>, used: &mut MetadataUse) -> Result<Self> {
-        let mut reader = Reader { file, used };
+        let mut reader = Reader {
+            file,
+            used,
+            group_blocks: None,
+        };
         let root = reader
             .root()
-            .and_then(|address| reader.object(address))
+            .and_then(|address| reader.object(address, Origin::Anybody))
             .map_err(|error| Unreadable(format!("cannot read this as an HDF5 file: {error}")))?;
         let structure::Content::Group(root) = root.content else {
             return Err("cannot read this as an HDF5 file: it has no root group".into());
         };
         Ok(Self {
             file: file.clone(),
-            root,
+            root: root.links,
+            group_blocks: reader.group_blocks,
             nodes: BTreeMap::new(),
         })
+    }
+
+    fn reader<'a>(&'a self, used: &'a mut MetadataUse) -> Reader<'a> {
+        Reader {
+            file: &self.file,
+            used,
+            group_blocks: self.group_blocks,
+        }
     }
 
     /// Whether the root group has a member, without a look at it.
@@ -388,12 +410,12 @@ impl Container {
     pub(crate) fn enter(&mut self, name: &str, used: &mut MetadataUse) -> Result<()> {
         let link = self.root.iter().find(|(member, _)| member == name);
         let address = link.ok_or("there is no such object")?.1.address()?;
-        let file = &self.file;
-        let object = Reader { file, used }.object(address)?;
+        let object = self.reader(used).object(address, Origin::Recorder)?;
         let node = Node {
             attributes: object.attributes,
             content: Content::Group {
                 members: Vec::new(),
+                has_more: false,
             },
         };
         self.nodes.insert(format!("/{name}"), node);
@@ -403,8 +425,8 @@ impl Container {
     /// Looks at the type, shape and place of every object. Fails for links that
     /// lead out of the file and for anything a recording cannot contain.
     pub(crate) fn index(&mut self, used: &mut MetadataUse) -> Result<()> {
-        let file = &self.file;
-        let mut reader = Reader { file, used };
+        let mut reader = self.reader(used);
+        let mut nodes = BTreeMap::new();
         let mut count = 0;
         let mut pending = Vec::new();
         let mut members_of = |path: &str, depth, links: Vec<(String, Link)>| {
@@ -424,15 +446,21 @@ impl Container {
         pending.extend(found);
         while let Some((path, address, depth)) = pending.pop() {
             let of_path = |error: Unreadable| Unreadable(format!("{path}: {error}"));
+            let origin = if is_inside(&path, "/Video") {
+                Origin::Recorder
+            } else {
+                Origin::Anybody
+            };
             let Object {
                 attributes,
                 content,
-            } = reader.object(address).map_err(of_path)?;
+            } = reader.object(address, origin).map_err(of_path)?;
             let content = match content {
-                structure::Content::Group(links) => {
-                    let (members, found) = members_of(&path, depth, links)?;
+                structure::Content::Group(found) => {
+                    let has_more = found.has_more;
+                    let (members, found) = members_of(&path, depth, found.links)?;
                     pending.extend(found);
-                    Content::Group { members }
+                    Content::Group { members, has_more }
                 }
                 structure::Content::Dataset(parts) => {
                     Content::Dataset(Dataset::describe(*parts).map_err(of_path)?)
@@ -445,15 +473,26 @@ impl Container {
                 attributes,
                 content,
             };
-            self.nodes.insert(path, node);
+            nodes.insert(path, node);
         }
+        self.nodes = nodes;
         Ok(())
+    }
+
+    /// The indexed groups inside a group that can have members which the index
+    /// does not count.
+    pub(crate) fn groups_with_more(&self, path: &str) -> impl Iterator<Item = &str> {
+        let has_more = |node: &Node| matches!(node.content, Content::Group { has_more: true, .. });
+        self.nodes
+            .iter()
+            .filter(move |(name, node)| has_more(node) && is_inside(name, path))
+            .map(|(name, _)| name.as_str())
     }
 
     /// The names in an indexed group, or `None` if there is no such group.
     pub(crate) fn members(&self, path: &str) -> Option<&[String]> {
         match &self.nodes.get(path)?.content {
-            Content::Group { members } => Some(members),
+            Content::Group { members, .. } => Some(members),
             Content::Dataset(_) => None,
         }
     }

@@ -13,7 +13,7 @@ use crate::{
     json,
     layout::{self, Column},
     loader::{DictionaryColumn, Loader, MAX_ROWS},
-    timeline,
+    session_file, timeline,
     value::{Attributes, Value},
 };
 use cam_recorder_model::Orientation;
@@ -48,6 +48,10 @@ impl Loader<'_> {
             layout: self.known_attributes(VIDEO, &layout::VIDEO),
             ..Contents::default()
         };
+        for group in self.container.groups_with_more(VIDEO) {
+            let problem = "the index of this group has more entries than it says";
+            self.findings.add(Impact::Evidence, group, problem);
+        }
         if let Some(recording) = self.group(VIDEO, "recording", Some(Impact::Images)) {
             contents.recording = self.known_group(&recording, &layout::RECORDING);
             contents.configuration = self.configuration(&recording);
@@ -147,16 +151,32 @@ impl Loader<'_> {
         );
         let toml = format!("{group}/effective-session.toml");
         let has_toml = self.container.contains(&toml);
-        if has_toml {
-            let found = self.text_dataset(&toml).map(drop);
-            self.note(Impact::Evidence, &toml, found);
+        let session_file = has_toml.then(|| self.session_file(&toml, applied.object()));
+        if let Some(Err(problem)) = &session_file {
+            self.findings.add(Impact::Evidence, &toml, problem.reason());
+        }
+        if !has_toml && attributes.contains("configuration_sha256") {
+            // The recorder writes both or none.
+            let problem = "missing, but the file has configuration_sha256";
+            self.findings.add(Impact::Evidence, &toml, problem);
         }
         Configuration {
             attributes,
             applied,
             requested,
             has_effective_toml: Some(has_toml),
+            session_file,
         }
+    }
+
+    fn session_file(
+        &mut self,
+        path: &str,
+        applied: Option<&json::Object>,
+    ) -> Result<String, session_file::Problem> {
+        let text = self.text(path)?;
+        session_file::check(&text, applied, &mut self.used)?;
+        Ok(text)
     }
 
     fn stored_json(

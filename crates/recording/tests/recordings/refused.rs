@@ -1,8 +1,8 @@
 use crate::edit::{CONFIGURATION, Copy, Edit, fixture};
 use cam_recorder_recording::{
-    FoundLayout, OpenError, OpenProblem, Recording, StoredJson, report::Report,
+    FoundLayout, OpenError, OpenProblem, Playback, Recording, StoredJson, report::Report,
 };
-use rust_hdf5::{DatatypeMessage, H5File, H5Group, H5Type};
+use rust_hdf5::{H5File, H5Group, H5Type};
 use std::path::Path;
 
 fn error(path: &Path) -> OpenError {
@@ -261,20 +261,11 @@ fn a_header_that_contains_itself_is_refused() {
 #[test]
 fn a_damaged_session_file_is_not_returned() {
     let with = |text: &str| {
-        let copy = Copy::of("valid.h5").edit(|root| {
-            let configuration = root.at(CONFIGURATION);
-            let name = "effective-session.toml";
-            configuration.delete_link(name).unwrap();
-            let datatype = DatatypeMessage::FixedString {
-                size: text.len() as u32,
-                padding: 1,
-                charset: 1,
-            };
-            let file = configuration.new_dataset::<u8>().datatype(datatype);
-            let file = file.scalar().create(name).unwrap();
-            file.write_raw_bytes(text.as_bytes()).unwrap();
-        });
-        copy.open().effective_toml()
+        let copy = Copy::of("valid.h5").edit(|root| root.at(CONFIGURATION).session_file(text));
+        let result = copy.open().effective_toml();
+        // An inspection must say what an export refuses.
+        assert_eq!(Report::new(&copy.path).has_errors(), result.is_err());
+        result
     };
     assert!(with("schema_version = 0x2\n").is_ok());
     for text in ["schema_version = 3", "schema_version = \"2\"", "x = 2"] {
@@ -286,6 +277,8 @@ fn a_damaged_session_file_is_not_returned() {
     let start = "invalid embedded effective-session.toml: line 2: ";
     assert!(problem.starts_with(start), "{problem}");
     assert!(!problem.contains("secret"), "{problem}");
+    let problem = with("schema_version = 2\n\0x = 1").unwrap_err();
+    assert!(problem.starts_with(start), "{problem}");
 }
 
 #[test]
@@ -439,4 +432,99 @@ fn no_entry_can_disappear_from_the_header_of_an_object() {
         }
     }
     assert!(found > 40, "{found}");
+}
+
+#[test]
+fn an_entry_cannot_hide_the_next_one() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let name = b"accepted_frames\0";
+        let name = bytes.windows(name.len()).position(|part| part == name);
+        let size = name.unwrap() - 14;
+        assert_eq!(bytes[size], 56);
+        bytes[size] = 120;
+    });
+    let problems = [
+        "/Video/Camera_1/accounting/@accepted_frames: unexplained bytes after the value",
+        "Camera_1: accounting/accepted_frames must be 5",
+    ];
+    assert_eq!(copy.problems(), problems);
+}
+
+#[test]
+fn no_member_can_disappear_from_the_index_of_a_group() {
+    let copy = Copy::of("valid.h5");
+    let valid = std::fs::read(&copy.path).unwrap();
+    let mut found = [0, 0];
+    for at in (0..valid.len() - 8).step_by(8) {
+        let kind = match &valid[at..at + 5] {
+            b"SNOD\x01" => 0,
+            b"TREE\0" => 1,
+            _ => continue,
+        };
+        // A group without members has an empty tree.
+        if valid[at + 6] == 0 {
+            continue;
+        }
+        let mut bytes = valid.clone();
+        bytes[at + 6] -= 1;
+        std::fs::write(&copy.path, bytes).unwrap();
+        // Without the group of the recording, it is not one.
+        let Ok(recording) = Recording::open(&copy.path) else {
+            continue;
+        };
+        found[kind] += 1;
+        let expected = "the index of this group has more entries than it says";
+        let mut errors = recording.findings().errors();
+        assert!(errors.any(|error| error.problem == expected), "{at}");
+    }
+    assert!(found.into_iter().min() >= Some(9), "{found:?}");
+}
+
+/// One wrong bit in the unused space does not touch the recording. Old versions
+/// of HDF5 leave remains there, so they mean nothing beside the recording.
+#[test]
+fn remains_after_the_last_member_leave_a_recording_playable() {
+    for (group, is_reported) in [("Audio", false), ("Video/recording/validation", true)] {
+        let copy = Copy::of("valid.h5")
+            .edit(|root| {
+                let group = root.create_group(group).unwrap();
+                group.create_group("synthetic").unwrap();
+            })
+            .patch(|bytes| {
+                // The new group is at the end of the file.
+                let index = bytes
+                    .windows(8)
+                    .rposition(|part| part == b"SNOD\x01\0\x01\0");
+                let after_first_entry = index.unwrap() + 8 + 40;
+                bytes[after_first_entry + 50] = 4;
+            });
+        let problem = format!("/{group}: the index of this group has more entries than it says");
+        let expected = if is_reported { vec![problem] } else { vec![] };
+        assert_eq!(copy.problems(), expected);
+        let recording = copy.open();
+        assert!(matches!(recording.playback(), Playback::Ready(_)));
+        assert!(recording.read_image(1, 4).is_ok());
+    }
+}
+
+#[test]
+fn a_comment_is_only_refused_inside_the_recording() {
+    for (group, is_refused) in [("Audio", false), ("Video/recording/validation", true)] {
+        let copy = Copy::of("valid.h5")
+            .edit(|root| {
+                let group = root.create_group(group).unwrap();
+                group.number("synthetic comment", 1);
+            })
+            .patch(|bytes| {
+                let name = b"synthetic comment\0";
+                let name = bytes.windows(name.len()).position(|part| part == name);
+                let kind = name.unwrap() - 16;
+                assert_eq!(bytes[kind], 0x0c);
+                bytes[kind] = 0x0d;
+            });
+        let problem = Recording::open(&copy.path).err().map(|e| e.to_string());
+        let unusual = "an unusual entry in the header of an object";
+        let expected = is_refused.then(|| format!("/{group}: {unusual}"));
+        assert_eq!(problem, expected);
+    }
 }

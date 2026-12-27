@@ -35,6 +35,7 @@ mod load;
 mod loader;
 mod recording;
 pub mod report;
+mod session_file;
 mod timeline;
 mod value;
 
