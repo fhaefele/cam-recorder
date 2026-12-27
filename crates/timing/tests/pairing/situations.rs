@@ -915,16 +915,28 @@ fn a_missing_name_does_not_keep_the_operator_from_a_fault() {
 fn a_final_reading_of_other_cameras_is_refused_also_if_it_did_not_settle() {
     let (mut run, _) = settled(START + 5);
     let capture = run.segment(0..1).capture();
-    let mut give_up = |queued: &[u64]| {
+    let reading = |queued: &[u64]| {
         let cameras = queued.iter().map(|&queued| CameraDeliveries {
             received: 22,
             queued,
         });
-        let reading = BoundaryReading {
+        BoundaryReading {
             capture,
             pulse_count: 0,
             cameras: cameras.collect(),
+        }
+    };
+    for (earlier, later) in [(&[0, 0, 1][..], &[0, 0][..]), (&[0, 0], &[0, 0, 1])] {
+        let error = QuietBoundary::settled(&reading(earlier), reading(later)).unwrap_err();
+        let refused = WrongBoundary::OtherCameras {
+            counted_cameras: 3,
+            cameras: 2,
         };
+        assert_eq!(run.give_up(error), Err(refused));
+        assert_eq!(run.audit(), None);
+    }
+    let mut give_up = |queued: &[u64]| {
+        let reading = reading(queued);
         run.give_up(QuietBoundary::settled(&reading, reading.clone()).unwrap_err())
     };
     for queued in [&[0, 0, 1][..], &[1, 0, 0], &[1]] {

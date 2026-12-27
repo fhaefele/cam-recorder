@@ -679,7 +679,7 @@ impl StoppedRun {
             Ok(end) => WrongBoundary::check(end, self.0.capture, cameras)?,
             Err(unsettled) => {
                 unsettled.accepted_by(self.0.capture)?;
-                WrongBoundary::check_cameras(unsettled.cameras, cameras)?;
+                WrongBoundary::check_cameras(unsettled.cameras_unlike(cameras), cameras)?;
             }
         }
         let decided = self.0.audit.take().filter(|audit| {

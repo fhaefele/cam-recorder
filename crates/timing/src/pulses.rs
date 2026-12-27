@@ -181,6 +181,10 @@ pub enum UnsettledReason {
     DifferentCaptures {
         earlier: CaptureId,
     },
+    /// The earlier reading has another number of cameras.
+    DifferentCameras {
+        earlier: usize,
+    },
     /// The readings contain no camera, so there is nothing to compare.
     NoCameras,
 }
@@ -197,6 +201,9 @@ impl Unsettled {
             UnsettledReason::DifferentCaptures { .. } => {
                 "the counts belong to different captures".into()
             }
+            UnsettledReason::DifferentCameras { .. } => {
+                "the counts belong to different cameras".into()
+            }
             UnsettledReason::NoCameras => "no camera was read".into(),
         }
     }
@@ -207,6 +214,14 @@ impl Unsettled {
             capture.accept(earlier)?;
         }
         capture.accept(self.capture)
+    }
+
+    /// Number of cameras in both readings, but not this one if any has another.
+    pub(crate) const fn cameras_unlike(&self, cameras: usize) -> usize {
+        match self.reason {
+            UnsettledReason::DifferentCameras { earlier } if self.cameras == cameras => earlier,
+            _ => self.cameras,
+        }
     }
 }
 
@@ -236,6 +251,10 @@ impl QuietBoundary {
         let reason = if earlier.capture != capture {
             UnsettledReason::DifferentCaptures {
                 earlier: earlier.capture,
+            }
+        } else if earlier.cameras.len() != cameras {
+            UnsettledReason::DifferentCameras {
+                earlier: earlier.cameras.len(),
             }
         } else if later.cameras.is_empty() {
             UnsettledReason::NoCameras
