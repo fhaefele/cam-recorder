@@ -1,24 +1,22 @@
 use std::{
     fmt,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     time::Duration,
 };
 
 use cam_recorder_events::HostNanos;
 
 use crate::{
-    AuditDecision, CameraTiming, CaptureGroups, CaptureId, Delivery, FrameRate, GroupStatus,
-    Inconclusive, OtherCapture, PairingFault, PairingMonitor, PulseCountError, QuietBoundary,
-    Refused, Unsettled,
-    comparison::RunningComparison,
-    pulses::{CountVerdict, PulseAudit},
+    AuditDecision, CameraTiming, CaptureGroups, CaptureId, Contradiction, Delivery, FrameRate,
+    GroupStatus, Inconclusive, OtherCapture, PairingFault, PulseCountError, QuietBoundary, Refused,
+    Unsettled, comparison::RunningComparison, pairing::PairingMonitor, pulses::PulseAudit,
 };
 
 /// What is known now about the pairing of a recorded segment.
 ///
-/// The answer can change. A later contradiction may refute a segment that was
-/// proven, so ask again immediately before publishing. The
-/// verdict is final only for a segment that has been published.
+/// The answer can change. A later [contradiction](PulseRun::contradiction) may refute a
+/// segment that was proven, so ask again immediately before publishing, and after a
+/// contradiction also for the segments that are already published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum SegmentProof {
@@ -124,14 +122,35 @@ pub struct ReceivedGroup {
     /// Names the group when a segment with it is [judged](PulseRun::judge).
     pub group: CaptureGroups,
     pub status: Result<GroupStatus, PairingFault>,
+    /// Only if this group is the first to show it.
+    pub contradiction: Option<Contradiction>,
+}
+
+/// A pulse count that a [`PulseRun`] has taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct CountedPulses {
+    /// Pulses since the baseline.
+    pub pulses: u64,
+    /// Only if this reading is the first to show it.
+    pub contradiction: Option<Contradiction>,
+}
+
+/// What the comparison at the stop says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct RunEnd {
+    /// It never says that the counts agree if there is any contradiction.
+    pub audit: AuditDecision,
+    /// Only if these counts are the first to show it.
+    pub contradiction: Option<Contradiction>,
 }
 
 /// Everything that is known about the frames between one start of the pulses and
 /// their stop.
 ///
-/// It owns the [`PairingMonitor`] and the comparison of pulses and frames. It is the
-/// only place that decides whether the pairing of a recorded segment may be called
-/// valid. Begin a new run for every start.
+/// It is the only place that decides whether the pairing of a recorded segment may be
+/// called valid. Begin a new run for every start.
 ///
 /// Evidence of two runs cannot be mixed: every group and every reading names the
 /// [`CaptureId`] of the start that it belongs to, and so do the [groups](CaptureGroups) of a
@@ -147,17 +166,29 @@ pub struct ReceivedGroup {
 ///    cannot be lost through a later fault, and no count at the stop is needed for it.
 /// 3. At a stop without any fault, complete counts that agree prove all other segments.
 /// 4. After a fault, or if frames are missing at the stop, all other segments are refuted.
-/// 5. Counts that [cannot be true](Self::has_contradiction) refute every segment.
+/// 5. Counts that [cannot be true](Self::contradiction) refute every segment.
 ///
-/// Until then a segment is open. The timestamps alone prove nothing, because they
-/// [cannot show every skip](PairingMonitor#what-timestamps-cannot-show). Without an accepted
-/// reading at the stop, segments that are still open stay open and must not be published as
-/// valid.
+/// Until then a segment is open. Without an accepted reading at the stop, segments that are
+/// still open stay open and must not be published as valid.
+///
+/// # What the timestamps show
+///
+/// Every transfer is compared with the time expected from the pulses, exposure and readout.
+/// A camera that skips a pulse is behind by a whole period from then on, which is a fault.
+/// It is found one group later if the camera is otherwise regular. Not a fault are
+///
+/// - jitter within [`jitter_bound_ns`](Self::jitter_bound_ns), 2.432 ms at 200 Hz, and
+/// - a delay of at most [`longest_delay`](Self::longest_delay) groups, if every late frame
+///   comes closer to its pulse by at least a twentieth of a period.
+///
+/// The first [settling groups](Self::settling_groups) only establish the expected time and
+/// cannot be part of a segment.
+///
+/// The timestamps alone prove nothing. They cannot show, for example, a pulse that all
+/// cameras skip while settling, or a skip next to a camera that is late from the start for
+/// longer than the tolerated delay.
 ///
 /// # Comparison while pulses run
-///
-/// Timestamps alone [cannot show every skip](PairingMonitor#what-timestamps-cannot-show),
-/// so the frames are also compared with the pulse counter.
 ///
 /// A reading that finds `n` pulses shows that pulse `n`, counted from 0, had not come
 /// when the reading began. It counts as soon as a later reading finds that this pulse has
@@ -173,7 +204,7 @@ pub struct ReceivedGroup {
 /// The comparison covers a segment if every camera has shown this in the last group of the
 /// segment or a later one. If a frame ended before its own pulse could have caused it, or
 /// a reading finds fewer pulses than groups received before it, that is a
-/// [contradiction](Self::has_contradiction).
+/// [contradiction](Self::contradiction).
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///
@@ -181,8 +212,8 @@ pub struct ReceivedGroup {
 ///   frame per pulse, in the order of the pulses.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
-/// - No frame ends sooner after its pulse than exposure plus readout less 0.2 ms. On the
-///   hardware no frame ended more than 0.1 ms sooner.
+/// - No frame ends sooner after its pulse than exposure plus readout less
+///   0.2 ms. On the hardware no frame ended more than 0.1 ms sooner.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
 ///   not before the program had the last frame of the group. An earlier `began` or a later
@@ -198,19 +229,29 @@ pub struct ReceivedGroup {
 /// - 0.2 ms and the tolerances of both clocks, an eighth of the time between receiving the
 ///   group and the reading for that of the host.
 ///
-/// Readings at [`reading_interval`](Self::reading_interval) move from pulse to pulse, so
-/// that some come just before one. One sharp reading also serves later groups. Each group
-/// takes up to 200 ppm of a period from what it had to spare, so a reading with a tenth of
-/// a period to spare serves 500 groups.
+/// Two things decide whether that ever happens, and both are up to the caller:
+///
+/// - **Read every [`reading_interval`](Self::reading_interval), not once per group.** Such
+///   readings move from pulse to pulse, so that some come just before one. Readings right
+///   after every group always come at the same time after a pulse. With some exposures that
+///   is never sharp, and nothing is proven before the stop.
+/// - **Pass the time when the driver gave the frame as `received`,** not the time after its
+///   image was copied or when a message about it arrived. At 200 Hz nothing is proven
+///   before the stop if it is always 5 ms after the end of the transfer.
+///
+/// One sharp reading also serves later groups. Each group takes up to 200 ppm of a period
+/// from what it had to spare, so a reading with a tenth of a period to spare serves 500
+/// groups.
 ///
 /// - **Normally a segment does not wait.** The first sharp reading comes while the
-///   pairing is [settling](PairingMonitor::settling_groups), and every group is compared
-///   when it is received.
+///   pairing is [settling](Self::settling_groups), and every group is compared when it is
+///   received.
 /// - **A delayed camera** has to catch up first. This takes at most
-///   [`longest_delay`](PairingMonitor::longest_delay) groups, for which the
-///   timestamps wait as well: 4 s at 1 Hz, 80 ms at 50, 100 and 200 Hz, 23 ms at 700 Hz.
-/// - **If the transfer takes most of the period,** the first proof can take many groups or
-///   never come. [`longest_wait`](Self::longest_wait) says when to give up.
+///   [`longest_delay`](Self::longest_delay) groups, for which the timestamps wait as
+///   well: 4 s at 1 Hz, 80 ms at 50, 100 and 200 Hz, 23 ms at 700 Hz.
+/// - **If the transfer or the way to the program takes most of the period,** the first proof
+///   can take many groups or never come. [`longest_wait`](Self::longest_wait) says when to
+///   give up.
 ///
 /// ## Missing readings
 ///
@@ -243,6 +284,7 @@ pub struct PulseRun {
     pairing: PairingMonitor,
     pulses: PulseAudit,
     audit: Option<AuditDecision>,
+    contradiction: Option<Contradiction>,
     running: RunningComparison,
     /// Before the generator was told to stop.
     stopped: Option<HostNanos>,
@@ -273,6 +315,7 @@ impl PulseRun {
             pairing: PairingMonitor::new(rate, cameras),
             pulses: PulseAudit::begin(rate, baseline, read),
             audit: None,
+            contradiction: None,
             running: RunningComparison::new(rate, cameras),
             stopped: None,
             received: 0,
@@ -280,14 +323,16 @@ impl PulseRun {
         })
     }
 
-    /// Judges the next group, see [`PairingMonitor::observe`]. `received` is a time
-    /// after the last of its frames was taken from the driver.
+    /// Judges the next group. `deliveries` holds one entry per camera, `None` where no frame
+    /// was received before the [capture deadline](crate::capture_deadline). `received` is the
+    /// time directly after the driver gave the last of these frames.
     ///
     /// Pass every group on, also the last one if some cameras never delivered a frame
     /// for it. Otherwise frames are missing at the stop, which refutes all groups that the
     /// comparison while pulses run has not covered.
     ///
-    /// The group is counted and named even if it shows a fault.
+    /// The group is counted and named even if it shows a fault. After a fault the same one
+    /// is returned for every further group.
     ///
     /// # Panics
     ///
@@ -319,7 +364,11 @@ impl PulseRun {
         if let (Ok(status), Some(ended_ns)) = (&status, ended.collect()) {
             self.running.observe(status.group, ended_ns, received);
         }
-        Ok(ReceivedGroup { group, status })
+        Ok(ReceivedGroup {
+            group,
+            status,
+            contradiction: self.new_contradiction(),
+        })
     }
 
     /// Compares a reading of the pulse counter with the frames. Pass the readings in
@@ -327,14 +376,17 @@ impl PulseRun {
     /// were received later have already been observed.
     ///
     /// Readings that began after the program told the generator to stop only follow the
-    /// counter and are not compared.
+    /// counter and are not compared. Pass all readings
+    /// on before [`StoppedRun::stop`]: after its counts an older value cannot be true.
     ///
-    /// Returns the pulses since the baseline. A value that cannot be true is an error and
-    /// proves nothing, and the next one that can is compared again. If the counter may have
-    /// wrapped unnoticed since the last such value, which is possible after more than 32766
-    /// periods, no later reading counts and the comparison at the stop can only be
-    /// inconclusive.
-    pub fn read_pulses(&mut self, reading: PulseReading) -> Result<u64, Refused<PulseCountError>> {
+    /// A value that cannot be true is an error and proves nothing, and the next one that can
+    /// is compared again. If the counter may have wrapped unnoticed since the last such value,
+    /// which is possible after more than 32766 periods (163 s at 200 Hz), no later reading
+    /// counts and the comparison at the stop can only be inconclusive.
+    pub fn read_pulses(
+        &mut self,
+        reading: PulseReading,
+    ) -> Result<CountedPulses, Refused<PulseCountError>> {
         self.capture.accept(reading.capture)?;
         let PulseReading {
             pulse_count,
@@ -344,10 +396,14 @@ impl PulseRun {
         } = reading;
         let pulses = self.pulses.sample(pulse_count, began, ended);
         let pulses = pulses.map_err(Refused::Failed)?;
-        if self.stopped.is_none_or(|stopped| began < stopped) {
+        let is_running = self.stopped.is_none_or(|stopped| began < stopped);
+        if is_running {
             self.running.read(pulses, began, ended);
         }
-        Ok(pulses)
+        Ok(CountedPulses {
+            pulses,
+            contradiction: self.new_contradiction(),
+        })
     }
 
     /// How long to wait between the beginnings of two readings.
@@ -363,7 +419,7 @@ impl PulseRun {
     /// received, before it is not worth waiting any longer.
     ///
     /// These are twice as many periods as there are
-    /// [settling groups](PairingMonitor::settling_groups): 10 s at 1 Hz, 200 ms at 50 Hz,
+    /// [settling groups](Self::settling_groups): 10 s at 1 Hz, 200 ms at 50 Hz,
     /// 170 ms at 200 Hz and 49 ms at 700 Hz. The first half is for a delayed camera to
     /// catch up. In the second half at least eight readings at
     /// [`reading_interval`](Self::reading_interval) are taken at up to 700 Hz, and one of
@@ -389,9 +445,38 @@ impl PulseRun {
         (StoppedRun(self), command())
     }
 
-    /// What the timestamps say.
-    pub const fn pairing(&self) -> &PairingMonitor {
-        &self.pairing
+    /// The first fault that the timestamps show.
+    pub const fn fault(&self) -> Option<&PairingFault> {
+        self.pairing.fault()
+    }
+
+    /// The groups whose frames belong to one pulse each as far as the timestamps can tell.
+    /// The range starts after the [settling groups](Self::settling_groups) and is empty until
+    /// one is confirmed. No group ever leaves it.
+    ///
+    /// This is no proof. Only [`judge`](Self::judge) says whether a segment is valid.
+    pub const fn confirmed(&self) -> Range<u64> {
+        self.pairing.confirmed()
+    }
+
+    /// Largest number of groups in a row in which a camera may be late.
+    ///
+    /// These are the periods in 80 ms, rounded up, but at least 4 and at most 16. Above
+    /// 200 Hz the tolerated time is therefore shorter than 80 ms.
+    pub const fn longest_delay(rate: FrameRate) -> u64 {
+        PairingMonitor::longest_delay(rate)
+    }
+
+    /// Number of groups after a start that only establish the expected time. Recording can
+    /// begin with the group after them.
+    pub const fn settling_groups(rate: FrameRate) -> u64 {
+        PairingMonitor::settling_groups(rate)
+    }
+
+    /// Spread of the transfer times of regular frames, from the earliest to the latest
+    /// deviation, below which no jitter is reported.
+    pub const fn jitter_bound_ns(rate: FrameRate) -> i64 {
+        PairingMonitor::jitter_bound_ns(rate)
     }
 
     /// Number of groups from the start in which the comparison while pulses run has
@@ -405,38 +490,52 @@ impl PulseRun {
         self.audit.as_ref()
     }
 
-    /// Whether pulses and frames contradict each other. That is an integrity fault of its
-    /// own, which has to be reported. [`judge`](Self::judge) then also the segments of this
-    /// run again that are already published.
+    /// How pulses and frames contradict each other, if they do. That is an integrity fault
+    /// of its own, which has to be reported. [`judge`](Self::judge) then also the segments of
+    /// this run again that are already published.
     ///
-    /// These cannot be true, so they refute every segment:
+    /// [`observe`](Self::observe), [`read_pulses`](Self::read_pulses) and
+    /// [`stop`](StoppedRun::stop) return it once, when they find it. The first one stays,
+    /// unless frames were [missing](Contradiction::FramesMissing) and something else is found
+    /// that refutes the compared segments too.
     ///
-    /// - More frames of a camera than pulses, or fewer than the run has observed.
-    /// - A frame that ended before its pulse can have caused it, or a reading while pulses
-    ///   run that finds fewer pulses than groups.
-    ///
-    /// Without a fault, frames that are missing at the stop are a contradiction too, because
-    /// the timestamps have not shown a skip. It concerns only segments that the [comparison
-    /// while pulses run](Self#comparison-while-pulses-run) does not cover: no camera had
-    /// skipped a pulse until then. After a fault nobody expects the counts to agree, however
-    /// many more frames are lost until the pulses stop.
+    /// After a fault nobody expects the counts to agree, so frames that are missing at the
+    /// stop are no contradiction then, however many more are lost until the pulses stop.
     ///
     /// If the pulses are not known exactly, there were at least as many as the readings
     /// have counted, and at least as many as the camera with the most frames has received.
-    pub fn has_contradiction(&self) -> bool {
-        match self.compare_counts() {
-            CountVerdict::Impossible => true,
-            CountVerdict::FramesMissing => self.pairing.fault().is_none(),
-            CountVerdict::Possible => false,
-        }
+    pub const fn contradiction(&self) -> Option<&Contradiction> {
+        self.contradiction.as_ref()
     }
 
-    /// All counts together, those while the pulses run and those at the stop.
-    fn compare_counts(&self) -> CountVerdict {
-        if self.running.is_contradicted() {
-            return CountVerdict::Impossible;
+    fn new_contradiction(&mut self) -> Option<Contradiction> {
+        let refutes_every_segment = |known: &Contradiction| known.refutes_every_segment();
+        if self
+            .contradiction
+            .as_ref()
+            .is_some_and(refutes_every_segment)
+        {
+            return None;
         }
-        self.pulses.compare_frames(&self.observed)
+        let running = self.running.contradiction().cloned();
+        let found = running.or_else(|| self.pulses.contradiction(&self.observed))?;
+        let is_explained = self.contradiction.is_some() || self.pairing.fault().is_some();
+        if is_explained && !found.refutes_every_segment() {
+            return None;
+        }
+        self.contradiction = Some(found.clone());
+        self.audit = self.audit.take().map(|audit| self.corrected(audit));
+        Some(found)
+    }
+
+    /// Counts that agree with each other prove nothing if anything contradicts them.
+    fn corrected(&self, audit: AuditDecision) -> AuditDecision {
+        match (&audit, &self.contradiction) {
+            (AuditDecision::Agreed { .. }, Some(contradiction)) => {
+                AuditDecision::Contradicted(contradiction.clone())
+            }
+            _ => audit,
+        }
     }
 
     /// Decides about the segment with these groups of this run, see [when a segment is
@@ -452,23 +551,25 @@ impl PulseRun {
         if groups.start < confirmed.start {
             return Err(InvalidSegment::Settling);
         }
-        let counts = self.compare_counts();
         let is_compared = groups.end <= confirmed.end.min(self.running.groups());
         // If more pulses than groups were counted, the program has lost a group, and nobody
         // knows which one.
         let agreed = matches!(self.audit, Some(AuditDecision::Agreed { pulses })
-            if pulses == self.pairing.received_groups());
-        Ok(if counts == CountVerdict::Impossible {
-            SegmentProof::Refuted
-        } else if is_compared {
-            SegmentProof::Proven
-        } else if self.pairing.fault().is_some() || counts == CountVerdict::FramesMissing {
-            SegmentProof::Refuted
-        } else if agreed {
-            SegmentProof::Proven
-        } else {
-            SegmentProof::Open
-        })
+            if pulses == self.received);
+        let contradiction = self.contradiction.as_ref();
+        Ok(
+            if contradiction.is_some_and(Contradiction::refutes_every_segment) {
+                SegmentProof::Refuted
+            } else if is_compared {
+                SegmentProof::Proven
+            } else if self.pairing.fault().is_some() || contradiction.is_some() {
+                SegmentProof::Refuted
+            } else if agreed {
+                SegmentProof::Proven
+            } else {
+                SegmentProof::Open
+            },
+        )
     }
 }
 
@@ -480,7 +581,7 @@ pub struct StoppedRun(PulseRun);
 
 impl StoppedRun {
     /// Compares pulses and frames at the stop. `read` is a time after the end
-    /// boundary was read.
+    /// boundary was read. Pass all readings of the pulse counter on before.
     ///
     /// The first boundary decides and a second one changes nothing. If
     /// [`QuietBoundary::settled`] fails, read again and repeat it until the program
@@ -490,7 +591,7 @@ impl StoppedRun {
         &mut self,
         end: Result<QuietBoundary, Unsettled>,
         read: HostNanos,
-    ) -> Result<&AuditDecision, WrongBoundary> {
+    ) -> Result<RunEnd, WrongBoundary> {
         match &end {
             Ok(end) => WrongBoundary::check(end, self.0.capture, self.0.observed.len())?,
             Err(unsettled) => unsettled.accepted_by(self.0.capture)?,
@@ -502,7 +603,13 @@ impl StoppedRun {
             )
         });
         let audit = decided.unwrap_or_else(|| self.0.pulses.finish(end, read));
-        Ok(self.0.audit.insert(audit))
+        let contradiction = self.0.new_contradiction();
+        let audit = self.0.corrected(audit);
+        self.0.audit = Some(audit.clone());
+        Ok(RunEnd {
+            audit,
+            contradiction,
+        })
     }
 }
 

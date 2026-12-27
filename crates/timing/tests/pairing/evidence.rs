@@ -108,7 +108,7 @@ impl Trouble {
         let mut rig = self.rig.clone();
         rig.host.readings = Some(vec![]);
         let (run, _) = self.play_on(&rig, |_, _| {});
-        let pulses = self.truth(run.pairing().received_groups() as usize).pulses;
+        let pulses = self.truth(run.received_groups() as usize).pulses;
         let before_pulses = rig.pulses_ns().take(pulses);
         rig.host.readings = Some(before_pulses.map(|ns| Reading::at(ns - 1000)).collect());
         self.play_on(&rig, before)
@@ -274,7 +274,7 @@ proptest! {
         wrong in any::<Index>(),
     ) {
         let (mut run, fault) = trouble.play();
-        let truth = trouble.truth(run.pairing().received_groups() as usize);
+        let truth = trouble.truth(run.received_groups() as usize);
         let compared = run.compared_groups();
         let is_missing = truth.missing.iter().any(|&missing| missing > 0);
         let received: Vec<_> = truth.missing.iter().map(|missing| truth.pulses - missing).collect();
@@ -297,7 +297,7 @@ proptest! {
                 run.stop_counted(truth.pulses, &received, unwatched);
             }
             prop_assert_eq!(run.has_contradiction(), stop && is_missing && fault.is_none());
-            for group in run.pairing().confirmed() {
+            for group in run.confirmed() {
                 let proof = run.judge(group..group + 1);
                 prop_assert_eq!(proof, Ok(decided(&run, group)));
                 prop_assert!(proof != Ok(SegmentProof::Proven) || !trouble.is_torn(group as usize));
@@ -321,7 +321,7 @@ proptest! {
                 continue;
             }
             prop_assert!(run.has_contradiction());
-            for group in run.pairing().confirmed() {
+            for group in run.confirmed() {
                 prop_assert_eq!(run.judge(group..group + 1), Ok(SegmentProof::Refuted));
             }
         }
@@ -331,7 +331,7 @@ proptest! {
     fn no_later_failure_proves_a_skip_that_was_hidden(trouble in hidden_skip()) {
         let (mut run, _) = trouble.play();
         let torn = |group: &u64| trouble.is_torn(*group as usize);
-        let torn: Vec<_> = run.pairing().confirmed().filter(torn).collect();
+        let torn: Vec<_> = run.confirmed().filter(torn).collect();
         for group in &torn {
             prop_assert_ne!(run.judge(*group..group + 1), Ok(SegmentProof::Proven));
         }
@@ -352,8 +352,8 @@ proptest! {
         });
         mixed.refuse_evidence_of(&other_run, foreign.last());
         prop_assert_eq!(mixed_fault, fault);
-        let received = mixed.pairing().received_groups();
-        prop_assert_eq!(received, alone.pairing().received_groups());
+        let received = mixed.received_groups();
+        prop_assert_eq!(received, alone.received_groups());
         prop_assert_eq!(mixed.compared_groups(), alone.compared_groups());
         let judged = |run: &Run| -> Vec<_> {
             (0..received).map(|group| run.judge(group..group + 1)).collect()
@@ -364,7 +364,7 @@ proptest! {
         mixed.refuse_boundaries_of(&other_run);
         prop_assert_eq!(mixed.audit(), None);
         prop_assert_eq!(judged(&mixed), before);
-        for group in 0..other_run.pairing().received_groups() {
+        for group in 0..other_run.received_groups() {
             let segment = other_run.segment(group..group + 1);
             let judged = mixed.judge_segment(&segment);
             prop_assert!(matches!(judged, Err(InvalidSegment::OtherCapture(_))));
@@ -378,7 +378,7 @@ proptest! {
         unwatched in any::<bool>(),
     ) {
         let (mut run, fault) = trouble.play();
-        let observed = run.pairing().received_groups() as usize;
+        let observed = run.received_groups() as usize;
         let judged = |run: &Run| -> Vec<_> {
             (0..observed as u64).map(|group| run.judge(group..group + 1)).collect()
         };
@@ -401,7 +401,7 @@ proptest! {
 
 impl Trouble {
     fn stop_truthfully(&self, run: &mut Run) {
-        let truth = self.truth(run.pairing().received_groups() as usize);
+        let truth = self.truth(run.received_groups() as usize);
         let received: Vec<_> = truth
             .missing
             .iter()

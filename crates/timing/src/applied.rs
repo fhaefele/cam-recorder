@@ -1,6 +1,6 @@
 use std::{fmt, ops::RangeInclusive, time::Duration};
 
-use crate::PairingMonitor;
+use crate::pairing::PairingMonitor;
 
 const LONGEST_US: f64 = 3_600_000_000.0;
 
@@ -130,10 +130,9 @@ impl CameraTiming {
 ///
 /// The frame grabber stamps the end of a transfer. Cameras that receive the
 /// same pulse therefore differ by the difference of exposure plus readout time.
-/// Subtracting it makes equal and unequal cameras comparable by one rule, while
-/// capturing as well as during playback.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferOffsets {
+/// Subtracting it makes equal and unequal cameras comparable by one rule.
+#[derive(Debug)]
+pub(crate) struct TransferOffsets {
     /// Relative to the camera whose frames end first.
     behind_first_ns: Vec<i64>,
 }
@@ -148,41 +147,14 @@ impl TransferOffsets {
         }
     }
 
-    /// Builds the offsets from the time between pulse and end of the frame per
-    /// camera, for example from a session log. A constant that all cameras share
-    /// makes no difference. Offsets that do not fit into 64 bits are refused.
-    pub fn from_frame_ends_ns(ends: &[i64]) -> Result<Self, InvalidTiming> {
-        let first = ends.iter().min().copied().unwrap_or_default();
-        let behind_first = ends.iter().map(|&end| {
-            end.checked_sub(first).ok_or(InvalidTiming {
-                setting: "end of a frame in ns",
-                value: end as f64,
-            })
-        });
-        Ok(Self {
-            behind_first_ns: behind_first.collect::<Result<_, _>>()?,
-        })
-    }
-
     pub fn camera_count(&self) -> usize {
         self.behind_first_ns.len()
-    }
-
-    /// How much later the transfer of `camera` ends than that of `reference`.
-    pub fn expected_ns(&self, camera: usize, reference: usize) -> i64 {
-        self.behind_first_ns[camera] - self.behind_first_ns[reference]
     }
 
     /// A timestamp as the camera whose frames end first would have produced it.
     /// Values of different cameras can be compared directly.
     pub fn aligned_ns(&self, camera: usize, timestamp_ns: u64) -> i128 {
         i128::from(timestamp_ns) - i128::from(self.behind_first_ns[camera])
-    }
-
-    /// Measured minus expected offset between the frames of two cameras, each
-    /// given as camera and timestamp.
-    pub fn residual_ns(&self, frame: (usize, u64), reference: (usize, u64)) -> i128 {
-        self.aligned_ns(frame.0, frame.1) - self.aligned_ns(reference.0, reference.1)
     }
 }
 
@@ -191,7 +163,7 @@ impl TransferOffsets {
 ///
 /// It has to outlast every delay that the pairing tolerates. The frames of a camera
 /// arrive in order, and the last late one arrives before a frame on time, so a late
-/// frame lags by less than [`longest_delay`](PairingMonitor::longest_delay) periods
+/// frame lags by less than [`longest_delay`](crate::PulseRun::longest_delay) periods
 /// and the jitter. To these come the period up to the next pulse, half a period for
 /// jitter, exposure and readout of the slowest camera and 25 ms for scheduling.
 ///
@@ -231,31 +203,9 @@ mod tests {
         ];
         for (a, b, measured_us) in cases {
             let offsets = TransferOffsets::new(&[camera(a.0, a.1), camera(b.0, b.1)]);
-            let expected_us = offsets.expected_ns(1, 0) as f64 / 1000.0;
+            let expected_us = (offsets.aligned_ns(0, 0) - offsets.aligned_ns(1, 0)) as f64 / 1000.0;
             assert!((expected_us - measured_us).abs() < 20.0, "{a:?} {b:?}");
         }
-    }
-
-    #[test]
-    fn residual_is_what_the_settings_do_not_explain() {
-        let offsets = TransferOffsets::new(&[camera(3000.0, 4680.0), camera(1000.0, 2611.0)]);
-        let (first, second) = ((0, 14_069_250), (1, 10_000_000));
-        assert_eq!(offsets.expected_ns(0, 1), 4_069_000);
-        assert_eq!(offsets.residual_ns(first, second), 250);
-        assert_eq!(offsets.residual_ns(second, first), -250);
-    }
-
-    #[test]
-    fn offsets_can_be_built_from_plain_numbers() {
-        assert_eq!(
-            TransferOffsets::from_frame_ends_ns(&[9_680_000, 5_611_000]),
-            Ok(TransferOffsets::new(&[
-                camera(5000.0, 4680.0),
-                camera(3000.0, 2611.0)
-            ]))
-        );
-        assert!(TransferOffsets::from_frame_ends_ns(&[i64::MAX, 0]).is_ok());
-        assert!(TransferOffsets::from_frame_ends_ns(&[-1, i64::MAX]).is_err());
     }
 
     #[test]

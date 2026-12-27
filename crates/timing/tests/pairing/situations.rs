@@ -4,10 +4,10 @@ use std::ops::Range;
 
 use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
-    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
-    GroupStatus, Inconclusive, InvalidSegment, OtherCapture, PairingFault, PairingFaultCause,
-    PairingMonitor, PulseRun, QuietBoundary, SegmentProof, Unsettled, UnsettledReason,
-    WrongBoundary, capture_deadline,
+    AuditDecision, BoundaryReading, CameraDeliveries, CameraTiming, CaptureId, Contradiction,
+    Delivery, FrameMismatch, FrameRate, GroupStatus, Inconclusive, InvalidSegment, OtherCapture,
+    PairingFault, PairingFaultCause, PulseRun, QuietBoundary, SegmentProof, Unsettled,
+    UnsettledReason, WrongBoundary, capture_deadline,
 };
 
 use crate::simulator::{Camera, Deviation, Reading, Rig, Run};
@@ -34,7 +34,7 @@ fn fault(rig: &Rig) -> PairingFault {
 }
 
 fn confirmed(run: &Run) -> Range<usize> {
-    let groups = run.pairing().confirmed();
+    let groups = run.confirmed();
     groups.start as usize..groups.end as usize
 }
 
@@ -279,8 +279,8 @@ fn settling_and_tolerated_delays_follow_time_and_not_a_number_of_groups() {
     let groups = |hz| {
         let rate = FrameRate::from_hz(hz).unwrap();
         (
-            PairingMonitor::longest_delay(rate),
-            PairingMonitor::settling_groups(rate),
+            PulseRun::longest_delay(rate),
+            PulseRun::settling_groups(rate),
         )
     };
     for (hz, expected) in [
@@ -300,7 +300,7 @@ fn settling_and_tolerated_delays_follow_time_and_not_a_number_of_groups() {
     ] {
         assert_eq!(groups(hz), expected, "{hz} Hz");
         let run = Rig::at(hz, vec![Camera::steady(1)]).begin();
-        assert_eq!(run.pairing().confirmed(), expected.1..expected.1, "{hz} Hz");
+        assert_eq!(run.confirmed(), expected.1..expected.1, "{hz} Hz");
     }
 }
 
@@ -356,7 +356,7 @@ fn different_pulses_skipped_while_settling_need_the_counts() {
     );
 }
 
-/// The limit that the documentation of the monitor states. The frame of pulse 2 of
+/// The timestamps cannot show this. The frame of pulse 2 of
 /// camera 0 would have had no time to arrive between the two delays.
 #[test]
 fn delays_that_leave_no_time_for_a_skipped_frame_can_hide_skips_while_settling() {
@@ -653,8 +653,7 @@ fn a_missing_timestamp_is_never_accepted() {
 fn nothing_is_called_on_time_before_the_time_is_known() {
     // Camera 0 skips the first pulse. Camera 1 is almost as late in its first
     // frame, and its second one says nothing.
-    let timing = CameraTiming::new(3000.0, 4680.0).unwrap();
-    let mut run = PairingMonitor::new(FrameRate::from_hz(100.0).unwrap(), &[timing; 2]);
+    let mut run = Rig::at(100.0, vec![Camera::steady(2); 2]).begin();
     let frame = |number, ms: u64| {
         Some(Delivery {
             number,
@@ -833,8 +832,12 @@ fn readings_that_count_fewer_frames_than_were_observed_refute_the_run() {
     shorter.capture = rig.capture;
     let (mut run, _, _) = play(&rig);
     shorter.stop(&mut run);
-    assert_eq!(run.audit(), Some(&AuditDecision::Agreed { pulses: 30 }));
-    assert!(run.has_contradiction());
+    let more = Contradiction::MoreFramesThanCounted {
+        camera: 0,
+        frames: 40,
+        counted: 30,
+    };
+    assert_eq!(run.audit(), Some(&AuditDecision::Contradicted(more)));
     assert_eq!(judge(START..40, &run), SegmentProof::Refuted);
 
     // One frame of one camera is enough, also if it is only observed after the stop.
@@ -846,8 +849,62 @@ fn readings_that_count_fewer_frames_than_were_observed_refute_the_run() {
     shorter.stop(&mut run);
     assert_eq!(judge(START..30, &run), SegmentProof::Proven);
     let _ = run.observe(&[None, groups[30][1]]);
-    assert!(run.has_contradiction());
+    let more = Contradiction::MoreFramesThanCounted {
+        camera: 1,
+        frames: 31,
+        counted: 30,
+    };
+    assert_eq!(run.contradictions(), std::slice::from_ref(&more));
+    assert_eq!(run.audit(), Some(&AuditDecision::Contradicted(more)));
     assert_eq!(judge(START..30, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn a_contradiction_that_refutes_everything_is_reported_after_missing_frames() {
+    let rig = Rig::at(200.0, vec![Camera::steady(31); 2]);
+    let groups = rig.groups();
+    let mut run = rig.begin();
+    for group in &groups[..30] {
+        run.observe(group).unwrap();
+    }
+    run.stop_counted(31, &[31, 30], false);
+    let missing = Contradiction::FramesMissing {
+        pulses: 31,
+        cameras: vec![FrameMismatch {
+            camera: 1,
+            received: 30,
+        }],
+    };
+    assert_eq!(run.contradictions(), std::slice::from_ref(&missing));
+    assert_eq!(judge(START..30, &run), SegmentProof::Proven);
+    let _ = run.observe(&[None, groups[30][1]]);
+    let more = Contradiction::MoreFramesThanCounted {
+        camera: 1,
+        frames: 31,
+        counted: 30,
+    };
+    assert_eq!(run.contradictions(), [missing, more]);
+    assert_eq!(judge(START..30, &run), SegmentProof::Refuted);
+}
+
+#[test]
+fn a_group_without_a_pulse_of_its_own_is_a_contradiction() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(30); 2]));
+    let after = Reading::at(29 * 5 * MS + 10 * MS);
+    for (pulses, expected) in [
+        (30, vec![]),
+        (
+            29,
+            vec![Contradiction::FewerPulsesThanGroups {
+                group: 29,
+                pulses: 29,
+            }],
+        ),
+    ] {
+        let (mut run, _, _) = play(&rig);
+        run.read(&after, pulses);
+        assert_eq!(run.contradictions(), expected);
+    }
 }
 
 #[test]
@@ -936,6 +993,48 @@ fn a_counter_that_stands_still_refutes_the_run() {
         assert!(run.has_contradiction());
         assert_eq!(judge(START..START + 9, &run), SegmentProof::Refuted);
     }
+}
+
+/// Each frame comes 1.5 us earlier than the one before, compared with the applied rate.
+#[test]
+fn a_generator_faster_than_its_rate_is_reported_with_a_camera_and_a_group() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(1000); 2]);
+    rig.slow_ppm = -300.0;
+    let mut run = rig.begin();
+    let mut groups = rig.groups().into_iter();
+    while !run.has_contradiction() {
+        run.observe(&groups.next().unwrap()).unwrap();
+    }
+    let group = run.received_groups() - 1;
+    let [
+        Contradiction::FrameBeforePulse {
+            camera: 0,
+            group: named,
+            early_ns,
+        },
+    ] = *run.contradictions()
+    else {
+        panic!("{:?}", run.contradictions());
+    };
+    assert_eq!(named, group);
+    // It is reported as soon as the 0.2 ms are used up.
+    assert!((1..2000).contains(&early_ns), "{early_ns}");
+    assert_eq!(judge(START..START + 1, &run), SegmentProof::Refuted);
+    for group in groups {
+        run.observe(&group).unwrap();
+    }
+    rig.stop(&mut run);
+    assert_eq!(run.contradictions().len(), 1);
+    // The counts agree with each other.
+    let audit = run.audit().unwrap().summary(&["left", "right"]);
+    let early_us = early_ns as f64 / 1e3;
+    assert_eq!(
+        audit,
+        format!(
+            "imaWorx pulses and frames contradict each other: the frame of left in group {group} \
+             ended {early_us:.1} us before its Frame Trigger can have caused it"
+        )
+    );
 }
 
 /// Reads just before every pulse and once this long after the pulse that would have
@@ -1285,7 +1384,7 @@ fn counts_that_agree_do_not_prove_a_group_with_a_lag_that_no_delay_explains() {
     run.stop_counted(7, &[7, 7], false);
     assert_eq!(judge(6..7, &run), SegmentProof::Refuted);
     // It is the last group, so nothing that comes later shows it.
-    assert_eq!(run.pairing().received_groups(), 7);
+    assert_eq!(run.received_groups(), 7);
 }
 
 /// Camera 1 skips pulse 6, and its next frames come 46, 42, 38 and 34 ms after those of
@@ -1355,7 +1454,7 @@ fn a_second_loss_before_the_stop_is_no_contradiction() {
             (without_readings(rig.clone()), SegmentProof::Refuted),
         ] {
             let mut run = play(&rig);
-            let fault = run.pairing().fault().unwrap();
+            let fault = run.fault().unwrap();
             assert_eq!(fault.first_group() as usize, first);
             for stop in [false, true] {
                 if stop {
@@ -1404,7 +1503,7 @@ fn a_skip_at_the_edge_of_the_bound_is_found() {
     // Every frame is as late as allowed, so the expected time is as well. The
     // frames after the skip are as early as allowed.
     let skip = START + 4;
-    let spread = PairingMonitor::jitter_bound_ns(FrameRate::from_hz(200.0).unwrap());
+    let spread = PulseRun::jitter_bound_ns(FrameRate::from_hz(200.0).unwrap());
     let late = Camera::steady(START + 30).delayed(0, vec![spread; START + 30]);
     let skipping = Camera::steady(START + 30)
         .delayed(0, vec![spread; skip])
@@ -1421,9 +1520,9 @@ fn a_skip_of_every_camera_between_two_delays_is_found() {
     // is late. Later frames are as early as allowed.
     for hz in [200.0, 150.0, 100.0, 50.0] {
         let rate = FrameRate::from_hz(hz).unwrap();
-        let delay = PairingMonitor::longest_delay(rate) as usize;
+        let delay = PulseRun::longest_delay(rate) as usize;
         let period = rate.period_ns();
-        let early = 1 - PairingMonitor::jitter_bound_ns(rate);
+        let early = 1 - PulseRun::jitter_bound_ns(rate);
         let step = period / 20;
         let end = 3 * delay + 10;
         let shrinking = |last| (0..delay as i64).rev().map(move |n| last + n * step);
@@ -1455,9 +1554,9 @@ fn a_fast_generator_and_a_long_delay_do_not_look_like_a_wrong_time_base() {
     // without any deviation arrives when that time is just still remembered.
     for hz in [200.0, 100.0, 50.0] {
         let rate = FrameRate::from_hz(hz).unwrap();
-        let delay = PairingMonitor::longest_delay(rate) as usize;
-        let settling = PairingMonitor::settling_groups(rate) as usize;
-        let spread = PairingMonitor::jitter_bound_ns(rate) - 1;
+        let delay = PulseRun::longest_delay(rate) as usize;
+        let settling = PulseRun::settling_groups(rate) as usize;
+        let spread = PulseRun::jitter_bound_ns(rate) - 1;
         let first = settling + 2;
         let early = first + delay - 1 + settling;
         let step = rate.period_ns() / 16;

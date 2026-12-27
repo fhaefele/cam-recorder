@@ -1,7 +1,6 @@
 //! Numbers that no working hardware delivers. They must neither end the process nor
 //! turn into proof.
 
-
 use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     BoundaryReading, CameraCadence, CameraDeliveries, CameraTiming, CaptureId, Delivery, FrameRate,
@@ -71,7 +70,7 @@ proptest! {
             let _ = cadence.statistics();
         }
         let (mut run, ()) = run.stop_generator(now, || ());
-        run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
+        let _ = run.stop(Ok(boundary(end.0, end.1)), now).unwrap();
         for group in &groups {
             let _ = run.judge(group);
         }

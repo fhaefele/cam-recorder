@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use cam_recorder_events::HostNanos;
 
-use crate::{CameraTiming, FrameRate};
+use crate::{CameraTiming, Contradiction, FrameRate, pairing::saturate};
 
 /// A frame may end this much sooner than exposure and readout after the counter
 /// showed its pulse. This covers the read-back values, the way of the pulse to the
@@ -49,7 +49,8 @@ pub(crate) struct RunningComparison {
     has_ended: bool,
     /// See [`frames`](Self::frames).
     shown: Vec<u64>,
-    contradicted: bool,
+    /// The first one. Nothing that is shown after it can be trusted.
+    contradiction: Option<Contradiction>,
 }
 
 /// The last complete group.
@@ -95,7 +96,7 @@ impl RunningComparison {
             unconfirmed: None,
             has_ended: false,
             shown: vec![0; cameras.len()],
-            contradicted: false,
+            contradiction: None,
         }
     }
 
@@ -117,9 +118,9 @@ impl RunningComparison {
 
     /// Whether there were fewer pulses than groups, or a frame ended before its pulse can
     /// have caused it. Then the count, the rate or a setting of a camera is not what it
-    /// seems, and nothing is shown.
-    pub const fn is_contradicted(&self) -> bool {
-        self.contradicted
+    /// seems.
+    pub const fn contradiction(&self) -> Option<&Contradiction> {
+        self.contradiction.as_ref()
     }
 
     /// Adds a group without a fault. `ended_ns` holds the transfer timestamps.
@@ -143,16 +144,19 @@ impl RunningComparison {
         };
         // All transfers of the group had ended when the program had its frames.
         let since_ns = signed_ns(began, latest.received);
+        let read_ns = i128::from(ended_ns) + at_least(since_ns);
         if since_ns >= 0 && pulses <= latest.group {
             // Each of these groups needed a pulse of its own.
-            self.contradicted = true;
+            let group = latest.group;
+            let fewer = Contradiction::FewerPulsesThanGroups { group, pulses };
+            self.contradiction.get_or_insert(fewer);
         }
         if self.has_ended {
             return;
         }
         let next_pulse = NextPulse {
             number: pulses,
-            not_before_ns: i128::from(ended_ns) + at_least(since_ns),
+            not_before_ns: read_ns,
         };
         match self.unconfirmed.take() {
             Some(last) if last.next_pulse.number == pulses => {
@@ -200,10 +204,16 @@ impl RunningComparison {
             return;
         };
         let cameras = latest.ended_ns.iter().zip(&self.frame_ends_ns);
-        for (shown, (&ended_ns, &frame_end_ns)) in self.shown.iter_mut().zip(cameras) {
+        let cameras = self.shown.iter_mut().zip(cameras).enumerate();
+        for (camera, (shown, (&ended_ns, &frame_end_ns))) in cameras {
             let latest_pulse_ns = i128::from(ended_ns) - i128::from(frame_end_ns) + EARLIEST_END_NS;
             if latest_pulse_ns < own_ns {
-                self.contradicted = true;
+                let early = Contradiction::FrameBeforePulse {
+                    camera,
+                    group: latest.group,
+                    early_ns: saturate(own_ns - latest_pulse_ns),
+                };
+                self.contradiction.get_or_insert(early);
             } else if latest_pulse_ns < next_ns {
                 *shown = latest.group + 1;
             }
@@ -244,7 +254,7 @@ mod tests {
             }
             shown.push(comparison.groups());
         }
-        assert!(!comparison.is_contradicted());
+        assert_eq!(comparison.contradiction(), None);
         assert_eq!(shown[9..], [10; 11]);
     }
 }

@@ -1,7 +1,6 @@
 //! What the counts at the stop say about pulses and frames, with readings that come after any
 //! pause or cannot be true.
 
-
 use cam_recorder_events::HostNanos;
 use cam_recorder_timing::{
     AuditDecision, BoundaryReading, CameraDeliveries, CaptureId, PulseReading, PulseRun,
@@ -62,7 +61,7 @@ proptest! {
                 began: now,
                 ended: now,
             });
-            prop_assert_eq!(counted.ok(), (is_known && !is_wrong).then_some(pulses));
+            prop_assert_eq!(counted.ok().map(|counted| counted.pulses), (is_known && !is_wrong).then_some(pulses));
             if !is_wrong {
                 pause = 0;
             }
@@ -76,13 +75,15 @@ proptest! {
             frames.map(|(before, missing)| (before + pulses).saturating_sub(*missing)).collect();
         let fewer: Vec<_> = received.iter().zip(&before).map(|(end, before)| end.checked_sub(*before)).collect();
         let end = boundary((baseline + pulses) % WRAP, &received);
-        let agreed = matches!(run.stop(Ok(end), now), Ok(AuditDecision::Agreed { .. }));
+        let end = run.stop(Ok(end), now).unwrap();
+        prop_assert_eq!(run.contradiction(), end.contradiction.as_ref());
+        let agreed = matches!(end.audit, AuditDecision::Agreed { .. });
         let is_complete = fewer.iter().all(|&frames| frames == Some(pulses));
         prop_assert!(!agreed || is_complete);
         prop_assert!(!is_known || pulses == 0 || agreed == is_complete);
         // Right counts are never doubted, and frames of a single camera never disappear.
-        prop_assert!(!(is_complete && run.has_contradiction()));
+        prop_assert!(!(is_complete && end.contradiction.is_some()));
         let differ = fewer.iter().any(|frames| *frames != fewer[0]);
-        prop_assert!(!(differ || is_known && !is_complete) || run.has_contradiction());
+        prop_assert!(!(differ || is_known && !is_complete) || end.contradiction.is_some());
     }
 }

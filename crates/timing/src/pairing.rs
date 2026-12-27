@@ -3,7 +3,7 @@ use std::{
     ops::{Range, RangeInclusive},
 };
 
-use crate::{CameraTiming, FrameRate, TransferOffsets};
+use crate::{CameraTiming, FrameRate, applied::TransferOffsets};
 
 /// A delay that ends comes closer to its pulse by at least one part in this many
 /// of a period with every frame.
@@ -35,7 +35,7 @@ pub struct LateFrame {
 pub struct GroupStatus {
     /// Position of the group since the start of the pulses, from 0.
     pub group: u64,
-    /// See [`PairingMonitor::confirmed`].
+    /// See [`PulseRun::confirmed`](crate::PulseRun::confirmed).
     pub confirmed: Range<u64>,
     /// Frames that later groups have to explain as a delay.
     pub late: Vec<LateFrame>,
@@ -81,8 +81,8 @@ pub struct FrameEvidence {
     /// Distance from the expected transfer time. Positive is late.
     pub lag_ns: Option<i64>,
     /// The frame is known to show the pulse of its group. `false` also covers frames
-    /// about which nothing is known, which are all while settling. In a fault from [`PulseRun`](crate::PulseRun) this
-    /// needs the comparison with the pulse counter for all earlier frames of the camera.
+    /// about which nothing is known, which are all while settling. It needs the comparison
+    /// with the pulse counter for all earlier frames of the camera.
     pub on_time: bool,
 }
 
@@ -258,9 +258,9 @@ impl PairingFault {
 /// period minus `(4 * d + 3) * s`, which is
 /// [`jitter_bound_ns`](Self::jitter_bound_ns). Up to that spread jitter is never
 /// reported, and a skipped pulse is always reported and its group never
-/// confirmed, except for what timestamps cannot show. At 200 Hz the bound is 2.432 ms. Undisturbed cameras stayed within
-/// 0.51 ms. Under load a camera was delayed by 5.97 ms and stayed above 0.5 ms
-/// for nine more groups.
+/// confirmed, except for what timestamps cannot show. At 200 Hz the bound is
+/// 2.432 ms. Undisturbed cameras stayed within 0.51 ms. Under load a camera was
+/// delayed by 5.97 ms and stayed above 0.5 ms for nine more groups.
 ///
 /// A frame that is early by half a period, compared with the time of any of the
 /// last groups, shows that this time was wrong. A fast generator moves the
@@ -289,7 +289,7 @@ impl PairingFault {
 /// So timestamps alone prove nothing. In all these cases a camera has fewer frames than
 /// there were pulses, and the comparison with the pulse counter in
 /// [`PulseRun`](crate::PulseRun) shows that.
-pub struct PairingMonitor {
+pub(crate) struct PairingMonitor {
     offsets: TransferOffsets,
     rate: FrameRate,
     /// Most by which the pulses move against the applied period per group.
@@ -359,15 +359,6 @@ impl PairingMonitor {
         rate.period_ns() / 2 - steps * rate.drift_ns()
     }
 
-    pub fn camera_count(&self) -> usize {
-        self.offsets.camera_count()
-    }
-
-    /// Number of groups since the start, up to and including a faulty one.
-    pub const fn received_groups(&self) -> u64 {
-        self.received
-    }
-
     /// The groups whose frames belong to one pulse each as far as the timestamps can tell.
     /// The range starts after the settling groups and is empty until one is confirmed. No
     /// group ever leaves it.
@@ -408,7 +399,7 @@ impl PairingMonitor {
     ) -> Result<GroupStatus, PairingFault> {
         assert_eq!(
             deliveries.len(),
-            self.camera_count(),
+            self.offsets.camera_count(),
             "a group has one entry per camera"
         );
         if let Some(fault) = &self.fault {
@@ -467,7 +458,7 @@ impl PairingMonitor {
             period_ns: period,
         });
 
-        let runs: Vec<Option<LateRun>> = (0..self.camera_count())
+        let runs: Vec<Option<LateRun>> = (0..self.offsets.camera_count())
             .map(|camera| self.late_run(camera))
             .collect();
         let first_open = runs.iter().flatten().map(|run| run.first_group).min();
