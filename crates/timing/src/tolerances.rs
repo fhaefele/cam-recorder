@@ -5,8 +5,14 @@ use cam_recorder_events::HostNanos;
 /// The counter may show one pulse this much later after its start than another one.
 ///
 /// Measured with the applet Acq_QuadCXP12Area 2.4.8.0 in three runs with 3,000 to 10,500
-/// pulses at 200 and 700 Hz: from the second pulse on, each one was shown within 3.1 us of an
-/// even grid, and most of that is the uncertainty of the reading.
+/// pulses at 200 and 700 Hz: from the second pulse on, two pulses differ by about 5 us, and by
+/// less than 8 us including the uncertainty of the reading. Repeat the measurement for another
+/// applet or board.
+///
+/// What decides is the sum of this difference and of the time by which a frame ends sooner than
+/// exposure and readout after its pulse is shown. A wrong proof needs more than this constant
+/// and the 0.2 ms for the frame together, so the sum must stay below 0.21 ms. On the hardware
+/// it was at most about 0.11 ms.
 ///
 /// The first pulse after a start is an exception. It was shown 0.09 to 0.12 ms later than the
 /// grid of all others, although its frames came in time. So nothing is derived from the time

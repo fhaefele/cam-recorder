@@ -529,11 +529,13 @@ impl Session {
         self.incidents().refused &= !self.rig.reads;
         self.incidents().was_read |= self.rig.reads;
         let is_impossible = self.note_contradictions(&observed.faults);
-        // Only a frame that came too early can contradict its own reading.
+        // Only a frame that came too early can contradict its own reading. A wrong count is
+        // also compared with the groups that come later.
         let incidents = self.incidents();
         let may_be_uncounted =
             is_uncounted || incidents.has_wrong_group && incidents.ended.is_some();
-        assert!(!is_impossible || incidents.unclear || may_be_uncounted);
+        let is_count_wrong = incidents.stuck && incidents.ended.is_none();
+        assert!(!is_impossible || incidents.unclear || may_be_uncounted || is_count_wrong);
         assert!(incidents.impossible || !is_uncounted);
         if observed.window_complete {
             assert!(self.usable && self.capturing);

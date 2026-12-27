@@ -2,6 +2,7 @@
 //!
 //! - [`Keyboard`] reads a terminal and sends one [`Input`] for each press.
 //! - [`StopSignals`] sends an [`Input`] for signals that would end the process.
+//! - [`Step`] is work that can block, while its caller still notices a stop.
 //! - [`FrontInput`] turns samples of Front GPI0 into requests. It is a plain value
 //!   without a thread, for whoever receives the samples.
 //!
@@ -41,12 +42,14 @@ mod front_input;
 mod keyboard;
 mod keys;
 mod signals;
+mod step;
 mod stop;
 mod terminal;
 mod time;
 
 pub use front_input::{FrontInput, InputSample};
 pub use keyboard::{Keyboard, KeyboardError};
+pub use step::Step;
 pub use stop::StopSignals;
 pub use time::MonotonicNanos;
 

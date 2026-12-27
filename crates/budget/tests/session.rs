@@ -98,6 +98,8 @@ fn estimates_agree_with_the_previous_recorder() {
         assert_eq!(budget.peak_memory_bytes, peak + two_groups);
         assert_eq!(budget.disk_artifact_bytes, artifact);
         assert_eq!(budget.disk_total_bytes, disk);
+        let capacity = u128::from(settings.recording.recording_capacity);
+        assert_eq!(budget.recording_file_bytes * capacity, disk);
     };
     agrees(
         &small,

@@ -47,6 +47,8 @@ pub struct Budget {
     pub peak_memory_bytes: u128,
     /// The images of one recording, if compression saves nothing.
     pub disk_artifact_bytes: u128,
+    /// The same with everything else in the file.
+    pub recording_file_bytes: u128,
     /// All recordings that can be unfinished at once, with their metadata.
     pub disk_total_bytes: u128,
     /// The memory shared with the camera process, which is a part of the peak.
@@ -54,6 +56,23 @@ pub struct Budget {
     /// Hardware IDs of the cameras whose number of buffers is unknown.
     pub unknown_buffer_counts: Vec<String>,
     slots: u128,
+}
+
+/// Hardware IDs of the cameras whose number of buffers is unknown. This is also known
+/// about a session that is too large for a [`Budget`].
+pub fn unknown_buffer_counts(
+    settings: &Settings,
+    buffer_counts: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let ids = settings.cameras.values().map(|camera| &camera.hardware_id);
+    ids.filter(|id| known_buffer_count(buffer_counts, id).is_none())
+        .cloned()
+        .collect()
+}
+
+fn known_buffer_count(buffer_counts: &BTreeMap<String, u64>, hardware_id: &str) -> Option<u64> {
+    let count = buffer_counts.get(hardware_id).copied();
+    count.filter(|&count| count > 0)
 }
 
 impl Budget {
@@ -83,7 +102,6 @@ impl Budget {
         let mut group = 0_u128;
         let mut chunked_group = 0_u128;
         let mut buffers = 0_u128;
-        let mut unknown_buffer_counts = Vec::new();
         for camera in settings.cameras.values() {
             let region = camera.settings.readout_region;
             let height = u128::from(region.height());
@@ -93,12 +111,8 @@ impl Budget {
             let stored_rows = height.next_multiple_of(CHUNK_ROWS.min(height));
             group = group.checked_add(image)?;
             chunked_group = chunked_group.checked_add(row.checked_mul(stored_rows)?)?;
-            match buffer_counts.get(&camera.hardware_id) {
-                None | Some(0) => unknown_buffer_counts.push(camera.hardware_id.clone()),
-                Some(&count) => {
-                    buffers = buffers.checked_add(image.checked_mul(u128::from(count))?)?;
-                }
-            }
+            let count = known_buffer_count(buffer_counts, &camera.hardware_id).unwrap_or(0);
+            buffers = buffers.checked_add(image.checked_mul(u128::from(count))?)?;
         }
 
         let segment = group.checked_mul(frames)?;
@@ -140,9 +154,10 @@ impl Budget {
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
             disk_artifact_bytes: artifact,
+            recording_file_bytes: file,
             disk_total_bytes: file.checked_mul(capacity)?,
             shared_memory_bytes: shared,
-            unknown_buffer_counts,
+            unknown_buffer_counts: unknown_buffer_counts(settings, buffer_counts),
             slots,
         })
     }
@@ -164,18 +179,34 @@ impl Budget {
     ///
     /// If [`Self::unknown_buffer_counts`] is not empty, more may be missing.
     pub fn shortages(&self, available: &Available) -> Vec<Shortage> {
-        let memory = Shortage::Memory {
+        let memory = self.memory_shortage(available.memory_bytes);
+        let disk = self.disk_shortage(available.disk_bytes);
+        memory.into_iter().chain(disk).collect()
+    }
+
+    pub fn memory_shortage(&self, available_bytes: u64) -> Option<Shortage> {
+        let shortage = Shortage::Memory {
             required_bytes: self.peak_memory_bytes,
-            available_bytes: available.memory_bytes,
+            available_bytes,
         };
-        let disk = Shortage::Disk {
+        Some(shortage).filter(Shortage::is_real)
+    }
+
+    pub fn disk_shortage(&self, available_bytes: u64) -> Option<Shortage> {
+        let shortage = Shortage::Disk {
             required_bytes: self.disk_total_bytes,
-            available_bytes: available.disk_bytes,
+            available_bytes,
         };
-        [memory, disk]
-            .into_iter()
-            .filter(Shortage::is_real)
-            .collect()
+        Some(shortage).filter(Shortage::is_real)
+    }
+
+    /// `limit_bytes` is that of [`file_size_limit`](crate::file_size_limit).
+    pub fn file_size_shortage(&self, limit_bytes: u64) -> Option<Shortage> {
+        let shortage = Shortage::FileSize {
+            required_bytes: self.recording_file_bytes,
+            available_bytes: limit_bytes,
+        };
+        Some(shortage).filter(Shortage::is_real)
     }
 
     /// Refuses a session that does not fit or whose size is not fully known.
@@ -228,6 +259,11 @@ pub enum Shortage {
         required_bytes: u128,
         available_bytes: u64,
     },
+    /// The system lets this process write only smaller files.
+    FileSize {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
 }
 
 impl Shortage {
@@ -237,6 +273,10 @@ impl Shortage {
             available_bytes,
         }
         | Self::Disk {
+            required_bytes,
+            available_bytes,
+        }
+        | Self::FileSize {
             required_bytes,
             available_bytes,
         }) = *self;
@@ -255,6 +295,14 @@ impl fmt::Display for Shortage {
                 required_bytes,
                 available_bytes,
             } => ("free disk space", required_bytes, available_bytes),
+            Self::FileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
         };
         write!(
             f,

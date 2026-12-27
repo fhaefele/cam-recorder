@@ -16,6 +16,8 @@ mod cadence;
 mod capture;
 mod comparison;
 mod contradiction;
+mod delays;
+mod pace;
 mod pairing;
 mod pulses;
 mod run;

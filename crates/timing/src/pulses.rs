@@ -3,8 +3,8 @@ use std::{fmt, time::Duration};
 use cam_recorder_events::HostNanos;
 
 use crate::{
-    CaptureId, Contradiction, FrameRate, OtherCapture,
-    tolerances::{COUNTER_SPREAD_NS, at_most, signed_ns},
+    CaptureId, Contradiction, FrameRate, OtherCapture, contradiction::camera_name,
+    pace::NotYetShown,
 };
 
 /// The generator counts its pulses in 16 bits and starts again at 0. Measured:
@@ -49,6 +49,8 @@ struct PulseCounter {
     rate: FrameRate,
     /// The last value that can be true, and a time before it was read.
     last: Option<(u64, HostNanos)>,
+    /// What limits all later values.
+    limit: Option<NotYetShown>,
     /// Pulses since the baseline, at least.
     pulses: u64,
     /// Why there may have been more pulses, which no later value can tell.
@@ -66,6 +68,7 @@ impl PulseCounter {
         Self {
             rate,
             last: baseline.ok().map(|value| (value, began)),
+            limit: None,
             pulses: 0,
             uncertain: baseline.err(),
             refused: None,
@@ -104,13 +107,18 @@ impl PulseCounter {
     ) -> Result<(), PulseCountError> {
         let value = in_range(value)?;
         let (last, last_began) = *self.last.get_or_insert((value, began));
+        let limit = self.limit.unwrap_or(NotYetShown::new(0, last_began));
         let elapsed = Duration::from_nanos(ended.0.saturating_sub(last_began.0));
         let pulses = (value + PULSE_COUNT_MODULUS - last) % PULSE_COUNT_MODULUS;
-        let possible = self.possible(signed_ns(ended, last_began));
+        // Every rise confirms the reading before it, so more must not be accepted than the rate
+        // allows.
+        let possible = limit.most_pulses(self.rate, ended);
+        let possible = possible.saturating_sub(self.pulses);
         if pulses > possible {
             return Err(PulseCountError::TooManyPulses { pulses, possible });
         }
         self.pulses += pulses;
+        self.limit = Some(limit.stricter(self.rate, NotYetShown::new(self.pulses, began)));
         self.last = Some((value, began));
         // A wrap must not go unnoticed even if the generator runs at twice its rate.
         let most = (elapsed.as_secs_f64() * 2.0 * self.rate.hz()).ceil() as u64;
@@ -119,17 +127,6 @@ impl PulseCounter {
             self.uncertain.get_or_insert(ambiguous);
         }
         Ok(())
-    }
-
-    /// The most pulses that the counter can show in a time that the host measured. Every rise
-    /// confirms the reading before it, so more must not be accepted than the rate allows.
-    fn possible(&self, elapsed_ns: i128) -> u64 {
-        let shortest_ns = self.rate.period_ns() - self.rate.drift_ns();
-        let longest_ns = at_most(elapsed_ns.max(0)) + COUNTER_SPREAD_NS;
-        let periods = longest_ns / i128::from(shortest_ns.max(1));
-        // One pulse needs no time, and the first one can be shown right before the second.
-        let more = if self.pulses == 0 { 2 } else { 1 };
-        u64::try_from(periods).map_or(u64::MAX, |periods| periods.saturating_add(more))
     }
 }
 
@@ -165,6 +162,8 @@ pub struct BoundaryReading {
 pub struct Unsettled {
     /// The capture of the later reading.
     pub capture: CaptureId,
+    /// Number of cameras in the later reading.
+    pub cameras: usize,
     pub reason: UnsettledReason,
 }
 
@@ -178,6 +177,10 @@ pub enum UnsettledReason {
     DifferentCaptures {
         earlier: CaptureId,
     },
+    /// The earlier reading has another number of cameras.
+    DifferentCameras {
+        earlier: usize,
+    },
     /// The readings contain no camera, so there is nothing to compare.
     NoCameras,
 }
@@ -187,12 +190,15 @@ impl Unsettled {
     pub fn summary<S: AsRef<str>>(&self, names: &[S]) -> String {
         match self.reason {
             UnsettledReason::FramesQueued { camera } => {
-                let name = names[camera].as_ref();
+                let name = camera_name(names, camera);
                 format!("frames of camera {name} are still queued")
             }
             UnsettledReason::CountsChanged => "pulse or frame counts still change".into(),
             UnsettledReason::DifferentCaptures { .. } => {
                 "the counts belong to different captures".into()
+            }
+            UnsettledReason::DifferentCameras { .. } => {
+                "the counts belong to different cameras".into()
             }
             UnsettledReason::NoCameras => "no camera was read".into(),
         }
@@ -204,6 +210,14 @@ impl Unsettled {
             capture.accept(earlier)?;
         }
         capture.accept(self.capture)
+    }
+
+    /// Number of cameras in both readings, but not this one if any has another.
+    pub(crate) const fn cameras_unlike(&self, cameras: usize) -> usize {
+        match self.reason {
+            UnsettledReason::DifferentCameras { earlier } if self.cameras == cameras => earlier,
+            _ => self.cameras,
+        }
     }
 }
 
@@ -229,10 +243,14 @@ impl QuietBoundary {
     /// and transfer of a frame.
     pub fn settled(earlier: &BoundaryReading, later: BoundaryReading) -> Result<Self, Unsettled> {
         let queued = |reading: &BoundaryReading| reading.cameras.iter().position(|c| c.queued > 0);
-        let capture = later.capture;
+        let (capture, cameras) = (later.capture, later.cameras.len());
         let reason = if earlier.capture != capture {
             UnsettledReason::DifferentCaptures {
                 earlier: earlier.capture,
+            }
+        } else if earlier.cameras.len() != cameras {
+            UnsettledReason::DifferentCameras {
+                earlier: earlier.cameras.len(),
             }
         } else if later.cameras.is_empty() {
             UnsettledReason::NoCameras
@@ -243,7 +261,11 @@ impl QuietBoundary {
         } else {
             return Ok(Self(later));
         };
-        Err(Unsettled { capture, reason })
+        Err(Unsettled {
+            capture,
+            cameras,
+            reason,
+        })
     }
 }
 
@@ -313,7 +335,7 @@ impl AuditDecision {
                 let counts: Vec<String> = cameras
                     .iter()
                     .map(|c| {
-                        let name = names[c.camera].as_ref();
+                        let name = camera_name(names, c.camera);
                         format!("camera {name} delivered {} frames", c.received)
                     })
                     .collect();
@@ -375,6 +397,11 @@ impl PulseAudit {
         ended: HostNanos,
     ) -> Result<u64, PulseCountError> {
         self.pulses.advance(pulse_count, began, ended)
+    }
+
+    /// Whether no later value can tell how many pulses there were.
+    pub const fn is_counter_lost(&self) -> bool {
+        self.pulses.uncertain.is_some()
     }
 
     /// Decides at the stop. `read` is a time after the end boundary was read, which has
@@ -531,7 +558,16 @@ mod tests {
 
     fn unsettled(reason: UnsettledReason) -> Result<QuietBoundary, Unsettled> {
         let capture = CaptureId(1);
-        Err(Unsettled { capture, reason })
+        let cameras = if reason == UnsettledReason::NoCameras {
+            0
+        } else {
+            2
+        };
+        Err(Unsettled {
+            capture,
+            cameras,
+            reason,
+        })
     }
 
     #[test]
@@ -639,6 +675,7 @@ mod tests {
                 QuietBoundary::settled(earlier, later.clone()),
                 Err(Unsettled {
                     capture: later.capture,
+                    cameras: later.cameras.len(),
                     reason: UnsettledReason::DifferentCaptures {
                         earlier: earlier_capture
                     },
@@ -654,6 +691,7 @@ mod tests {
             audit().finish(unsettled(UnsettledReason::CountsChanged), SECOND),
             AuditDecision::Inconclusive(Inconclusive::Unsettled(Unsettled {
                 capture: CaptureId(1),
+                cameras: 2,
                 reason: UnsettledReason::CountsChanged,
             }))
         );
@@ -843,5 +881,24 @@ mod tests {
             "Frame Triggers and frames could not be compared: \
              no Frame Trigger was generated, so there is nothing to audit"
         );
+    }
+
+    #[test]
+    fn a_missing_name_does_not_keep_the_operator_from_the_result() {
+        let queued = unsettled(UnsettledReason::FramesQueued { camera: 1 });
+        for (end, expected) in [
+            (queued, "frames of camera #2 are still queued"),
+            (
+                Ok(quiet(200, &[200, 199])),
+                "camera #2 delivered 199 frames",
+            ),
+        ] {
+            let decision = begin(200.0, quiet(0, &[0, 0])).finish(end, SECOND);
+            let summary = decision.summary(&["left"]);
+            assert!(summary.ends_with(expected), "{summary}");
+        }
+        let decision = AuditDecision::Contradicted(Contradiction::FrameCountWentBack { camera: 1 });
+        let summary = decision.summary(&["left"]);
+        assert!(summary.contains("camera #2 "), "{summary}");
     }
 }

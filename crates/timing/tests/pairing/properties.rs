@@ -15,7 +15,7 @@ use crate::simulator::{Camera, FIRST_PULSE_NS, Host, Reading, Rig, Run};
 const MOST_LATE: usize = 16;
 
 /// Most by which the counter shows one pulse later than another, except for the first.
-const COUNTER_SPREAD_NS: i64 = 10_000;
+pub const COUNTER_SPREAD_NS: i64 = 10_000;
 
 /// The documented limits at one rate, in ns where they are times.
 #[derive(Clone, Copy, Debug)]
@@ -48,11 +48,11 @@ pub fn limits(rate_hz: f64) -> Limits {
 }
 
 /// A part of a range, often one of its ends.
-fn part() -> impl Strategy<Value = f64> {
+pub fn part() -> impl Strategy<Value = f64> {
     (-0.25..=1.25_f64).prop_map(|part| part.clamp(0.0, 1.0))
 }
 
-fn within(range: RangeInclusive<i64>, part: f64) -> i64 {
+pub fn within(range: RangeInclusive<i64>, part: f64) -> i64 {
     range.start() + (part * (range.end() - range.start()) as f64) as i64
 }
 
@@ -73,13 +73,14 @@ fn slow_ppm() -> impl Strategy<Value = f64> {
 
 /// How much later than the pulses the counter shows them. The first pulse is shown later than
 /// all others.
-fn counter_ns(pulses: usize, period: i64) -> impl Strategy<Value = Vec<i64>> {
+pub fn counter_ns(pulses: usize, period: i64) -> impl Strategy<Value = Vec<i64>> {
     let later = prop::collection::vec(part(), pulses);
-    (part(), later).prop_map(move |(first, later)| {
+    (part(), part(), later).prop_map(move |(all, first, later)| {
+        let all = within(0..=(period / 8).min(180_000), all);
         let later = later
             .into_iter()
-            .map(|part| within(0..=COUNTER_SPREAD_NS, part));
-        let first = within(0..=(period / 2).min(150_000), first);
+            .map(|part| all + within(0..=COUNTER_SPREAD_NS, part));
+        let first = all + within(0..=(period / 2).min(150_000), first);
         std::iter::once(first).chain(later.skip(1)).collect()
     })
 }
@@ -238,6 +239,7 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
                         counted,
                         ended,
                         passed,
+                        told: None,
                     }
                 });
                 rig.host = Host {
@@ -249,18 +251,22 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
                     latencies_ns: latencies.into_iter().map(ns).collect(),
                     waits_ns: waits.into_iter().map(ns).collect(),
                 };
-                // The limit counts from the moment at which the counter shows the pulse, but not for
-                // the first one. Pulses and frames are rounded to 1 ns.
-                let early = within(0..=199_998, early);
-                let shown = rig.pulses_ns().zip(rig.shown_ns()).skip(1);
-                let latest = shown.map(|(pulse, shown)| early.min(199_998 - (shown - pulse)));
-                rig.early_ns = std::iter::once(early)
-                    .chain(latest)
-                    .map(|ns| ns as u64)
-                    .collect();
+                rig.early_ns = earliest_ends(&rig, within(0..=199_998, early));
                 rig
             },
         )
+}
+
+/// By how much the frames of each pulse end sooner: `early`, or less where that is not allowed.
+/// The limit counts from the moment at which the counter shows the pulse, but not for the first
+/// one. Pulses and frames are rounded to 1 ns.
+pub fn earliest_ends(rig: &Rig, early: i64) -> Vec<u64> {
+    let shown = rig.pulses_ns().zip(rig.shown_ns()).skip(1);
+    let others = shown.map(|(pulse, shown)| early.min(199_998 - (shown - pulse)).max(0));
+    std::iter::once(early)
+        .chain(others)
+        .map(|ns| ns as u64)
+        .collect()
 }
 
 /// What the driver gives instead of the frame of a group.
@@ -436,18 +442,43 @@ proptest! {
         if let Some(fault) = run.fault() {
             prop_assert!(fault.first_group() as usize <= pulse.max(start));
             prop_assert!(fault.first_group() as usize + longest_delay >= pulse);
-            // If all others are late as well, they may have skipped the pulse too.
+            // If all others are late as well, they may have skipped the pulse too. At the start
+            // they may have skipped it even if they are on time, because the expected time can
+            // come from late frames.
+            let period = rig.rate().period_ns();
             let late = |camera: usize| {
                 let lag_ns = fault.groups.last().and_then(|group| group.frames[camera].lag_ns);
-                lag_ns.is_some_and(|lag_ns| 2 * lag_ns >= rig.rate().period_ns())
+                lag_ns.is_some_and(|lag_ns| 2 * lag_ns >= period)
             };
-            if !(0..rig.cameras.len()).all(late) {
-                prop_assert_eq!(
-                    &fault.cause,
-                    &PairingFaultCause::DifferentFrameTriggers { cameras: vec![camera] }
-                );
+            // Whether a frame at half a period is late depends on the real rate.
+            let lags = fault.groups.iter().flat_map(|group| &group.frames);
+            let is_close = lags.filter_map(|frame| frame.lag_ns).any(|lag_ns| {
+                (lag_ns.rem_euclid(period) - period / 2).abs() <= lag_ns.abs() / 5000 + 2
+            });
+            let different = PairingFaultCause::DifferentFrameTriggers { cameras: vec![camera] };
+            if fault.cause != different {
+                let is_start = fault.first_group() < longest_delay as u64;
+                prop_assert_eq!(&fault.cause, &PairingFaultCause::UnexplainedInterval);
+                prop_assert!(is_start || is_close || (0..rig.cameras.len()).all(late));
             }
         }
+    }
+
+    #[test]
+    fn a_skip_that_all_cameras_share_is_never_the_fault_of_some(
+        mut rig in rig(2..=4, 24, 2),
+        skips in prop::collection::vec(any::<prop::sample::Index>(), 1..4),
+    ) {
+        // Before that the expected time can come from a late frame.
+        let start = limits(rig.rate_hz).start;
+        for camera in &mut rig.cameras {
+            let pulses = camera.deviations.len() - start;
+            camera.skipped = skips.iter().map(|skip| start + skip.index(pulses)).collect();
+        }
+        let (run, _) = check_claims(&rig)?;
+        let cause = run.fault().map(|fault| &fault.cause);
+        let blames_some = matches!(cause, Some(PairingFaultCause::DifferentFrameTriggers { .. }));
+        prop_assert!(!blames_some, "{:?}", cause);
     }
 
     #[test]

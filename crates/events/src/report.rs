@@ -4,7 +4,11 @@ use crate::{
     Failure, Outcome, json,
     style::{Role, Style, one_line},
 };
-use std::io::{self, ErrorKind, Write};
+use std::{
+    io::{self, ErrorKind, Write},
+    thread,
+    time::Duration,
+};
 
 /// Prints a finished report and returns the exit code of the command.
 ///
@@ -62,7 +66,32 @@ pub(crate) fn failure_line(failure: &Failure, style: Style) -> String {
     }
 }
 
-fn write(output: &mut impl Write, text: &[u8]) -> io::Result<()> {
-    output.write_all(text)?;
-    output.flush()
+/// Prints a text and waits for a slow reader.
+///
+/// Another process that shares the output can have made it non-blocking, which
+/// is no reason to cut the text.
+pub fn write(output: &mut impl Write, mut text: &[u8]) -> io::Result<()> {
+    while !text.is_empty() {
+        match output.write(text) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(written) => text = &text[written..],
+            Err(error) => wait_after(error)?,
+        }
+    }
+    while let Err(error) = output.flush() {
+        wait_after(error)?;
+    }
+    Ok(())
+}
+
+/// Returns an error that will not go away by itself.
+fn wait_after(error: io::Error) -> io::Result<()> {
+    match error.kind() {
+        ErrorKind::Interrupted => Ok(()),
+        ErrorKind::WouldBlock => {
+            thread::sleep(Duration::from_millis(10));
+            Ok(())
+        }
+        _ => Err(error),
+    }
 }

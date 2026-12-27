@@ -103,7 +103,10 @@ impl From<OtherCapture> for WrongBoundary {
 impl WrongBoundary {
     fn check(boundary: &QuietBoundary, capture: CaptureId, cameras: usize) -> Result<(), Self> {
         capture.accept(boundary.capture())?;
-        let counted_cameras = boundary.camera_count();
+        Self::check_cameras(boundary.camera_count(), cameras)
+    }
+
+    const fn check_cameras(counted_cameras: usize, cameras: usize) -> Result<(), Self> {
         if counted_cameras == cameras {
             Ok(())
         } else {
@@ -137,6 +140,9 @@ pub struct ReceivedGroup {
 impl ReceivedGroup {
     /// The name of the group for [judging](PulseRun::judge) a segment with it, what the
     /// timestamps show, and a contradiction if this group is the first to show it.
+    ///
+    /// Look at the contradiction before you leave because of a fault. One group can show both,
+    /// and later calls do not return it again. [`PulseRun::contradiction`] keeps it.
     #[must_use = "a contradiction is only returned once"]
     pub fn into_parts(
         self,
@@ -254,7 +260,8 @@ impl RunEnd {
 /// it: a frame says nothing if its camera may have sent an earlier pulse than that of its
 /// group, or if its time is missing or cannot be true. If a frame ended before its own pulse
 /// could have caused it, or a reading does not count a pulse whose frames had ended long
-/// enough before, that is a [contradiction](Self::contradiction).
+/// enough before, that is a [contradiction](Self::contradiction). A reading is compared with
+/// the groups that are passed on before and after it.
 ///
 /// This needs the following, and nothing about delays or jitter:
 ///
@@ -264,20 +271,28 @@ impl RunEnd {
 ///   could give a wrong proof. Measured with the applet Acq_QuadCXP12Area 2.4.8.0 and widths
 ///   up to 150 ms.
 /// - The counter shows one pulse at most 10 us later after its start than another one. On the
-///   hardware all pulses but the first were within 3.1 us of an even grid. The first one was
-///   shown about 0.1 ms late, so the time at which it is shown is never used.
+///   hardware two pulses differed by about 5 us, and by less than 8 us including the
+///   uncertainty of the reading. The first one was shown about 0.1 ms late, so nothing follows
+///   from the time at which it is shown or at which its frames end, except that the next one is
+///   due less than two periods later.
 /// - Every reading that can be true is true. One that is too low, such as a repeated old
 ///   value, could give a wrong proof. One that is too high could do so only after the
 ///   generator has stopped by itself, and directly before the stop it makes frames seem to
-///   be missing. A count that rose by more pulses than the rate allows since the reading before
-///   cannot be true.
+///   be missing. Readings cannot all be true if the count rises by more or by fewer pulses
+///   than the rate allows between any two of them. The limits are exact, with one pulse of
+///   room because nobody knows how close to a pulse a reading was. One that finds too many is
+///   an error. One that finds too few shows that the generator has stopped.
 /// - All cameras share one transfer clock. A timestamp is true, or it is missing or not later
-///   than the one before.
+///   than the one before. A wrong one that is later is not recognised. It could give a wrong
+///   proof if a camera has also skipped a pulse and the timestamps do not show that.
 /// - The time between two pulses differs from the applied period by at most 200 ppm of
 ///   the rate, until the generator stops.
 /// - No frame ends sooner after the counter shows its pulse than exposure plus readout less
 ///   0.2 ms, except for the first pulse. On the hardware no frame ended more than 0.1 ms
 ///   sooner.
+/// - Of these two limits only the sum decides: the difference between two pulses and the time by
+///   which a frame ends sooner must stay below 0.21 ms together. Measure both again for another
+///   applet or board.
 /// - The clock of the host is off by at most a ninth between receiving a group and a
 ///   reading, also while it is being set. `began` is not after the reading and `received`
 ///   not before the program had the last frame of the group. An earlier `began` or a later
@@ -322,7 +337,8 @@ impl RunEnd {
 /// A reading that fails, comes late or is left out makes nothing wrong. It only adds
 /// nothing. Without any, or if a camera has skipped a pulse that the timestamps did not
 /// show, segments stay [open](SegmentProof::Open) until the stop. The counter wraps, so
-/// two readings must not be further apart than 32766 periods.
+/// two readings must not be further apart than 32766 periods. If they are, or if two in a row
+/// cannot be true, the [counter is lost](Self::is_counter_lost) and nothing more is proven.
 ///
 /// ## When the generator stops
 ///
@@ -330,9 +346,10 @@ impl RunEnd {
 /// used, because no later reading finds another pulse, whether the program has stopped
 /// the generator or it has stopped by itself. The program tells its own stop with
 /// [`stop_generator`](Self::stop_generator), and only the [`StoppedRun`] that this
-/// returns can compare the whole run. Two readings that find the same count more than a
-/// period apart end the comparison while pulses run, even if pulses come again. The groups
-/// it has already shown stay proven.
+/// returns can compare the whole run. If the count rises by fewer pulses than the lowest
+/// rate gives, or not at all for more than a period, the generator has stopped or paused. Then
+/// no later reading proves anything, even if pulses come again. What was read before still
+/// holds, and the groups it has shown stay proven.
 ///
 /// ```compile_fail,E0382
 /// # use cam_recorder_timing::{CameraTiming, CaptureId, FrameRate, PulseRun, QuietBoundary, StoppedRun};
@@ -350,6 +367,8 @@ pub struct PulseRun {
     audit: Option<AuditDecision>,
     contradiction: Option<Contradiction>,
     running: RunningComparison,
+    /// Groups from the first one that were proven when the counter was lost.
+    proven_at_loss: Option<u64>,
     /// Before the generator was told to stop.
     stopped: Option<HostNanos>,
     /// Groups that were passed on, also after a fault.
@@ -381,6 +400,7 @@ impl PulseRun {
             audit: None,
             contradiction: None,
             running: RunningComparison::new(rate, cameras),
+            proven_at_loss: None,
             stopped: None,
             received: 0,
             observed: vec![0; cameras.len()],
@@ -448,8 +468,8 @@ impl PulseRun {
     /// A value that cannot be true is an error and proves nothing, and the next one that can
     /// is compared again. After two such values in a row the counter may have started again,
     /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
-    /// wrapped unnoticed. Then no later reading counts, and the comparison at the stop can only
-    /// be inconclusive.
+    /// wrapped unnoticed. Then the [counter is lost](Self::is_counter_lost): every later reading
+    /// is an error, and nothing more is proven.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
@@ -462,6 +482,7 @@ impl PulseRun {
             ..
         } = reading;
         let pulses = self.pulses.sample(pulse_count, began, ended);
+        self.end_proofs_if_lost();
         let pulses = pulses.map_err(Refused::Failed)?;
         if self.stopped.is_none_or(|stopped| began < stopped) {
             self.running.read(pulses, began, ended);
@@ -470,6 +491,29 @@ impl PulseRun {
             pulses,
             contradiction: self.new_contradiction(),
         })
+    }
+
+    /// Whether the number of pulses can no longer be told, whatever is read later. Then
+    /// [`read_pulses`](Self::read_pulses) only returns errors, and the comparison at the stop
+    /// can only be inconclusive. Only a new run counts again.
+    ///
+    /// That is so
+    ///
+    /// - after two values in a row that cannot be true, because the counter may have started
+    ///   again,
+    /// - after a time without a value that can be true in which it may have wrapped unnoticed,
+    ///   as soon as one is read again, and
+    /// - from the start if the value of the baseline does not fit the counter.
+    ///
+    /// A single value that cannot be true is only left out. A count that rises too slowly or not
+    /// at all is no loss either: it shows that the generator has stopped, which ends the
+    /// comparison while pulses run, but the count is right as far as anybody can tell.
+    ///
+    /// From then on no segment is proven that is not proven yet, neither by earlier readings nor
+    /// by the counts at the stop. The generator may have started again together with the counter,
+    /// and then its pulses do not follow those that were counted. What is proven stays proven.
+    pub const fn is_counter_lost(&self) -> bool {
+        self.pulses.is_counter_lost()
     }
 
     /// How long to wait between the beginnings of two readings.
@@ -574,6 +618,19 @@ impl PulseRun {
         self.contradiction.as_ref()
     }
 
+    /// Number of groups from the start that are proven without any count at the stop.
+    fn proven_groups(&self) -> u64 {
+        let now = || self.pairing.confirmed().end.min(self.running.groups());
+        self.proven_at_loss.unwrap_or_else(now)
+    }
+
+    fn end_proofs_if_lost(&mut self) {
+        if self.is_counter_lost() && self.proven_at_loss.is_none() {
+            self.proven_at_loss = Some(self.proven_groups());
+            self.running.end();
+        }
+    }
+
     fn new_contradiction(&mut self) -> Option<Contradiction> {
         let refutes_every_segment = |known: &Contradiction| known.refutes_every_segment();
         if self
@@ -617,7 +674,7 @@ impl PulseRun {
         if groups.start < confirmed.start {
             return Err(InvalidSegment::Settling);
         }
-        let is_compared = groups.end <= confirmed.end.min(self.running.groups());
+        let is_compared = groups.end <= self.proven_groups();
         // If more pulses than groups were counted, the program has lost a group, and nobody
         // knows which one.
         let agreed = matches!(self.audit, Some(AuditDecision::Agreed { pulses })
@@ -663,9 +720,13 @@ impl StoppedRun {
         end: Result<QuietBoundary, Unsettled>,
         read: HostNanos,
     ) -> Result<RunEnd, WrongBoundary> {
+        let cameras = self.0.observed.len();
         match &end {
-            Ok(end) => WrongBoundary::check(end, self.0.capture, self.0.observed.len())?,
-            Err(unsettled) => unsettled.accepted_by(self.0.capture)?,
+            Ok(end) => WrongBoundary::check(end, self.0.capture, cameras)?,
+            Err(unsettled) => {
+                unsettled.accepted_by(self.0.capture)?;
+                WrongBoundary::check_cameras(unsettled.cameras_unlike(cameras), cameras)?;
+            }
         }
         let decided = self.0.audit.take().filter(|audit| {
             !matches!(
@@ -674,6 +735,7 @@ impl StoppedRun {
             )
         });
         let audit = decided.unwrap_or_else(|| self.0.pulses.finish(end, read));
+        self.0.end_proofs_if_lost();
         let contradiction = self.0.new_contradiction();
         let audit = self.0.corrected(audit);
         self.0.audit = Some(audit.clone());
