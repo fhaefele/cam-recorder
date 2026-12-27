@@ -2,12 +2,12 @@
 
 use crate::{
     alignment::{Alignment, Cell, align},
-    file_state::FileState,
+    identity::ContentKey,
     render::{self, Size},
     session_log, transfer_times,
 };
 use cam_recorder_model::{Orientation, PixelFormat};
-use cam_recorder_recording::{Camera, Contents, Playback, Recording, Samples, Timeline};
+use cam_recorder_recording::{Camera, Contents, FileState, Playback, Recording, Samples, Timeline};
 use std::{fmt, path::Path, sync::Arc};
 
 /// An answer has one image of each camera.
@@ -102,7 +102,7 @@ pub struct ClipCamera {
 #[derive(Clone)]
 pub struct Clip {
     recording: Arc<Recording>,
-    file: FileState,
+    content: ContentKey,
     /// The log of the session before it was read. It is not there if the
     /// recording was copied first.
     log: Option<FileState>,
@@ -115,32 +115,40 @@ pub struct Clip {
 /// An open recording that is known to have images to show.
 pub(crate) struct Checked {
     recording: Recording,
-    pub(crate) file: FileState,
+    pub(crate) content: ContentKey,
+}
+
+impl Checked {
+    pub(crate) fn file(&self) -> FileState {
+        self.recording.file_state()
+    }
+
+    /// Refuses a recording if its images must not be shown.
+    fn of(recording: Recording) -> Result<Self, String> {
+        match recording.playback() {
+            Playback::Unpublished(problem) => Err((*problem).into()),
+            Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
+            Playback::Ready(_) | Playback::PositionsUnknown(_) => {
+                let cameras = cameras(recording.contents())?;
+                render::check_memory(&sizes(&recording, &cameras))?;
+                let content = ContentKey::of(recording.contents());
+                Ok(Self { recording, content })
+            }
+        }
+    }
 }
 
 /// Opens a recording and refuses it if its images must not be shown.
 pub(crate) fn check(path: &Path) -> Result<Checked, String> {
-    let recording =
-        Recording::open(path).map_err(|error| format!("cannot read recording: {error}"))?;
-    let file = recording.file_metadata();
-    let file = file.map_err(|error| format!("cannot read recording: {error}"))?;
-    let file = FileState::of(&file);
-    match recording.playback() {
-        Playback::Unpublished(problem) => Err((*problem).into()),
-        Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
-        Playback::Ready(_) | Playback::PositionsUnknown(_) => {
-            let cameras = cameras(recording.contents())?;
-            render::check_memory(&sizes(&recording, &cameras))?;
-            Ok(Checked { recording, file })
-        }
-    }
+    let recording = Recording::open(path);
+    Checked::of(recording.map_err(|error| format!("cannot read recording: {error}"))?)
 }
 
 impl Clip {
     /// `path` is where the recording was found, because the log of its session
     /// lies beside it.
     pub(crate) fn new(checked: Checked, path: &Path) -> Result<Self, String> {
-        let Checked { recording, file } = checked;
+        let Checked { recording, content } = checked;
         let cameras = cameras(recording.contents())?;
         let sizes = sizes(&recording, &cameras);
         let recorded = match recording.playback() {
@@ -154,7 +162,7 @@ impl Clip {
         let timestamps = align_cameras(&recording, path);
         Ok(Self {
             recording: Arc::new(recording),
-            file,
+            content,
             log,
             cameras,
             sizes,
@@ -218,25 +226,40 @@ impl Clip {
         self.positions(order).is_ok().then_some(order)
     }
 
-    pub(crate) fn file(&self) -> FileState {
-        self.file
+    pub(crate) fn content(&self) -> ContentKey {
+        self.content
     }
 
-    /// Nobody has written to the open file. It can be deleted by now.
-    pub(crate) fn is_unchanged(&self) -> bool {
-        let metadata = self.recording.file_metadata();
-        metadata.is_ok_and(|metadata| self.file.is_still(&metadata))
+    pub(crate) fn file(&self) -> FileState {
+        self.recording.file_state()
+    }
+
+    /// Whether nothing happened to the file since it was opened.
+    pub(crate) fn is_untouched(&self) -> bool {
+        self.recording.is_untouched()
+    }
+
+    /// The same recording after something happened to its file, or nothing if this
+    /// may have been more than another name or the deletion.
+    pub(crate) fn again(&self) -> Option<Self> {
+        let checked = Checked::of(self.recording.open_again().ok()?).ok()?;
+        let is_same = checked.content == self.content
+            && (checked.file() == self.file() || checked.file().seems_renamed_from(&self.file()));
+        is_same.then(|| Self {
+            sizes: sizes(&checked.recording, &self.cameras),
+            recording: Arc::new(checked.recording),
+            ..self.clone()
+        })
     }
 
     /// Fails rather than return samples of another file or damaged ones.
     pub(crate) fn read_image(&self, camera: usize, image: u64) -> Result<Samples, String> {
         let samples = self.recording.read_image(camera, image);
-        let samples = samples.map_err(|error| error.to_string())?;
-        // The reader notices fewer changes.
-        if !self.is_unchanged() {
-            return Err("the recording changed after it was opened".into());
+        // The reader accepts a deletion, which can hide that the samples are new.
+        if !self.is_untouched() {
+            return Err("the file changed while the image was read".into());
         }
-        Ok(samples)
+        samples.map_err(|error| error.to_string())
     }
 }
 
@@ -303,4 +326,34 @@ fn camera(camera: &Camera) -> Result<ClipCamera, String> {
             .ok_or_else(|| unknown("pixel format"))?,
         orientation: camera.orientation.ok_or_else(|| unknown("orientation"))?,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// The deletion is the last change of the file and hides the one before.
+    #[test]
+    fn an_image_is_refused_if_its_file_changes_just_before_it_is_read() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../recording/tests/data");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.h5");
+        fs::write(&path, fs::read(data.join("valid.h5")).unwrap()).unwrap();
+        let clip = Clip::new(check(&path).unwrap(), &path).unwrap();
+        assert!(clip.read_image(0, 0).is_ok());
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (time, bytes) = {
+            let file = fs::metadata(&path).unwrap();
+            (file.modified().unwrap(), file.len())
+        };
+        fs::write(&path, vec![0; bytes as usize]).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+        fs::remove_file(&path).unwrap();
+        let error = clip.read_image(0, 0).unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        assert!(clip.again().is_none());
+    }
 }

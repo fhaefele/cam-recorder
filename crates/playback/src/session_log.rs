@@ -1,9 +1,8 @@
 //! What a recording does not know about its cameras but the log of its session
 //! does.
 
-use crate::file_state::FileState;
 use cam_recorder_events::{Decision, Decoded, EventBody, LogReader, Request};
-use cam_recorder_recording::Contents;
+use cam_recorder_recording::{Contents, FileState};
 use serde_json::{Map, Value};
 use std::{
     fs::File,

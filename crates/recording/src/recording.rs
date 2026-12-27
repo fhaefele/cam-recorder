@@ -3,6 +3,7 @@ use crate::{
     container::{Container, Element, Unreadable},
     contents::{CompletionState, Contents},
     file::PinnedFile,
+    file_state::FileState,
     findings::{Findings, Impact},
     images::{FrameError, Images, Samples},
     load::load,
@@ -11,7 +12,7 @@ use crate::{
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, fs::Metadata, io, path::Path, sync::Arc, thread};
+use std::{fmt, io, path::Path, sync::Arc, thread};
 
 /// The layout version that this program reads and writes.
 pub const SCHEMA_VERSION: i128 = 4;
@@ -30,7 +31,7 @@ pub struct Recording {
     findings: Findings,
     metadata: MetadataUse,
     images: Result<Vec<Images>, FrameError>,
-    is_published: bool,
+    is_unfinished: bool,
     playback: Playback,
 }
 
@@ -184,7 +185,7 @@ impl Recording {
             images: readable(images, &findings),
             findings,
             metadata,
-            is_published: is_complete && !is_unfinished,
+            is_unfinished,
             playback,
         })
     }
@@ -192,7 +193,8 @@ impl Recording {
     /// Whether the recorder verified the file and then gave it its final name.
     /// This says nothing about losses.
     pub fn is_published(&self) -> bool {
-        self.is_published
+        let is_complete = self.contents.completion_state() == Some(CompletionState::Complete);
+        is_complete && !self.is_unfinished
     }
 
     pub fn contents(&self) -> &Contents {
@@ -265,10 +267,22 @@ impl Recording {
         Ok(frames)
     }
 
-    /// What the system says about the file that is open, even if another one has
-    /// taken its name.
-    pub fn file_metadata(&self) -> io::Result<Metadata> {
-        self.file.metadata()
+    /// What the system said about the file before it was read.
+    pub fn file_state(&self) -> FileState {
+        self.file.state()
+    }
+
+    /// Whether nothing at all happened to the file since then. The other methods
+    /// accept that it was deleted, but that could hide an earlier change.
+    pub fn is_untouched(&self) -> bool {
+        let now = self.file.state_now();
+        now.is_ok_and(|now| now == self.file.state())
+    }
+
+    /// Reads the open file as it is now, wherever it was moved to and even if it
+    /// was deleted.
+    pub fn open_again(&self) -> Result<Self, OpenError> {
+        Self::of_file(Arc::new(self.file.again()?), self.is_unfinished)
     }
 
     /// The exact session file with which the recording can be repeated. Fails if

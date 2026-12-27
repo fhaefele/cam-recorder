@@ -47,7 +47,7 @@ fn check_next(entries: &Mutex<Entries>) -> bool {
         return false;
     };
     let found = Found::at(&path);
-    let opened = clip::check(&path).map(|checked| checked.file);
+    let opened = clip::check(&path).map(|checked| (checked.file(), checked.content));
     // The entry keeps the reason if this fails.
     let _ = lock(entries).settle(id, found, opened);
     true
