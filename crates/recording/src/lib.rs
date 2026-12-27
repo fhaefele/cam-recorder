@@ -27,6 +27,7 @@ mod container;
 mod contents;
 mod evidence;
 mod file;
+mod file_state;
 mod findings;
 mod images;
 mod json;
