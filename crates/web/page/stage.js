@@ -25,6 +25,7 @@ export class Stage {
   }
 
   open(cameras) {
+    this.selectedCard?.stopPan();
     this.cards = cameras.map(camera => new this.CardType(camera, () => this.select(camera.name)));
     this.element.replaceChildren(...this.cards.map(card => card.element));
     this.sizes.disconnect();
@@ -38,6 +39,7 @@ export class Stage {
   watchScale() {
     const scale = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
     scale.addEventListener('change', () => {
+      this.selectedCard?.stopPan();
       this.arrange();
       this.watchScale();
     }, {once: true});
@@ -45,12 +47,14 @@ export class Stage {
 
   select(name) {
     const isOther = this.selected !== name;
+    if (isOther) this.selectedCard?.stopPan();
     this.selected = name;
     this.arrange();
     if (isOther && this.isLarge) this.element.parentElement.scrollTo({top: 0});
   }
 
   setLayout({isLarge = this.isLarge, isNative = this.isNative}) {
+    if (isLarge !== this.isLarge || isNative !== this.isNative) this.selectedCard?.stopPan();
     Object.assign(this, {isLarge, isNative});
     this.arrange();
   }
@@ -80,6 +84,7 @@ export class Card {
     this.width = isTurned ? camera.height : camera.width;
     this.height = isTurned ? camera.width : camera.height;
     this.isNative = false;
+    this.canPan = true;
     this.offset = null;
     this.times = [];
 
@@ -109,15 +114,19 @@ export class Card {
 
   listen(select) {
     this.view.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || this.pan) return;
       select();
-      if (this.isNative && event.target === this.canvas) this.drag(event);
+      if (this.canPan && this.isNative && event.target === this.canvas) this.drag(event);
     });
-    this.view.addEventListener('click', select);
+    this.view.addEventListener('click', event => {
+      // A pointer already selected on press. Control may have changed before
+      // release. Keep activation without a pointer, e.g. by a screen reader.
+      if (event.detail === 0) select();
+    });
     this.view.addEventListener('keydown', event => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
       const direction = PAN_KEYS[event.code];
-      if (direction && this.isNative) {
+      if (direction && this.isNative && this.canPan) {
         event.preventDefault();
         const {clientWidth, clientHeight} = this.view;
         this.view.scrollBy(direction[0] * clientWidth * PAN_STEP, direction[1] * clientHeight * PAN_STEP);
@@ -137,14 +146,29 @@ export class Card {
 
   drag(start) {
     const {scrollLeft, scrollTop} = this.view;
-    const move = event => this.view.scrollTo(
-      scrollLeft + start.clientX - event.clientX, scrollTop + start.clientY - event.clientY);
+    const {pointerId, clientX, clientY} = start;
     const end = new AbortController();
-    this.view.setPointerCapture(start.pointerId);
-    this.view.addEventListener('pointermove', move, end);
-    for (const name of ['pointerup', 'pointercancel']) {
-      this.view.addEventListener(name, () => end.abort(), end);
+    this.view.setPointerCapture(pointerId);
+    this.pan = {pointerId, end};
+    this.view.addEventListener('pointermove', event => {
+      if (event.pointerId !== pointerId) return;
+      this.view.scrollTo(scrollLeft + clientX - event.clientX, scrollTop + clientY - event.clientY);
+    }, end);
+    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      this.view.addEventListener(name, event => {
+        if (event.pointerId !== pointerId) return;
+        // A touch can first be captured by the canvas, then by the view.
+        if (name !== 'lostpointercapture' || event.target === this.view) this.stopPan();
+      }, end);
     }
+  }
+
+  stopPan() {
+    if (!this.pan) return;
+    const {pointerId, end} = this.pan;
+    this.pan = null;
+    end.abort();
+    if (this.view.hasPointerCapture(pointerId)) this.view.releasePointerCapture(pointerId);
   }
 
   arrange({isSelected, isNative}) {
