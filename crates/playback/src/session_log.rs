@@ -50,7 +50,7 @@ impl<'a> AcceptedRequest<'a> {
     }
 
     /// The acquisition and revision of this request, if it matches.
-    fn segment_in<'a>(&self, request: &'a Request) -> Option<&'a SegmentRef> {
+    fn segment_in<'log>(&self, request: &'log Request) -> Option<&'log SegmentRef> {
         let Decision::Accepted {
             segment,
             boundary_committed_ns,
