@@ -2,6 +2,8 @@
 #![cfg(not(feature = "sdk"))]
 
 use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -51,8 +53,15 @@ fn it_refuses_to_open_cameras_and_ends_in_order() {
         cameras: [(CameraName::Camera1, camera)].into(),
         front_gpio_board_index: 0,
     };
+    // Without the SDK, the vendor's tool must not reach a board either.
+    let sdk = tempfile::tempdir().unwrap();
+    let tool = sdk.path().join("bin/impl/gpioTool");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::write(&tool, "#!/bin/sh\ntouch \"$0.ran\"\necho '0: se,pu,ni'\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let program = CameraProgram {
         path: env!("CARGO_BIN_EXE_cam-recorder-framegrabber").into(),
+        environment: vec![("BASLER_FG_SDK_DIR".into(), sdk.path().into())],
         ..CameraProgram::default()
     };
     let device = tempfile::NamedTempFile::new().unwrap();
@@ -70,4 +79,5 @@ fn it_refuses_to_open_cameras_and_ends_in_order() {
     );
     let end = process.finish();
     assert!(matches!(end.exit, Exit::Reason(_)), "{:?}", end.exit);
+    assert!(!tool.with_file_name("gpioTool.ran").exists());
 }

@@ -104,6 +104,10 @@ impl Installation for InstalledBoard {
         board_index: u64,
         longest: Duration,
     ) -> std::result::Result<GpioBank, CameraError> {
+        // Such a program opens no board, so it must not reach one through the tool either.
+        if !cfg!(feature = "sdk") {
+            return Err(CameraError::failed("built without the Framegrabber SDK"));
+        }
         gpio_bank::read(board_index, longest)
     }
 
