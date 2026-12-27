@@ -272,7 +272,8 @@ impl Recorder {
             other => panic!("{other}"),
         };
         *count += 1;
-        self.emit_for(recording, "capacity-released", json!({}));
+        let capacity = json!({"outstanding_segments": self.outstanding()});
+        self.emit_for(recording, "capacity-released", capacity);
     }
 
     /// A frame is lost and the cameras have to start again.

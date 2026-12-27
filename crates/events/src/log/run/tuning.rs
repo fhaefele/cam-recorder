@@ -1,7 +1,7 @@
 //! A planned restart drains every recording. A fault still has to go through
 //! recovery, even when it happens during the final checks for Apply.
 
-use super::{Cameras, Conflict, Recovery, Run, fits, has_stopped};
+use super::{Cameras, Conflict, Recording, Recovery, Run, fits, has_stopped};
 use crate::{AcquisitionStopped, ConfigurationApplied, Startup, TuningLocked, TuningRestarting};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,9 @@ pub(super) struct Tuning {
     /// on Lock when the revision does not change. Retain no settings trees.
     snapshot: Option<[u8; 32]>,
     /// A release counts once per recording, after a result.
-    pub released: usize,
+    released: usize,
+    /// The last slot was freed but its report still claimed outstanding work.
+    release_conflict: bool,
     clean_stop: bool,
     /// Older logs can repeat hardware reports. In explicit sessions the
     /// acquisition must identify exactly one readout for Player alignment.
@@ -57,7 +59,7 @@ impl Run {
                 && self.cameras == Cameras::Running
                 && self.tuning.hardware_reports <= 1
                 && self.recovery == Recovery::None
-                && self.tuning.released == self.accepted.len(),
+                && self.tuning.drained(self.accepted.len()),
         )?;
         self.tuning.phase = Phase::Drained;
         Ok(())
@@ -70,7 +72,7 @@ impl Run {
             Phase::Drained | Phase::Confirmed | Phase::Failed
         ) && self.cameras == Cameras::Stopped
             && self.tuning.clean_stop
-            && self.tuning.released == self.accepted.len()
+            && self.tuning.drained(self.accepted.len())
             && self.recovery == Recovery::None
             && !self.is_recovering
             && self.troubles.first().is_none();
@@ -114,6 +116,26 @@ impl Tuning {
 
     pub fn unlocked(&self) -> bool {
         !matches!(self.phase, Phase::Initial | Phase::Legacy | Phase::Locked)
+    }
+
+    pub fn release(
+        &mut self,
+        recording: &mut Recording,
+        accepted: usize,
+        outstanding: u64,
+    ) -> Result<(), Conflict> {
+        fits(!self.unlocked())?;
+        if recording.result.is_some() && !recording.released {
+            recording.released = true;
+            self.released += 1;
+        }
+        // A session only needs to prove the drain if it explicitly unlocks.
+        self.release_conflict |= self.released == accepted && outstanding != 0;
+        Ok(())
+    }
+
+    fn drained(&self, accepted: usize) -> bool {
+        self.released == accepted && !self.release_conflict
     }
 
     pub fn allows_outstanding(&self, count: u64) -> bool {

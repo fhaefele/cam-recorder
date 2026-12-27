@@ -732,13 +732,11 @@ impl Run {
         if known.is_err() {
             recording.dispute();
         }
-        if known.is_ok()
-            && matches!(body, EventBody::CapacityReleased(_))
-            && recording.result.is_some()
-            && !recording.released
-        {
-            recording.released = true;
-            self.tuning.released += 1;
+        if let EventBody::CapacityReleased(release) = body {
+            known?;
+            return self
+                .tuning
+                .release(recording, number, release.capacity.outstanding_segments);
         }
         known.and(recording.observe(body))
     }

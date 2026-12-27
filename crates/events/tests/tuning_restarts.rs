@@ -102,6 +102,7 @@ fn apply_and_lock_keep_the_first_recording_and_use_the_new_window() {
 fn neither_an_unsafe_stop_nor_a_missing_release_allows_a_clean_restart() {
     let run = tuned();
     for (name, field, value) in [
+        ("capacity-released", "outstanding_segments", json!(1)),
         ("tuning-unlocked", "explicit_restarts", json!(false)),
         ("acquisition-stopped", "trigger_eligible", json!(true)),
         ("acquisition-stopped", "outstanding_segments", json!(1)),
@@ -127,6 +128,36 @@ fn neither_an_unsafe_stop_nor_a_missing_release_allows_a_clean_restart() {
         lines.remove(index);
         verify(&lines, None);
     }
+}
+
+#[test]
+fn only_the_last_release_before_unlock_has_to_report_zero() {
+    let mut run = Recorder::new();
+    run.open();
+    for _ in 0..2 {
+        run.accept();
+        run.capture(true);
+    }
+    run.finish(None);
+    assert_eq!(run.last("capacity-released")["outstanding_segments"], 1);
+    run.finish(None);
+    assert_eq!(run.last("capacity-released")["outstanding_segments"], 0);
+    run.emit("tuning-unlocked", json!({"explicit_restarts": true}));
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+
+    let mut lines = run.events.clone();
+    lines[run.place("capacity-released")]["outstanding_segments"] = json!(1);
+    verify(&lines, None);
+    lines.remove(run.place("tuning-unlocked"));
+    verify(&lines, Some(Outcome::Ok));
+
+    let mut lines = run.events.clone();
+    lines.insert(
+        run.place("tuning-unlocked") + 1,
+        run.last("capacity-released"),
+    );
+    verify(&lines, None);
 }
 
 #[test]
