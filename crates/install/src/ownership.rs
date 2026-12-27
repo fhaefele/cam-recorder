@@ -81,3 +81,11 @@ pub(crate) fn open_file(path: &Path) -> io::Result<File> {
     check(file.metadata()?)?;
     Ok(file)
 }
+
+/// Opens a directory, but no link to one, so that it can be locked.
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}

@@ -11,10 +11,12 @@
 //! files that are as the manifest says. A link to a directory is no version.
 
 use std::{
-    fs::{self, File},
+    fs::{self, TryLockError},
     io::{self, ErrorKind},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use crate::{
@@ -22,7 +24,8 @@ use crate::{
     disk::{CopyError, Disk, HeldLock},
     manifest::{MANIFEST, Manifest, is_lower_hex, is_program, version_name},
     ownership::{
-        exists, is_directory, is_file_with, is_incomplete, is_link_to, read_text, record_of,
+        exists, is_directory, is_file_with, is_incomplete, is_link_to, open_directory, read_text,
+        record_of,
     },
     running,
 };
@@ -368,10 +371,7 @@ impl Versions<'_> {
         }
         Err(Error::Running {
             processes: running.iter().map(|running| running.process).collect(),
-            hidden: hidden
-                .iter()
-                .map(|name| self.path(name).join(MANIFEST))
-                .collect(),
+            hidden: hidden.iter().map(|name| self.path(name)).collect(),
         })
     }
 
@@ -391,20 +391,21 @@ impl Versions<'_> {
     fn is_held(&self, name: &str) -> bool {
         // Programs share the lock. An installer that deletes the version does not.
         matches!(self.lock_for_removal(name), Ok(None))
-            && File::open(self.path(name).join(MANIFEST))
-                .is_ok_and(|manifest| HeldLock(manifest).0.try_lock_shared().is_ok())
+            && running::lock_version(&self.path(name)).is_ok()
     }
 
     /// Locks a version against programs that start. `None` if one holds it.
     fn lock_for_removal(&self, name: &str) -> io::Result<Option<HeldLock>> {
-        let path = self.path(name).join(MANIFEST);
-        let manifest = File::options()
-            .write(true)
-            .open(&path)
-            // Some network file systems need the right to write for this, others
-            // do not.
-            .or_else(|_| File::open(&path))?;
-        running::lock_soon(manifest, File::try_lock)
+        let lock = HeldLock(open_directory(&self.path(name))?);
+        // Somebody who only looks at the version has the lock for a moment.
+        for _ in 0..20 {
+            match lock.0.try_lock() {
+                Ok(()) => return Ok(Some(lock)),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 }
 
