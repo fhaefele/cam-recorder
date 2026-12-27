@@ -95,6 +95,12 @@ fn the_player_never_displaces_live_or_consumes_the_safety_margin() {
     assert_eq!(both.fit_web(needed, unlimited), (None, None));
     assert_eq!(both.player_bytes, 2048 << 20);
     assert_eq!(both.safety_margin_bytes, margin);
+    let counts = buffers(&settings, 10);
+    assert_eq!(Budget::for_session(&settings, &counts, true).unwrap(), both);
+    assert_eq!(
+        Budget::for_session(&settings, &counts, false).unwrap(),
+        live
+    );
     assert_eq!(both.peak_memory_bytes, u128::from(needed));
     assert_eq!(both.pool_slots(), live.pool_slots());
     assert_eq!(both.disk_total_bytes, live.disk_total_bytes);

@@ -143,6 +143,12 @@ impl Live {
         events.push(EventBody::PreviewReady(ready));
     }
 
+    /// Admission includes the task and descriptor checks during server
+    /// startup. Even paused playback can still hold its memory reservation.
+    pub fn player_running(&self) -> bool {
+        self.publications.is_some()
+    }
+
     // A panic on the recorder's thread must never unwind into the session.
     // Leave the server for bounded shutdown after the last writer.
     fn guard(&mut self, work: impl FnOnce(&mut Self)) {

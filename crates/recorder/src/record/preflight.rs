@@ -89,6 +89,7 @@ impl Preflight {
         candidate: &RequestedSession,
         limits: &Limits,
         pool: ActivePool,
+        player_running: bool,
     ) -> Result<(), String> {
         let deadline = Instant::now() + LIMIT;
         if matches!(self.state, State::Discard) {
@@ -106,6 +107,7 @@ impl Preflight {
                 &candidate,
                 &limits,
                 pool,
+                player_running,
                 &ThisMachine,
                 file_size_limit(),
             )
@@ -191,6 +193,7 @@ fn check(
     candidate: &RequestedSession,
     limits: &Limits,
     pool: ActivePool,
+    player_running: bool,
     system: &impl System,
     file_limit: Option<u64>,
 ) -> Answer {
@@ -219,7 +222,8 @@ fn check(
             u64::from(count),
         );
     }
-    let budget = Budget::new(settings, &counts).map_err(|error| error.to_string())?;
+    let budget = Budget::for_session(settings, &counts, player_running)
+        .map_err(|error| error.to_string())?;
     if let Some(shortage) = file_limit.and_then(|limit| budget.file_size_shortage(limit)) {
         return Err(shortage.to_string());
     }
@@ -315,8 +319,9 @@ mod tests {
     #[test]
     fn only_a_tunable_and_storable_candidate_can_pass() {
         let (current, candidate, limits) = fixture();
-        let refused =
-            |request| check(&current, &request, &limits, NO_CREDIT, &AMPLE, None).unwrap_err();
+        let refused = |request| {
+            check(&current, &request, &limits, NO_CREDIT, false, &AMPLE, None).unwrap_err()
+        };
         assert!(refused(session("/another")).contains("outside Camera Tuning"));
         let mut values = candidate.tuned_values();
         values.frame_rate_hz = 251.0;
@@ -337,7 +342,9 @@ mod tests {
     fn candidate_costs_use_its_own_images_rate_and_recording_limits() {
         let (current, candidate, limits) = fixture();
         let estimate = |machine: &Machine, file_limit, pool| {
-            check(&current, &candidate, &limits, pool, machine, file_limit)
+            check(
+                &current, &candidate, &limits, pool, false, machine, file_limit,
+            )
         };
         let budget = estimate(&AMPLE, None, NO_CREDIT).unwrap();
         // Three cameras, 150 ms of buffers at 200 Hz.
@@ -378,11 +385,33 @@ mod tests {
     }
 
     #[test]
+    fn apply_reserves_only_the_player_that_was_admitted() {
+        let (current, candidate, limits) = fixture();
+        let estimate = |machine: &Machine, running| {
+            check(
+                &current, &candidate, &limits, NO_CREDIT, running, machine, None,
+            )
+        };
+        let mut startup = estimate(&AMPLE, false).unwrap();
+        assert_eq!(startup.player_bytes, 0);
+        assert_eq!(startup.fit_web(u64::MAX, || Ok(u64::MAX)), (None, None));
+        assert!(startup.player_bytes > 0);
+        let mut machine = Machine {
+            memory: startup.peak_memory_bytes as u64 - 1,
+            disk: startup.disk_total_bytes as u64,
+        };
+        assert!(estimate(&machine, true).unwrap_err().contains("memory"));
+        assert!(estimate(&machine, false).is_ok());
+        machine.memory += 1;
+        assert_eq!(estimate(&machine, true).unwrap(), startup);
+    }
+
+    #[test]
     fn the_worker_refuses_a_directory_change_before_consulting_the_disk() {
         let (current, _, limits) = fixture();
         let mut owner = Preflight::new().unwrap();
         owner
-            .start(&current, &session("/another"), &limits, NO_CREDIT)
+            .start(&current, &session("/another"), &limits, NO_CREDIT, false)
             .unwrap();
         let error = owner.answers.recv_timeout(LIMIT).unwrap().unwrap_err();
         assert!(error.contains("outside Camera Tuning"), "{error}");
@@ -392,8 +421,13 @@ mod tests {
     fn a_stalled_or_cancelled_job_cannot_answer_a_retry() {
         let (current, candidate, limits) = fixture();
         let (mut owner, work, done) = Preflight::channels();
-        let begin = |owner: &mut Preflight| owner.start(&current, &candidate, &limits, NO_CREDIT);
-        let success = || check(&current, &candidate, &limits, NO_CREDIT, &AMPLE, None);
+        let begin =
+            |owner: &mut Preflight| owner.start(&current, &candidate, &limits, NO_CREDIT, false);
+        let success = || {
+            check(
+                &current, &candidate, &limits, NO_CREDIT, false, &AMPLE, None,
+            )
+        };
         begin(&mut owner).unwrap();
         drop(work.try_recv().unwrap());
         assert!(owner.poll().is_none());

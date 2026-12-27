@@ -345,7 +345,13 @@ impl Attempt<'_, '_, '_, '_> {
         self.step()?;
         self.active
             .allocator
-            .start(requested, applied, opened, self.active.spare.take())
+            .start(
+                requested,
+                applied,
+                opened,
+                self.active.spare.take(),
+                self.session.sink_mut().live.player_running(),
+            )
             .map_err(unsafe_end)?;
         let pool = loop {
             self.step()?;
