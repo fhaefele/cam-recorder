@@ -15,7 +15,7 @@ use crate::simulator::{Camera, FIRST_PULSE_NS, Host, Reading, Rig, Run};
 const MOST_LATE: usize = 16;
 
 /// Most by which the counter shows one pulse later than another, except for the first.
-const COUNTER_SPREAD_NS: i64 = 10_000;
+pub const COUNTER_SPREAD_NS: i64 = 10_000;
 
 /// The documented limits at one rate, in ns where they are times.
 #[derive(Clone, Copy, Debug)]
@@ -48,11 +48,11 @@ pub fn limits(rate_hz: f64) -> Limits {
 }
 
 /// A part of a range, often one of its ends.
-fn part() -> impl Strategy<Value = f64> {
+pub fn part() -> impl Strategy<Value = f64> {
     (-0.25..=1.25_f64).prop_map(|part| part.clamp(0.0, 1.0))
 }
 
-fn within(range: RangeInclusive<i64>, part: f64) -> i64 {
+pub fn within(range: RangeInclusive<i64>, part: f64) -> i64 {
     range.start() + (part * (range.end() - range.start()) as f64) as i64
 }
 
@@ -73,7 +73,7 @@ fn slow_ppm() -> impl Strategy<Value = f64> {
 
 /// How much later than the pulses the counter shows them. The first pulse is shown later than
 /// all others.
-fn counter_ns(pulses: usize, period: i64) -> impl Strategy<Value = Vec<i64>> {
+pub fn counter_ns(pulses: usize, period: i64) -> impl Strategy<Value = Vec<i64>> {
     let later = prop::collection::vec(part(), pulses);
     (part(), part(), later).prop_map(move |(all, first, later)| {
         let all = within(0..=(period / 8).min(180_000), all);
@@ -239,6 +239,7 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
                         counted,
                         ended,
                         passed,
+                        told: None,
                     }
                 });
                 rig.host = Host {
@@ -259,7 +260,7 @@ fn counting_rig() -> impl Strategy<Value = Rig> {
 /// By how much the frames of each pulse end sooner: `early`, or less where that is not allowed.
 /// The limit counts from the moment at which the counter shows the pulse, but not for the first
 /// one. Pulses and frames are rounded to 1 ns.
-fn earliest_ends(rig: &Rig, early: i64) -> Vec<u64> {
+pub fn earliest_ends(rig: &Rig, early: i64) -> Vec<u64> {
     let shown = rig.pulses_ns().zip(rig.shown_ns()).skip(1);
     let others = shown.map(|(pulse, shown)| early.min(199_998 - (shown - pulse)).max(0));
     std::iter::once(early)

@@ -111,6 +111,8 @@ pub struct Reading {
     pub ended: i64,
     /// When the program passes it on.
     pub passed: i64,
+    /// What the counter shows instead of the number of pulses.
+    pub told: Option<usize>,
 }
 
 impl Reading {
@@ -120,6 +122,7 @@ impl Reading {
             counted: ns,
             ended: ns,
             passed: ns,
+            told: None,
         }
     }
 }
@@ -144,6 +147,17 @@ pub struct Run {
     /// What the run has handed out for each group.
     groups: Vec<CaptureGroups>,
     contradictions: Vec<Contradiction>,
+    taken: Vec<Taken>,
+}
+
+/// A reading that the run did not refuse.
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    pub pulses: usize,
+    pub began: HostNanos,
+    pub ended: HostNanos,
+    /// Groups that the run had received before.
+    pub groups: usize,
 }
 
 impl Deref for Run {
@@ -182,6 +196,26 @@ impl Run {
         self.groups.push(name);
         self.report(contradiction);
         status
+    }
+
+    pub fn taken(&self) -> &[Taken] {
+        &self.taken
+    }
+
+    /// The host clock at a time in ns since the first pulse.
+    pub fn host_time(&self, ns: i64) -> HostNanos {
+        self.clock.at(ns)
+    }
+
+    /// When the program had the frames of the last group.
+    pub fn last_received(&self) -> HostNanos {
+        self.clock.at(self.received)
+    }
+
+    /// Passes on all readings that are left.
+    pub fn pass_all_readings(&mut self) {
+        self.now = i64::MAX;
+        self.pass_readings();
     }
 
     pub fn received_groups(&self) -> u64 {
@@ -339,7 +373,11 @@ impl Run {
             .readings
             .pop_front_if(|(reading, _)| reading.passed <= self.now)
         {
-            self.read(&reading, pulses);
+            if reading.told.is_some() {
+                let _ = self.try_to_read(&reading, pulses);
+            } else {
+                self.read(&reading, pulses);
+            }
         }
     }
 
@@ -356,13 +394,19 @@ impl Run {
             began: self.clock.at(reading.began),
             ended: self.clock.at(reading.ended),
         };
-        let counted = self.read_pulses(reading);
+        let counted = PulseRun::read_pulses(self, reading);
         let counted = counted.map_err(|refused| match refused {
             Refused::Failed(error) => error,
             Refused::OtherCapture(_) => unreachable!("the reading is of this capture"),
         })?;
         let (_, contradiction) = counted.into_parts();
         self.report(contradiction);
+        self.taken.push(Taken {
+            pulses,
+            began: reading.began,
+            ended: reading.ended,
+            groups: self.groups.len(),
+        });
         Ok(())
     }
 }
@@ -448,12 +492,13 @@ impl Rig {
             waits_ns: self.host.waits_ns.clone(),
             readings: readings
                 .iter()
-                .map(|reading| (*reading, count(reading)))
+                .map(|reading| (*reading, reading.told.unwrap_or_else(|| count(reading))))
                 .collect(),
             received: 0,
             now: 0,
             groups: Vec::new(),
             contradictions: Vec::new(),
+            taken: Vec::new(),
         }
     }
 
