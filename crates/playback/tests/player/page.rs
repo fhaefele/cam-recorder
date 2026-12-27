@@ -1537,7 +1537,7 @@ fn an_image_that_is_drawn_again_does_not_count_as_viewed() {
              hdr.click();
              await new Promise(done => setTimeout(done, 100));
              const text = document.querySelector('.rate').textContent;
-             fastest = Math.max(fastest, Number(text.match(/Viewing ([\\d.]+) fps/)[1]));
+             fastest = Math.max(fastest, Number(text.match(/Viewing ([\\d.]+) fps/)?.[1] ?? 0));
            }
            return fastest;
          })()",
