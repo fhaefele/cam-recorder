@@ -228,8 +228,9 @@ mod tests {
         let source = Cameras::new(&settings, 1);
         let images = source.group(|_, x, _| (x as u16) << 4).unwrap();
         let end = Instant::now() + Duration::from_secs(10);
+        let copied = Instant::now() - Duration::from_secs(2);
         let response = loop {
-            started.feed.offer_for(next, &images);
+            started.feed.offer_for(next, &images, copied);
             let response = ask("2", "camera1:30,0,10,8");
             if header(&response)["number"].is_number() {
                 break response;
@@ -239,6 +240,7 @@ mod tests {
         };
         let images = header(&response);
         assert_eq!(images["generation"], "2");
+        assert!(images["cameras"][0]["age_ms"].as_f64().unwrap() >= 2000.0);
         assert_eq!(images["cameras"][0]["histogram"][3], 8);
         assert_eq!(images["cameras"][0]["region"]["x"], 30);
         assert_eq!(images["cameras"][1]["step"], 2);

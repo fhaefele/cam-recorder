@@ -26,7 +26,7 @@ const FILE: &str = "take-000001.incomplete.h5";
 /// Stores a segment with a mistake and expects that this is noticed.
 fn assert_refused(mut rig: Rig, mistake: impl Probe + 'static, expected: &str) {
     let publication = rig.store_with(Arc::new(mistake));
-    let Publication::Failed(failure) = publication else {
+    let Publication::Failed(failure, _) = publication else {
         panic!("published in spite of the mistake: {publication:?}");
     };
     let text = failure.error;
@@ -371,7 +371,7 @@ fn a_damaged_index_is_refused_in_a_segment_with_a_loss_too() {
     let path = reservation.path().with_extension("incomplete.h5");
     let mistake = Arc::new(IndexKey(path.clone()));
     let publication = rig.store_handoff(reservation, handoff, mistake);
-    let Publication::Failed(failure) = publication else {
+    let Publication::Failed(failure, _) = publication else {
         panic!("published in spite of the damage: {publication:?}");
     };
     assert!(

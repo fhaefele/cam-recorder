@@ -165,6 +165,7 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         number: 1,
         transferred_ns: 1,
         received: MonotonicNanos(1),
+        waited: Duration::ZERO,
         missing_before: 0,
         lost: 0,
     });

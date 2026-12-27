@@ -27,15 +27,24 @@ pub(crate) struct Chunk {
 }
 
 impl Chunk {
-    /// Fails unless the chunk is inside the file and has all of its filters.
-    fn new(file: &Allocated, address: u64, bytes: u64, skipped_filters: u32) -> Result<Self> {
+    /// A cut can leave a sound entry whose data ends past the real EOF.
+    /// Keep its place empty in every kind of index.
+    fn locate(
+        file: &Allocated,
+        address: u64,
+        bytes: u64,
+        skipped_filters: u32,
+    ) -> Result<Option<Self>> {
         if skipped_filters != 0 {
             return Err("a chunk was stored without all of its filters".into());
+        }
+        if file.cut_short(address, bytes) {
+            return Ok(None);
         }
         file.part(address, bytes).map_err(|_| DAMAGED)?;
         let bytes = u32::try_from(bytes).ok().and_then(NonZeroU32::new);
         let bytes = bytes.ok_or(DAMAGED)?;
-        Ok(Self { address, bytes })
+        Ok(Some(Self { address, bytes }))
     }
 
     pub(crate) fn range(self) -> Range<u64> {
@@ -135,7 +144,7 @@ impl Index {
             Self::Tree(address) => walk_tree(file, address, node_children, &grid, total, recover)?,
             Self::Array(address) => read_array(file, address, total)?,
             Self::Only { address, bytes } if total == 1 => Listed {
-                chunks: vec![Some(Chunk::new(file, address, bytes, 0)?)],
+                chunks: vec![Chunk::locate(file, address, bytes, 0)?],
                 ..Listed::default()
             },
             Self::Only { .. } => return Err(DAMAGED.into()),
@@ -199,11 +208,14 @@ fn walk_tree(
     let everything = Vec::new()..vec![u64::MAX];
     let mut pending = vec![(root, None, everything)];
     while let Some((address, level, within)) = pending.pop() {
-        let node = tree.read(address, level, &mut listed.index);
+        let node = tree.read(address, level, &mut listed.index, recover);
         let Some(node) = listed.accept(node, recover)? else {
             continue;
         };
-        let keys: Vec<_> = (0..=node.children).map(|i| offsets(node.key(i))).collect();
+        let (children, keys) = listed.keys(&node, address, recover)?;
+        if children == 0 {
+            continue;
+        }
         let aligned = |key: &Vec<u64>| key.iter().zip(grid.chunk).all(|(at, one)| at % one == 0);
         let ordered = keys.is_sorted_by(|one, next| one < next) && keys.iter().all(aligned);
         let uncertain = if ordered {
@@ -216,18 +228,22 @@ fn walk_tree(
         };
         if let Some(below) = node.level.checked_sub(1) {
             // Bound the stack even for a deep tree of very wide nodes.
-            if pending.len() + node.children > 1 << 16 {
+            if pending.len() + children > 1 << 16 {
                 return Err(DAMAGED.into());
             }
-            for index in (0..node.children).rev() {
+            for index in (0..children).rev() {
                 if uncertain
                     .as_ref()
-                    .is_some_and(|bad| bad[index] || bad[index + 1])
+                    .is_some_and(|bad| bad[index] || bad.get(index + 1) == Some(&true))
                 {
                     continue;
                 }
                 let start = keys[index].clone().max(within.start.clone());
-                let end = keys[index + 1].clone().min(within.end.clone());
+                // Without a closing key the parent still bounds the subtree.
+                let end = keys
+                    .get(index + 1)
+                    .map_or(&within.end, |key| key.min(&within.end))
+                    .clone();
                 if start >= end {
                     listed.accept::<()>(Err(DAMAGED.into()), recover)?;
                     continue;
@@ -238,7 +254,7 @@ fn walk_tree(
             }
             continue;
         }
-        for (index, offsets) in keys[..node.children].iter().enumerate() {
+        for (index, offsets) in keys[..children].iter().enumerate() {
             if uncertain.as_ref().is_some_and(|bad| bad[index]) {
                 continue;
             }
@@ -248,14 +264,14 @@ fn walk_tree(
             let Some(place) = listed.accept(place.ok_or_else(|| DAMAGED.into()), recover)? else {
                 continue;
             };
-            let key = node.key(index);
+            let key = node.key(index).ok_or(DAMAGED)?;
             let (bytes, skipped) = (u32_at(key, 0)?, u32_at(key, 4)?);
             let chunk = node
                 .child(index)
-                .and_then(|at| Chunk::new(file, at, bytes.into(), skipped));
+                .and_then(|at| Chunk::locate(file, at, bytes.into(), skipped));
             if let Some(chunk) = listed.accept(chunk, recover)? {
                 listed.chunks.resize(place as usize, None);
-                listed.chunks.push(Some(chunk));
+                listed.chunks.push(chunk);
             }
         }
     }
@@ -263,6 +279,40 @@ fn walk_tree(
 }
 
 impl Listed {
+    /// Stop at the first missing address. Zero is the file header, never
+    /// a child. The key before such an address can itself be only partly
+    /// written, so it cannot serve as the closing bound.
+    fn keys(
+        &mut self,
+        node: &TreeNode,
+        address: u64,
+        recover: bool,
+    ) -> Result<(usize, Vec<Vec<u64>>)> {
+        let mut keys = Vec::with_capacity(node.children + 1);
+        for i in 0..node.children {
+            if recover && (i >= node.complete_entries() || node.child(i) == Ok(0)) {
+                break;
+            }
+            keys.push(offsets(node.key(i).ok_or(DAMAGED)?));
+        }
+        let mut children = keys.len();
+        let bound = node.key(node.children);
+        if recover
+            && (children < node.children || bound.is_none_or(|key| key.iter().all(|&b| b == 0)))
+        {
+            self.damaged = true;
+            // A sector can end inside the last nonzero address. Its low
+            // bytes alone can point at another image with a valid checksum.
+            if children > 0 && node.crosses_sector(address, children - 1) {
+                children -= 1;
+                keys.pop();
+            }
+        } else {
+            keys.push(offsets(bound.ok_or(DAMAGED)?));
+        }
+        Ok((children, keys))
+    }
+
     fn accept<T>(&mut self, result: Result<T>, recover: bool) -> Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
@@ -307,6 +357,7 @@ impl Tree<'_> {
         address: u64,
         level: Option<u8>,
         index: &mut Vec<Range<u64>>,
+        recover: bool,
     ) -> Result<TreeNode> {
         self.nodes_left = self.nodes_left.checked_sub(1).ok_or(DAMAGED)?;
         let bytes_for = |children| 24 + children * (self.key_bytes + 8) + self.key_bytes;
@@ -320,12 +371,13 @@ impl Tree<'_> {
         // Unused space in a node is often zero and can look like an image.
         index.push(address..address + bytes.max(reserved).min(rest));
         self.entries_left = self.entries_left.checked_sub(children).ok_or(DAMAGED)?;
+        let bytes = if recover { bytes.min(rest) } else { bytes };
         if bytes > block.len() as u64 {
             block = self.file.read(address, bytes)?;
         } else {
             block.truncate(bytes as usize);
         }
-        let node = TreeNode::decode(block, TreeKind::Chunks, level)?;
+        let node = TreeNode::decode(block, TreeKind::Chunks, level, self.key_bytes as usize)?;
         if node.children == 0 {
             return Err(DAMAGED.into());
         }
@@ -419,7 +471,7 @@ fn add_all(
         let (address, bytes) = (element.address, element.chunk_size);
         chunks.push(match (address, bytes, element.filter_mask) {
             (UNDEF_ADDR, 0, 0) => None,
-            (_, _, skipped) => Some(Chunk::new(file, address, bytes, skipped)?),
+            (_, _, skipped) => Chunk::locate(file, address, bytes, skipped)?,
         });
     }
     Ok(())

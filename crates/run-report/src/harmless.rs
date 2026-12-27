@@ -61,6 +61,7 @@ impl Meaning {
 
             // The preview only gets copies of the images.
             EventBody::PreviewFailure(event) => Self::Shown(event.message.clone()),
+            EventBody::Notice(event) => Self::Shown(event.message.clone()),
             // Settings only count once they are applied, which is an event.
             EventBody::TuningOperationFailed(event) => {
                 Self::Shown(format!("{}: {}", event.action, event.message))

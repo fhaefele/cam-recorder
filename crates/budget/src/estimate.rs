@@ -42,6 +42,9 @@ pub struct Budget {
     pub acquisition_buffer_bytes: u128,
     pub writer_overhead_bytes: u128,
     pub process_overhead_bytes: u128,
+    pub preview_worker_bytes: u128,
+    /// The image worker has one thread. HTTP requests run separately.
+    pub preview_worker_cpu_percent: u8,
     pub safety_margin_bytes: u128,
     /// Everything above, with one segment per unit of `recording_capacity`.
     pub peak_memory_bytes: u128,
@@ -128,10 +131,20 @@ impl Budget {
         let writers = workers
             .checked_mul(LEAST_WRITER_OVERHEAD.max(five_percent(segment)))?
             .checked_add(workers.checked_sub(1)?.checked_mul(PROCESS_OVERHEAD)?)?;
+        let preview = &settings.preview;
+        let (preview_worker_bytes, preview_worker_cpu_percent) = if preview.enabled {
+            (
+                u128::from(preview.worker_memory_mib) * MIB,
+                preview.worker_cpu_percent.min(100),
+            )
+        } else {
+            (0, 0)
+        };
         let subtotal = shared
             .checked_add(buffers)?
             .checked_add(writers)?
-            .checked_add(PROCESS_OVERHEAD)?;
+            .checked_add(PROCESS_OVERHEAD)?
+            .checked_add(preview_worker_bytes)?;
         let margin = LEAST_MARGIN.max(five_percent(subtotal));
 
         // Without compression, chunks reach the disk with their unused rows.
@@ -151,6 +164,8 @@ impl Budget {
             acquisition_buffer_bytes: buffers,
             writer_overhead_bytes: writers,
             process_overhead_bytes: PROCESS_OVERHEAD,
+            preview_worker_bytes,
+            preview_worker_cpu_percent,
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
             disk_artifact_bytes: artifact,
@@ -160,6 +175,23 @@ impl Budget {
             unknown_buffer_counts: unknown_buffer_counts(settings, buffer_counts),
             slots,
         })
+    }
+
+    /// If only the preview would put the session over the memory limit,
+    /// budget for recording alone and say why.
+    pub fn fit_preview(&mut self, available: u64) -> Option<String> {
+        let shortage = self.memory_shortage(available)?;
+        let subtotal =
+            self.peak_memory_bytes - self.safety_margin_bytes - self.preview_worker_bytes;
+        let margin = LEAST_MARGIN.max(five_percent(subtotal));
+        if subtotal + margin > u128::from(available) {
+            return None;
+        }
+        self.preview_worker_bytes = 0;
+        self.preview_worker_cpu_percent = 0;
+        self.safety_margin_bytes = margin;
+        self.peak_memory_bytes = subtotal + margin;
+        Some(format!("preview unavailable: {shortage} with the preview"))
     }
 
     /// The number of image slots to allocate.

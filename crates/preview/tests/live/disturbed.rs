@@ -464,7 +464,7 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
         let start = Instant::now();
         while browser.run(condition) != true {
             assert!(start.elapsed() < PATIENCE, "{condition}");
-            started.feed.offer_for(generation, images);
+            started.feed.offer_for(generation, images, Instant::now());
             thread::sleep(Duration::from_millis(5));
         }
     };

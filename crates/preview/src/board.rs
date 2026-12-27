@@ -32,7 +32,7 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 /// The images of one group.
 pub(crate) struct Frame {
     pub(crate) generation: Generation,
-    /// When the recorder offered them.
+    /// When the camera process finished copying them.
     pub(crate) since: Instant,
     /// The version of the state whose display settings the pictures have.
     pub(crate) display_version: u64,
@@ -392,6 +392,14 @@ impl State {
     }
 
     fn refresh(&mut self) {
+        if self.reports.failed() {
+            if self.page.end.is_none() {
+                self.page.status = None;
+                self.page.end = Some(End::Failed("Preview stopped updating".into()));
+                self.page.version += 1;
+            }
+            return;
+        }
         if let Some(status) = self.reports.read()
             && self.page.status.as_deref() != Some(&status)
         {

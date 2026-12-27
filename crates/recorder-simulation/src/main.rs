@@ -173,13 +173,13 @@ impl Cameras for Simulated {
             .map_err(|error| problem(&error))?;
         let mut camera_output = String::new();
         let discovered = self.discover(&mut camera_output);
-        status.camera_output(&camera_output);
+        status.camera_output(&camera_output, discovered.is_err());
         discovered?;
         for number in 1..=self.scenario.number("camera-lines").unwrap_or(0) {
-            status.camera_output(&format!("line {number} {}", "x".repeat(100)));
+            status.camera_output(&format!("line {number} {}", "x".repeat(100)), true);
         }
         if let Some(bytes) = self.scenario.number("camera-bytes") {
-            status.camera_output(&"\u{1b}".repeat(bytes as usize));
+            status.camera_output(&"\u{1b}".repeat(bytes as usize), true);
         }
         if self.scenario.has("aborts") {
             // No report of the system about a crash that is wanted.

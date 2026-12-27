@@ -7,11 +7,16 @@ use std::{
 
 use cam_recorder_camera_protocol::{FromCameras, ReleaseReport, Role};
 
-use crate::{CameraProgram, Exit, Limits, Output, StartError, child::Child};
+use crate::{
+    CameraProgram, Exit, LaunchId, Limits, Output, StartError,
+    child::{Child, Stuck},
+};
 
 /// What the cleanup after a camera process has reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanUpEnd {
+    /// The camera process this report follows, if any. Discovery has no capture.
+    pub launch: Option<LaunchId>,
     /// Without a report, the reason for the operator.
     pub report: Result<ReleaseReport, String>,
     pub output: Output,
@@ -36,6 +41,7 @@ impl CleanUpEnd {
 
     pub(crate) fn failed(reason: String) -> Self {
         Self {
+            launch: None,
             report: Err(reason),
             output: Output::default(),
         }
@@ -44,7 +50,7 @@ impl CleanUpEnd {
 
 /// A cleanup process and the thread that waits for it.
 #[derive(Debug)]
-pub struct CleanUp(JoinHandle<(CleanUpEnd, Option<Child>)>);
+pub struct CleanUp(JoinHandle<(CleanUpEnd, Option<Stuck>)>);
 
 impl CleanUp {
     /// Returns at once.
@@ -52,11 +58,16 @@ impl CleanUp {
         program: &CameraProgram,
         limits: &Limits,
         device: &Arc<File>,
+        launch: Option<LaunchId>,
     ) -> Result<Self, Box<CleanUpEnd>> {
         let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let thread = thread::Builder::new().name("camera cleanup".to_owned());
         thread
-            .spawn(move || clean_up(&program, &limits, &device))
+            .spawn(move || {
+                let (mut end, stuck) = clean_up(&program, &limits, &device);
+                end.launch = launch;
+                (end, stuck)
+            })
             .map(Self)
             .map_err(|error| {
                 Box::new(CleanUpEnd::failed(format!(
@@ -66,7 +77,7 @@ impl CleanUp {
     }
 
     /// Waits for the end. A process that could not be ended is returned as well.
-    pub fn wait(self) -> (CleanUpEnd, Option<Child>) {
+    pub fn wait(self) -> (CleanUpEnd, Option<Stuck>) {
         self.0
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -77,13 +88,13 @@ fn clean_up(
     program: &CameraProgram,
     limits: &Limits,
     device: &Arc<File>,
-) -> (CleanUpEnd, Option<Child>) {
+) -> (CleanUpEnd, Option<Stuck>) {
     let deadline = Instant::now() + limits.clean_up;
-    let (mut child, socket) = match Child::start(program, Role::CleanUp, device) {
+    let (mut child, socket) = match Child::start_until(program, Role::CleanUp, device, deadline) {
         Ok(started) => started,
-        Err(error) => {
+        Err((error, stuck)) => {
             let error = StartError::Program(error);
-            return (CleanUpEnd::failed(error.to_string()), None);
+            return (CleanUpEnd::failed(error.to_string()), stuck);
         }
     };
     // Another version can mean something else with the same bytes.
@@ -94,8 +105,12 @@ fn clean_up(
         _ => Err(answer.failure("the cleanup of the cameras")),
     };
     let end = CleanUpEnd {
+        launch: None,
         report,
         output: child.output(),
     };
-    (end, (answer.exit == Exit::StillRunning).then_some(child))
+    (
+        end,
+        (answer.exit == Exit::StillRunning).then_some(Stuck::Running(child)),
+    )
 }

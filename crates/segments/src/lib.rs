@@ -94,7 +94,9 @@ pub use accounting::{CameraAccounting, Loss};
 pub use acquisition::{AcquisitionStart, NoFinalCounts};
 pub use fault::AfterFault;
 pub use group::{Boundary, Damage, DamageKind, FailedFrame, Frame, Group, Received};
-pub use publication::{Clearance, Handoff, HandoffId, NotCleared, NotReleased, Slot};
+pub use publication::{
+    CapturedSegment, Clearance, Handoff, HandoffId, NotCleared, NotReleased, Slot,
+};
 pub use refusal::{
     EndRefused, NoAcknowledgementExpected, NotReady, NotRecording, RestartRefused, StartRefused,
 };

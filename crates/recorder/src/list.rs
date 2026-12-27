@@ -47,9 +47,11 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     let found = Searched::wait_for("Hardware discovery interrupted", || {
         cameras.inventory(&mut camera_output)
     });
-    if !matches!(found, Ok((_, None))) || arguments.verbose {
-        console::show_camera_output(&camera_output);
-    }
+    console::show_camera_output(
+        &camera_output,
+        arguments.verbose,
+        !matches!(found, Ok((_, None))),
+    );
     let (mut inventory, outputs) = match found {
         Ok(found) => found,
         Err(failure) => return console::fail(&failure, arguments.json, color),

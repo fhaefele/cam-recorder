@@ -59,6 +59,8 @@ impl std::error::Error for UnknownTicket {}
 /// Why an admitted request cannot be committed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Obstacle {
+    /// The session has begun to stop since the request was admitted.
+    ShuttingDown,
     /// The queued groups could not be observed, or not in time.
     BoundaryUnavailable,
     /// The text says why there is no file name.
@@ -68,6 +70,7 @@ pub enum Obstacle {
 impl Obstacle {
     pub(crate) fn into_reason(self) -> (RejectionReason, Option<String>) {
         match self {
+            Self::ShuttingDown => (RejectionReason::ShuttingDown, None),
             Self::BoundaryUnavailable => (RejectionReason::BoundaryUnavailable, None),
             Self::FilenameUnavailable(error) => (RejectionReason::FilenameUnavailable, Some(error)),
         }

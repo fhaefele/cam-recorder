@@ -89,8 +89,10 @@ struct State {
     ended: Option<Result<(), Arc<io::Error>>>,
 }
 
+pub(crate) type OnWritten = Box<dyn FnOnce() + Send + Sync>;
+
 enum Entry {
-    Line(Vec<u8>),
+    Line(Vec<u8>, Option<OnWritten>),
     Extra(Vec<u8>),
     LeftOut(u64),
 }
@@ -178,6 +180,10 @@ impl LineQueue {
     }
 
     pub fn offer(&self, line: Vec<u8>) -> Result<(), Stop> {
+        self.offer_with(line, None)
+    }
+
+    pub fn offer_with(&self, line: Vec<u8>, written: Option<OnWritten>) -> Result<(), Stop> {
         let mut state = self.shared.lock();
         state.offered += 1;
         if let Some(stop) = &state.stop {
@@ -188,7 +194,7 @@ impl LineQueue {
             return Err(Stop::Full);
         }
         state.lines.add(&line);
-        state.waiting.push_back(Entry::Line(line));
+        state.waiting.push_back(Entry::Line(line, written));
         self.shared.changed.notify_all();
         Ok(())
     }
@@ -285,18 +291,24 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
         }
         let entry = state.waiting.pop_front();
         match &entry {
-            Some(Entry::Line(_)) => state.lines.lines -= 1,
+            Some(Entry::Line(..)) => state.lines.lines -= 1,
             Some(Entry::Extra(_)) => state.extra.lines -= 1,
             Some(Entry::LeftOut(_)) | None => {}
         }
         let is_late = state.late.is_some_and(|late| Instant::now() >= late);
         drop(state);
-        let Some(entry) = entry else {
+        let Some(mut entry) = entry else {
             break contained(|| sink.finish()).map_err(Arc::new);
         };
 
-        let written = contained(|| match &entry {
-            Entry::Line(line) => sink.write_line(line),
+        let written = contained(|| match &mut entry {
+            Entry::Line(line, written) => {
+                sink.write_line(line)?;
+                if let Some(done) = written.take() {
+                    done();
+                }
+                Ok(())
+            }
             Entry::Extra(line) => sink.write_extra(line, is_late),
             Entry::LeftOut(lines) => {
                 sink.leave_out(*lines);
@@ -306,7 +318,7 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
         let mut state = shared.lock();
         match written {
             Ok(()) => match entry {
-                Entry::Line(line) => {
+                Entry::Line(line, _) => {
                     state.written += 1;
                     state.lines.bytes -= line.len();
                     shared.changed.notify_all();

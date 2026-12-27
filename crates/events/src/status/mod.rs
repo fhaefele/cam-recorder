@@ -16,6 +16,7 @@ use crate::{
     camera_output::{CameraLines, bounded_line, cut},
     json,
     log::{RecordingResult, Session, SessionEnd, UnknownEnd},
+    queue::OnWritten,
     report,
 };
 use serde::Serialize;
@@ -54,6 +55,7 @@ pub struct RecordStatus {
     panics: Option<PanicReports>,
     form: Form,
     output: StatusStream,
+    notice_written: Option<OnWritten>,
     errors: StatusStream,
     error_style: Style,
     session: Session,
@@ -154,6 +156,7 @@ impl RecordStatus {
     fn new(form: Form, output: StatusStream, errors: StatusStream, error_style: Style) -> Self {
         Self {
             panics: None,
+            notice_written: None,
             form,
             output,
             errors,
@@ -163,13 +166,32 @@ impl RecordStatus {
         }
     }
 
+    /// Run once on the output thread after the next notice reaches stdout in full.
+    /// The callback must not block. Disabled, failed and shortened output never count.
+    pub fn on_next_notice_written(&mut self, written: impl FnOnce() + Send + Sync + 'static) {
+        self.notice_written = Some(Box::new(written));
+    }
+
     pub fn event(&mut self, event: &Event) {
+        let written = if matches!(event.body, EventBody::Notice(_)) {
+            self.notice_written.take()
+        } else {
+            None
+        };
         self.events += 1;
         self.session.observe_event(self.events, event);
+        // A writer may keep the final failure waiting. The operator needs to
+        // know about the outputs now, even when nobody reads stdout.
+        if let EventBody::CleanupFailure(failure) = &event.body
+            && failure.stage == crate::CleanupStage::HardwareClose
+            && failure.error_type == crate::ErrorType::Hardware
+        {
+            self.warning(&failure.message);
+        }
         match &mut self.form {
             Form::Text(renderer) => {
                 if let Some(text) = renderer.render(event) {
-                    self.output.send_text(text);
+                    self.output.send_text_with(text, written);
                 }
             }
             Form::Json { inputs_enabled } => {
@@ -178,10 +200,30 @@ impl RecordStatus {
                         startup.keyboard_binding.is_some() || startup.front_gpio_enabled;
                 }
                 if is_streamed(&event.body, *inputs_enabled) {
-                    self.output.send_json(&event.encoded(), "");
+                    self.output.send_json(&event.encoded(), "", written);
                 }
             }
         }
+    }
+
+    /// Shows a warning on stderr, even after the session log has closed.
+    pub fn warning(&self, message: &str) {
+        self.errors.send_text(
+            self.error_style
+                .paint(Role::Warning, &bounded_line(message)),
+        );
+    }
+
+    /// Counts from the events seen so far, for a session that lost its own summary.
+    /// Recordings without a result also count as publication failures.
+    pub fn counts_so_far(&self) -> (RecordingSummary, u64) {
+        let missing = self
+            .session
+            .recordings()
+            .iter()
+            .filter(|(_, result)| result.is_none())
+            .count();
+        (self.session.counts(), missing as u64)
     }
 
     /// Reports a session that stopped without an error, and returns its outcome.
@@ -222,7 +264,7 @@ impl RecordStatus {
     }
 
     /// The totals, or why the session did not simply stop.
-    fn proven_summary(
+    pub fn proven_summary(
         &self,
         run_directory: Option<&str>,
         artifact_paths: &[String],
@@ -354,7 +396,7 @@ impl RecordStatus {
                     Some(RecordingResult::Unproven) => "not proven valid",
                     Some(RecordingResult::Invalid) => "invalid",
                     Some(RecordingResult::Incomplete) => "incomplete",
-                    Some(RecordingResult::Failed) => "not stored",
+                    Some(RecordingResult::Failed) => "publication failed",
                     None => "without a known result",
                 };
                 Some((path, problem))
@@ -390,8 +432,9 @@ impl RecordStatus {
     /// in the session log either, whose readers know every kind of line.
     ///
     /// If stderr is not read in time, these lines are left out first.
-    pub fn camera_output(&mut self, text: &str) {
-        let CameraLines { omitted, shown } = CameraLines::of(text);
+    pub fn camera_output(&mut self, text: &str, failed: bool) {
+        let verbose = matches!(&self.form, Form::Text(renderer) if renderer.verbose);
+        let CameraLines { omitted, shown } = CameraLines::of(text, verbose, failed);
         if omitted > 0 {
             self.errors.leave_out(omitted);
         }
@@ -463,7 +506,7 @@ impl RecordStatus {
             stderr_incomplete: !self.errors.wait(CLOSE_TIMEOUT),
             details,
         };
-        self.output.send_json(&event, label);
+        self.output.send_json(&event, label, None);
     }
 }
 
@@ -480,6 +523,7 @@ fn is_streamed(body: &EventBody, inputs_enabled: bool) -> bool {
         | EventBody::AcknowledgementStartup(_)
         | EventBody::PreviewReady(_)
         | EventBody::PreviewFailure(_)
+        | EventBody::Notice(_)
         | EventBody::Lifecycle(_)
         | EventBody::Request(_)
         | EventBody::WriterComplete(_)

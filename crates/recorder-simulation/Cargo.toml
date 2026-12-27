@@ -29,6 +29,7 @@ rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+cam-recorder-recording.workspace = true
 cam-recorder-camera-protocol.workspace = true
 rustix = { workspace = true, features = ["pipe", "process", "pty", "termios"] }
 tempfile.workspace = true

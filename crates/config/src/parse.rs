@@ -429,6 +429,15 @@ fn acknowledgement_pulse(entry: &Entry<'_>) -> Result<f64, ConfigError> {
             bounds,
         ));
     }
+    // Durations travel to the camera process as a u64 count of nanoseconds. The
+    // nearest float cannot distinguish the last such count from the first overflow.
+    let nanos_per_ms = Decimal::new(1_u8.into(), 6);
+    let millis = number.to_decimal().expect("a finite number");
+    if millis.times(&nanos_per_ms).rounded_half_up() > u64::MAX.into() {
+        return Err(entry
+            .refuse("is too long to send to the camera process")
+            .measured(Actual::from(&number), "ms", Bounds::default()));
+    }
     Ok(pulse)
 }
 

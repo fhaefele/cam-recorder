@@ -49,6 +49,7 @@ def plan(affected=None, *, archives="", dependencies=False, installer_tests=Fals
             linux.append({"group": group, "args": args, "checks": checks})
     return {
         "workspace": linux,
+        "writer": affected is None or "cam-recorder-writer" in affected,
         "viewer": arguments(viewer),
         "playback": "cam-recorder-playback" in browsers,
         "preview": "cam-recorder-preview" in browsers,
@@ -142,7 +143,7 @@ def passed(needs):
     if selection["result"] != "success":
         return False
     selected = json.loads(selection["outputs"]["plan"])
-    jobs = {"workspace", "viewer", "archive", "dependencies"}
+    jobs = {"workspace", "writer", "viewer", "archive", "dependencies"}
     if needs.keys() != jobs | {"select"}:
         return False
     for job in jobs:

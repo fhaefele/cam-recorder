@@ -26,7 +26,7 @@ pub fn inventory() -> Inventory {
         },
         connection: Some(BoardConnection {
             current: link,
-            highest: link,
+            highest: Some(link),
         }),
         cameras: [1, 2].map(camera).into(),
     }

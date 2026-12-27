@@ -11,7 +11,7 @@ use std::{collections::VecDeque, sync::Arc};
 /// An accepted segment that still belongs to the selector.
 pub(crate) struct Capture<H> {
     pub recording_number: u64,
-    identity: SegmentRef,
+    pub identity: SegmentRef,
     window: SegmentWindow,
     trigger: Commit,
     pub acknowledgement: Progress,
@@ -108,6 +108,11 @@ impl<H> Capture<H> {
         first.unwrap_or(self.last.numbers().end)
     }
 
+    /// The group after the last one that was observed for the segment.
+    pub fn end_group(&self) -> u64 {
+        self.last.numbers().end
+    }
+
     /// Takes away the frames of `first_group` and all later ones, except for
     /// those that are known to belong to their group, up to the first other one
     /// of the same camera.
@@ -137,6 +142,24 @@ impl<H> Capture<H> {
         }
     }
 
+    /// The number of images of each camera.
+    pub fn images(&self) -> impl Iterator<Item = u64> {
+        let cameras = self.frames.iter();
+        cameras.map(|frames| frames.iter().flatten().count() as u64)
+    }
+
+    /// What the frames themselves say against the segment.
+    pub fn frame_losses(&self, camera_ids: &[String]) -> Vec<Loss> {
+        let boundary_ids = &self.trigger.boundary.frame_ids;
+        let boundary_is_outside = self.window.pre_trigger_frames() == 0;
+        let cameras = camera_ids.iter().zip(&self.frames).zip(boundary_ids);
+        let losses = cameras.flat_map(|((camera_id, frames), &id)| {
+            let boundary = boundary_is_outside.then_some(id);
+            frame_losses(camera_id, frames, boundary)
+        });
+        losses.collect()
+    }
+
     /// Separates the images from what is needed to judge them.
     pub fn split(
         self,
@@ -145,16 +168,11 @@ impl<H> Capture<H> {
         rejections: Rejections,
         objections: Vec<String>,
     ) -> (Segment<H>, Claim) {
-        let boundary_ids = &self.trigger.boundary.frame_ids;
-        let boundary_is_outside = self.window.pre_trigger_frames() == 0;
-        let mut losses = Vec::new();
-        for ((camera_id, frames), &id) in camera_ids.iter().zip(&self.frames).zip(boundary_ids) {
-            let boundary = boundary_is_outside.then_some(id);
-            losses.extend(frame_losses(camera_id, frames, boundary));
-        }
+        let mut losses = self.frame_losses(camera_ids);
         let failure = acknowledgement.failure();
         losses.extend(failure.map(|failure| Loss::Acknowledgement { failure }));
         let start = self.start();
+        let end_group = self.end_group();
         let claim = Claim {
             whole_groups: self.whole_groups(),
             kept: self
@@ -162,7 +180,7 @@ impl<H> Capture<H> {
                 .iter()
                 .map(|frames| start..start + frames.len() as u64)
                 .collect(),
-            end_group: self.last.numbers().end,
+            end_group,
             losses,
             ended: self.ended,
             objections,
