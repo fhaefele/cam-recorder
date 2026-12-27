@@ -126,18 +126,65 @@ fn live_without_player(rig: &Rig, child: Child) -> Vec<Value> {
     log
 }
 
+pub(super) fn empty_player(port: u16) -> Option<String> {
+    // A task or file limit can still prevent playback after memory preflight.
+    let state = page::get(port, "/api/state");
+    assert_eq!(state.status, 200);
+    let state = state.json();
+    let collection = page::get(port, "/api/collection");
+    let Some(player) = state.get("player_id") else {
+        assert_eq!(collection.status, 404);
+        return None;
+    };
+    assert_eq!(collection.status, 200);
+    let list = collection.json();
+    assert_eq!(list["collection_id"], *player);
+    assert_eq!(list["entries"], serde_json::json!([]));
+    Some(player.as_str().unwrap().to_owned())
+}
+
+pub(super) fn selection_paused(port: u16, id: &str) {
+    let answer = page::post(port, &format!("/api/selection?id=1&collection_id={id}"));
+    assert_eq!(answer.status, 503);
+    assert_eq!(answer.json()["error"], "playback is paused while recording");
+}
+
+pub(super) fn select_first(port: u16, id: &str) -> Value {
+    let start = Instant::now();
+    let list = loop {
+        let list = page::get(port, "/api/collection").json();
+        if list["entries"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            break list;
+        }
+        assert!(start.elapsed() < page::PATIENCE, "{list}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(list["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(list["collection_id"], id);
+    let answer = page::post(port, &format!("/api/selection?id=1&collection_id={id}"));
+    assert_eq!(answer.status, 200, "{}", answer.json());
+    let selection = answer.json();
+    assert_eq!(selection["collection_id"], id);
+    assert_eq!(selection["recording_id"], "1");
+    assert_eq!(selection["valid"], true, "{selection}");
+    let url = format!("/api/frame?collection_id={id}&recording_id=1&position=0&alignment=recorded");
+    let (header, files) = page::get(port, &url).packet();
+    assert_eq!(header["recording_id"], "1");
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
+    list["entries"][0]["path"].clone()
+}
+
 #[test]
 fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
     drop(TcpListener::bind("127.0.0.1:0").unwrap());
     let rig = configured("port = 0");
     let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
     let port = port(&rig);
-    // A task or file limit can still prevent playback after memory preflight.
-    let state = page::get(port, "/api/state");
-    assert_eq!(state.status, 200);
-    let state = state.json();
-    let player = state.get("player_id").map(|id| id.as_str().unwrap());
-    let collection = || page::get(port, "/api/collection");
+    let player = empty_player(port);
     if player.is_some() {
         assert!(
             String::from_utf8(page::get(port, "/").body)
@@ -145,44 +192,20 @@ fn the_player_sees_only_final_publications_and_pauses_for_the_writer() {
                 .contains("href=\"/player\"")
         );
         assert_eq!(page::get(port, "/player").status, 200);
-        assert_eq!(collection().json()["entries"], serde_json::json!([]));
-    } else {
-        assert_eq!(collection().status, 404);
     }
     press(&mut screen);
     wait_for(&rig.session, "writer-start");
-    if player.is_some() {
-        assert_eq!(collection().json()["entries"], serde_json::json!([]));
-        assert_eq!(page::post(port, "/api/selection?id=1").status, 503);
+    if let Some(id) = &player {
+        assert_eq!(
+            page::get(port, "/api/collection").json()["entries"],
+            serde_json::json!([])
+        );
+        selection_paused(port, id);
     }
     fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
     wait_for(&rig.session, "writer-complete");
     wait_for(&rig.session, "capacity-released");
-    let listed_path = player.map(|id| {
-        let start = Instant::now();
-        let list = loop {
-            let list = collection().json();
-            if list["entries"]
-                .as_array()
-                .is_some_and(|entries| !entries.is_empty())
-            {
-                break list;
-            }
-            assert!(start.elapsed() < page::PATIENCE, "{list}");
-            thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(list["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(list["collection_id"], id);
-        let selection = page::post(port, &format!("/api/selection?id=1&collection_id={id}")).json();
-        assert_eq!(selection["valid"], true, "{selection}");
-        let url =
-            format!("/api/frame?collection_id={id}&recording_id=1&position=0&alignment=recorded");
-        let (header, files) = page::get(port, &url).packet();
-        assert_eq!(header["recording_id"], "1");
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
-        list["entries"][0]["path"].clone()
-    });
+    let listed_path = player.map(|id| select_first(port, &id));
     signal(&child, Signal::INT);
     verified(&rig, child);
     let log = rig.log();
@@ -381,7 +404,7 @@ fn a_busy_port_does_not_move_the_preview_or_cost_a_recording() {
     warning(&rig, rig.start(), &format!("port {port}"));
 }
 
-fn port(rig: &Rig) -> u16 {
+pub(super) fn port(rig: &Rig) -> u16 {
     let start = Instant::now();
     let ready: Value = loop {
         let output = rig.output("stdout");
@@ -409,7 +432,11 @@ fn port(rig: &Rig) -> u16 {
 }
 
 pub(super) fn watch(rig: &Rig) -> Page {
-    let mut page = Page::new(port(rig), "watch");
+    watch_on(port(rig))
+}
+
+pub(super) fn watch_on(port: u16) -> Page {
+    let mut page = Page::new(port, "watch");
     page.ask();
     page
 }
