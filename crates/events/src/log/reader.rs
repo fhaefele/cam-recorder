@@ -202,7 +202,8 @@ impl<R: BufRead> LogReader<R> {
     ///
     /// - `failure` or `recovery-failed`
     /// - `cleanup-failure`, except for the terminal
-    /// - a fault without a recovery that started or was cancelled after it
+    /// - a fault, lost frames or a recovery without a later `recovery-complete` or
+    ///   `recovery-cancelled`
     /// - a stop because a recording or the log could not be written
     /// - `shutdown-complete` with Frame Triggers that did not certainly stop, an
     ///   acknowledgement output that is not low, or outstanding segments. Both

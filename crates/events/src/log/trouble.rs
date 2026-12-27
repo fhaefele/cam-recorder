@@ -22,8 +22,17 @@ impl Troubles {
             EventBody::Failure(failure) => return self.end_with(&failure.message),
             EventBody::RecoveryFailed(failure) => return self.end_with(&failure.message),
             EventBody::IntegrityFault(fault) => return self.fail_with(&fault.fault.reason),
-            // The next acquisition has faults of its own.
-            EventBody::RecoveryStarted(_) | EventBody::RecoveryRestarting(_) => {
+            EventBody::RecoveryStarted(recovery) => return self.fail_with(&recovery.fault.reason),
+            // Repeats the faults, or tells one that has no event of its own.
+            EventBody::AcquisitionStopped(stopped) => {
+                if let Some(fault) = stopped.integrity_faults.first() {
+                    self.fail_with(&fault.reason);
+                } else if stopped.observation_losses > 0 {
+                    self.fail_with("frames were lost");
+                }
+                return;
+            }
+            EventBody::RecoveryComplete(_) => {
                 self.fault = None;
                 return;
             }

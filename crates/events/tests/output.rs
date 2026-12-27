@@ -541,6 +541,19 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
             evidence: FaultEvidence::InvalidObservation {},
         },
     }));
+    let acquisition = |faults: &[&str], losses| {
+        let EventBody::AcquisitionStopped(mut facts) = body("acquisition-stopped") else {
+            unreachable!()
+        };
+        let evidence = FaultEvidence::InvalidObservation {};
+        let faults = faults.iter().map(|&reason| Fault {
+            reason: reason.into(),
+            evidence: evidence.clone(),
+        });
+        facts.integrity_faults = faults.collect();
+        facts.observation_losses = losses;
+        EventBody::AcquisitionStopped(facts)
+    };
     let cancelled = body("recovery-cancelled");
     for (added, part) in [
         (&[body("failure")][..], "with an error: HDF5 publication"),
@@ -553,7 +566,10 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
             "did not recover from a fault: no frame",
         ),
         (&[stop(StopReason::IntegrityFault)], "did not recover"),
-        (&[body("recovery-started"), fault.clone()], "no frame"),
+        (&[body("recovery-started")], "did not recover"),
+        (&[body("recovery-complete"), fault.clone()], "no frame"),
+        (&[acquisition(&[], 2)], "frames were lost"),
+        (&[acquisition(&["no frame"], 0)], "no frame"),
         (&[stop(StopReason::WriterFailure)], "a recording could not"),
         (&[stop(StopReason::LogFailure)], "its log could not"),
         // The error that ended the session explains the most.
@@ -563,7 +579,13 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     }
     for added in [
         &[cleanup(CleanupStage::TerminalRestore)][..],
-        &[fault.clone(), body("recovery-started")],
+        &[
+            fault.clone(),
+            body("recovery-started"),
+            acquisition(&["no frame"], 1),
+            body("recovery-complete"),
+            acquisition(&[], 0),
+        ],
         &[fault.clone(), cancelled.clone()],
         &[cancelled, fault],
         &[stop(StopReason::CtrlC)],
@@ -711,7 +733,9 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let after = session.len() - 1;
     let both = [after - 1, after];
     let anywhere = [after - 2, after - 1, after];
-    let cases: [(&Vec<Event>, Value, &[usize]); 13] = [
+    let cases: [(&Vec<Event>, Value, &[usize]); 14] = [
+        // Two requests for one file.
+        (&session, about("request", "clip-000001"), &anywhere),
         (&session, about("integrity-fault", "clip-000003"), &anywhere),
         (
             &session,
