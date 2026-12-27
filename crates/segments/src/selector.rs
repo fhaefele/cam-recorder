@@ -276,8 +276,8 @@ impl<H> Selector<H> {
     ///   that is not published yet.
     /// - The counter is lost, because two counts in a row cannot be true or because it was
     ///   not read for so long that it may have wrapped unnoticed. An open capture ends as
-    ///   incomplete, also in a session that is stopping. A finished segment that
-    ///   was proven before stays valid. Every later reading of
+    ///   incomplete, also in a session that is stopping. A finished segment stays valid if
+    ///   it was proven before, otherwise it can only end as invalid. Every later reading of
     ///   this acquisition is an error, and the next [`restart`](Self::restart) takes a new
     ///   baseline.
     pub fn read_pulses(
@@ -577,25 +577,26 @@ impl<H> Selector<H> {
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
     ///
-    /// Returns a fault if these counts are the first to show that pulses and frames
-    /// contradict each other. It also casts doubt on segments of this acquisition that
-    /// are already published, unless they were compared while the pulses ran and
-    /// frames are only missing. A late group can then still show a second one that
-    /// refutes every segment.
-    #[must_use = "a contradiction has to be reported"]
+    /// Returns a fault if these counts are the first to show that the counter is lost or that
+    /// pulses and frames contradict each other. A loss does not concern segments that were
+    /// proven before. A contradiction is returned instead of a loss. It also casts doubt on
+    /// segments of this acquisition that are already published, unless they were compared
+    /// while the pulses ran and frames are only missing. A late group can then still show a
+    /// second one that refutes every segment.
+    #[must_use = "a fault has to be reported"]
     pub fn end_acquisition(
         &mut self,
         end: Result<QuietBoundary, NoFinalCounts>,
         read: HostNanos,
     ) -> Result<Option<Fault>, EndRefused> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        let contradiction = pairing.end(end, read, &self.camera_ids)?;
+        let fault = pairing.end(end, read, &self.camera_ids)?;
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);
         }
         self.release_history();
-        Ok(contradiction)
+        Ok(fault)
     }
 
     fn release_history(&mut self) {

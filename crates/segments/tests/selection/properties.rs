@@ -1041,6 +1041,13 @@ impl Session {
             Counts::ImpossiblePulses => self.rig.end_showing(pulses + 1000, pulses),
         };
         let has_new = self.note_contradictions(fault.as_slice());
+        // It is the second count in a row that cannot be true. After a stuck one the right
+        // one may be such a count too.
+        let may_be_lost = self.incidents().refused && !self.incidents().lost;
+        let finds_loss = fault.is_some_and(|fault| fault.reason.contains("no longer be counted"));
+        assert!(!finds_loss || may_be_lost);
+        let is_impossible = counts == Counts::ImpossiblePulses;
+        assert!(finds_loss || has_new || !may_be_lost || !is_impossible);
         let incidents = self.incidents.last_mut().unwrap();
         assert!(!has_new || incidents.skipped.is_some() || is_short || is_early);
         assert!(incidents.impossible || !has_too_few);

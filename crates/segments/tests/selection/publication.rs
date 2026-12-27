@@ -561,6 +561,41 @@ fn a_lost_counter_ends_an_open_capture_and_keeps_what_was_proven() {
     }
 }
 
+/// The frame is so late that only the next group shows its pulse. After the loss it does not.
+#[test]
+fn a_finished_segment_that_was_not_proven_before_the_loss_ends_as_invalid() {
+    for is_lost in [false, true] {
+        let mut rig = Rig::new(2, 1, 1, 1);
+        rig.groups(1);
+        rig.trigger();
+        rig.delays[0].push_back(99);
+        rig.groups(1);
+        if is_lost {
+            lose_counter(&mut rig);
+        }
+        rig.groups(3);
+        if is_lost {
+            assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+            assert!(!rig.end());
+        }
+        assert_eq!(rig.publish().1.is_valid(), !is_lost);
+    }
+}
+
+/// The first count that cannot be true comes while pulses run, the second one at the end.
+#[test]
+fn a_counter_that_is_lost_at_the_end_is_reported_once() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    let pulses = rig.pulses();
+    assert!(rig.try_reading(pulses + 1000).is_err());
+    let fault = rig.end_showing(pulses + 1000, pulses).unwrap();
+    assert!(fault.reason.contains("can no longer be counted"));
+    assert!(rig.try_reading(pulses).is_err());
+    let clearance = rig.selector.clear_for_publication(slot, &valid);
+    assert_eq!(clearance.unwrap().outcome(), &SegmentOutcome::Valid);
+}
+
 /// A fault during tuning is one like any other, also after the stop command.
 #[test]
 fn a_lost_counter_during_tuning_leads_to_a_recovery_or_ends_the_session() {

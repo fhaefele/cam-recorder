@@ -25,19 +25,10 @@ pub(crate) struct Pairing {
     last_times: Vec<Option<DeviceNanos>>,
     /// When the program had the newest frame, or later than that.
     last_received: HostNanos,
-    counter: Counter,
+    /// The loss of the pulse counter was reported.
+    has_lost_counter: bool,
     /// Why there are no counts of the end.
     counts_failed: Option<String>,
-}
-
-/// How far the readings of the pulse counter can be trusted.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Counter {
-    Good,
-    /// The last value could not be true. The next one is compared again.
-    Doubtful,
-    /// No later value tells how many pulses there were.
-    Lost,
 }
 
 enum Run {
@@ -93,7 +84,7 @@ impl Pairing {
                 baseline_read,
             )?)),
             last_received: baseline_read,
-            counter: Counter::Good,
+            has_lost_counter: false,
             counts_failed: None,
         })
     }
@@ -260,34 +251,29 @@ impl Pairing {
         reading: PulseReading,
         camera_ids: &[String],
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
-        let error = match self.run_mut().read_pulses(reading) {
+        match self.run_mut().read_pulses(reading) {
             Ok(counted) => {
-                self.counter = Counter::Good;
                 let (_, found) = counted.into_parts();
-                return Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)));
+                Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
             }
-            Err(Refused::Failed(error)) => error,
-            Err(other) => return Err(other),
-        };
-        // The run refuses every value after two in a row that cannot be true, and after a time
-        // in which the counter may have wrapped.
-        let is_lost =
-            self.counter != Counter::Good || matches!(error, PulseCountError::AmbiguousGap { .. });
-        let now = if is_lost {
-            Counter::Lost
-        } else {
-            Counter::Doubtful
-        };
-        let before = std::mem::replace(&mut self.counter, now);
-        if !is_lost || before == Counter::Lost {
-            return Err(Refused::Failed(error));
+            Err(Refused::Failed(error)) => match self.new_loss(&error.to_string()) {
+                Some(loss) => Ok(Some(loss)),
+                None => Err(Refused::Failed(error)),
+            },
+            Err(other) => Err(other),
         }
-        Ok(Some(Fault {
-            reason: format!("imaWorx Frame Triggers can no longer be counted: {error}"),
+    }
+
+    /// The loss of the pulse counter, once.
+    fn new_loss(&mut self, reason: &str) -> Option<Fault> {
+        let is_lost = self.run().is_counter_lost();
+        let was_lost = std::mem::replace(&mut self.has_lost_counter, is_lost);
+        (is_lost && !was_lost).then(|| Fault {
+            reason: format!("imaWorx Frame Triggers can no longer be counted: {reason}"),
             evidence: FaultEvidence::AcquisitionError {
                 error_type: ErrorType::Hardware,
             },
-        }))
+        })
     }
 
     /// `began` is a time before the generator is told to stop.
@@ -299,7 +285,8 @@ impl Pairing {
     }
 
     /// The first counts decide. Until then they can follow after a failure. `read` is
-    /// a time after them. Returns a contradiction that was not known before.
+    /// a time after them. Returns a contradiction or the loss of the counter if it was not
+    /// known before.
     pub fn end(
         &mut self,
         end: Result<QuietBoundary, NoFinalCounts>,
@@ -319,7 +306,10 @@ impl Pairing {
             }
         };
         let (_, found) = run.stop(end, read)?.into_parts();
-        Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
+        let contradiction = found.map(|found| self.contradiction_fault(&found, camera_ids));
+        let audit = self.run().audit().map(|audit| audit.summary(camera_ids));
+        let loss = self.new_loss(&audit.unwrap_or_default());
+        Ok(contradiction.or(loss))
     }
 
     /// Whether the generator was not told to stop yet.
