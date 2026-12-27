@@ -801,7 +801,6 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let other_path = changed(complete.clone(), "path", json!(clip(1)));
     let other_acquisition = changed(complete, "capture_acquisition_index", json!(2));
     let captured = about("capture-complete", "clip-000001");
-    let counted = |counts| changed(captured.clone(), "frame_counts", counts);
     let queued = about("segment-incomplete-queued", "clip-000003");
     let other_start = changed(about("writer-start", "clip-000001"), "path", json!(clip(1)));
     // Without the summary, only the acknowledgement speaks against the recording.
@@ -814,32 +813,18 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
     let after = session.len() - 1;
     let both = [after - 1, after];
     let anywhere = [after - 2, after - 1, after];
-    let cases: [(&Vec<Event>, Value, &[usize]); 19] = [
+    let cases: [(&Vec<Event>, Value, &[usize]); 14] = [
         // Two requests for one file.
         (&session, about("request", "clip-000001"), &anywhere),
         (&session, about("integrity-fault", "clip-000003"), &anywhere),
-        (
-            &session,
-            counted(json!({"SYN-LEFT": 200, "SYN-RIGHT": 199})),
-            &anywhere,
-        ),
-        (
-            &session,
-            counted(json!({"SYN-LEFT": 0, "SYN-RIGHT": 0})),
-            &anywhere,
-        ),
-        // Every camera has frames.
-        (&session, counted(json!({"SYN-LEFT": 200})), &anywhere),
-        (
-            &session,
-            counted(json!({"SYN-LEFT": 200, "SYN-RIGHT": 200, "SYN-TOP": 200})),
-            &anywhere,
-        ),
-        (&session, counted(json!({})), &anywhere),
         // The capture was already complete with 200 frames.
         (
             &session,
-            counted(json!({"SYN-LEFT": 199, "SYN-RIGHT": 199})),
+            changed(
+                captured,
+                "frame_counts",
+                json!({"SYN-LEFT": 199, "SYN-RIGHT": 199}),
+            ),
             &anywhere,
         ),
         (&session, queued, &anywhere),
@@ -880,6 +865,43 @@ fn a_recording_is_not_called_valid_if_an_event_speaks_against_it() {
             assert!(errors.contains("\n  clip-000002.h5: invalid\n"), "{errors}");
         }
     }
+}
+
+/// These are the counts of the only `capture-complete`. A second one would be
+/// refused whatever it says.
+#[test]
+fn a_capture_without_the_same_frames_of_every_camera_is_not_valid() {
+    let captured_with = |counts: &[(&str, u64)]| {
+        let mut events = session_with(&["valid"]);
+        let mut captures = 0;
+        for event in &mut events {
+            if let EventBody::CaptureComplete(facts) = &mut event.body {
+                let counts = counts.iter();
+                facts.frame_counts = counts.map(|&(id, count)| (id.into(), count)).collect();
+                captures += 1;
+            }
+        }
+        assert_eq!(captures, 1);
+        events
+    };
+    for counts in [
+        &[("SYN-LEFT", 0), ("SYN-RIGHT", 0)][..],
+        &[("SYN-LEFT", 200), ("SYN-RIGHT", 199)],
+        &[("SYN-LEFT", 200)],
+        &[("SYN-LEFT", 200), ("SYN-RIGHT", 200), ("SYN-TOP", 200)],
+        &[],
+    ] {
+        let (summary, errors) = totals(&captured_with(counts));
+        let saved = (&summary["saved_valid"], &summary["saved_invalid"]);
+        assert_eq!(saved, (&json!(0), &json!(1)), "{counts:?}");
+        assert!(errors.contains("\n  clip-000001.h5: invalid\n"), "{errors}");
+    }
+    // Any other number would do.
+    let events = captured_with(&[("SYN-LEFT", 7), ("SYN-RIGHT", 7)]);
+    show(RecordStatus::json, |status| {
+        show_all(status, &events);
+        assert_eq!(status.finished(Some(RUN), &[clip(1)]), Outcome::Ok);
+    });
 }
 
 /// A file that belongs to another acquisition or to other settings is not the
