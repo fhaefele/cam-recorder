@@ -233,6 +233,7 @@ function headline(link) {
       ? 'Following the controlling tab' : 'Checking view control…'));
   }
   if (viewProblem) items.push(strong(viewProblem));
+  if (stage.zoomProblem) items.push(strong(stage.zoomProblem));
   if (failure) items.unshift(strong(`${failure}. The recorder goes on without it`));
   if (status) {
     items.push(
@@ -242,7 +243,7 @@ function headline(link) {
     );
     if (status.last_decline) items.push(plain(`Last decline: ${status.last_decline}`));
   }
-  return {items, isProblem: Boolean(failure)};
+  return {items, isProblem: Boolean(failure || stage.zoomProblem)};
 }
 
 function counts({accepted, saved_valid, saved_invalid, incomplete, publication_failures, rejected}) {

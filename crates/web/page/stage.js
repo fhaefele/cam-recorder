@@ -20,6 +20,7 @@ export class Stage {
     this.selected = null;
     this.isLarge = false;
     this.isNative = false;
+    this.scale = 1;
     this.sizes = new ResizeObserver(changed);
     this.watchScale();
   }
@@ -59,7 +60,7 @@ export class Stage {
     this.element.dataset.layout = this.isLarge ? 'large' : 'grid';
     for (const card of this.cards) {
       const isSelected = card.camera.name === this.selected;
-      card.arrange({isSelected, isNative: isSelected && this.isNative});
+      card.arrange({isSelected, isNative: isSelected && this.isNative, scale: this.scale});
     }
     this.changed();
   }
@@ -147,17 +148,34 @@ export class Card {
     }
   }
 
-  arrange({isSelected, isNative}) {
+  arrange({isSelected, isNative, scale}) {
     this.element.toggleAttribute('data-selected', isSelected);
     this.view.ariaPressed = String(isSelected);
+    // Keep the same point in the middle when changing magnification. On
+    // an axis that fits, the canvas is centered with automatic margins.
+    const ratio = window.devicePixelRatio / scale;
+    const zooming = isNative && this.isNative && ratio !== this.ratio;
+    const {view} = this;
+    const center = zooming && !this.canvas.hidden && [
+      Math.min(this.width / 2, view.clientWidth * this.ratio / 2) + view.scrollLeft * this.ratio,
+      Math.min(this.height / 2, view.clientHeight * this.ratio / 2) + view.scrollTop * this.ratio,
+    ];
     const starts = isNative && !this.isNative;
     this.isNative = isNative;
     this.view.toggleAttribute('data-native', isNative);
-    // One sensor pixel on one pixel of the screen, whatever the system scales.
-    const scale = window.devicePixelRatio;
-    this.canvas.style.width = isNative ? `${this.width / scale}px` : '';
-    this.canvas.style.height = isNative ? `${this.height / scale}px` : '';
-    if (starts) this.place();
+    this.canvas.style.width = isNative ? `${this.width / ratio}px` : '';
+    this.canvas.style.height = isNative ? `${this.height / ratio}px` : '';
+    if (isNative && this.ratio !== ratio) {
+      this.ratio = ratio; // Image pixels per CSS pixel, independent of bitmap size.
+      this.offset = null;
+    }
+    if (center) this.center(...center);
+    else if (starts || zooming) this.place();
+  }
+
+  center(x, y) {
+    this.offset = [x / this.ratio - this.view.clientWidth / 2, y / this.ratio - this.view.clientHeight / 2];
+    this.place();
   }
 
   /** Shows the same part of the image as before, or at first its middle. */
