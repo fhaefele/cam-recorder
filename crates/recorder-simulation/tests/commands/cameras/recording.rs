@@ -1016,10 +1016,18 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
         let child = rig.start();
         rig.wait_on_board(|board| board.has_begun(Step::Open));
         signal(&child, Signal::INT);
-        assert_eq!(end_of(child).code(), Some(130));
+        let (exit, code, error_type) = if fail {
+            (3, "hardware_unavailable", "hardware")
+        } else {
+            (130, "interrupted", "interrupted")
+        };
+        assert_eq!(end_of(child).code(), Some(exit));
+        let shown = lines(rig.output("stdout").as_bytes());
+        let last = shown.last().unwrap();
+        assert_eq!(last["code"], code, "{last}");
         let log = rig.log();
         let failure = one(&log, "failure");
-        assert_eq!(failure["error_type"], "interrupted");
+        assert_eq!(failure["error_type"], error_type);
         let report = rig.inspect();
         assert_eq!(report["outcome"], "explained", "{report}");
         let warnings = report["warnings"].to_string();
@@ -1030,6 +1038,10 @@ fn an_interrupted_open_logs_the_cleanup_even_when_it_failed() {
         assert!(!warnings.contains("never opened"), "{warnings}");
         let end = one(&log, "shutdown-complete");
         if fail {
+            assert!(
+                last["message"].as_str().unwrap().contains("cleanup failed"),
+                "{last}"
+            );
             assert_eq!(end["acknowledgement_output"], "unknown");
             assert!(end["frame_triggers_stopped"].is_null());
             assert!(

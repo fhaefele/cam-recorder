@@ -11,8 +11,8 @@ use crate::{
     check::compare,
     hardware::{problem, unknown_outputs},
 };
-use cam_recorder_camera_protocol::{OpenRequest, Opened};
-use cam_recorder_camera_supervisor::{CameraProcess, Event, Outputs, Supervisor};
+use cam_recorder_camera_protocol::{ExitReason, OpenRequest, Opened};
+use cam_recorder_camera_supervisor::{CameraProcess, End, Event, Exit, Outputs, Supervisor};
 use cam_recorder_config::{KeyboardBinding, LoadedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
@@ -176,18 +176,20 @@ pub(crate) fn record(
                 log.status.camera_output(&end.output.text, true);
                 warning = problem(end);
                 if let Some(reason) = &end.exit_error {
-                    if !error.reason.is_empty() {
-                        error.reason.push_str("; ");
-                    }
-                    error.reason.push_str(reason);
+                    startup_hardware_failure(&mut error, reason);
                 }
-                if let Some(failure) = end
+                if let Some(EventBody::CleanupFailure(failure)) = end
                     .report
                     .as_ref()
                     .ok()
                     .and_then(super::log::release_failure)
                 {
-                    log.emit(failure);
+                    let reason = format!(
+                        "could not release the board during cleanup: {}",
+                        failure.message
+                    );
+                    startup_hardware_failure(&mut error, &reason);
+                    log.emit(EventBody::CleanupFailure(failure));
                 }
                 outputs = if end.outputs_are_safe() {
                     Outputs::Safe
@@ -197,7 +199,7 @@ pub(crate) fn record(
             }
             if outputs == Outputs::Unknown {
                 let message = warning.unwrap_or_else(unknown_outputs);
-                error.reason = format!("{message}. {}", error.reason);
+                startup_hardware_failure(&mut error, &message);
                 log.emit(unsafe_outputs(message));
             }
             log.failed(&error);
@@ -229,6 +231,85 @@ pub(crate) fn record(
         status.warning(&failure.message);
     }
     finished
+}
+
+/// Keep the reason for stopping, but a failed hardware operation is no
+/// longer a routine cancellation.
+fn startup_hardware_failure(error: &mut RecordError, reason: &str) {
+    if error.problem == RecordProblem::Interrupted {
+        error.reason = cam_recorder_events::Failure::from(error.clone()).to_string();
+        error.problem = RecordProblem::Hardware;
+    }
+    if error.reason.is_empty() {
+        error.reason.push_str(reason);
+    } else {
+        error.reason = format!("{reason}; {}", error.reason);
+    }
+}
+
+fn interrupted_end(error: &mut RecordError, end: &End, aborted: bool) {
+    if error.problem != RecordProblem::Interrupted {
+        return;
+    }
+    // A stop can win the race with a reply that was already in the socket.
+    for event in &end.events {
+        if let Event::Opened(Err(reason)) = event {
+            startup_hardware_failure(error, &reason.to_string());
+        }
+    }
+    if let Some(EventBody::CleanupFailure(failure)) =
+        end.release.as_ref().and_then(super::log::close_failure)
+    {
+        startup_hardware_failure(error, &failure.message);
+    }
+    // An unanswered open is deliberately killed. Its separate cleanup
+    // determines whether cancellation succeeded.
+    if aborted && end.exit == Exit::Signal(rustix::process::Signal::KILL.as_raw()) {
+        return;
+    }
+    if let Some(failure) = &end.failure {
+        startup_hardware_failure(error, &failure.to_string());
+    }
+    if end.exit != Exit::Reason(ExitReason::Finished) {
+        startup_hardware_failure(error, &end.exit.to_string());
+    }
+}
+
+#[test]
+fn interrupting_startup_keeps_a_queued_open_error_or_failed_close() {
+    use cam_recorder_camera_protocol::{CameraError, ReleaseReport};
+    let cancellation = || RecordError::new(RecordProblem::Interrupted, "");
+    let mut end = End {
+        launch: Default::default(),
+        failure: None,
+        exit: Exit::Signal(rustix::process::Signal::KILL.as_raw()),
+        outputs: Outputs::Unknown,
+        release: None,
+        events: Vec::new(),
+        pool: None,
+        output: Default::default(),
+    };
+    let mut error = cancellation();
+    interrupted_end(&mut error, &end, true);
+    assert_eq!(error.problem, RecordProblem::Interrupted);
+    end.events
+        .push(Event::Opened(Err(CameraError::failed("open failed"))));
+    interrupted_end(&mut error, &end, true);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+    assert!(error.reason.contains("open failed"));
+
+    let mut error = cancellation();
+    end.events.clear();
+    end.exit = Exit::Reason(ExitReason::Finished);
+    end.outputs = Outputs::Safe;
+    end.release = Some(ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Err(CameraError::failed("still held")),
+    });
+    interrupted_end(&mut error, &end, false);
+    assert_eq!(error.problem, RecordProblem::Hardware);
+    assert!(error.reason.contains("still held"));
 }
 
 #[test]
@@ -315,14 +396,19 @@ fn capture(
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
     let opened = match wait_for_cameras(&mut process, controls) {
         Ok(opened) => opened,
-        Err(error) => {
-            // An unanswered open can wait for the full driver timeout. Dropping
-            // the process kills it and the supervisor starts a cleanup instead.
-            if error.problem == RecordProblem::Interrupted {
-                log.status.camera_output(&process.output().text, false);
+        Err(mut error) => {
+            // Abort an unanswered open without waiting for its full driver timeout.
+            let end = if error.problem == RecordProblem::Interrupted {
+                let end = process.abort();
+                interrupted_end(&mut error, &end, true);
+                end
             } else {
-                let end = process.finish();
-                *outputs = end.outputs;
+                process.finish()
+            };
+            *outputs = end.outputs;
+            if error.problem == RecordProblem::Interrupted {
+                log.status.camera_output(&end.output.text, false);
+            } else {
                 log.end(&end, true);
             }
             return Err(error);
@@ -346,9 +432,10 @@ fn capture(
         settings,
     } = match ready {
         Ok(ready) => ready,
-        Err(error) => {
+        Err(mut error) => {
             let end = process.finish();
             *outputs = end.outputs;
+            interrupted_end(&mut error, &end, false);
             log.end(&end, error.problem != RecordProblem::Interrupted);
             return Err(error);
         }
