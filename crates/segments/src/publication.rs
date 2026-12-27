@@ -55,8 +55,9 @@ impl Slot {
 /// is no other source of one than
 /// [`Selector::clear_for_publication`](crate::Selector::clear_for_publication),
 /// so the question cannot be forgotten. It counts only for the segment with the same
-/// [`HandoffId`], because the numbers of recordings begin anew in every session. Use it at once, because it says what was
-/// known when it was given.
+/// [`HandoffId`], because the numbers of recordings begin anew in every session.
+///
+/// Use it at once, because it says what was known when it was given.
 #[derive(Debug)]
 #[must_use = "it holds the slot of the segment"]
 pub struct Clearance {
