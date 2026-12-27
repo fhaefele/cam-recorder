@@ -45,7 +45,8 @@ pub struct CameraAction {
 }
 
 /// Work that a fault of the cameras does not end. Its result must always be reported,
-/// also a failure, because nothing else can go on before.
+/// also a failure, because nothing else can go on before. For the session file,
+/// [`file_overdue`](crate::Tuning::file_overdue) lets the operator go on earlier.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use = "an action that is not done keeps tuning busy"]
 pub struct LastingAction {

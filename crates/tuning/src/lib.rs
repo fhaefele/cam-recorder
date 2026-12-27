@@ -34,7 +34,7 @@
 //! - Do every [`Action`] and report its end with the method that its task names.
 //! - After a fault of the cameras, give up the open [`CameraAction`] and never report it.
 //!   A [`LastingAction`] always has to be reported, also if it failed. Otherwise every
-//!   later command is refused.
+//!   later command is refused. Only one for the session file can be late, see below.
 //! - Report [`NotStarted`] only if nothing at all was stopped or written. After the first
 //!   change there is always a [`Trial`], if need be [`Trial::unknown`]. Report
 //!   [`NoReport::NotSet`] only for a camera to which nothing was written. If that is not
