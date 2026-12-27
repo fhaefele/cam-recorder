@@ -531,6 +531,12 @@ fn a_camera_program_whose_sdk_is_gone_is_built_again() {
     // Starting another program could cost a recording images.
     let recorder = running::Recorder::start(&online.scene.active(), true);
     assert!(matches!(state(), (Ok(_), false)));
+    // So a repair cannot say that everything is in order.
+    let is_told = |text: &String| text.contains("was not checked, because one of them runs");
+    let plan = installation.plan_repair().unwrap();
+    assert!(plan.iter().any(is_told), "{plan:?}");
+    let notes = installation.repair().unwrap().notes;
+    assert!(notes.len() == 1 && is_told(&notes[0]), "{notes:?}");
     drop(recorder);
 
     installation.repair().unwrap();

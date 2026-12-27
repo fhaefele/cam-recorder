@@ -785,11 +785,14 @@ impl Installation {
         let name = self.version_to_repair(active)?;
         let settings = self.usable_settings()?;
         let mut change = match self.inspect(&name, &Options::default(), &settings) {
-            Ok(manifest) => {
+            Ok((manifest, is_asked)) => {
                 let missing = self.switch(&name, !is_active, &manifest, &settings)?;
                 let mut notes: Vec<_> = missing.iter().map(|path| is_back(path)).collect();
                 if !is_active {
                     notes.push("this version is active again".to_owned());
+                }
+                if !is_asked {
+                    notes.push(NOT_ASKED.to_owned());
                 }
                 Change {
                     active: Some(name),
@@ -1200,6 +1203,10 @@ impl Installation {
         }
     }
 }
+
+/// What a repair says instead of that everything is in order.
+const NOT_ASKED: &str = "the files are intact, but whether the programs work was not checked, \
+                         because one of them runs. Repair again when it has ended";
 
 /// The version that a person means, who can also give the name of its tag.
 fn number(version: &str) -> &str {

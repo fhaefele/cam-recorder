@@ -187,17 +187,18 @@ impl Installation {
     }
 
     /// The manifest of an installed version, or what is wrong with it. It must be
-    /// intact and have the camera program that is wanted.
+    /// intact and have the camera program that is wanted. The second result is that of
+    /// [`Self::examine`].
     pub(super) fn inspect(
         &self,
         name: &str,
         options: &Options,
         settings: &Settings,
-    ) -> Result<Manifest, String> {
-        let (manifest, _) = self.examine(name).map_err(|error| error.to_string())?;
+    ) -> Result<(Manifest, bool), String> {
+        let (manifest, is_asked) = self.examine(name).map_err(|error| error.to_string())?;
         match self.wrong_camera_program(&manifest, options, settings) {
             Some(problem) => Err(problem),
-            None => Ok(manifest),
+            None => Ok((manifest, is_asked)),
         }
     }
 

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::{
-    Cameras, Installation, Options, PATIENCE, Source, changed_block,
+    Cameras, Installation, NOT_ASKED, Options, PATIENCE, Source, changed_block,
     decision::{Decision, Wanted, older_note},
 };
 use crate::{
@@ -167,10 +167,13 @@ impl Installation {
         let settings = self.usable_settings()?;
         let mut plan = Vec::new();
         match self.inspect(&name, &Options::default(), &settings) {
-            Ok(manifest) => {
+            Ok((manifest, is_asked)) => {
                 plan.extend(plan_commands(&self.commands(&settings), &manifest)?);
                 if !is_active {
                     plan.push(format!("make version {name} active again"));
+                }
+                if !is_asked {
+                    plan.push(format!("say that {NOT_ASKED}"));
                 }
             }
             Err(problem) => {
