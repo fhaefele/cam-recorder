@@ -94,6 +94,51 @@ fn files_come_before_the_directory_and_nothing_is_listed_twice() {
     assert_eq!(browser.recording()["label"], "clip10.h5");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_watched_link_does_not_take_the_command_line_path_or_its_session_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let watched = directory.path().join("watched");
+    fs::create_dir(&watched).unwrap();
+    let path = directory.path().join("original.h5");
+    let recording = Recording::simple(1);
+    recording.write(&path);
+    let browser = Browser::open(Sources {
+        files: vec![path.clone()],
+        directory: Some(Directory {
+            path: watched.clone(),
+            recursive: false,
+        }),
+        watch: true,
+    })
+    .unwrap();
+    let id = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let link = watched.join("link.h5");
+    fs::hard_link(&path, &link).unwrap();
+    Recording::simple(3).write(&watched.join("other.h5"));
+    wait_until("the directory was read", || {
+        !browser.ids("other.h5").is_empty()
+    });
+    assert_eq!(browser.ids("original.h5"), std::slice::from_ref(&id));
+    assert!(browser.ids("link.h5").is_empty());
+    fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    assert_eq!(browser.select(&id).unwrap()["alignment"], "timestamps");
+
+    fs::remove_file(&path).unwrap();
+    wait_until("the recording moved", || {
+        browser.ids("link.h5") == std::slice::from_ref(&id)
+    });
+    Recording::simple(2).write(&path);
+    wait_until("the old path is checked again", || {
+        !browser.ids("original.h5").is_empty()
+    });
+    assert_eq!(shade(&browser, &id), Ok(1));
+    assert_eq!(shade(&browser, &browser.ids("original.h5")[0]), Ok(2));
+}
+
 /// Opening all recordings of a large directory would take long.
 #[test]
 fn only_the_first_recordings_are_searched_for_one_that_can_be_aligned() {
@@ -257,6 +302,28 @@ fn a_recording_that_is_overwritten_while_it_is_open_is_not_shown_any_more() {
     assert_eq!(shade(&browser, &browser.ids("a.h5")[0]), Ok(2));
 }
 
+#[test]
+fn overwriting_the_selection_leaves_no_default_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    Recording::simple(1).write(&path);
+    let browser = Browser::of_files(&[&path]);
+    let old = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    overwrite(&path, 2);
+    assert!(browser.recording().is_null());
+    assert!(browser.recording().is_null());
+    assert!(browser.select(&old).is_err());
+    let new = &browser.ids("a.h5")[0];
+    assert_eq!(shade(&browser, new), Ok(2));
+    browser.select(new).unwrap();
+    fs::write(&path, "partial copy").unwrap();
+    assert!(browser.recording().is_null());
+}
+
 /// The images of camera 2 belong to other pulses then, and nothing else shows it.
 #[cfg(unix)]
 #[test]
@@ -304,6 +371,33 @@ fn a_recording_that_contradicts_itself_since_is_another_one() {
     let new = browser.ids("a.h5").remove(0);
     assert_ne!(new, old);
     assert!(browser.frame(&new, 1, "timestamps").is_err());
+}
+
+#[test]
+fn keeping_a_clip_open_cannot_give_it_another_recordings_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["a.h5", "b.h5"].map(|name| directory.path().join(name));
+    Recording::simple(1).write_with_log(&paths[0]);
+    Recording::simple(2).write(&paths[1]);
+    let open = |files| {
+        Collection::open(Sources {
+            files,
+            ..Sources::default()
+        })
+        .unwrap()
+    };
+    let collection = open(paths.to_vec());
+    let first = collection.selected().unwrap();
+    let second = collection.overview().recordings[1].id;
+    let wrong = collection.clip(first).unwrap();
+    collection.keep_open(second, &wrong);
+
+    let other = open(vec![paths[1].clone(), paths[0].clone()]);
+    collection.keep_open(second, &other.clip(second).unwrap());
+    let browser = Browser {
+        player: cam_recorder_playback::Player::new(collection),
+    };
+    assert_eq!(shade(&browser, &second.0.to_string()), Ok(2));
 }
 
 /// The log arrives while a request that opened the recording before still works.
@@ -505,6 +599,179 @@ fn a_closed_recording_that_is_overwritten_loses_its_id() {
     let new = browser.ids("d.h5").remove(0);
     assert_ne!(new, ids[1]);
     assert_eq!(shade(&browser, &new), Ok(9));
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_over_an_open_recording_lists_the_moved_file_once() {
+    for (from, to) in [("a.h5", "b.h5"), ("b.h5", "a.h5")] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        Recording::simple(1).write(&path(from));
+        Recording::simple(2).write(&path(to));
+        let browser = Browser::watching(directory.path());
+        let moved = browser.ids(from).remove(0);
+        let replaced = browser.ids(to).remove(0);
+        assert_eq!(shade(&browser, &moved), Ok(1));
+        assert_eq!(shade(&browser, &replaced), Ok(2));
+
+        fs::rename(path(from), path(to)).unwrap();
+        wait_until("the move is noticed", || browser.ids(to).contains(&moved));
+        let names = browser.names();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names.iter().filter(|(_, state)| state == "gone").count(), 1);
+        assert_eq!(shade(&browser, &moved), Ok(1));
+        assert_eq!(shade(&browser, &replaced), Ok(2));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_over_a_file_that_never_opened_lists_the_recording_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    Recording::simple(1).write(&path("a.h5"));
+    fs::write(path("b.h5"), "partial copy").unwrap();
+    let browser = Browser::watching(directory.path());
+    let moved = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(browser.names()[1].1, "failed");
+
+    fs::rename(path("a.h5"), path("b.h5")).unwrap();
+    wait_until("the move is noticed", || {
+        browser.ids("b.h5").contains(&moved)
+    });
+    assert_eq!(browser.ids("b.h5"), std::slice::from_ref(&moved));
+    assert_eq!(shade(&browser, &moved), Ok(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn choosing_the_replaced_file_before_the_search_does_not_list_the_moved_file_twice() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for (shade, name) in [(1, "a.h5"), (2, "b.h5"), (3, "c.h5")] {
+        Recording::simple(shade).write(&path(name));
+    }
+    let browser = Browser::watching(directory.path());
+    Recording::simple(4).write(&path("d.h5"));
+    wait_until("the directory was read", || !browser.ids("d.h5").is_empty());
+    let id = |name| browser.ids(name).remove(0);
+    let moved = id("a.h5");
+    let replaced = id("b.h5");
+    // Close both recordings.
+    for name in ["c.h5", "d.h5"] {
+        browser.select(&id(name)).unwrap();
+    }
+
+    fs::rename(path("a.h5"), path("b.h5")).unwrap();
+    assert!(browser.select(&replaced).is_err());
+    wait_until("the move is noticed", || {
+        browser.ids("b.h5").contains(&moved)
+    });
+    assert_eq!(browser.ids("b.h5"), std::slice::from_ref(&moved));
+    assert_eq!(shade(&browser, &moved), Ok(1));
+}
+
+#[test]
+fn deleting_the_overwritten_selection_leaves_no_default_recording() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("a.h5");
+    Recording::simple(1).write(&path);
+    let browser = Browser::watching(directory.path());
+    let id = browser.ids("a.h5").remove(0);
+    fs::write(&path, "partial copy").unwrap();
+    fs::remove_file(&path).unwrap();
+    // This closes the file before the search.
+    assert!(shade(&browser, &id).is_err());
+    wait_until("the deletion is noticed", || browser.names().is_empty());
+    assert!(browser.recording().is_null());
+}
+
+#[test]
+fn a_replaced_recording_keeps_its_place_in_the_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    for (shade, name) in [(1, "a.h5"), (2, "b.h5"), (3, "c.h5")] {
+        Recording::simple(shade).write(&path(name));
+    }
+    let browser = Browser::watching(directory.path());
+    let old = browser.ids("b.h5").remove(0);
+    replace(&path("b.h5"), 7);
+    wait_until("the replacement is listed", || {
+        browser.ids("b.h5").iter().any(|id| *id != old)
+    });
+    let names: Vec<_> = browser
+        .names()
+        .into_iter()
+        .filter(|(_, state)| state != "gone")
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["a.h5", "b.h5", "c.h5"]);
+    assert_eq!(shade(&browser, browser.ids("b.h5").last().unwrap()), Ok(7));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_recording_can_have_the_file_number_of_a_deleted_one() {
+    reused_file_number("new.h5");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_can_have_the_file_number_of_a_deleted_one() {
+    reused_file_number("b.h5");
+}
+
+#[cfg(unix)]
+fn reused_file_number(name: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name);
+    let named = path("named.h5");
+    for (shade, name) in [(1, "named.h5"), (2, "b.h5"), (3, "c.h5"), (4, "d.h5")] {
+        Recording::simple(shade).write(&path(name));
+    }
+    let browser = Browser::open(Sources {
+        files: vec![named.clone()],
+        directory: Some(Directory {
+            path: directory.path().into(),
+            recursive: false,
+        }),
+        watch: true,
+    })
+    .unwrap();
+    for other in ["c.h5", "d.h5"] {
+        browser.select(&browser.ids(other)[0]).unwrap();
+    }
+    // Keep the inode for the next file instead of relying on the file system
+    // to hand out the same number again.
+    let next = path("next.incomplete.h5");
+    fs::hard_link(&named, &next).unwrap();
+    fs::remove_file(&named).unwrap();
+    wait_until("the named file is missing", || {
+        browser.names()[0].1 == "failed"
+    });
+    Recording::simple(5).write(&path("source"));
+    fs::write(&next, fs::read(path("source")).unwrap()).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&next)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let before = browser.ids(name);
+    fs::rename(next, path(name)).unwrap();
+    wait_until("the finished recording is ready", || {
+        browser.ids(name) != before
+            && browser
+                .names()
+                .contains(&(name.to_owned(), "ready".to_owned()))
+    });
+    let ids = browser.ids(name);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(shade(&browser, &ids[0]), Ok(5));
 }
 
 /// Nothing but the name in the list changes, for nobody who looks at it.
