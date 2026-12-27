@@ -161,6 +161,7 @@ fn from_cameras() -> Vec<FromCameras> {
             missing: vec!["left".to_owned(), "right".to_owned()],
         })),
         FromCameras::PoolTaken { handover: 32 },
+        FromCameras::Started(Err(CameraError::UnsettledBaseline)),
         FromCameras::Started(Ok(CaptureStart {
             boundaries: boundaries(),
             has_first_images: true,

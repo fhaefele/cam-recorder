@@ -42,9 +42,6 @@ enum Phase {
     Running,
     /// It was asked to stop and has not answered.
     Stopping,
-    /// The counts from before the first pulse were of no use, so the capture is stopped to
-    /// start another one.
-    Restarting,
     /// The counts of the end were judged. Nothing more is taken.
     Ended,
 }
@@ -185,10 +182,7 @@ impl Capture {
 
     /// Whether pulses come or are about to, and nobody has asked for their end.
     pub fn is_wanted(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Starting | Phase::Running | Phase::Restarting
-        )
+        matches!(self.phase, Phase::Starting | Phase::Running)
     }
 
     pub fn has_ended(&self) -> bool {
@@ -197,6 +191,17 @@ impl Capture {
 
     pub fn is_lost(&self) -> bool {
         self.lost.is_some()
+    }
+
+    /// Only counter reports can precede a start that failed without an image or pulse.
+    fn can_retry(&self) -> bool {
+        self.phase == Phase::Starting
+            && self.id == CaptureId(1)
+            && !self.is_lost()
+            && self
+                .early
+                .iter()
+                .all(|event| matches!(event, CameraEvent::Counters(_)))
     }
 
     pub fn watches_input(&self) -> bool {
@@ -257,7 +262,7 @@ impl Core {
                 self.capture.phase = Phase::Stopping;
                 self.order_stop();
             }
-            Phase::Stopping | Phase::Restarting | Phase::Ended => {}
+            Phase::Stopping | Phase::Ended => {}
         }
     }
 
@@ -316,8 +321,26 @@ impl Core {
     fn started(&mut self, result: Result<CaptureStart, CameraError>) {
         let start = match result {
             Ok(start) => start,
+            Err(error @ CameraError::UnsettledBaseline)
+                if !self.is_closed && self.capture.can_retry() =>
+            {
+                // Only this answer confirms that acquisition already stopped without
+                // an image. Start afresh, including the counters and the front input.
+                self.notices.push(format!(
+                    "The cameras were started a second time, because {error}."
+                ));
+                let settings = self.plan.revision.settings();
+                self.capture = Capture::new(CaptureId(2), &self.cameras, settings, self.now);
+                self.start_capture();
+                return;
+            }
             Err(error) => {
                 self.capture.early.clear();
+                if self.capture.phase == Phase::Stopping && error == CameraError::UnsettledBaseline
+                {
+                    // The stop was requested while the counts were still being read.
+                    return;
+                }
                 // Otherwise the answer to the stop follows.
                 if self.capture.phase == Phase::Starting {
                     self.capture.phase = Phase::Ended;
@@ -331,20 +354,11 @@ impl Core {
         };
         if let Err(reason) = self.begin_selection(&start.boundaries) {
             self.capture.early.clear();
-            match self.capture.phase {
-                // Nothing was accepted, so nothing needs the counts.
-                Phase::Stopping => {}
-                _ if self.capture.id == CaptureId(1) => {
-                    self.capture.phase = Phase::Restarting;
-                    self.order_stop();
-                    self.notices.push(format!(
-                        "The cameras were started a second time, because {reason}."
-                    ));
-                }
-                _ => self.fail(
+            if self.capture.phase != Phase::Stopping {
+                self.fail(
                     ErrorType::Acquisition,
                     format!("No recording could be proven to be complete, because {reason}."),
-                ),
+                );
             }
             return;
         }

@@ -191,10 +191,18 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
                    to the cameras did not return in time";
     for (incidents, late, expected) in [
         (vec![], wait(60, ms(700)), None),
-        (vec![stray], take, Some(arrives)),
-        (vec![], wait(60, ms(2500)), Some(unknown)),
+        (vec![stray], take, Some(CameraError::failed(arrives))),
+        (
+            vec![],
+            wait(60, ms(2500)),
+            Some(CameraError::failed(unknown)),
+        ),
         // Already the first readings do not become complete.
-        (vec![], wait(0, ms(2500)), Some(unknown)),
+        (
+            vec![],
+            wait(0, ms(2500)),
+            Some(CameraError::UnsettledBaseline),
+        ),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
@@ -210,8 +218,7 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
                 other => panic!("unexpected {other:?}"),
             }
         };
-        let error = error.map(|error| error.to_string());
-        assert_eq!(error.as_deref(), expected);
+        assert_eq!(error, expected);
         let has_pulses = bench.board().log.contains(&"pulses on".to_owned());
         assert_eq!(has_pulses, expected.is_none());
         close(recorder);

@@ -34,7 +34,7 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 const PULSES_WITHOUT_WRAP: f64 = 65_000.0;
 const COUNTER_INTERVAL: Duration = Duration::from_secs(1);
 /// Why the pulses do not start if the cameras are too slow to tell that no image comes.
-pub const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive before the pulses, \
+const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive before the pulses, \
      because a call to the cameras did not return in time";
 /// How long a start waits at most for the first images.
 const FIRST_IMAGES_LIMIT: Duration = Duration::from_secs(1);
@@ -286,7 +286,7 @@ impl<C: Cameras> Capture<C> {
 
     /// Reads the counts until two readings agree and no image can be on its way, and at
     /// most until `limit` has passed or the process has to end. The pulses must be stopped.
-    pub fn boundaries(&self, limit: Duration) -> QuietBoundaries {
+    fn boundaries(&self, limit: Duration) -> QuietBoundaries {
         let stopped = Instant::now();
         let give_up = stopped + limit;
         let mut earlier = self.read_counts();
@@ -319,12 +319,57 @@ impl<C: Cameras> Capture<C> {
         self.context.read_counts(false, || self.has_call_returned())
     }
 
+    /// Only an image call that returned late and empty permits a fresh start. The
+    /// caller still has to stop acquisition before it can report that to the recorder.
+    pub fn baseline(&mut self, limit: Duration) -> Result<QuietBoundaries, CameraError> {
+        let boundaries = self.boundaries(limit.max(2 * self.context.quiet));
+        self.check()?;
+        let unexpected =
+            || CameraError::failed("images or pulses arrive although the generator is stopped");
+        if boundaries.settled() {
+            // An image may have come while the pulses were counted.
+            if self.has_image(limit)? {
+                return Err(unexpected());
+            }
+            return Ok(boundaries);
+        }
+        if let Some(error) = boundaries.failure() {
+            return Err(error.clone());
+        }
+        let Some(earlier) = &boundaries.earlier else {
+            return Err(CameraError::failed(IMAGES_UNKNOWN));
+        };
+        let has_image = |camera: &Deliveries| camera.received > 0 || camera.queued != Ok(0);
+        if boundaries.is_complete
+            || !boundaries.is_none_on_its_way
+            || earlier != &boundaries.later
+            || earlier.cameras.values().any(has_image)
+        {
+            return Err(unexpected());
+        }
+        // The outstanding call could still hold an image or fail. Join it and
+        // check the driver again while the acquisition is still open.
+        self.context.shared.outputs.turn_off(Output::Pulses)?;
+        self.end_delivery();
+        if self.has_image(Duration::ZERO)?
+            || earlier.pulse_count != Ok(self.context.cameras.pulse_count()?)
+        {
+            return Err(unexpected());
+        }
+        for &camera in &self.context.names {
+            if self.context.cameras.lost_images(camera)? != 0 {
+                return Err(unexpected());
+            }
+        }
+        Err(CameraError::UnsettledBaseline)
+    }
+
     /// Whether an image has come. The boundaries read the pulses last, which can take long, and
     /// do not have an image that comes meanwhile.
     ///
     /// A call that has not returned yet may have one. That proves nothing on a busy computer,
     /// so this asks again until it is known, and fails only after `limit`.
-    pub fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
+    fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
         let give_up = Instant::now() + limit;
         loop {
             self.check()?;
@@ -440,7 +485,7 @@ impl<C: Cameras> Capture<C> {
     }
 
     /// Fails if the capture has failed.
-    pub fn check(&self) -> Result<(), CameraError> {
+    fn check(&self) -> Result<(), CameraError> {
         match &*self.context.phase() {
             Phase::Failed(error) => Err(error.clone()),
             Phase::Starting | Phase::Started | Phase::Reported => Ok(()),
@@ -485,13 +530,17 @@ impl<C: Cameras> Capture<C> {
     /// Ends the capture. Afterwards no image is held, nothing writes to the pool, and
     /// nothing is reported.
     pub fn end(&mut self) {
+        self.end_delivery();
+        self.wait_for_observers(Instant::now() + ENDING_TIME);
+        self.context.sent().is_final = true;
+    }
+
+    fn end_delivery(&mut self) {
         self.ask_to_end();
         if let Some(delivery) = self.delivery.take() {
             // A panic has raised the alarm already.
             let _ = delivery.join();
         }
-        self.wait_for_observers(Instant::now() + ENDING_TIME);
-        self.context.sent().is_final = true;
     }
 }
 

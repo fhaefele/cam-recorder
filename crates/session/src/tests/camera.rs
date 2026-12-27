@@ -315,7 +315,18 @@ impl Cameras {
         match order {
             CameraOrder::Start(start) => self.start(start, now),
             CameraOrder::Stop(_) => {
-                let running = self.running.as_mut().expect("nothing to stop");
+                let Some(running) = self.running.as_mut() else {
+                    // The start failed before the stop reached the camera process.
+                    assert!(
+                        self.messages
+                            .iter()
+                            .any(|(_, event)| matches!(event, CameraEvent::Started(Err(_)))),
+                        "nothing to stop"
+                    );
+                    let error = CameraError::NotPossibleNow("no capture is running".into());
+                    self.send(now, CameraEvent::Stopped(Err(error)));
+                    return Ok(());
+                };
                 assert!(running.stopped.is_none(), "stopped twice");
                 running.stopped = Some(now + MS / 10);
             }
@@ -351,6 +362,12 @@ impl Cameras {
         self.first_group = self.groups.len();
         self.starts += 1;
         self.send_report(now + MS, None);
+        if self.troubles.iter().any(|trouble| {
+            matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
+        }) {
+            self.send(first_pulse, CameraEvent::Started(Err(CameraError::UnsettledBaseline)));
+            return;
+        }
         self.running = Some(Running {
             first_pulse,
             made: 0,
@@ -555,11 +572,8 @@ impl Cameras {
 
     fn start_answered(&mut self, running: &mut Running, at: u64) {
         if !std::mem::replace(&mut running.is_started, true) {
-            let is_final = !self.troubles.iter().any(|trouble| {
-                matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
-            });
             let start = CaptureStart {
-                boundaries: self.boundaries(COUNT_BEFORE, &vec![0; self.names.len()], is_final),
+                boundaries: self.boundaries(COUNT_BEFORE, &vec![0; self.names.len()], true),
                 has_first_images: true,
             };
             self.send(at, CameraEvent::Started(Ok(start)));

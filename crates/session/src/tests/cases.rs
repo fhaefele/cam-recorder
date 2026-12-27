@@ -68,6 +68,14 @@ fn counts_that_are_not_final_before_the_first_pulse_cost_one_more_start() {
     let done = play(&story(2));
     assert!(done.outcome.problem.is_some());
     assert_eq!(done.outcome.summary.accepted(), 0);
+
+    let done = play(&Story {
+        stop_ms: 5,
+        ..story(1)
+    });
+    assert_eq!(done.outcome.problem, None);
+    assert!(done.outcome.notices.is_empty());
+    assert_eq!(done.outcome.summary.accepted(), 0);
 }
 
 /// Case d of the second review of #41, for the name of a file.

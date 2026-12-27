@@ -752,6 +752,10 @@ pub enum CameraError {
     /// The request does not fit the state of the camera process.
     NotPossibleNow(String),
     Failed(String),
+    /// Only in [`FromCameras::Started`]. The initial counts were incomplete when time
+    /// ran out. No image or pulse came, the triggers are off and acquisition has stopped.
+    /// The recorder may request a fresh capture.
+    UnsettledBaseline,
 }
 
 impl CameraError {
@@ -786,6 +790,7 @@ impl fmt::Display for CameraError {
                 )
             }
             Self::NotPossibleNow(text) | Self::Failed(text) => f.write_str(text),
+            Self::UnsettledBaseline => f.write_str("the initial counts did not settle in time"),
         }
     }
 }
@@ -961,4 +966,5 @@ wire_enum!(CameraError {
     2 => SettingDiffers { camera, setting, requested, actual },
     3 => NotPossibleNow(text),
     4 => Failed(text),
+    5 => UnsettledBaseline,
 });

@@ -56,6 +56,124 @@ fn fails(setup: Setup) -> Done {
     done
 }
 
+/// Keep the first call in the driver past the one second limit for the baseline.
+fn delayed_image_call() -> PlannedFault {
+    let step = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
+    PlannedFault::new(step, Fault::Slow(Duration::from_millis(1600)))
+}
+
+fn starts(done: &Done) -> usize {
+    done.board
+        .log
+        .iter()
+        .filter(|line| *line == "begin StartAcquisition")
+        .count()
+}
+
+#[test]
+fn an_unsettled_baseline_gets_one_fresh_acquisition_after_a_verified_stop() {
+    let done = Setup {
+        faults: vec![delayed_image_call().times(1)],
+        ..Setup::default()
+    }
+    .run(|operator| {
+        operator.record();
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    assert_eq!(starts(&done), 2);
+    let calls = done.board.log.iter().map(String::as_str);
+    let calls = calls
+        .filter(|line| {
+            matches!(
+                *line,
+                "begin StartAcquisition" | "begin StopAcquisition" | "pulses off" | "pulses on"
+            )
+        })
+        .skip_while(|line| *line != "begin StartAcquisition");
+    assert_eq!(
+        calls.take(5).collect::<Vec<_>>(),
+        [
+            "begin StartAcquisition",
+            "pulses off",
+            "begin StopAcquisition",
+            "begin StartAcquisition",
+            "pulses on",
+        ]
+    );
+}
+
+fn refused_start(setup: Setup) -> Done {
+    let done = setup.run(|operator| {
+        let event = operator.wait_until("armed or stopped", |body| match body {
+            EventBody::Lifecycle(event) => event.state.as_str() == "armed",
+            EventBody::AcquisitionStopped(_) => true,
+            _ => false,
+        });
+        if matches!(event.body, EventBody::Lifecycle(_)) {
+            operator.stop(StopCause::CtrlC);
+        }
+    });
+    done.assert_sound();
+    assert!(done.outcome.problem.is_some(), "{}", done.log());
+    assert!(!done.board.has_begun(Step::StartTriggers));
+    done
+}
+
+#[test]
+fn a_second_unsettled_baseline_ends_the_session_without_pulses() {
+    let done = refused_start(Setup {
+        faults: vec![delayed_image_call()],
+        ..Setup::default()
+    });
+    assert_eq!(starts(&done), 2);
+    assert!(
+        done.outcome
+            .problem
+            .unwrap()
+            .message
+            .contains("initial counts")
+    );
+}
+
+#[test]
+fn a_failed_stop_or_stale_image_forbids_another_acquisition() {
+    let refuse = |step| PlannedFault::new(step, Fault::Fail("refused".into()));
+    let stale = Incident::StrayImage {
+        camera: Camera1,
+        after: Duration::ZERO,
+    };
+    let taking = Step::TakeImage {
+        camera: Camera1,
+        pulse: 0,
+    };
+    let late = PlannedFault::new(taking, Fault::Slow(Duration::from_millis(1600)));
+    for (incidents, faults) in [
+        (
+            vec![],
+            vec![delayed_image_call(), refuse(Step::StopTriggers)],
+        ),
+        (
+            vec![],
+            vec![delayed_image_call(), refuse(Step::StopAcquisition)],
+        ),
+        (vec![stale], vec![late]),
+        (vec![], vec![refuse(Step::StartAcquisition)]),
+    ] {
+        let done = refused_start(Setup {
+            incidents,
+            faults,
+            ..Setup::default()
+        });
+        assert_eq!(starts(&done), 1, "{:?}", done.board.log);
+    }
+}
+
 /// Its images come without a gap, so only the comparison with the pulses finds it.
 #[test]
 fn a_camera_that_answers_every_second_pulse_ends_the_session_with_a_clear_message() {
