@@ -51,8 +51,10 @@ const connection = new Connection({
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
-  draw(images, displayVersion) {
+  draw(images, displayVersion, captureRateHz) {
     if (displayVersion < encodingVersion || !stage.draw(images)) return;
+    $('capture-rate').textContent = hasLiveGroup() && Number.isFinite(captureRateHz) && captureRateHz > 0
+      ? captureRateHz.toFixed(1) : '—';
     focus.render();
     display.drawn(displayVersion);
     display.source(stage.selectedCard?.isFresh ? images.find(({name}) => name === stage.selected) : null);
@@ -68,6 +70,7 @@ function applyEncoding({encoding_version: version, low_bandwidth: enabled}) {
   bandwidth.checked = enabled;
   $('bandwidth-status').hidden = !enabled;
   stage.discard();
+  $('capture-rate').textContent = '—';
   display.source(null);
   focus.render();
 }
@@ -130,6 +133,11 @@ function connectionState() {
   return silence > LOST_MS ? 'lost' : silence > LATE_MS ? 'late' : 'connected';
 }
 
+// A group count cannot describe cameras missing from the current view.
+function hasLiveGroup() {
+  return stage.cards.length > 0 && stage.cards.every(card => card.isFresh);
+}
+
 function showState() {
   const link = connectionState();
   if (stage.selected) display.select(stage.selected);
@@ -138,6 +146,8 @@ function showState() {
     : link === 'lost' ? 'disconnected'
     : state?.failure ? 'the preview has stopped' : null;
   stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
+  if (reason || connection.imageProblem || !hasLiveGroup()) $('capture-rate').textContent = '—';
+  $('local-time').textContent = new Date().toTimeString().slice(0, 8);
   if (!stage.selectedCard?.isFresh) display.source(null);
   focus.select(reason);
 

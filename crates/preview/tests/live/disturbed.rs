@@ -69,6 +69,40 @@ fn all_gaps_have(part: &str) -> String {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn operator_status_stays_readable_beside_the_rate_clock_and_jpeg_indicator() {
+    let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut status = crate::recorder::status("writer_busy");
+    status.last_decline = Some("The previous recording is still being published".into());
+    recorder.reporter.report(status);
+    let mut browser = start(&recorder, "?panel=adjustments");
+    browser.resize(810, 800);
+    browser.click("#low-bandwidth");
+    browser.wait_for("!document.querySelector('#bandwidth-status').hidden");
+    browser.wait_for(
+        "document.querySelector('#status').textContent.includes('still being published')",
+    );
+    let visible = "(() => {
+        const bar = document.querySelector('#status-bar');
+        const status = document.querySelector('#status');
+        return !document.querySelector('#adjustments').hidden
+          && bar.scrollWidth <= bar.clientWidth && bar.getBoundingClientRect().right <= innerWidth
+          && status.clientWidth >= 200 && status.scrollWidth <= status.clientWidth
+          && status.scrollHeight <= status.clientHeight
+          && document.querySelector('main').clientHeight >= 400;
+      })()";
+    assert_eq!(browser.run(visible), true);
+
+    browser.run(
+        "window.answer = () => new Response(JSON.stringify({
+            error: 'The recorder refused this connection. Close another live page and try again.'
+         }), {status: 503}); 0",
+    );
+    browser.wait_for("document.querySelector('#status').textContent.includes('try again.')");
+    assert_eq!(browser.run(visible), true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "?layout=large");
@@ -77,6 +111,7 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
         browser.run("window.answer = withHeader(header => header.cameras.shift()); 0");
         browser.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
         assert_eq!(browser.run(&format!("{GAPS}[1]")), "");
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         // The other camera keeps replacing its canvas during the gap.
         browser.run("window.other = document.querySelectorAll('.card canvas')[1]; 0");
         browser.wait_for("!window.other.isConnected");
@@ -106,6 +141,7 @@ fn the_viewing_rate_starts_over_after_a_stale_image() {
     // Keep delivering distinct groups, but the first camera's image is already old.
     browser.run("window.answer = withHeader(header => header.cameras[0].age_ms = 2000); 0");
     browser.wait_for("document.querySelector('.card').hasAttribute('data-stale')");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
     assert_eq!(
         browser.run(&format!("{automatic}.every(button => button.disabled)")),
         true
@@ -159,6 +195,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
             "window.answer = withHeader(header => {{ {change}; }}); 0"
         ));
         browser.wait_for(&all_gaps_have(problem));
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         assert_eq!(browser.run(&link("connected")), true, "{change}");
         assert_eq!(browser.run(SHOWN), shown, "{change}");
         browser.run("window.answer = null");
@@ -170,6 +207,7 @@ fn an_answer_that_contradicts_the_request_is_not_shown() {
             "window.answer = withHeader(header => {{ {change}; }}); 0"
         ));
         browser.wait_for(&link("lost"));
+        assert_eq!(text(&mut browser, "#capture-rate"), "—");
         browser.run("window.answer = null");
         wait_for_images(&mut browser);
     }

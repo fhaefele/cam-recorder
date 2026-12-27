@@ -96,6 +96,7 @@ impl ImageThread {
                 previous = Some(generation);
             }
             let since = group.since;
+            let capture_rate_hz = group.capture_rate_hz;
             excerpts.copy(group.images(), &config.cameras, &wanted, || {
                 self.board.is_stopping()
             })?;
@@ -108,6 +109,7 @@ impl ImageThread {
                     Frame {
                         generation,
                         since,
+                        capture_rate_hz,
                         display_version,
                         cameras,
                         crops,

@@ -170,6 +170,59 @@ fn a_tall_view_shows_the_last_row_at_one_to_one() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn capture_rate_and_browser_clock_follow_the_live_group() {
+    use crate::{
+        recorder::PATIENCE,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_preview::Preview;
+    use std::time::{Duration, Instant};
+
+    let settings = settings(
+        &[(1, 32, 32, 0), (2, 32, 32, 0)],
+        PixelFormat::Mono8,
+        200,
+        "port = 0\nframe_rate_hz = 10",
+    );
+    let source = Cameras::new(&settings, 3);
+    let mut started = Preview::start(&settings, "/run".as_ref()).ok().unwrap();
+    let mut browser = Chromium::start();
+    browser.open(started.preview.url());
+    browser.wait_for("Boolean(document.querySelector('.card'))");
+    // A real group every 10 ms of source time. Neither the configured
+    // 200 Hz nor the preview target of 10 fps describes that rate.
+    let start = Instant::now();
+    let mut next = start;
+    while text(&mut browser, "#capture-rate") != "100.0" {
+        let now = Instant::now();
+        assert!(now.duration_since(start) < PATIENCE);
+        while next <= now {
+            let group = source.group(|_, _, _| 89).unwrap();
+            started.feed.offer_since(&group, next);
+            next += Duration::from_millis(10);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(text(&mut browser, "#capture"), "Capture 100.0 groups/s");
+    assert!(text(&mut browser, ".rate").contains("Target 10 fps · Viewing "));
+    browser.run("window.oldCard = document.querySelector('.card'); 0");
+    started.preview.replace(&settings);
+    browser.wait_for("!window.oldCard.isConnected");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
+
+    // The local clock keeps ticking without camera input.
+    browser.wait_for(
+        "document.querySelector('#local-time').textContent === new Date().toTimeString().slice(0, 8)",
+    );
+    let clock = text(&mut browser, "#clock");
+    assert!(clock.starts_with("Browser local "));
+    browser.wait_for(&format!(
+        "document.querySelector('#clock').textContent !== {clock:?}"
+    ));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_image_that_is_not_live_says_so() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
@@ -206,6 +259,7 @@ fn an_image_that_is_not_live_says_so() {
     let ending = Ending::HardwareFailure("the link of camera2 is lost".into());
     recorder.finish().stop(Some(Outcome { ending, summary }));
     browser.wait_for("document.querySelector('#connection').dataset.state === 'over'");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
     let end = text(&mut browser, "#status");
     let expected = "Hardware failurethe link of camera2 is lost4 accepted · 3 saved valid · \
                     0 saved invalid · 0 incomplete · 1 publication failure · 0 rejected/runs/run-7";

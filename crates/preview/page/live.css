@@ -5,7 +5,11 @@
 }
 body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 
-#status-bar { justify-content: flex-start; gap: 10px; }
+/* The panel and JPEG indicator can leave little room even on a wide screen. */
+#status-bar { justify-content: flex-start; flex-wrap: wrap; gap: 4px 10px; }
+#status { flex: 1 1 34ch; white-space: normal; overflow-wrap: anywhere; }
+#capture, #clock { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#capture { margin-left: auto; }
 #connection { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #8a97a8; }
 #connection[data-state="connected"] { background: #3fb668; }
 #connection[data-state="late"] { background: #e0a030; }
@@ -47,6 +51,7 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 
 @media (max-width: 800px) {
   body { grid-template-rows: auto minmax(0, 1fr); }
+  #capture { margin-left: 0; }
 }
 
 #focus-values { display: grid; grid-template-columns: repeat(2, 1fr); gap: 2px 12px; }
