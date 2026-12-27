@@ -72,6 +72,7 @@ fn every_wrong_value_is_named_with_its_camera() {
     let mut values = session.tuned_values();
     values.frame_rate_hz = 0.0;
     values.pre_trigger_frames = -1.0;
+    values.post_trigger_frames = 0.0;
     let left = values.cameras.get_mut(&Camera1).unwrap();
     left.readout_region = [0.0, 0.0, 640.0, 0.0];
     left.gamma = f64::NAN;
@@ -84,6 +85,7 @@ fn every_wrong_value_is_named_with_its_camera() {
         [
             "hardware.frame_rate_hz",
             "recording.pre_trigger_frames",
+            "recording.post_trigger_frames",
             "camera1.roi.height",
             "camera1.gamma",
             "camera2.exposure_time_us",
