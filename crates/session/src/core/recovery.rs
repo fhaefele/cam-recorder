@@ -123,7 +123,6 @@ impl Core {
                 .problem
                 .as_ref()
                 .map(|one| &one.message)
-                .or_else(|| self.notices.last())
                 .unwrap_or(&recovery.fault.reason);
             self.log(EventBody::RecoveryFailed(Box::new(RecoveryFailed {
                 message: message.clone(),

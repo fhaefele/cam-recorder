@@ -7,9 +7,8 @@ use super::{
 };
 use crate::{
     AcknowledgementOutput, AcquisitionStopped, CleanupStage, ConfigurationApplied, Decision,
-    DrainReason, ErrorType, EventBody, EventId, FrameLoss, HostNanos, Lifecycle, LifecycleState,
-    PerCamera, RecordingSummary, SegmentRef, SessionStart, ShutdownComplete, Startup, StopReason,
-    Stopped,
+    DrainReason, EventBody, EventId, FrameLoss, HostNanos, Lifecycle, LifecycleState, PerCamera,
+    RecordingSummary, SegmentRef, SessionStart, ShutdownComplete, Startup, StopReason, Stopped,
 };
 use cam_recorder_model::SegmentWindow;
 use serde_json::{Map, Value};
@@ -339,8 +338,7 @@ impl Run {
                 Ok(())
             }
             EventBody::RecoveryFailed(failure) => {
-                self.troubles
-                    .end_with(&ErrorType::Acquisition, &failure.message);
+                self.troubles.recovery_failed(&failure.message);
                 Ok(())
             }
             EventBody::Failure(failure) => {
@@ -557,14 +555,25 @@ impl Run {
     }
 
     fn end(&mut self, shutdown: &ShutdownComplete) -> Result<(), Conflict> {
-        if let Some(reason) = not_shut_down(&shutdown.stopped, self.has_used_cameras) {
-            self.troubles.shut_down_with(reason);
+        if let Some(reason) = unsafe_outputs(&shutdown.stopped, self.has_used_cameras) {
+            self.troubles.outputs_unsafe(reason);
+        }
+        let count = shutdown.stopped.outstanding_segments;
+        if count > 0 {
+            self.troubles.shut_down_with(format!(
+                "the session ended with {count} outstanding segments"
+            ));
         }
         let has_ended = matches!(self.cameras, Cameras::Unopened | Cameras::Stopped)
             && self.has_stopped_cameras == self.has_used_cameras;
         // A session that reports trouble can have ended anywhere.
         fits(has_ended || self.troubles.first().is_some())?;
         self.confirm(&shutdown.summary)?;
+        // Older sessions could report a writer failure during recovery without
+        // a typed failure or writer stop. A summary alone still ends normally.
+        if shutdown.summary.publication_failures > 0 && self.troubles.first().is_some() {
+            self.troubles.stop_with(&StopReason::WriterFailure);
+        }
         self.summary = Some(shutdown.summary);
         Ok(())
     }
@@ -739,16 +748,10 @@ fn has_stopped(stopped: &Stopped) -> bool {
 }
 
 /// Only a session that never opened its cameras may leave their state unknown.
-fn not_shut_down(stopped: &Stopped, has_used_cameras: bool) -> Option<String> {
+fn unsafe_outputs(stopped: &Stopped, has_used_cameras: bool) -> Option<String> {
     let output = &stopped.acknowledgement_output;
     let is_unused =
         *output == AcknowledgementOutput::NotOpened && stopped.frame_triggers_stopped.is_none();
-    if stopped.outstanding_segments > 0 {
-        let count = stopped.outstanding_segments;
-        return Some(format!(
-            "the session ended with {count} outstanding segments"
-        ));
-    }
     if !has_used_cameras {
         let reason = "the session stopped cameras that it never opened";
         return (!is_unused).then(|| reason.into());

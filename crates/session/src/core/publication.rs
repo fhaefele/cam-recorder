@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use cam_recorder_events::{
-    CapacityReleased, CaptureComplete, CounterErrors, DrainReason, EventBody, FrameIdSource,
-    FrameLoss, Handoff as HandoffFacts, HostNanos, LifecycleState, PublicationContinuity,
-    PublicationDrained, SegmentIncompleteQueued, SegmentLosses, SegmentRef, StopReason, Validity,
-    WriterFailure, WriterStart,
+    CapacityReleased, CaptureComplete, CounterErrors, DrainReason, ErrorType, EventBody,
+    FrameIdSource, FrameLoss, Handoff as HandoffFacts, HostNanos, LifecycleState,
+    PublicationContinuity, PublicationDrained, SegmentIncompleteQueued, SegmentLosses, SegmentRef,
+    StopReason, Validity, WriterFailure, WriterStart,
 };
 use cam_recorder_output::{Published, SegmentReservation};
 use cam_recorder_segments::{
@@ -282,10 +282,11 @@ impl Core {
     /// Nothing more is recorded after a disk has failed, but the other recordings are kept.
     fn writer_failed(&mut self, failure: WriterFailure) {
         self.summary.publication_failures += 1;
-        self.notices.push(failure.error.clone());
+        let message = failure.error.clone();
         self.log(EventBody::WriterFailure(failure));
         self.writer_failed |= !self.is_stopping();
         self.stop(StopReason::WriterFailure);
+        self.fail(ErrorType::Publication, message);
     }
 
     /// Lets the writers publish what nothing can speak against any more.

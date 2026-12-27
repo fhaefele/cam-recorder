@@ -101,7 +101,7 @@ pub struct Outcome {
     pub summary: RecordingSummary,
     /// The valid and invalid recordings in the order of their acceptance.
     pub recordings: Vec<String>,
-    /// The first thing that went wrong with the session itself.
+    /// The failure that determines the session status.
     pub problem: Option<Problem>,
     /// Warnings still to show at shutdown, including every late invalidation.
     pub notices: Vec<String>,
@@ -165,9 +165,10 @@ pub(crate) struct Core {
     check_writers_at: HostNanos,
     problem: Option<Problem>,
     notices: Vec<String>,
-    /// Whether `problem` is about a fault, and whether it says what to do.
-    is_fault_shown: bool,
-    has_advice: bool,
+    /// One warning per published or possibly published recording refuted later.
+    invalidated: Vec<String>,
+    /// A later explanation can improve the first fault, never another failure.
+    fault_needs_advice: bool,
     pauses: Pauses,
     input_pauses: InputPauses,
 
@@ -221,8 +222,8 @@ impl Core {
             check_writers_at: now,
             problem: None,
             notices: Vec::new(),
-            is_fault_shown: false,
-            has_advice: false,
+            invalidated: Vec::new(),
+            fault_needs_advice: false,
             pauses: Pauses::default(),
             input_pauses: InputPauses::default(),
             shown: None,
@@ -509,7 +510,7 @@ impl Core {
             self.fail(ErrorType::Publication, reason);
         }
         self.report_handoffs();
-        if let Some(Problem { kind, message }) = self.problem.clone() {
+        if let Some(Problem { kind, message }) = self.terminal_problem() {
             self.log(EventBody::Failure(SessionFailure {
                 error_type: kind,
                 message,
@@ -535,13 +536,26 @@ impl Core {
         }
     }
 
+    /// A late invalidation matters even after successful recovery. It must not
+    /// hide a later failure, including one while writing the last log events.
+    fn terminal_problem(&self) -> Option<Problem> {
+        self.problem.clone().or_else(|| {
+            self.invalidated.first().map(|message| Problem {
+                kind: ErrorType::Acquisition,
+                message: message.clone(),
+            })
+        })
+    }
+
     pub fn outcome(mut self) -> Outcome {
+        let problem = self.terminal_problem();
+        self.notices.extend(self.invalidated);
         self.notices.extend(self.input_pauses.notice());
         self.stored.sort();
         Outcome {
             summary: self.summary,
             recordings: self.stored.into_iter().map(|(_, path)| path).collect(),
-            problem: self.problem,
+            problem,
             notices: self.notices,
             unfinished: self.unfinished,
             pauses: self.pauses,
@@ -614,14 +628,24 @@ impl Core {
         }
     }
 
-    /// Ends the session because of something that no reason of a stop names.
+    /// Stop accepting requests and retain any secondary errors for the operator.
     fn fail(&mut self, kind: ErrorType, message: String) {
         self.close_gate();
-        if self.problem.is_none() {
-            self.problem = Some(Problem { kind, message });
-        } else {
+        // A failed publication determines the status even if another error
+        // stopped the cameras first. Unknown outputs still require attention.
+        let unsafe_outputs = self.closed.as_ref().is_some_and(|end| !end.is_safe());
+        if let Some(earlier) = &self.problem
+            && (kind != ErrorType::Publication
+                || earlier.kind == ErrorType::Publication
+                || unsafe_outputs)
+        {
             self.notices.push(message);
+            return;
         }
+        if let Some(earlier) = self.problem.replace(Problem { kind, message }) {
+            self.notices.push(earlier.message);
+        }
+        self.fault_needs_advice = false;
     }
 
     /// Does everything that has become possible.

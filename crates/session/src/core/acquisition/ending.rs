@@ -304,7 +304,7 @@ impl Core {
         let kind = ErrorType::Hardware;
         self.problem = Some(Problem { kind, message });
         // No advice about lost images takes its place.
-        self.has_advice = true;
+        self.fault_needs_advice = false;
     }
 
     fn log_acquisition_stopped(&mut self, closed: &Closed) {

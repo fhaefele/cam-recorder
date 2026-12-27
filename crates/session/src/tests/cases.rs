@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cam_recorder_events::{Decision, EventBody, RejectionReason};
+use cam_recorder_events::{Decision, ErrorType, EventBody, Outcome, RejectionReason};
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 
 use super::{
@@ -158,12 +158,12 @@ fn a_thread_that_panics_while_it_writes_loses_only_its_own_recording() {
         done.log()
     );
     assert_eq!(done.usage.retained, 0);
-    let told = done
-        .outcome
-        .notices
-        .iter()
-        .any(|one| one.contains("a synthetic mistake"));
-    assert!(told, "{:?}", done.outcome.notices);
+    let problem = done.outcome.problem.unwrap();
+    assert_eq!(problem.kind, ErrorType::Publication);
+    assert!(
+        problem.message.contains("a synthetic mistake"),
+        "{problem:?}"
+    );
 }
 
 #[test]
@@ -1232,6 +1232,118 @@ fn the_next_gate_waits_for_a_report_and_a_live_input_and_rejects_an_old_key() {
     }
 }
 
+/// The writer of the first acquisition still holds the only slot, so the
+/// replacement cameras cannot rearm before the writer reports the full disk.
+fn delayed_writer_failure() -> Story {
+    Story {
+        capacity: 1,
+        requests_ms: vec![350],
+        stop_ms: 1600,
+        troubles: vec![Trouble::Lose {
+            camera: 1,
+            pulse: 110,
+        }],
+        replacements: vec![vec![]],
+        disk: vec![
+            DiskTurn::PROMPT,
+            DiskTurn {
+                before_ms: 450,
+                fate: Fate::Fails,
+                ..DiskTurn::PROMPT
+            },
+        ],
+        ..Story::default()
+    }
+}
+
+#[test]
+fn a_writer_failure_during_recovery_determines_the_publication_status() {
+    for log_fails_ms in [None, Some(620)] {
+        let mut done = play(&Story {
+            log_fails_ms,
+            ..delayed_writer_failure()
+        });
+        assert!(time_of(&done, "recovery-started") < time_of(&done, "writer-failure"));
+        assert_eq!(done.count("recovery-failed"), 1);
+        assert_eq!(done.count("recovery-complete"), 0);
+        let problem = done.outcome.problem.as_ref().unwrap();
+        assert_eq!(problem.kind, ErrorType::Publication);
+        assert!(problem.message.contains("disk is full"), "{problem:?}");
+        assert_eq!(done.outcome.summary.publication_failures, 1);
+        let log_warning = done
+            .outcome
+            .notices
+            .iter()
+            .any(|message| message.contains("session log"));
+        assert_eq!(log_warning, log_fails_ms.is_some());
+        assert_eq!(status(&done), Outcome::PublicationFailed);
+        // Earlier recorders emitted the untyped episode failure on its own.
+        done.events
+            .retain(|event| !matches!(event.body, EventBody::Failure(_)));
+        assert_eq!(status(&done), Outcome::PublicationFailed);
+    }
+}
+
+#[test]
+fn unknown_outputs_take_precedence_even_if_the_writer_fails_after_camera_shutdown() {
+    let done = play(&Story {
+        troubles: vec![Trouble::Dies { ms: 460 }],
+        replacements: vec![],
+        ..delayed_writer_failure()
+    });
+    assert!(time_of(&done, "acquisition-stopped") < time_of(&done, "writer-failure"));
+    let problem = done.outcome.problem.as_ref().unwrap();
+    assert_eq!(problem.kind, ErrorType::Hardware);
+    assert!(problem.message.contains("outputs"), "{problem:?}");
+    assert!(
+        done.outcome
+            .notices
+            .iter()
+            .any(|message| message.contains("disk is full"))
+    );
+    assert_eq!(done.outcome.summary.publication_failures, 1);
+    assert_eq!(status(&done), Outcome::RecordingFailed);
+}
+
+#[test]
+fn late_invalidations_name_every_file_without_hiding_a_later_failure() {
+    for log_fails_ms in [None, Some(1_300)] {
+        let done = play(&Story {
+            requests_ms: vec![350, 550],
+            troubles: vec![
+                Trouble::ImageUncounted,
+                Trouble::Corrupt {
+                    camera: 1,
+                    pulse: 180,
+                },
+            ],
+            replacements: vec![vec![]],
+            stop_ms: 1_600,
+            log_fails_ms,
+            ..Story::default()
+        });
+        assert_eq!(done.count("recovery-complete"), 1);
+        assert_eq!(done.outcome.summary.saved_invalid, 2, "{}", done.log());
+        for accepted in &done.accepted {
+            let named = done
+                .outcome
+                .notices
+                .iter()
+                .filter(|message| message.contains(&accepted.path));
+            assert_eq!(named.count(), 1);
+        }
+        let problem = done.outcome.problem.as_ref().unwrap();
+        if log_fails_ms.is_some() {
+            assert_eq!(problem.kind, ErrorType::Io);
+            assert!(problem.message.contains("session log"), "{problem:?}");
+            assert_eq!(status(&done), Outcome::RecordingFailed);
+        } else {
+            assert_eq!(problem.kind, ErrorType::Acquisition);
+            assert_eq!(status(&done), Outcome::AcquisitionFailed);
+        }
+    }
+}
+
 #[test]
 fn recovery_waits_for_each_counter_even_when_they_take_turns() {
     // The replacement starts near 370 ms. Its first report after history
@@ -1293,6 +1405,7 @@ fn an_unresponsive_writer_ends_recovery_despite_continuous_camera_messages() {
         disk_hangs_ms: Some(375),
         ..Story::default()
     });
+    assert_eq!(status(&done), Outcome::PublicationFailed);
     let problem = done.outcome.problem.unwrap();
     assert!(problem.message.contains("progress"), "{problem:?}");
     assert_eq!(done.outcome.unfinished.len(), 1);
@@ -1333,7 +1446,7 @@ fn inspect_explains_a_recovery_with_only_proven_recordings() {
     });
     let text = done.report.text();
     assert_eq!(done.report.outcome(), RunOutcome::Explained, "{text}");
-    assert_eq!(status(&done), cam_recorder_events::Outcome::Ok);
+    assert_eq!(status(&done), Outcome::Ok);
     assert_eq!(done.report.count(RequestState::Valid), 2, "{text}");
     let mut events = done.events.iter();
     for (index, name) in [
@@ -1366,7 +1479,7 @@ fn inspect_explains_a_recovery_with_only_proven_recordings() {
     assert_eq!(done.count("shutdown-complete"), 1);
 }
 
-fn status(done: &Done) -> cam_recorder_events::Outcome {
+fn status(done: &Done) -> Outcome {
     use cam_recorder_events::{RecordStatus, StatusStream};
     let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
     for event in &done.events {
@@ -1419,7 +1532,7 @@ fn faults_before_armed_keep_the_first_fault_and_all_attempts() {
         "{}",
         done.report.text()
     );
-    assert_eq!(status(&done), cam_recorder_events::Outcome::Ok);
+    assert_eq!(status(&done), Outcome::Ok);
 }
 
 #[test]
@@ -1450,10 +1563,7 @@ fn stopping_while_collecting_history_cancels_recovery() {
             "{}",
             done.report.text()
         );
-        assert_eq!(
-            status(&done) == cam_recorder_events::Outcome::Ok,
-            log_fails_ms.is_none()
-        );
+        assert_eq!(status(&done) == Outcome::Ok, log_fails_ms.is_none());
     }
 }
 

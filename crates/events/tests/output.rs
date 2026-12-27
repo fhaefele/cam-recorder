@@ -652,6 +652,34 @@ fn a_session_that_reports_trouble_itself_is_no_success() {
     ] {
         assert_eq!(is_told(with(&[trouble]), ""), outcome);
     }
+    // An episode failure has no error type. Prefer a specific session failure,
+    // and let a writer failure take precedence over a failure of the log.
+    for (first, last, expected) in [
+        (
+            body("recovery-failed"),
+            failure(ErrorType::Io),
+            Outcome::RecordingFailed,
+        ),
+        (
+            body("recovery-failed"),
+            failure(ErrorType::Publication),
+            Outcome::PublicationFailed,
+        ),
+        (
+            failure(ErrorType::Io),
+            failure(ErrorType::Publication),
+            Outcome::PublicationFailed,
+        ),
+        (
+            stop(StopReason::LogFailure),
+            stop(StopReason::WriterFailure),
+            Outcome::PublicationFailed,
+        ),
+    ] {
+        for pair in [[first.clone(), last.clone()], [last, first]] {
+            assert_eq!(is_told(with(&pair), ""), expected);
+        }
+    }
     // What could not be written is why it ended, whatever the cameras did.
     for (reason, part, outcome) in [
         (

@@ -239,7 +239,6 @@ impl Core {
             return Vec::new();
         };
         let mut spoiled = Vec::new();
-        let before = self.notices.len();
         let mut reclassified = 0;
         for recording in &mut self.recordings {
             if recording.segment.capture_acquisition_index != self.acquisition {
@@ -274,7 +273,7 @@ impl Core {
                 recording.is_spoiled = true;
                 spoiled.push(recording.segment.clone());
                 if is_final {
-                    self.notices
+                    self.invalidated
                         .push(too_late(&recording.segment, recording.is_published()));
                 }
             }
@@ -284,19 +283,12 @@ impl Core {
             let is_refuted = outcome.is_some_and(|outcome| !outcome.is_valid());
             if is_refuted {
                 reclassified += u64::from(kept.credited);
-                self.notices.push(too_late(&kept.segment, kept.credited));
+                self.invalidated
+                    .push(too_late(&kept.segment, kept.credited));
                 spoiled.push(kept.segment.clone());
             }
             !is_refuted
         });
-        if self.disposition == Disposition::Recovering
-            && let Some(message) = self.notices.get(before)
-        {
-            self.problem.get_or_insert(Problem {
-                kind: ErrorType::Acquisition,
-                message: message.clone(),
-            });
-        }
         self.summary.saved_valid -= reclassified;
         self.summary.saved_invalid += reclassified;
         spoiled
@@ -328,11 +320,9 @@ impl Core {
             }
             return;
         }
-        let is_advice = matches!(origin, Origin::Explained) && !self.has_advice;
-        let is_from_fault = self.faults.is_empty() || self.is_fault_shown;
-        if self.problem.is_none() || is_advice && is_from_fault {
-            self.has_advice = matches!(origin, Origin::Explained);
-            self.is_fault_shown = true;
+        let is_advice = matches!(origin, Origin::Explained);
+        if self.problem.is_none() || is_advice && self.fault_needs_advice {
+            self.fault_needs_advice = !is_advice;
             self.problem = Some(Problem {
                 kind: ErrorType::Acquisition,
                 message: told(fault),
