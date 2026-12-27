@@ -13,7 +13,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Shell, computer::Computer, disk::Disk};
+use crate::{
+    Error, Shell,
+    computer::Computer,
+    disk::Disk,
+    ownership::{exists, is_incomplete, read_text},
+};
 
 const BEGIN: &str = "# >>> cam-recorder >>>\n";
 const END: &str = "# <<< cam-recorder <<<\n";
@@ -123,18 +128,55 @@ impl Block {
         )
     }
 
+    /// Refuses something of somebody else where the file is written.
+    pub fn check(&self) -> Result<(), Error> {
+        let new = Disk::unfinished(&real(&self.file)?);
+        if exists(&new) && !is_incomplete(&new) && !self.is_remnant(&new)? {
+            return Err(Error::Unexpected(new));
+        }
+        Ok(())
+    }
+
+    /// Whether a file is what an interrupted change of the startup file left. It
+    /// has either the lines or only what is left without them.
+    fn is_remnant(&self, new: &Path) -> Result<bool, Error> {
+        let current = read(&self.file)?.unwrap_or_default();
+        Ok(read_text(new).is_ok_and(|found| {
+            count(&found, BEGIN.as_bytes()) > 0 || found == without(&current, &self.text)
+        }))
+    }
+
+    /// Replaces the file if it still has the content that was read.
+    fn replace(&self, disk: &Disk, before: Option<&[u8]>, content: &[u8]) -> Result<(), Error> {
+        let path = real(&self.file)?;
+        let is_same = |path: &Path| fs::read(path).ok().as_deref() == before;
+        let is_remnant = |new: &Path| self.is_remnant(new).unwrap_or(false);
+        disk.replace_file(&path, content, is_same, is_remnant)
+            .map_err(|error| match error {
+                Error::Unexpected(found) if found == path => self.changed_now(),
+                error => error,
+            })
+    }
+
+    fn changed_now(&self) -> Error {
+        Error::ShellFile {
+            path: self.file.clone(),
+            problem: "another program changed it at the same moment. Try again".to_owned(),
+        }
+    }
+
     /// Writes the block to the end of the file.
     pub fn write(&self, disk: &Disk) -> Result<(), Error> {
-        let mut content = read(&self.file)?.unwrap_or_default();
+        let before = read(&self.file)?;
+        let mut content = before.clone().unwrap_or_default();
         if count(&content, BEGIN.as_bytes()) > 0 {
             return Err(self.changed());
         }
         content.extend_from_slice(self.text.as_bytes());
-        let path = real(&self.file)?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = real(&self.file)?.parent() {
             disk.create_directories(parent)?;
         }
-        disk.replace_file(&path, &content)
+        self.replace(disk, before.as_deref(), &content)
     }
 
     /// Removes the block unless a person has changed it. Everything else in the
@@ -142,18 +184,35 @@ impl Block {
     pub fn remove(&self, disk: &Disk) -> Result<BlockState, Error> {
         let state = self.state()?;
         let path = real(&self.file)?;
-        disk.remove_file(&Disk::unfinished(&path))?;
+        disk.remove(&Disk::unfinished(&path), |new| {
+            is_incomplete(new) || self.is_remnant(new).unwrap_or(false)
+        })?;
         if state != BlockState::Intact {
             return Ok(state);
         }
-        let rest = without(&read(&self.file)?.unwrap_or_default(), &self.text);
-        if rest.is_empty() && self.is_new_file {
-            disk.remove_file(&path)?;
-        } else {
-            disk.replace_file(&path, &rest)?;
+        let before = read(&self.file)?.unwrap_or_default();
+        let rest = without(&before, &self.text);
+        if !rest.is_empty() || !self.is_new_file {
+            self.replace(disk, Some(&before), &rest)?;
+        } else if !disk.remove(&path, |path| {
+            fs::read(path).is_ok_and(|found| found == before)
+        })? {
+            return Err(self.changed_now());
         }
         Ok(state)
     }
+}
+
+/// The startup files with lines of the installer that none of the blocks describes,
+/// for example because the settings were lost.
+pub(crate) fn unknown_blocks(computer: &Computer, known: &[Block]) -> Vec<PathBuf> {
+    let files = Shell::ALL.into_iter().map(|shell| file(shell, computer));
+    files
+        .filter(|file| !known.iter().any(|block| block.file == *file))
+        .filter(
+            |file| matches!(read(file), Ok(Some(content)) if count(&content, BEGIN.as_bytes()) > 0),
+        )
+        .collect()
 }
 
 /// Whether the operator uses this shell, as far as that can be seen.

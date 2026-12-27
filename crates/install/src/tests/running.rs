@@ -3,6 +3,7 @@
 use std::{
     env,
     process::{Child, Stdio},
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -109,8 +110,7 @@ fn a_running_recorder_keeps_its_version() {
         assert_eq!(status.running.len(), known.len());
         assert_eq!(status.hidden.len(), usize::from(is_hidden));
         if is_hidden {
-            let file = directory.join(MANIFEST);
-            let command = format!("`sudo fuser -v '{}'`", file.display());
+            let command = format!("`sudo fuser -v '{}'`", directory.display());
             assert!(error.to_string().contains(&command), "{error}");
             assert_eq!(status.hidden[0], old);
         }
@@ -161,14 +161,14 @@ fn a_recorder_that_starts_during_the_removal_keeps_its_version() {
 #[test]
 fn a_version_that_cannot_be_locked_does_not_matter_to_its_program() {
     let scene = Scene::with_old();
-    assert!(crate::running::lock_version(&scene.release(NEW)).is_none());
+    assert!(crate::running::lock_version(&scene.path("missing")).is_err());
     let version = scene.active();
     // Read-only, as for a program of another user.
-    let mode = fs::Permissions::from_mode(0o444);
-    fs::set_permissions(version.join(MANIFEST), mode).unwrap();
-    assert!(crate::running::lock_version(&version).is_some());
-    fs::remove_file(version.join(MANIFEST)).unwrap();
-    assert!(crate::running::lock_version(&version).is_none());
+    fs::set_permissions(&version, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(crate::running::lock_version(&version).is_ok());
+    fs::set_permissions(&version, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(crate::running::lock_version(&version).is_err());
+    fs::set_permissions(&version, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A process that is just being started has a copy of every handle.
@@ -212,16 +212,126 @@ fn nobody_is_told_to_delete_a_damaged_version_that_still_runs() {
     }
 }
 
+/// Locks a version as an installer does that looks at it or deletes it.
+fn hold(directory: &Path) -> disk::HeldLock {
+    let lock = disk::HeldLock(ownership::open_directory(directory).unwrap());
+    lock.0.lock().unwrap();
+    lock
+}
+
+/// It can have been suspended while it looked.
+#[test]
+fn a_program_gets_its_lock_after_somebody_who_looks_for_long() {
+    let scene = Scene::with_old();
+    let directory = scene.active();
+    let old = scene.versions().remove(0);
+    let looking = hold(&directory);
+    let _recorder = Recorder::start(&directory, true);
+    thread::sleep(Duration::from_millis(300));
+    drop(looking);
+    // Longer than between two attempts.
+    thread::sleep(Duration::from_secs(1));
+    let change = scene
+        .installation()
+        .install(&scene.release(NEW), &Options::default());
+    let notes = change.unwrap().notes;
+    assert!(directory.join("cam-recorder").exists());
+    assert!(notes.iter().any(|note| note.contains(&old)), "{notes:?}");
+}
+
+#[test]
+fn a_replaced_manifest_does_not_end_the_lock_of_a_program() {
+    let scene = Scene::with_old();
+    let directory = scene.active();
+    let recorder = Recorder::start(&directory, true);
+    let copy = scene.path("copy");
+    fs::copy(directory.join(MANIFEST), &copy).unwrap();
+    fs::rename(&copy, directory.join(MANIFEST)).unwrap();
+    let before = names(&directory);
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap();
+    assert_eq!(names(&directory), before);
+    drop(recorder);
+    installation
+        .install(&scene.release("1.2.0"), &Options::default())
+        .unwrap();
+    assert!(!directory.exists());
+}
+
+/// Opening a named pipe would wait for a writer.
+#[test]
+fn a_named_pipe_stops_nothing() {
+    let scene = Scene::with_old();
+    let versions = scene.root().join("versions");
+    let other = versions.join("1.0.0-aaaaaaaaaaaa-bbbbbbbbbbbb");
+    fs::create_dir(&other).unwrap();
+    let pipes = [
+        other.join(MANIFEST),
+        other.join("cam-recorder"),
+        scene.active().join("cam-recorder-viewer"),
+    ];
+    fs::remove_file(&pipes[2]).unwrap();
+    for pipe in &pipes {
+        mkfifo(pipe);
+    }
+    let (sender, receiver) = mpsc::channel();
+    let (release, installation) = (scene.release(NEW), scene.installation());
+    thread::spawn(move || {
+        let status = installation.status().unwrap();
+        let change = installation.install(&release, &Options::default());
+        sender
+            .send((status, change, installation.uninstall()))
+            .unwrap();
+    });
+    let result = receiver.recv_timeout(Duration::from_secs(20));
+    let (status, change, end) = result.expect("something waits for the pipe");
+    assert_eq!(status.others[0].directory, other);
+    assert!(!status.others[0].is_removable);
+    for change in [change, end] {
+        let notes = change.unwrap().notes;
+        let is_told = |note: &String| note.contains(&*other.to_string_lossy());
+        assert!(notes.iter().any(is_told), "{notes:?}");
+    }
+    assert!(pipes.iter().all(|pipe| pipe.symlink_metadata().is_ok()));
+
+    // In a place that is used, it stops the change.
+    let scene = Scene::with_old();
+    for name in [
+        "lock",
+        "settings.json",
+        "settings.json.cam-recorder-new",
+        "current.new",
+    ] {
+        let pipe = scene.root().join(name);
+        let kept = scene.path("kept");
+        let is_replaced = fs::rename(&pipe, &kept).is_ok();
+        mkfifo(&pipe);
+        let release = scene.release(NEW);
+        let error = scene
+            .installation()
+            .install(&release, &Options::default())
+            .unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+        scene.assert_runs(OLD);
+        fs::remove_file(&pipe).unwrap();
+        if is_replaced {
+            fs::rename(&kept, &pipe).unwrap();
+        }
+    }
+}
+
+fn mkfifo(path: &Path) {
+    assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
 /// Somebody who looks at the versions at the same moment is no program.
 #[test]
 fn a_lock_for_a_moment_does_not_count_as_a_program() {
     let scene = Scene::with_old();
-    let manifest = scene.active().join(MANIFEST);
-    let hold = || {
-        let lock = disk::HeldLock(fs::File::open(&manifest).unwrap());
-        lock.0.lock().unwrap();
-        lock
-    };
+    let directory = scene.active();
+    let hold = || hold(&directory);
     let release_soon = |lock| {
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));

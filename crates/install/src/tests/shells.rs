@@ -219,3 +219,113 @@ fn a_link_to_a_startup_file_stays_a_link() {
     assert_eq!(fs::read_to_string(&real).unwrap(), OWN);
     assert!(!scene.path("nowhere").exists());
 }
+
+#[test]
+fn a_foreign_file_beside_a_startup_file_stays() {
+    let scene = Scene::new();
+    fs::write(scene.path(".bashrc"), OWN).unwrap();
+    let foreign = scene.path(".bashrc.cam-recorder-new");
+    fs::write(&foreign, "precious").unwrap();
+    let installation = scene.installation();
+    let release = release(&scene, OLD);
+    // The programs work without the shell, so only that is missing.
+    let notes = installation.install(&release, &all()).unwrap().notes;
+    let is_told = |note: &String| note.contains("bash was not set up") && note.contains("Move it");
+    assert!(notes.iter().any(is_told), "{notes:?}");
+    assert_eq!(fs::read_to_string(scene.path(".bashrc")).unwrap(), OWN);
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "precious");
+
+    fs::remove_file(&foreign).unwrap();
+    installation.install(&release, &all()).unwrap();
+    fs::write(&foreign, "precious").unwrap();
+    let written = fs::read_to_string(scene.path(".bashrc")).unwrap();
+    for error in [
+        installation.plan_uninstall().unwrap_err(),
+        installation.uninstall().unwrap_err(),
+    ] {
+        assert!(matches!(&error, Error::Unexpected(path) if *path == foreign));
+    }
+    assert_eq!(fs::read_to_string(scene.path(".bashrc")).unwrap(), written);
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "precious");
+    scene.assert_runs(OLD);
+}
+
+/// Another program can write into the file while the installer works on it.
+#[test]
+fn a_startup_file_that_changes_at_the_same_moment_stays() {
+    for before in [Some(OWN), None] {
+        let scene = Scene::new();
+        let bashrc = scene.path(".bashrc");
+        if let Some(before) = before {
+            fs::write(&bashrc, before).unwrap();
+        }
+        let with_change = || {
+            let bashrc = bashrc.clone();
+            let is_it = {
+                let bashrc = bashrc.clone();
+                move |step, path: &Path| {
+                    matches!(step, Step::Rename | Step::Remove) && path == bashrc
+                }
+            };
+            let gate = gate_when(is_it, move || {
+                let text = fs::read_to_string(&bashrc).unwrap_or_default();
+                fs::write(&bashrc, text + "export MINE=1\n")
+            });
+            Scene::with_gate(scene.home.path(), gate)
+        };
+        let told = |notes: &[String]| {
+            notes
+                .iter()
+                .any(|note| note.contains("changed it at the same moment"))
+        };
+        let release = release(&scene, OLD);
+        let notes = with_change().install(&release, &all()).unwrap().notes;
+        assert!(told(&notes), "{notes:?}");
+        let expected = format!("{}export MINE=1\n", before.unwrap_or_default());
+        assert_eq!(fs::read_to_string(&bashrc).unwrap(), expected);
+
+        fs::remove_file(&bashrc).unwrap();
+        scene.installation().install(&release, &all()).unwrap();
+        let written = fs::read_to_string(&bashrc).unwrap();
+        let notes = with_change().uninstall().unwrap().notes;
+        assert!(told(&notes), "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("uninstall again")));
+        let expected = format!("{written}export MINE=1\n");
+        assert_eq!(fs::read_to_string(&bashrc).unwrap(), expected);
+        let notes = scene.installation().uninstall().unwrap().notes;
+        assert_eq!(notes, [""; 0]);
+        assert_eq!(fs::read_to_string(&bashrc).unwrap(), "export MINE=1\n");
+        assert!(!scene.path(".bashrc.cam-recorder-new").exists());
+    }
+}
+
+/// Only the settings know the exact lines.
+#[test]
+fn lines_that_only_lost_settings_knew_are_named() {
+    let scene = Scene::new();
+    fs::write(scene.path(".bashrc"), OWN).unwrap();
+    let installation = scene.installation();
+    let release = release(&scene, OLD);
+    installation.install(&release, &all()).unwrap();
+    let written = fs::read_to_string(scene.path(".bashrc")).unwrap();
+    fs::remove_file(scene.root().join("settings.json")).unwrap();
+    let error = installation.uninstall().unwrap_err();
+    assert!(matches!(error, Error::UnknownCommandDirectory(_)));
+    // As the message says.
+    let options = Options {
+        commands: Some(scene.path("bin")),
+        ..Options::default()
+    };
+    installation.install(&release, &options).unwrap();
+    let plan = installation.plan_uninstall().unwrap();
+    let notes = installation.uninstall().unwrap().notes;
+    for file in startup_files(&scene) {
+        let is_told = |note: &String| {
+            note.contains(&*file.to_string_lossy()) && note.contains("does not know")
+        };
+        assert!(plan.iter().any(is_told), "{plan:?}");
+        assert!(notes.iter().any(is_told), "{notes:?}");
+    }
+    assert_eq!(fs::read_to_string(scene.path(".bashrc")).unwrap(), written);
+    assert!(!scene.root().exists());
+}

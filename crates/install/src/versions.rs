@@ -8,19 +8,25 @@
 //!
 //! The name of a version contains the checksum of its manifest. Only directories
 //! whose name and manifest belong together are deleted, and in there only the
-//! files that the manifest names.
+//! files that are as the manifest says. A link to a directory is no version.
 
 use std::{
-    fs::{self, File},
+    fs::{self, TryLockError},
     io::{self, ErrorKind},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use crate::{
     Error,
     disk::{CopyError, Disk, HeldLock, PLAIN},
-    manifest::{FileRecord, MANIFEST, Manifest, is_lower_hex, is_program, version_name},
+    manifest::{MANIFEST, Manifest, is_lower_hex, is_program, version_name},
+    ownership::{
+        exists, is_directory, is_file_with, is_incomplete, is_link_to, open_directory, read_text,
+        record_of,
+    },
     running,
 };
 
@@ -38,8 +44,9 @@ pub(crate) enum Removal {
     Done,
     /// With the processes that are known.
     InUse(Vec<u32>),
-    /// Something in there is not from this installer.
-    Left,
+    /// Something in there is not from this installer. With its names, unless
+    /// nothing in there can be told from files of somebody else.
+    Left(Vec<String>),
     /// The same, and these processes and maybe others run it.
     LeftInUse(Vec<u32>),
     /// With the reason.
@@ -70,34 +77,33 @@ impl Versions<'_> {
         self.root.join("current.new")
     }
 
-    /// Refuses a directory that was replaced by a link, because then everything
-    /// in there belongs to somebody else.
-    pub fn check_directory(&self) -> Result<(), Error> {
+    /// Refuses something of somebody else in the places that a change needs.
+    /// Returns the name of the active version, or `None` if nothing is installed.
+    pub fn check(&self) -> Result<Option<String>, Error> {
         let directory = self.directory();
-        match directory.symlink_metadata() {
-            Ok(found) if !found.is_dir() => Err(Error::Unexpected(directory)),
-            _ => Ok(()),
+        // Behind a link, everything in there belongs to somebody else.
+        if exists(&directory) && !is_directory(&directory) {
+            return Err(Error::Unexpected(directory));
         }
+        let unfinished = self.unfinished_link();
+        if exists(&unfinished) && !is_own_link(&unfinished) {
+            return Err(Error::Unexpected(unfinished));
+        }
+        self.current()
     }
 
     /// The name of the active version, or `None` if nothing is installed.
     pub fn current(&self) -> Result<Option<String>, Error> {
         let link = self.current_link();
-        let target = match fs::read_link(&link) {
-            Ok(target) => target,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) if error.kind() == ErrorKind::InvalidInput => {
-                return Err(Error::Unexpected(link));
-            }
-            Err(error) => return Err(Error::disk("read", link, error)),
-        };
-        target
-            .strip_prefix(VERSIONS)
-            .ok()
-            .and_then(Path::to_str)
-            .filter(|name| is_version_name(name, is_count))
-            .map(|name| Some(name.to_owned()))
-            .ok_or(Error::Unexpected(link))
+        match fs::read_link(&link) {
+            Ok(target) => match version_in(&target) {
+                Some(name) => Ok(Some(name.to_owned())),
+                None => Err(Error::Unexpected(link)),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == ErrorKind::InvalidInput => Err(Error::Unexpected(link)),
+            Err(error) => Err(Error::disk("read", link, error)),
+        }
     }
 
     /// Creates the directory for the files of a version, with its manifest.
@@ -109,7 +115,7 @@ impl Versions<'_> {
         // directory of an earlier attempt.
         let path = with_counts(&name)
             .map(|name| self.path(&name))
-            .find(|path| path.symlink_metadata().is_err())
+            .find(|path| !exists(path))
             .ok_or_else(|| Error::Unexpected(self.directory()))?;
         self.disk.create_directory(&path)?;
         // First, so that an interrupted installation can be told from files of
@@ -136,7 +142,7 @@ impl Versions<'_> {
         // A damaged version may be the active one, so it stays where it is.
         for name in with_counts(name) {
             let path = self.path(&name);
-            if path.symlink_metadata().is_err() {
+            if !exists(&path) {
                 self.disk.rename(staged, &path)?;
             } else if self.verify(&name).is_err() {
                 continue;
@@ -164,7 +170,7 @@ impl Versions<'_> {
             if is_program(file) && mode & 0o500 != 0o500 {
                 return Err(damaged(format!("{file} is not executable")));
             }
-            let found = FileRecord::of(&path).map_err(|error| Error::disk("read", &path, error))?;
+            let found = record_of(&path).map_err(|error| Error::disk("read", &path, error))?;
             if found != *record {
                 return Err(damaged(format!("{file} was changed")));
             }
@@ -175,8 +181,12 @@ impl Versions<'_> {
     /// Makes a version the active one.
     pub fn activate(&self, name: &str) -> Result<(), Error> {
         let target = Path::new(VERSIONS).join(name);
-        self.disk
-            .replace_link(&target, &self.current_link(), &self.unfinished_link())?;
+        self.disk.replace_link(
+            &target,
+            &self.current_link(),
+            &self.unfinished_link(),
+            is_own_link,
+        )?;
         self.disk.sync_directory(&self.root).map_err(|error| {
             error.after(format!(
                 "{name} is active, which may be undone by a power failure"
@@ -188,14 +198,22 @@ impl Versions<'_> {
     /// program. Returns what is still there. One that cannot be removed does not
     /// keep the others.
     pub fn prune(&self) -> Result<Vec<(String, Removal)>, Error> {
-        self.disk.remove_file(&self.unfinished_link())?;
+        self.prune_except(|_| false)
+    }
+
+    /// The same, but does not touch those that `is_kept` accepts.
+    pub fn prune_except(
+        &self,
+        is_kept: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, Removal)>, Error> {
+        self.disk.remove(&self.unfinished_link(), is_own_link)?;
         // Otherwise a power failure could bring back a link to a version that
         // is deleted here.
         self.disk.sync_directory(&self.root)?;
         let current = self.current()?;
         let mut left = Vec::new();
         for name in self.names()? {
-            if current.as_ref() != Some(&name) {
+            if current.as_ref() != Some(&name) && !is_kept(&name) {
                 match self.remove(&name) {
                     Ok(Removal::Done) => {}
                     Ok(removal) => left.push((name, removal)),
@@ -208,7 +226,10 @@ impl Versions<'_> {
 
     /// Lets no version be active, and removes those that no program uses.
     pub fn remove_all(&self) -> Result<Vec<(String, Removal)>, Error> {
-        self.disk.remove_file(&self.current_link())?;
+        let current = self.current_link();
+        if !self.disk.remove(&current, is_own_link)? {
+            return Err(Error::Unexpected(current));
+        }
         // Now no program can be started any more, so whoever is not found by
         // this does not exist.
         self.prune()
@@ -237,14 +258,10 @@ impl Versions<'_> {
     /// Removes the files of a version and then its directory.
     fn remove(&self, name: &str) -> Result<Removal, Error> {
         let directory = self.path(name);
-        if !directory
-            .symlink_metadata()
-            .is_ok_and(|found| found.is_dir())
-        {
-            return Ok(Removal::Left);
+        if !is_directory(&directory) {
+            return Ok(Removal::Left(Vec::new()));
         }
-        let manifest_path = directory.join(MANIFEST);
-        // Held until the end, so that a program that starts now knows.
+        // Held until the end, so that a program that starts now waits.
         let lock = self.lock_for_removal(name);
         let processes: Vec<_> = self
             .running()?
@@ -253,44 +270,65 @@ impl Versions<'_> {
             .map(|running| running.process)
             .collect();
         let is_used = matches!(lock, Ok(None)) || !processes.is_empty();
+        let manifest_path = directory.join(MANIFEST);
         match read_manifest(&directory) {
             Ok(_) if is_used => return Ok(Removal::InUse(processes)),
             Err(_) if is_used => return Ok(Removal::LeftInUse(processes)),
             Ok(manifest) => {
                 if let Err(error) = lock {
-                    return Err(Error::disk("lock", &manifest_path, error));
+                    return Err(Error::disk("lock", &directory, error));
                 }
-                for file in manifest.files.keys() {
-                    let path = directory.join(file);
-                    if path.symlink_metadata().is_ok_and(|found| found.is_file()) {
-                        self.disk.remove_file(&path)?;
-                    }
+                // Only an unfinished version has files that are not complete.
+                let is_unfinished = is_unfinished_version(name);
+                for (file, record) in &manifest.files {
+                    self.disk.remove(&directory.join(file), |path| {
+                        is_file_with(path, record) || is_unfinished && is_incomplete(path)
+                    })?;
                 }
                 // The manifest comes last, because it proves whose files these
                 // are if this is interrupted.
                 self.disk.sync_directory(&directory)?;
-                self.disk.remove_file(&manifest_path)?;
+                self.disk
+                    .remove(&manifest_path, |_| read_manifest(&directory).is_ok())?;
             }
-            Err(_) if self.is_barely_begun(name) => {
-                self.disk.remove_file(&manifest_path)?;
+            Err(_) if self.is_remnant(name) => {
+                self.disk.remove(&manifest_path, is_incomplete)?;
             }
-            Err(_) => {}
+            Err(_) => return Ok(Removal::Left(Vec::new())),
         }
-        Ok(match self.disk.remove_empty(&directory)? {
-            None => Removal::Done,
-            Some(_) => Removal::Left,
+        Ok(if self.disk.remove_empty(&directory)? {
+            Removal::Done
+        } else {
+            Removal::Left(names_in(&directory).unwrap_or_default())
         })
     }
 
     /// Whether the content of a directory proves that this installer created it.
     pub fn is_own(&self, name: &str) -> bool {
-        read_manifest(&self.path(name)).is_ok() || self.is_barely_begun(name)
+        read_manifest(&self.path(name)).is_ok() || self.is_remnant(name)
     }
 
-    /// Whether this can be what an installer leaves that was killed while it wrote
-    /// the manifest.
-    fn is_barely_begun(&self, name: &str) -> bool {
-        is_version_name(name, is_unfinished) && contains_only(&self.path(name), MANIFEST)
+    /// Whether an installation came far enough to create commands.
+    pub fn has_complete(&self) -> Result<bool, Error> {
+        let mut names = self.names()?.into_iter();
+        Ok(names
+            .any(|name| !is_unfinished_version(&name) && read_manifest(&self.path(&name)).is_ok()))
+    }
+
+    /// Whether this can be what is left if an installer is killed while it writes
+    /// the manifest, or before it removes the empty directory.
+    fn is_remnant(&self, name: &str) -> bool {
+        let directory = self.path(name);
+        is_directory(&directory)
+            && names_in(&directory).is_ok_and(|names| match names.as_slice() {
+                [] => true,
+                [file] => {
+                    file == MANIFEST
+                        && is_unfinished_version(name)
+                        && is_incomplete(&directory.join(file))
+                }
+                _ => false,
+            })
     }
 
     /// The processes of this user that run a program of any version, without
@@ -333,10 +371,7 @@ impl Versions<'_> {
         }
         Err(Error::Running {
             processes: running.iter().map(|running| running.process).collect(),
-            hidden: hidden
-                .iter()
-                .map(|name| self.path(name).join(MANIFEST))
-                .collect(),
+            hidden: hidden.iter().map(|name| self.path(name)).collect(),
         })
     }
 
@@ -356,20 +391,21 @@ impl Versions<'_> {
     fn is_held(&self, name: &str) -> bool {
         // Programs share the lock. An installer that deletes the version does not.
         matches!(self.lock_for_removal(name), Ok(None))
-            && File::open(self.path(name).join(MANIFEST))
-                .is_ok_and(|manifest| HeldLock(manifest).0.try_lock_shared().is_ok())
+            && running::lock_version(&self.path(name)).is_ok()
     }
 
     /// Locks a version against programs that start. `None` if one holds it.
     fn lock_for_removal(&self, name: &str) -> io::Result<Option<HeldLock>> {
-        let path = self.path(name).join(MANIFEST);
-        let manifest = File::options()
-            .write(true)
-            .open(&path)
-            // Some network file systems need the right to write for this, others
-            // do not.
-            .or_else(|_| File::open(&path))?;
-        running::lock_soon(manifest, File::try_lock)
+        let lock = HeldLock(open_directory(&self.path(name))?);
+        // Somebody who only looks at the version has the lock for a moment.
+        for _ in 0..20 {
+            match lock.0.try_lock() {
+                Ok(()) => return Ok(Some(lock)),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -381,7 +417,10 @@ pub(crate) fn read_manifest(directory: &Path) -> Result<Manifest, Error> {
         version: name.clone().into_owned(),
         problem,
     };
-    let bytes = fs::read(directory.join(MANIFEST))
+    if !is_directory(directory) {
+        return Err(damaged("it is not a directory".to_owned()));
+    }
+    let bytes = read_text(&directory.join(MANIFEST))
         .map_err(|error| damaged(format!("{MANIFEST} cannot be read: {error}")))?;
     let manifest = Manifest::from_bytes(&bytes).map_err(|error| damaged(error.to_string()))?;
     let is_its_name = name
@@ -418,6 +457,16 @@ pub(crate) fn parts_of_name(name: &str) -> (&str, &str) {
     (parts.next().unwrap_or_default(), commit)
 }
 
+/// The version that a link with this target leads to.
+fn version_in(target: &Path) -> Option<&str> {
+    let name = target.strip_prefix(VERSIONS).ok()?.to_str()?;
+    is_version_name(name, is_count).then_some(name)
+}
+
+fn is_own_link(link: &Path) -> bool {
+    is_link_to(link, |target| version_in(target).is_some())
+}
+
 /// Whether this follows the name of a version that has the content of another.
 pub(crate) fn is_count(rest: &str) -> bool {
     rest.is_empty()
@@ -431,16 +480,21 @@ fn is_unfinished(rest: &str) -> bool {
     rest.strip_prefix(UNFINISHED).is_some_and(is_count)
 }
 
+pub(crate) fn is_unfinished_version(name: &str) -> bool {
+    is_version_name(name, is_unfinished)
+}
+
 /// The name itself, and then the same with a count, see [`is_count`].
 fn with_counts(name: &str) -> impl Iterator<Item = String> {
     let counted = (2..=u32::MAX).map(move |count| format!("{name}.{count}"));
     [name.to_owned()].into_iter().chain(counted)
 }
 
-fn contains_only(directory: &Path, name: &str) -> bool {
-    fs::read_dir(directory).is_ok_and(|entries| {
-        entries
-            .into_iter()
-            .all(|entry| entry.is_ok_and(|entry| entry.file_name() == name))
-    })
+fn names_in(directory: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
 }

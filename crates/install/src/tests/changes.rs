@@ -280,12 +280,24 @@ fn damaged_settings_leave_a_way_out() {
     let status = installation.status().unwrap();
     assert!(status.active.unwrap().manifest.is_ok());
     let problem = status.problem.unwrap().to_string();
-    assert!(problem.contains("Delete this file"), "{problem}");
+    assert!(problem.contains("Move it away"), "{problem}");
     let error = installation.uninstall().unwrap_err().to_string();
     assert!(error.contains("--command-directory"), "{error}");
 
     // As the message says.
     fs::remove_file(&settings).unwrap();
+    let before = names(&scene.path("own"));
+    // Without the file, nobody knows this directory.
+    for result in [
+        installation.uninstall(),
+        installation.install(&scene.release(NEW), &default()),
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::UnknownCommandDirectory(_)));
+        assert!(error.to_string().contains("--command-directory"), "{error}");
+        assert_eq!(names(&scene.path("own")), before);
+        assert!(!scene.path("bin").exists());
+    }
     installation.install(&release, &options).unwrap();
     installation.uninstall().unwrap();
     assert!(names(&scene.path("own")).is_empty());
@@ -351,4 +363,65 @@ fn a_leftover_of_somebody_else_does_not_block_its_release() {
         let file = file.join("cam-recorder");
         assert_eq!(fs::read_to_string(file).unwrap(), "mine");
     }
+}
+
+#[test]
+fn a_link_in_the_place_of_a_version_is_not_used() {
+    let scene = Scene::with_old();
+    let name = scene.versions().remove(0);
+    let versions = scene.root().join("versions");
+    let real = format!("{name}.2");
+    fs::rename(versions.join(&name), versions.join(&real)).unwrap();
+    symlink(&real, versions.join(&name)).unwrap();
+    let current = scene.root().join("current");
+    fs::remove_file(&current).unwrap();
+    symlink(Path::new("versions").join(&real), &current).unwrap();
+    let installation = scene.installation();
+    let change = installation.install(&scene.release(OLD), &default());
+    let notes = change.unwrap().notes;
+    scene.assert_runs(OLD);
+    let active = installation.status().unwrap().active.unwrap();
+    assert!(active.manifest.is_ok());
+    assert_eq!(active.name, real);
+    let link = versions.join(&name).display().to_string();
+    assert!(notes.iter().any(|note| note.contains(&link)), "{notes:?}");
+
+    // Also if the active version is the link.
+    fs::remove_file(&current).unwrap();
+    symlink(Path::new("versions").join(&name), &current).unwrap();
+    assert!(
+        installation
+            .status()
+            .unwrap()
+            .active
+            .unwrap()
+            .manifest
+            .is_err()
+    );
+    installation
+        .install(&scene.release(OLD), &default())
+        .unwrap();
+    scene.assert_runs(OLD);
+    assert_eq!(installation.status().unwrap().active.unwrap().name, real);
+}
+
+/// The versions still show that there must be commands somewhere.
+#[test]
+fn lost_settings_are_also_noticed_without_an_active_version() {
+    let scene = Scene::with_old();
+    fs::remove_file(scene.root().join("settings.json")).unwrap();
+    fs::remove_file(scene.root().join("current")).unwrap();
+    let installation = scene.installation();
+    let error = installation.uninstall().unwrap_err();
+    assert!(matches!(error, Error::UnknownCommandDirectory(_)));
+    assert_eq!(names(&scene.path("bin")).len(), 2);
+    // As the message says.
+    let options = Options {
+        commands: Some(scene.path("bin")),
+        ..Options::default()
+    };
+    installation.install(&scene.release(OLD), &options).unwrap();
+    assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
+    assert!(names(&scene.path("bin")).is_empty());
+    assert!(!scene.root().exists());
 }

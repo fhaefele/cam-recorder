@@ -507,3 +507,35 @@ fn a_preview_changes_nothing() {
     assert!(plan.iter().any(|step| step.contains("bin/cam-recorder")));
     online.scene.assert_runs(OLD);
 }
+
+/// The way out that the message names, also if there is nothing newer.
+#[test]
+fn a_channel_helps_after_lost_settings() {
+    let online = Online::new();
+    let installation = online.installation();
+    online.publish_newest(OLD);
+    let commands = online.scene.path("own");
+    let options = Options {
+        commands: Some(commands.clone()),
+        ..from(Channel::Stable)
+    };
+    for version in [OLD, NEW] {
+        online.publish_newest(version);
+        installation.install_from_channel(None, &options).unwrap();
+        fs::remove_file(online.scene.root().join("settings.json")).unwrap();
+        for result in [
+            update(&online),
+            installation.uninstall(),
+            installation.repair(),
+            installation.install_from_channel(None, &from(Channel::Stable)),
+        ] {
+            assert_says(result, "--command-directory");
+        }
+        installation.install_from_channel(None, &options).unwrap();
+        assert_eq!(names(&commands).len(), 2);
+        assert!(!online.scene.path("bin").exists());
+        update(&online).unwrap();
+    }
+    assert_eq!(installation.uninstall().unwrap().notes, [""; 0]);
+    assert!(names(&commands).is_empty());
+}

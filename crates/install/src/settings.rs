@@ -1,14 +1,18 @@
 //! What an installation remembers besides its versions.
 
 use std::{
-    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Channel, Error, disk::Disk, shell::Block};
+use crate::{
+    Channel, Error,
+    disk::Disk,
+    ownership::{exists, is_incomplete, read_text},
+    shell::Block,
+};
 
 const FORMAT: u32 = 1;
 
@@ -44,14 +48,14 @@ impl Settings {
 
     /// `None` before the first installation.
     pub fn read(path: &Path) -> Result<Option<Self>, Error> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(Error::disk("read", path, error)),
-        };
         let damaged = |problem: String| Error::Settings {
             path: path.to_owned(),
             problem,
+        };
+        let bytes = match read_text(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(damaged(error.to_string())),
         };
         let settings: Self =
             serde_json::from_slice(&bytes).map_err(|error| damaged(error.to_string()))?;
@@ -68,6 +72,26 @@ impl Settings {
             path: path.to_owned(),
             problem: format!("{}: {error}", self.commands.display()),
         })?;
-        disk.replace_file(path, &bytes)
+        disk.replace_file(path, &bytes, is_own, is_own)
     }
+
+    /// Refuses something of somebody else where settings are written.
+    pub fn check(path: &Path) -> Result<(), Error> {
+        let new = Disk::unfinished(path);
+        if exists(&new) && !is_own(&new) {
+            return Err(Error::Unexpected(new));
+        }
+        Self::read(path).map(drop)
+    }
+
+    /// Removes the settings and what an interrupted change of them left.
+    pub fn remove(disk: &Disk, path: &Path) -> Result<(), Error> {
+        disk.remove(&Disk::unfinished(path), is_own)?;
+        disk.remove(path, is_own).map(drop)
+    }
+}
+
+/// Whether this installer wrote a file with one of these names.
+fn is_own(path: &Path) -> bool {
+    is_incomplete(path) || matches!(Settings::read(path), Ok(Some(_)))
 }

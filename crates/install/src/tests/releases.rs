@@ -377,3 +377,109 @@ fn a_camera_program_that_needs_files_beside_it_is_refused() {
     assert_refused(&scene, &release, &options, "it works there, but not from");
     assert_eq!(scene.versions().len(), 1);
 }
+
+/// Each of them would install the right files, but not only those were sent.
+#[test]
+fn an_archive_with_anything_more_is_refused() {
+    let scene = Scene::with_old();
+    let [manifest, recorder, viewer] = parts(&scene);
+    let with = |manifest: &[u8], recorder_name: &str| {
+        archive(
+            &scene,
+            &[
+                ("top/manifest.json", FILE, manifest),
+                (recorder_name, FILE, &recorder),
+                ("top/cam-recorder-viewer", FILE, &viewer),
+            ],
+        )
+    };
+    let refused = |path: &Path, problem| {
+        assert_refused(&scene, path, &Options::default(), problem);
+    };
+    refused(
+        &with(&manifest, "other/cam-recorder"),
+        "\"other/cam-recorder\", which is not a file of a release",
+    );
+
+    let mut long = manifest.clone();
+    long.resize(1 << 20, b' ');
+    let good = with(&long, "top/cam-recorder");
+    assert!(crate::release::Release::open(&good).is_ok());
+    long.push(b'!');
+    refused(
+        &with(&long, "top/cam-recorder"),
+        "manifest.json is too long",
+    );
+    let directory = scene.release(NEW);
+    fs::write(directory.join(MANIFEST), &long).unwrap();
+    refused(&directory, "manifest.json is too long");
+
+    let text = String::from_utf8(manifest.clone()).unwrap();
+    for (name, member) in [
+        (
+            "cam-recorder",
+            r#""files": {"cam-recorder": {"size": 1, "sha256": ""},"#,
+        ),
+        ("files", r#""files": {}, "files": {"#),
+    ] {
+        let twice = text.replacen(r#""files": {"#, member, 1);
+        assert_ne!(twice, text);
+        refused(&with(twice.as_bytes(), "top/cam-recorder"), name);
+    }
+
+    let path = with(&manifest, "top/cam-recorder");
+    let good = fs::read(&path).unwrap();
+    for rest in [&good[..], b"!", &[0; 512]] {
+        fs::write(&path, [&good, rest].concat()).unwrap();
+        refused(&path, "goes on after its last file");
+    }
+    let end = 1024;
+    for (rest, is_good) in [
+        (vec![0; 10 * end], true),
+        (vec![0; 2 << 20], false),
+        ([vec![0; end], b"!".to_vec()].concat(), false),
+    ] {
+        let mut output = GzEncoder::new(fs::File::create(&path).unwrap(), Compression::fast());
+        output.write_all(&unpacked(&good).unwrap()).unwrap();
+        output.write_all(&rest).unwrap();
+        output.finish().unwrap();
+        if is_good {
+            assert!(crate::release::Release::open(&path).is_ok());
+        } else {
+            refused(&path, "goes on after its last file");
+        }
+    }
+}
+
+/// An old version can still be wanted when the new one turns out to be unusable.
+#[test]
+fn an_unusable_release_removes_nothing() {
+    let scene = Scene::with_old();
+    let installation = scene.installation();
+    let lock = crate::running::lock_version(&scene.active()).unwrap();
+    installation
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap();
+    drop(lock);
+    let before = scene.versions();
+    assert_eq!(before.len(), 2);
+
+    let wrong_checksum = scene.release("1.2.0");
+    fs::write(wrong_checksum.join("cam-recorder-viewer"), "").unwrap();
+    let fails = scene.release("1.3.0");
+    write_program(&fails.join("cam-recorder"), "#!/bin/sh\nexit 1\n");
+    write_manifest(&fails, "1.3.0", &["cam-recorder", "cam-recorder-viewer"]);
+    let without_viewer = scene.release_with("1.4.0", &["cam-recorder"]);
+    let missing = scene.path("missing");
+    for release in [missing, wrong_checksum, fails, without_viewer] {
+        installation
+            .install(&release, &Options::default())
+            .unwrap_err();
+        assert_eq!(scene.versions(), before, "{}", release.display());
+        scene.assert_runs(NEW);
+    }
+    installation
+        .install(&scene.release("1.5.0"), &Options::default())
+        .unwrap();
+    assert_eq!(scene.versions().len(), 1);
+}

@@ -10,7 +10,10 @@ use std::{
     path::Path,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, MapAccess, Visitor},
+};
 use sha2::{Digest, Sha256};
 
 /// The name of the manifest among the files that it describes.
@@ -40,7 +43,35 @@ pub struct Manifest {
     /// Only in an installed version that can use cameras.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_program: Option<CameraProgram>,
+    #[serde(deserialize_with = "files")]
     pub files: BTreeMap<String, FileRecord>,
+}
+
+/// Reads the files, each of which must be named once. A map alone would keep the
+/// last of several records without a word.
+fn files<'de, D: Deserializer<'de>>(source: D) -> Result<BTreeMap<String, FileRecord>, D::Error> {
+    struct Files;
+
+    impl<'de> Visitor<'de> for Files {
+        type Value = BTreeMap<String, FileRecord>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("files with their checksums")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Self::Value, A::Error> {
+            let mut files = BTreeMap::new();
+            while let Some((name, record)) = source.next_entry::<String, _>()? {
+                if files.contains_key(&name) {
+                    return Err(A::Error::custom(format!("it names {name:?} twice")));
+                }
+                files.insert(name, record);
+            }
+            Ok(files)
+        }
+    }
+
+    source.deserialize_map(Files)
 }
 
 /// What the file [`CAMERA_PROGRAM`] was built against.
@@ -61,7 +92,11 @@ pub struct FileRecord {
 
 impl FileRecord {
     pub fn of(path: &Path) -> io::Result<Self> {
-        let mut content = Measured::new(File::open(path)?);
+        Self::read(File::open(path)?)
+    }
+
+    pub fn read(source: impl Read) -> io::Result<Self> {
+        let mut content = Measured::new(source);
         io::copy(&mut content, &mut io::sink())?;
         Ok(content.finish())
     }

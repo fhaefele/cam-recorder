@@ -227,3 +227,189 @@ fn recordings_in_a_version_survive() {
     scene.assert_runs(NEW);
     assert_precious(&kept);
 }
+
+/// Moves something of somebody else to a path, as `mv` does.
+fn put(scene: &Scene, path: &Path) {
+    let new = scene.path("new");
+    fs::write(&new, "precious").unwrap();
+    fs::rename(new, path).unwrap();
+}
+
+#[test]
+fn a_replaced_link_to_the_version_stops_every_change() {
+    let scene = Scene::with_old();
+    let current = scene.root().join("current");
+    let commands = ["cam-recorder", "cam-recorder-viewer"];
+    let targets = || commands.map(|name| fs::read_link(scene.path("bin").join(name)).unwrap());
+    let before = (targets(), scene.versions());
+    let elsewhere = scene.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::remove_file(&current).unwrap();
+    for is_link in [false, true] {
+        if is_link {
+            symlink(&elsewhere, &current).unwrap();
+        } else {
+            put(&scene, &current);
+        }
+        let installation = scene.installation();
+        for result in [
+            installation.uninstall(),
+            installation.install(&scene.release(NEW), &Options::default()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(&error, Error::Unexpected(path) if *path == current));
+            assert!(error.to_string().contains("Move it away"), "{error}");
+            assert_eq!((targets(), scene.versions()), before);
+            if is_link {
+                assert_eq!(fs::read_link(&current).unwrap(), elsewhere);
+            } else {
+                assert_precious(std::slice::from_ref(&current));
+            }
+        }
+        // As the message says.
+        fs::remove_file(&current).unwrap();
+    }
+    assert_eq!(scene.installation().uninstall().unwrap().notes, [""; 0]);
+    assert!(names(&scene.path("bin")).is_empty());
+    assert!(!scene.root().exists());
+}
+
+#[test]
+fn a_command_that_is_replaced_before_a_failure_stays() {
+    let scene = Scene::new();
+    let command = scene.path("bin/cam-recorder");
+    let gate = gate_when(
+        |step, path| step == Step::Rename && path.ends_with("current"),
+        {
+            let command = command.clone();
+            move || {
+                fs::remove_file(&command)?;
+                fs::write(&command, "precious")?;
+                Err(io::ErrorKind::StorageFull.into())
+            }
+        },
+    );
+    let error = Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap_err();
+    let named = format!("has replaced {}", command.display());
+    assert!(error.to_string().contains(&named), "{error}");
+    assert_precious(&[command]);
+    assert_eq!(names(&scene.path("bin")), ["cam-recorder"]);
+    assert!(!scene.root().exists());
+}
+
+#[test]
+fn links_of_the_user_into_the_installation_stay() {
+    let scene = Scene::with_old();
+    let current = scene.root().join("current");
+    let links = [
+        ("manifest.json", "manifest.json"),
+        ("LICENSE", "LICENSE"),
+        (CAMERA_PROGRAM, CAMERA_PROGRAM),
+        ("record", "cam-recorder"),
+    ]
+    .map(|(name, target)| (scene.path("bin").join(name), current.join(target)));
+    for (link, target) in &links {
+        symlink(target, link).unwrap();
+    }
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap();
+    installation.uninstall().unwrap();
+    for (link, _) in &links {
+        assert!(link.is_symlink(), "{}", link.display());
+    }
+    assert_eq!(names(&scene.path("bin")).len(), links.len());
+}
+
+#[test]
+fn a_file_that_replaced_one_of_a_version_stays() {
+    let scene = Scene::with_old();
+    let replaced = scene.active().join("cam-recorder");
+    put(&scene, &replaced);
+    let change = scene
+        .installation()
+        .install(&scene.release(NEW), &Options::default());
+    let notes = change.unwrap().notes;
+    let named = format!(
+        "{} is still there, because it contains cam-recorder from somebody else",
+        replaced.parent().unwrap().display()
+    );
+    assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");
+    assert_eq!(names(replaced.parent().unwrap()), ["cam-recorder"]);
+    assert_precious(&[replaced]);
+    scene.assert_runs(NEW);
+}
+
+#[test]
+fn foreign_files_with_the_names_of_the_installer_stop_every_change() {
+    for name in [
+        "current.new",
+        "settings.json.cam-recorder-new",
+        "settings.json",
+        "lock",
+        "versions",
+        "current",
+    ] {
+        // The directory of the installation can have existed before.
+        let scene = Scene::new();
+        fs::create_dir_all(scene.root()).unwrap();
+        let foreign = scene.root().join(name);
+        put(&scene, &foreign);
+        let installation = scene.installation();
+        for release in [scene.path("missing"), scene.release(NEW)] {
+            let error = installation
+                .install(&release, &Options::default())
+                .unwrap_err();
+            if release.exists() {
+                assert!(error.to_string().contains(name), "{error}");
+            }
+            assert_eq!(names(&scene.root()), [name]);
+            assert_precious(std::slice::from_ref(&foreign));
+            assert!(!scene.path("bin").exists());
+        }
+
+        let scene = Scene::with_old();
+        let foreign = scene.root().join(name);
+        if foreign.is_dir() && !foreign.is_symlink() {
+            fs::rename(&foreign, scene.path("moved")).unwrap();
+        }
+        put(&scene, &foreign);
+        let before = (names(&scene.root()), names(&scene.path("bin")));
+        let error = scene.installation().uninstall().unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+        assert_eq!((names(&scene.root()), names(&scene.path("bin"))), before);
+        assert_precious(&[foreign]);
+    }
+}
+
+/// The remedy of a first installation is refused later.
+#[test]
+fn the_remedy_for_a_foreign_command_works_for_an_update() {
+    let scene = Scene::new();
+    let installation = scene.installation();
+    let viewer = scene.release_with(OLD, &["cam-recorder-viewer"]);
+    installation.install(&viewer, &Options::default()).unwrap();
+    let foreign = scene.path("bin/cam-recorder");
+    put(&scene, &foreign);
+    let release = scene.release(NEW);
+    let error = installation
+        .install(&release, &Options::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Otherwise uninstall, and install again"),
+        "{error}"
+    );
+    // As the message says.
+    installation.uninstall().unwrap();
+    let options = Options {
+        commands: Some(scene.path("own")),
+        ..Options::default()
+    };
+    installation.install(&release, &options).unwrap();
+    assert_eq!(names(&scene.path("own")).len(), 2);
+    assert_precious(&[foreign]);
+}

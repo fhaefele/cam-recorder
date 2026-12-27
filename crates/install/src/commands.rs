@@ -9,7 +9,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Error, disk::Disk};
+use crate::{
+    Error,
+    disk::Disk,
+    manifest::{CAMERA_PROGRAM, is_program},
+    ownership::exists,
+};
 
 /// Whom a command belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +100,7 @@ impl Commands<'_> {
             owner @ Owner::Other(_) => Err(Error::ForeignCommand {
                 path: self.path(name),
                 owner,
+                is_installed: exists(&self.current),
             }),
         }
     }
@@ -127,18 +133,36 @@ impl Commands<'_> {
             .and_then(|()| self.disk.sync_directory(&self.directory));
         match result {
             Ok(()) => Ok(created),
-            Err(error) => {
-                self.take_back(&created);
-                Err(error)
-            }
+            Err(error) => Err(self.take_back(&created, error)),
         }
     }
 
-    /// Removes commands that were created for a change that failed.
-    pub fn take_back(&self, created: &[PathBuf]) {
+    /// Removes commands that were created for a change that failed with an error.
+    /// Adds to the error which of them belong to somebody else by now.
+    pub fn take_back(&self, created: &[PathBuf], error: Error) -> Error {
+        let mut paths = Vec::new();
         for path in created {
-            let _ = self.disk.remove_file(path);
+            // One that cannot be removed is less important than the first error.
+            if let Ok(false) = self.disk.remove(path, |path| self.is_link_of_this(path)) {
+                paths.push(path.clone());
+            }
         }
+        if paths.is_empty() {
+            return error;
+        }
+        Error::TakenOver {
+            paths,
+            source: Box::new(error),
+        }
+    }
+
+    /// Whether this installer created a command, by its name and where it leads.
+    fn is_link_of_this(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            name.to_str()
+                .is_some_and(|name| is_program(name) && name != CAMERA_PROGRAM)
+                && matches!(self.owner(name), Ok(Owner::ThisInstallation))
+        })
     }
 
     /// Removes the commands of this installation except those in `kept`.
@@ -146,7 +170,7 @@ impl Commands<'_> {
         for path in self.own()? {
             let name = path.file_name().and_then(OsStr::to_str);
             if !name.is_some_and(|name| kept.contains(name)) {
-                self.disk.remove_file(&path)?;
+                self.disk.remove(&path, |path| self.is_link_of_this(path))?;
             }
         }
         if self.directory.is_dir() {
@@ -166,8 +190,7 @@ impl Commands<'_> {
         let mut own = Vec::new();
         for entry in entries {
             let entry = entry.map_err(read)?;
-            let is_link = entry.file_type().map_err(read)?.is_symlink();
-            if is_link && self.owner(&entry.file_name())? == Owner::ThisInstallation {
+            if self.is_link_of_this(&entry.path()) {
                 own.push(entry.path());
             }
         }

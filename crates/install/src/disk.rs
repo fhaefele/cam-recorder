@@ -9,7 +9,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::Error;
+use crate::{
+    Error,
+    ownership::{INCOMPLETE, exists, is_empty_file, is_incomplete, read_text},
+};
 
 /// A change of the disk that is about to happen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,21 +137,28 @@ impl Disk {
         parent.map_or(Ok(()), |parent| self.sync_directory(parent))
     }
 
-    /// Opens the file that is locked while the installation changes.
+    /// Opens the file that is locked while the installation changes. It is always
+    /// empty.
     pub fn open_lock(&self, path: &Path) -> Result<File, Error> {
         let mut options = OpenOptions::new();
-        options.write(true);
-        if path.symlink_metadata().is_ok() {
+        options
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        if is_empty_file(path) {
             return options
                 .open(path)
                 .map_err(|source| Error::disk("open", path, source));
+        }
+        if exists(path) {
+            return Err(Error::Unexpected(path.to_owned()));
         }
         self.step(Step::CreateFile, path, || {
             options.create(true).truncate(false).open(path)
         })
     }
 
-    /// Writes a new file and syncs it.
+    /// Writes a new file and syncs it. Until it is complete, its permissions say
+    /// that it is not.
     pub fn write_new(
         &self,
         path: &Path,
@@ -159,10 +169,10 @@ impl Disk {
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(mode)
+                .mode(INCOMPLETE)
                 .open(path)?;
             // Independent of the umask.
-            file.set_permissions(Permissions::from_mode(mode))?;
+            file.set_permissions(Permissions::from_mode(INCOMPLETE))?;
             Ok(file)
         })?;
         let mut buffer = vec![0; 1 << 20];
@@ -175,26 +185,47 @@ impl Disk {
             };
             self.step(Step::Write, path, || file.write_all(&buffer[..count]))?;
         }
-        self.step(Step::SyncFile, path, || file.sync_all())?;
+        // First the content, because a power failure could keep the permissions
+        // without it.
+        self.step(Step::SyncFile, path, || {
+            file.sync_all()?;
+            file.set_permissions(Permissions::from_mode(mode))?;
+            file.sync_all()
+        })?;
         Ok(())
     }
 
     /// Writes a small file that is complete at every moment, whether it is new or
-    /// takes the place of another one. Its permissions stay.
-    pub fn replace_file(&self, path: &Path, content: &[u8]) -> Result<(), Error> {
+    /// takes the place of another one. Its permissions stay. Refuses to replace a
+    /// file that is not `is_own`, or an unfinished one that is not `is_remnant`.
+    pub fn replace_file(
+        &self,
+        path: &Path,
+        content: &[u8],
+        is_own: impl Fn(&Path) -> bool,
+        is_remnant: impl Fn(&Path) -> bool,
+    ) -> Result<(), Error> {
         let mode = path
             .metadata()
             .map_or(PLAIN, |found| found.permissions().mode() & 0o7777);
         let new = Self::unfinished(path);
-        self.remove_file(&new)?;
+        // One that was only not put in place yet has the same content.
+        let is_remnant = |path: &Path| {
+            is_incomplete(path)
+                || is_remnant(path)
+                || read_text(path).is_ok_and(|found| found == content)
+        };
+        if !self.remove(&new, is_remnant)? {
+            return Err(Error::Unexpected(new));
+        }
         self.write_new(&new, &mut &*content, mode)
             .map_err(|error| match error {
                 CopyError::Disk(error) => error,
                 CopyError::Source(error) => Error::disk("write", &new, error),
             })
-            .and_then(|()| self.rename(&new, path))
+            .and_then(|()| self.replace(&new, path, is_own))
             .inspect_err(|_| {
-                let _ = self.remove_file(&new);
+                let _ = self.remove(&new, is_remnant);
             })?;
         self.sync_directory(path.parent().unwrap_or(path))
     }
@@ -215,43 +246,74 @@ impl Disk {
         self.step(Step::CreateLink, link, || symlink(target, link))
     }
 
-    /// Lets `link` lead to `target` in one step, whatever it was before. Until
-    /// then the new link has the name `unfinished`.
-    pub fn replace_link(&self, target: &Path, link: &Path, unfinished: &Path) -> Result<(), Error> {
-        self.remove_file(unfinished)?;
+    /// Lets `link` lead to `target` in one step. Until then the new link has the
+    /// name `unfinished`. Refuses to replace something that is not `is_own`.
+    pub fn replace_link(
+        &self,
+        target: &Path,
+        link: &Path,
+        unfinished: &Path,
+        is_own: impl Fn(&Path) -> bool,
+    ) -> Result<(), Error> {
+        if !self.remove(unfinished, &is_own)? {
+            return Err(Error::Unexpected(unfinished.to_owned()));
+        }
         self.create_link(target, unfinished)?;
-        self.rename(unfinished, link).inspect_err(|_| {
-            let _ = self.remove_file(unfinished);
+        self.replace(unfinished, link, &is_own).inspect_err(|_| {
+            let _ = self.remove(unfinished, &is_own);
         })
     }
 
+    /// Gives a directory a name that is free.
     pub fn rename(&self, from: &Path, to: &Path) -> Result<(), Error> {
         self.step(Step::Rename, to, || fs::rename(from, to))
     }
 
-    /// Removes a file or link if it exists.
-    pub fn remove_file(&self, path: &Path) -> Result<(), Error> {
-        if path.symlink_metadata().is_err() {
-            return Ok(());
+    /// Puts a file or link in the place of another one, but only if that is
+    /// `is_own`.
+    pub fn replace(
+        &self,
+        from: &Path,
+        to: &Path,
+        is_own: impl Fn(&Path) -> bool,
+    ) -> Result<(), Error> {
+        let is_done = self.step(Step::Rename, to, || {
+            if exists(to) && !is_own(to) {
+                return Ok(false);
+            }
+            fs::rename(from, to).map(|()| true)
+        })?;
+        if is_done {
+            Ok(())
+        } else {
+            Err(Error::Unexpected(to.to_owned()))
         }
-        self.step(Step::Remove, path, || fs::remove_file(path))
     }
 
-    /// Removes a directory unless it still contains something. Then its path is
-    /// returned.
-    pub fn remove_empty(&self, directory: &Path) -> Result<Option<PathBuf>, Error> {
-        let mut is_kept = false;
+    /// Removes a file or link, but only if it is `is_own` right before that.
+    /// Returns whether nothing has the name any more.
+    pub fn remove(&self, path: &Path, is_own: impl Fn(&Path) -> bool) -> Result<bool, Error> {
+        if !exists(path) {
+            return Ok(true);
+        }
+        self.step(Step::Remove, path, || {
+            if is_own(path) {
+                fs::remove_file(path)?;
+            }
+            Ok(!exists(path))
+        })
+    }
+
+    /// Removes a directory unless it still contains something. Returns whether it
+    /// is gone.
+    pub fn remove_empty(&self, directory: &Path) -> Result<bool, Error> {
         self.step(Step::Remove, directory, || {
             match fs::remove_dir(directory) {
-                Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {
-                    is_kept = true;
-                    Ok(())
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                result => result,
+                Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+                result => result.map(|()| true),
             }
-        })?;
-        Ok(is_kept.then(|| directory.to_owned()))
+        })
     }
 }
 
