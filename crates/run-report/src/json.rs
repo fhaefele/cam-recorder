@@ -129,7 +129,7 @@ fn total(mut numbers: impl Iterator<Item = u64>) -> (u64, bool) {
 
 impl<'a> Summary<'a> {
     fn new(report: &'a RunReport) -> Self {
-        let is_first = |file: &&RecordingReport| !matches!(file.role, FileRole::SecondName(_));
+        let is_first = |file: &&RecordingReport| file.same_as.is_none();
         let files: Vec<_> = report.recordings.iter().filter(is_first).collect();
         let facts = || files.iter().filter_map(|file| file.condition.facts());
         let count = |holds: &dyn Fn(&RecordingReport) -> bool| {
@@ -296,10 +296,7 @@ impl<'a> Artifact<'a> {
             size_bytes: file.bytes,
             role: file.role.as_str(),
             event_id: request.map(|request| &*report.requests[request].event_id),
-            second_name_of: match file.role {
-                FileRole::SecondName(first) => Some(&report.recordings[first].name),
-                _ => None,
-            },
+            second_name_of: file.same_as.map(|first| &*report.recordings[first].name),
             condition: match &file.condition {
                 Condition::Read(facts) if facts.error_count > 0 => "damaged",
                 Condition::Read(_) => "readable",

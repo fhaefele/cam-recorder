@@ -158,6 +158,9 @@ pub struct RecordingReport {
     pub is_name_exact: bool,
     pub bytes: Option<u64>,
     pub role: FileRole,
+    /// The file of this list, by its index, that has this name as well. Also set
+    /// if both names belong to requests.
+    pub same_as: Option<usize>,
     pub condition: Condition,
 }
 
@@ -229,7 +232,11 @@ impl RunReport {
             files_are_complete: has_all_names,
             files_changed: changed,
         };
-        let Accounts { requests, files } = account(&log.history, &candidates, known, &mut problems);
+        let Accounts {
+            requests,
+            files,
+            first_names,
+        } = account(&log.history, &candidates, known, &mut problems);
         check_settings(&log.history, &other_files, has_all_names, &mut problems);
 
         let requests = requests.into_iter().zip(&log.history.requests);
@@ -239,12 +246,14 @@ impl RunReport {
             reason: judged.reason,
             file: judged.file,
         });
-        let recordings = candidates.into_iter().zip(files).zip(bytes);
-        let recordings = recordings.map(|((candidate, role), bytes)| RecordingReport {
+        let roles = files.into_iter().zip(first_names);
+        let recordings = candidates.into_iter().zip(roles).zip(bytes);
+        let recordings = recordings.map(|((candidate, (role, same_as)), bytes)| RecordingReport {
             is_name_exact: candidate.name.is_some(),
             name: candidate.shown_name,
             bytes,
             role,
+            same_as,
             condition: candidate.condition,
         });
         let mut report = Self {

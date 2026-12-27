@@ -141,6 +141,9 @@ pub(crate) struct Accounts {
     pub(crate) requests: Vec<Judged>,
     /// One for each file.
     pub(crate) files: Vec<FileRole>,
+    /// For each file the one before it in this order that is the same file with
+    /// another name.
+    pub(crate) first_names: Vec<Option<usize>>,
 }
 
 /// Whether nothing else can be in the directory or in the log.
@@ -218,42 +221,51 @@ pub(crate) fn account(
         judged
     });
     let requests = requests.collect();
-    let files = finish_roles(files, roles, &by_request, known, problems);
-    Accounts { requests, files }
+    let first_names = first_names(files, &roles);
+    let files = finish_roles(files, roles, &first_names, &by_request, known, problems);
+    Accounts {
+        requests,
+        files,
+        first_names,
+    }
+}
+
+/// The name that a request has comes before any other name of the same file.
+fn first_names(files: &[Candidate], roles: &[Option<FileRole>]) -> Vec<Option<usize>> {
+    let mut first = HashMap::new();
+    for wanted in [true, false] {
+        for (index, file) in files.iter().enumerate() {
+            let has_request = matches!(roles[index], Some(FileRole::OfRequest(_)));
+            if let Some(identity) = file.identity
+                && has_request == wanted
+            {
+                first.entry(identity).or_insert(index);
+            }
+        }
+    }
+    let first = |file: &Candidate| first.get(&file.identity?).copied();
+    let files = files.iter().enumerate();
+    files
+        .map(|(index, file)| first(file).filter(|&first| first != index))
+        .collect()
 }
 
 fn finish_roles(
     files: &[Candidate],
     mut roles: Vec<Option<FileRole>>,
+    first_names: &[Option<usize>],
     by_request: &HashMap<usize, Vec<usize>>,
     known: Knowledge,
     problems: &mut Problems,
 ) -> Vec<FileRole> {
-    let mut first_names = HashMap::new();
-    let has_request = |role: &Option<FileRole>| matches!(role, Some(FileRole::OfRequest(_)));
-    // The name that a request has comes before any other name of the same file.
-    for wanted in [true, false] {
-        for (index, file) in files.iter().enumerate() {
-            if let Some(identity) = file.identity
-                && has_request(&roles[index]) == wanted
-            {
-                first_names.entry(identity).or_insert(index);
-            }
-        }
-    }
     let copies: HashMap<usize, usize> = by_request
         .iter()
         .flat_map(|(&request, files)| files.iter().map(move |&file| (file, request)))
         .collect();
     for (index, file) in files.iter().enumerate() {
-        if has_request(&roles[index]) {
-            continue;
-        }
-        let first = file
-            .identity
-            .and_then(|identity| first_names.get(&identity));
-        let role = match (first, roles[index]) {
-            (Some(&first), _) if first != index => FileRole::SecondName(first),
+        let role = match (first_names[index], roles[index]) {
+            (_, Some(FileRole::OfRequest(_))) => continue,
+            (Some(first), _) => FileRole::SecondName(first),
             (_, Some(role)) => role,
             (_, None) => match copies.get(&index) {
                 Some(&request) => FileRole::Extra(request),

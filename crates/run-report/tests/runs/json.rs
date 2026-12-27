@@ -223,3 +223,30 @@ fn a_script_can_read_whether_there_are_errors() {
         assert_eq!(document(&report)["has_errors"], json!(has_errors));
     }
 }
+
+/// Both requests are judged, but there is only one recording.
+#[cfg(unix)]
+#[test]
+fn a_file_with_the_names_of_two_requests_counts_once() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.record("two", End::Valid);
+    run.stop();
+    run.remove("two.h5");
+    fs::hard_link(run.file("one.h5"), run.file("two.h5")).unwrap();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid), ("two", Replaced)]);
+    let document = document(&report);
+    let summary = &document["summary"];
+    for (key, count) in [
+        ("discovered_artifact_count", 2),
+        ("artifact_count", 1),
+        ("aliases_count", 1),
+        ("valid_count", 1),
+        ("stored_frame_count", 10),
+    ] {
+        assert_eq!(summary[key], json!(count), "{key}");
+    }
+    assert_eq!(document["artifacts"][0]["second_name_of"], json!(null));
+    assert_eq!(document["artifacts"][1]["second_name_of"], json!("one.h5"));
+}
