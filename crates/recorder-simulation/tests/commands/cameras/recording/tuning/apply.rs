@@ -1,6 +1,7 @@
 //! A replacement uses a new process. Lock then starts the same cameras again.
 
 use super::*;
+use crate::chromium::Chromium;
 
 fn candidate(gain_read_back: f64) -> Rig {
     let mut rig = live::configured("port = 0");
@@ -55,10 +56,10 @@ fn try_while_disabled(rig: &Rig, screen: &mut File, count: usize) {
 fn lock_records_the_applied_readback_and_its_snapshot() {
     // A small difference within tolerance must reach the recording.
     let rig = candidate(2.0005);
-    let (mut screen, _terminal, mut child, _) = rig.armed_keyboard(None);
+    let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
     let original = fs::read(&rig.session.config).unwrap();
     let tab = apply(&rig);
-    rig.wait_for_event(&mut child, "configuration-applied", 1);
+    rig.wait_for_event(recorder.child(), "configuration-applied", 1);
     let status = tab.completed("apply");
     assert_eq!(status["revision"], 1);
     assert_eq!(status["applied"]["frame_rate_hz"], 100.0);
@@ -71,10 +72,64 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     tab.send("lock");
     let locked = tab.wait("lock", |s| s["phase"] == "Locked");
     assert_eq!(locked["revision"], 1);
-    press(&mut screen);
+    record_and_verify(&rig, &mut screen, recorder, &original);
+}
+
+fn click(tab: &mut Chromium, selector: &str) {
+    tab.wait_for(&format!(
+        "document.querySelector('{selector}:enabled')?.getClientRects().length > 0"
+    ));
+    tab.run(&format!(
+        "document.querySelector('{selector}').scrollIntoView({{block: 'center'}})"
+    ));
+    tab.click(selector);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn live_sidebar_records_the_confirmed_settings_after_lock() {
+    let rig = candidate(2.0005);
+    let mut tab = Chromium::start();
+    let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
+    let original = fs::read(&rig.session.config).unwrap();
+    tab.open(&format!("http://127.0.0.1:{}/", live::port(&rig)));
+    click(&mut tab, "#show-settings");
+    tab.wait_for("document.querySelector('#phase').textContent === 'Locked'");
+    click(&mut tab, "#claim");
+    click(&mut tab, "#unlock");
+    tab.wait_for("document.querySelector('#phase').textContent.startsWith('Unlocked')");
+    tab.run(
+        "const field = name => document.getElementsByName(name)[0];
+         const edit = (name, value) => {
+             const input = field(name);
+             if (input.disabled || !input.getClientRects().length) throw Error(name);
+             input.value = value;
+             input.dispatchEvent(new Event('input', {bubbles: true}));
+         };
+         edit('hardware.frame_rate_hz', 100);
+         edit('camera1.gain_db', 2)",
+    );
+    click(&mut tab, "#stage-edits");
+    tab.wait_for("!document.querySelector('#apply').disabled");
+    assert_eq!(tab.run("document.querySelector('#lock').disabled"), true);
+    click(&mut tab, "#apply");
+    rig.wait_for_event(recorder.child(), "configuration-applied", 1);
+    tab.wait_for(
+        "document.querySelector('#verification').textContent.includes('Revision 1 · Verified')
+         && document.querySelector('#phase').textContent.startsWith('Unlocked')
+         && field('camera1.gain_db').closest('.field').textContent.includes('Applied 2.0005')",
+    );
+    try_while_disabled(&rig, &mut screen, 1);
+    click(&mut tab, "#lock");
+    tab.wait_for("document.querySelector('#phase').textContent === 'Locked'");
+    record_and_verify(&rig, &mut screen, recorder, &original);
+}
+
+fn record_and_verify(rig: &Rig, screen: &mut File, mut recorder: Recorder, original: &[u8]) {
+    press(screen);
     wait_for(&rig.session, "capacity-released");
-    signal(&child, Signal::INT);
-    let last = rig.finish(child, 0);
+    signal(recorder.child(), Signal::INT);
+    let last = rig.finish(recorder.into_child(), 0);
     assert_eq!(last["summary"]["saved_valid"], 1);
     assert_eq!(last["summary"]["rejected"], 1);
     assert_eq!(fs::read(&rig.session.config).unwrap(), original);

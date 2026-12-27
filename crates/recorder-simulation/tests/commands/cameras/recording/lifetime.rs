@@ -8,19 +8,9 @@ use rustix::{
 };
 use std::{fs::TryLockError, os::fd::OwnedFd, path::Path};
 
-/// Reap our own recorder even when an assertion fails during capture.
-struct Recorder(Child);
-
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 impl Recorder {
     fn running(rig: &Rig) -> Self {
-        let recorder = Self(rig.start());
+        let recorder = Self(Some(rig.start()));
         rig.wait_on_board(|board| board.has_begun(Step::StartTriggers) && board.pulses_running);
         recorder
     }
@@ -68,19 +58,19 @@ fn locked(file: &File) -> bool {
 fn a_clean_close_returns_the_device_by_the_time_record_exits() {
     let rig = Rig::recording();
     let mut recorder = Recorder::running(&rig);
-    let cameras = watch(&recorder.0, CAMERAS).expect("camera process");
-    let keeper = watch(&recorder.0, PROGRAM);
+    let cameras = watch(recorder.child(), CAMERAS).expect("camera process");
+    let keeper = watch(recorder.child(), PROGRAM);
     let device = File::open(&rig.device).unwrap();
     assert!(locked(&device));
     wait_for(&rig.session, "trigger-eligibility");
-    signal(&recorder.0, Signal::INT);
+    signal(recorder.child(), Signal::INT);
     let until = Instant::now() + Duration::from_secs(10);
-    while recorder.0.try_wait().unwrap().is_none() {
+    while recorder.child().try_wait().unwrap().is_none() {
         assert!(Instant::now() < until, "{}", rig.output("stderr"));
         thread::sleep(Duration::from_millis(2));
     }
     assert!(
-        recorder.0.wait().unwrap().success(),
+        recorder.child().wait().unwrap().success(),
         "{}",
         rig.output("stderr")
     );
@@ -104,16 +94,16 @@ fn orphan(step: Step, fault: Fault) {
     let mut rig = Rig::recording();
     rig.script.faults.push(PlannedFault::new(step, fault));
     let mut recorder = Recorder::running(&rig);
-    let cameras = watch(&recorder.0, CAMERAS).expect("camera process");
-    let keeper = watch(&recorder.0, PROGRAM);
+    let cameras = watch(recorder.child(), CAMERAS).expect("camera process");
+    let keeper = watch(recorder.child(), PROGRAM);
     let device = File::open(&rig.device).unwrap();
     assert!(locked(&device));
     assert!(!rig.board().has_begun(step));
 
     let mut last_alive = Instant::now();
     assert!(!ended(&cameras));
-    recorder.0.kill().unwrap();
-    recorder.0.wait().unwrap();
+    recorder.child().kill().unwrap();
+    recorder.child().wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while locked(&device) {
         // Sample before polling to exclude scheduling delays from the
@@ -162,11 +152,11 @@ fn stopped_cleanup(pause_keeper: bool) {
         Step::CleanUp,
         Fault::Slow(Duration::from_secs(2)),
     ));
-    let recorder = Recorder::running(&rig);
+    let mut recorder = Recorder::running(&rig);
     // If paused, the keeper cannot inspect the cleaner before its
     // parent dies, and cleanup must still start without an acknowledgement.
-    let paused = pause_keeper.then(|| stop(watch(&recorder.0, PROGRAM).expect("keeper")));
-    let camera = watch(&recorder.0, CAMERAS).expect("camera process");
+    let paused = pause_keeper.then(|| stop(watch(recorder.child(), PROGRAM).expect("keeper")));
+    let camera = watch(recorder.child(), CAMERAS).expect("camera process");
     pidfd_send_signal(&camera, Signal::KILL).unwrap();
     rig.wait_on_board(|board| board.has_begun(Step::CleanUp));
     assert!(ended(&camera));
@@ -221,12 +211,12 @@ fn stop(fd: OwnedFd) -> Resume {
 }
 
 fn resume_after_death(rig: &Rig, mut recorder: Recorder, paused_keeper: Option<Resume>) {
-    let camera = stop(watch(&recorder.0, CAMERAS).expect("camera process"));
-    let keeper = watch(&recorder.0, PROGRAM).expect("device keeper");
+    let camera = stop(watch(recorder.child(), CAMERAS).expect("camera process"));
+    let keeper = watch(recorder.child(), PROGRAM).expect("device keeper");
     let device = File::open(&rig.device).unwrap();
     let begin = Instant::now();
-    recorder.0.kill().unwrap();
-    recorder.0.wait().unwrap();
+    recorder.child().kill().unwrap();
+    recorder.child().wait().unwrap();
     drop(paused_keeper);
     while !ended(&camera.0) {
         assert!(locked(&device), "camera still exists");

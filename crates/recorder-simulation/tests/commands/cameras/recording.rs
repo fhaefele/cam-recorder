@@ -11,6 +11,29 @@ use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, 
 use cam_recorder_model::CameraName;
 use cam_recorder_recording::{Recording, Samples};
 
+/// Reap the simulated recorder even if the terminal handshake or a browser
+/// assertion fails. Only hand it off to the caller for a normal shutdown.
+struct Recorder(Option<Child>);
+
+impl Recorder {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn into_child(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl Rig {
     fn recording() -> Self {
         let mut rig = Self::new();
@@ -525,13 +548,18 @@ fn press(screen: &mut File) {
 
 impl Rig {
     fn armed_keyboard(&self, stall: Option<&str>) -> (File, File, Child, String) {
+        let (screen, terminal, recorder, before) = self.guarded_keyboard(stall);
+        (screen, terminal, recorder.into_child(), before)
+    }
+
+    fn guarded_keyboard(&self, stall: Option<&str>) -> (File, File, Recorder, String) {
         let (mut screen, terminal) = terminal::terminal(80);
         let before = format!("{:?}", tcgetattr(&terminal).unwrap());
         let command = self.keyboard(&terminal);
-        let child = match stall {
+        let recorder = Recorder(Some(match stall {
             Some(what) => self.with_stall(command, what),
             None => self.spawn(command),
-        };
+        }));
         // The parent terminal already requested the extended keyboard protocol.
         let mut shown = b"\x1b[=7u".to_vec();
         let mut buffer = [0; 4096];
@@ -547,7 +575,7 @@ impl Rig {
         }
         wait_for(&self.session, "trigger-eligibility");
         assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
-        (screen, terminal, child, before)
+        (screen, terminal, recorder, before)
     }
 }
 
