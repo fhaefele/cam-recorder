@@ -615,7 +615,8 @@ impl<'a> CameraProcess<'a> {
                 self.has_used_board |= result.is_ok();
                 Event::Opened(result)
             }
-            FromCameras::PoolTaken { .. } => {
+            FromCameras::PoolTaken { handover } => {
+                self.check_handover(Some(handover))?;
                 self.answered(Operation::TakePool, arrived)?;
                 return Ok(None);
             }
@@ -641,7 +642,8 @@ impl<'a> CameraProcess<'a> {
                 self.answered(Operation::Stop, arrived)?;
                 Event::Stopped(result)
             }
-            FromCameras::PoolReturned { result, .. } => {
+            FromCameras::PoolReturned { handover, result } => {
+                self.check_handover(handover)?;
                 self.answered(Operation::ReturnPool, arrived)?;
                 if !self.is_trusted {
                     // The slots stay here until the process has ended.
@@ -706,6 +708,15 @@ impl<'a> CameraProcess<'a> {
             Ok(())
         } else {
             Err(format!("an answer to {operation} that nobody asked for"))
+        }
+    }
+
+    /// A late answer for an earlier pool says nothing about the one that the process has.
+    fn check_handover(&self, handover: Option<u64>) -> Result<(), String> {
+        if handover == Some(self.handovers) {
+            Ok(())
+        } else {
+            Err("an answer about other image slots than those of the last handover".to_owned())
         }
     }
 

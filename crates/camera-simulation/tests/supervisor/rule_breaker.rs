@@ -15,7 +15,7 @@ use cam_recorder_camera_protocol::{
 };
 use cam_recorder_camera_supervisor::{CameraProgram, Event, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
-use cam_recorder_images::CameraPool;
+use cam_recorder_images::{CameraPool, SlotLayout};
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
@@ -55,6 +55,18 @@ fn is_started_as_a_camera_process() {
             };
             send(returned());
             send(returned());
+        }
+        "earlier pool returned late" => {
+            for handover in 1..=2 {
+                assert_eq!(next(), ToCameras::TakePool { handover });
+                CameraPool::receive_from(&socket).unwrap();
+                send(FromCameras::PoolTaken { handover });
+                assert_eq!(next(), ToCameras::ReturnPool);
+                send(FromCameras::PoolReturned {
+                    handover: Some(1),
+                    result: Ok(()),
+                });
+            }
         }
         "denies the board" => {
             assert!(matches!(next(), ToCameras::Open(_)));
@@ -165,6 +177,13 @@ fn synthetic_readback(request: &OpenRequest) -> Readback {
     }
 }
 
+/// The slots for two cameras.
+fn layout() -> SlotLayout {
+    let request = request(2);
+    let applied = synthetic_readback(&request);
+    request.slot_layout(&applied).unwrap()
+}
+
 /// This program does no cleanup, so waiting for it is of no use.
 fn limits() -> Limits {
     Limits {
@@ -191,8 +210,6 @@ fn rule_breaker(case: &str) -> CameraProgram {
 #[test]
 fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
     let bench = Bench::new();
-    let request = request(2);
-    let applied = synthetic_readback(&request);
     for (case, fits) in [
         ("missing", true),
         ("delivered", false),
@@ -201,8 +218,7 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
     ] {
         let mut supervisor = bench.supervisor(rule_breaker(case), limits());
         let mut process = supervisor.start().unwrap();
-        let layout = request.slot_layout(&applied).unwrap();
-        process.hand_over(pool(layout, 2)).unwrap();
+        process.hand_over(pool(layout(), 2)).unwrap();
         let result = next(&mut process);
         let is_wrong =
             matches!(&result, Err(Failure::WrongMessage(text)) if text.contains("do not fit"));
@@ -218,29 +234,26 @@ fn frames_that_do_not_fit_the_images_are_a_wrong_message() {
 #[test]
 fn an_answer_from_before_a_request_returns_no_other_pool() {
     let bench = Bench::new();
-    let program = rule_breaker("pool returned twice");
-    let mut supervisor = bench.supervisor(program, limits());
-    let mut process = supervisor.start().unwrap();
-    let layout = || {
-        request(2)
-            .slot_layout(&synthetic_readback(&request(2)))
-            .unwrap()
-    };
-    process.hand_over(pool(layout(), 2)).unwrap();
-    process.request_pool().unwrap();
-    let returned = next(&mut process).unwrap();
-    assert!(matches!(returned, Event::PoolReturned(Ok(_))));
-    // The second answer arrives before the next question.
-    thread::sleep(Duration::from_millis(300));
-    process.hand_over(pool(layout(), 3)).unwrap();
-    process.request_pool().unwrap();
-    let result = next(&mut process);
-    assert!(
-        matches!(result, Err(Failure::WrongMessage(_))),
-        "{result:?}"
-    );
-    // The process has ended, so nobody writes to it any more.
-    assert_eq!(process.finish().pool.unwrap().usage().free, 3);
+    // The second answer for the first pool arrives before the second pool, or when that one
+    // is asked back.
+    for case in ["pool returned twice", "earlier pool returned late"] {
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        process.hand_over(pool(layout(), 2)).unwrap();
+        process.request_pool().unwrap();
+        let returned = next(&mut process).unwrap();
+        assert!(matches!(returned, Event::PoolReturned(Ok(_))));
+        thread::sleep(Duration::from_millis(300));
+        process.hand_over(pool(layout(), 3)).unwrap();
+        process.request_pool().unwrap();
+        let result = next(&mut process);
+        assert!(
+            matches!(result, Err(Failure::WrongMessage(_))),
+            "{case}: {result:?}"
+        );
+        // The process has ended, so nobody writes to it any more.
+        assert_eq!(process.finish().pool.unwrap().usage().free, 3);
+    }
 }
 
 /// None of the reports counts then.
