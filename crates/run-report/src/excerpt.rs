@@ -1,4 +1,6 @@
+use cam_recorder_recording::stored_text::storable;
 use std::{
+    borrow::Cow,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
 };
@@ -31,6 +33,54 @@ impl Excerpt {
 
     pub(crate) fn held_bytes(&self) -> usize {
         self.shown.len() + size_of::<Self>()
+    }
+}
+
+/// A text from the log that a recording repeats. The writer can have shortened it
+/// there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoggedText {
+    pub(crate) told: Excerpt,
+    /// If the file does not have the whole text.
+    shortened: Option<Excerpt>,
+}
+
+impl LoggedText {
+    pub(crate) fn whole(text: &str) -> Self {
+        Self {
+            told: Excerpt::new(text),
+            shortened: None,
+        }
+    }
+
+    /// The writer stores at most so many bytes of it.
+    pub(crate) fn with_limit(text: &str, limit: usize) -> Self {
+        let shortened = match storable(text, limit) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(shortened) => Some(Excerpt::new(&shortened)),
+        };
+        Self {
+            told: Excerpt::new(text),
+            shortened,
+        }
+    }
+
+    /// What the file has if `stored` is a form of this text.
+    pub(crate) fn as_in(&self, stored: Option<&Excerpt>) -> &Excerpt {
+        let shortened = self.shortened.as_ref();
+        shortened
+            .filter(|_| shortened == stored)
+            .unwrap_or(&self.told)
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.told.held_bytes() + self.shortened.as_ref().map_or(0, Excerpt::held_bytes)
+    }
+}
+
+impl fmt::Display for LoggedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.told.fmt(f)
     }
 }
 

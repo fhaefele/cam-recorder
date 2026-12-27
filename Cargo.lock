@@ -338,6 +338,7 @@ dependencies = [
  "cam-recorder-model",
  "cam-recorder-output",
  "cam-recorder-recording",
+ "cam-recorder-run-report",
  "cam-recorder-segments",
  "cam-recorder-timing",
  "hdf5-metno-sys",

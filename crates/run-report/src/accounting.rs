@@ -590,8 +590,9 @@ impl Judge<'_> {
             found.compare("decision", facts.decision.as_ref(), Some(&accepted));
             let source = Some(&acceptance.source);
             found.compare("request_source", facts.request_source.as_ref(), source);
-            let input = Some(&acceptance.configured_input);
-            found.compare("configured_input", facts.configured_input.as_ref(), input);
+            let input = facts.configured_input.as_ref();
+            let logged = acceptance.configured_input.as_in(input);
+            found.compare("configured_input", input, Some(logged));
             for (what, stored, logged) in [
                 (
                     "request_detected_ns",
@@ -716,7 +717,8 @@ impl Judge<'_> {
         if valid.is_some() {
             found.compare("valid", facts.valid.as_ref(), valid.as_ref());
             let cause = facts.failure_cause.as_ref();
-            found.compare("failure_cause", cause, self.request.cause.as_ref());
+            let logged = self.request.cause.as_ref();
+            found.compare("failure_cause", cause, logged.map(|text| text.as_in(cause)));
         }
         if let Some(logged) = &self.request.frame_counts {
             let stored = facts.cameras.iter();

@@ -214,7 +214,7 @@ impl<'a> Request<'a> {
             accepted: acceptance.is_some(),
             line: logged.line,
             source: acceptance.map(|acceptance| &acceptance.source),
-            configured_input: acceptance.map(|acceptance| &acceptance.configured_input),
+            configured_input: acceptance.map(|acceptance| &acceptance.configured_input.told),
             detected_ns: acceptance.map(|acceptance| acceptance.detected_ns.0),
             capture_acquisition_index: segment.capture_acquisition_index.get(),
             configuration_revision: segment.configuration_revision,
@@ -225,7 +225,7 @@ impl<'a> Request<'a> {
                 RecordingResult::Incomplete => "incomplete",
                 RecordingResult::Failed => "failed",
             }),
-            logged_cause: logged.cause.as_ref(),
+            logged_cause: logged.cause.as_ref().map(|cause| &cause.told),
         }
     }
 }

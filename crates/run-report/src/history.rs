@@ -5,6 +5,7 @@ use crate::{
     clock::{Position, SinceStart},
     conflicts::{is_about_counts, is_about_one_recording, only_lacks_line},
     counters::{self, Moment, Named},
+    excerpt::LoggedText,
     faults::{self, Doubt, Faults, Place},
     harmless::Meaning,
     incidents::Described,
@@ -16,6 +17,7 @@ use cam_recorder_events::{
     HostNanos, LineProblem, LogReader, PerCamera, Record, RecordingResult, Request, SegmentRef,
     SessionEnd, ShutdownComplete, UnknownEnd, Validity, recording_name,
 };
+use cam_recorder_recording::stored_text::{MAX_ATTRIBUTE_BYTES, MAX_CAUSE_BYTES};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -72,7 +74,7 @@ pub(crate) struct LoggedRequest {
     /// Nothing if the line that accepts it is missing.
     pub(crate) acceptance: Option<Acceptance>,
     /// Why the recording was not stored, or not as valid.
-    pub(crate) cause: Option<Excerpt>,
+    pub(crate) cause: Option<LoggedText>,
     /// The images that were captured, by serial number.
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     /// When the acknowledgement output was switched on.
@@ -86,7 +88,7 @@ pub(crate) struct LoggedRequest {
 #[derive(Debug)]
 pub(crate) struct Acceptance {
     pub(crate) source: Excerpt,
-    pub(crate) configured_input: Excerpt,
+    pub(crate) configured_input: LoggedText,
     pub(crate) detected_ns: HostNanos,
     pub(crate) decided_ns: HostNanos,
     pub(crate) committed_ns: HostNanos,
@@ -414,7 +416,10 @@ impl History {
         }
         let acceptance = Acceptance {
             source: Excerpt::new(request.source.as_str()),
-            configured_input: Excerpt::new(&request.configured_input),
+            configured_input: LoggedText::with_limit(
+                &request.configured_input,
+                MAX_ATTRIBUTE_BYTES,
+            ),
             detected_ns: request.detected_ns,
             decided_ns: request.decision_timestamp_ns,
             committed_ns,
@@ -451,12 +456,15 @@ impl History {
                 request.called_valid = Some(complete.validity == Validity::Valid);
                 request.cause = match &complete.validity {
                     Validity::Valid => None,
-                    Validity::Invalid { cause } => Some(Excerpt::new(cause)),
+                    Validity::Invalid { cause } => Some(LoggedText::whole(cause)),
                 };
             }
-            EventBody::WriterFailure(failure) => request.cause = Some(Excerpt::new(&failure.error)),
+            EventBody::WriterFailure(failure) => {
+                request.cause = Some(LoggedText::whole(&failure.error));
+            }
             EventBody::SegmentIncomplete(incomplete) => {
-                request.cause = Some(Excerpt::new(&incomplete.failure_cause));
+                let cause = &incomplete.failure_cause;
+                request.cause = Some(LoggedText::with_limit(cause, MAX_CAUSE_BYTES));
             }
             EventBody::CaptureComplete(_) => {}
             EventBody::FrameLoss(FrameLoss::SegmentSummary(_)) => return,
@@ -471,7 +479,7 @@ impl History {
             _ => return,
         }
         let counts = request.frame_counts.iter().flatten().count();
-        let cause = request.cause.as_ref().map_or(0, Excerpt::held_bytes);
+        let cause = request.cause.as_ref().map_or(0, LoggedText::held_bytes);
         self.held_bytes += cause + counts * MAX_ID_BYTES;
     }
 

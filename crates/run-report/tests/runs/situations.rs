@@ -669,3 +669,39 @@ fn an_incomplete_recording_must_not_have_a_finished_name_as_well() {
     assert_eq!(report.outcome(), Outcome::Explained);
     assert!(!report.has_errors());
 }
+
+/// The writer keeps the whole text in the log and only its beginning in the file.
+#[test]
+fn a_cause_can_be_shortened_as_the_writer_does_it() {
+    let cause = "z".repeat(3000);
+    for (stored, state) in [
+        (cause.clone(), Incomplete),
+        (format!("{} [cut]", &cause[..494]), Incomplete),
+        (format!("{} [cut]", &cause[..493]), Contradictory),
+        (format!("{} [cut]", &cause[..495]), Contradictory),
+        (cause[..500].to_owned(), Contradictory),
+        (format!("y{} [cut]", &cause[..493]), Contradictory),
+        ("z [cut]".into(), Contradictory),
+    ] {
+        let mut run = stored_as(&stored);
+        let mut events = run.events.iter_mut();
+        let incomplete = events.find(|one| one["event"] == "segment-incomplete");
+        incomplete.unwrap()["failure_cause"] = json!(cause);
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{}", stored.len());
+        assert_eq!(report.has_errors(), state != Incomplete);
+    }
+}
+
+fn stored_as(cause: &str) -> Run {
+    let mut run = Run::start();
+    run.record("one", End::Incomplete);
+    run.stop();
+    let name = "one.incomplete.h5";
+    let content = fs::read(run.file(name)).unwrap();
+    let change = |video: &rust_hdf5::H5Group| {
+        text(&video.group("recording").unwrap(), "failure_cause", cause);
+    };
+    run.write(name, &changed(&content, change));
+    run
+}
