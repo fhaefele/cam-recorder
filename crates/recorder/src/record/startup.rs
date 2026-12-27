@@ -189,6 +189,8 @@ pub(super) fn save(
         EventBody::HardwareConfiguration(configuration(&applied, &opened)),
         EventBody::AcknowledgementStartup(route.clone()),
     ];
+    let processors = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let writer_threads = writer_threads(processors, recording.writer_workers);
     let revision = Revision::new(0, loaded.session, applied)
         .map_err(|error| RecordError::new(RecordProblem::Configuration, error.to_string()))?;
     let plan = Plan {
@@ -196,7 +198,7 @@ pub(super) fn save(
         run_id,
         opened,
         route,
-        writer_threads: NonZeroUsize::MIN,
+        writer_threads,
         // Even with no writer left the disk can still be blocking a reservation.
         limits: Limits {
             files: std::time::Duration::from_secs(2),
@@ -204,6 +206,13 @@ pub(super) fn save(
         },
     };
     Ok((run, plan, events))
+}
+
+/// For each recording that is written. All together leave half of the processors to the
+/// threads that receive images, and more than eight hardly make a disk faster.
+fn writer_threads(processors: usize, writers: u64) -> NonZeroUsize {
+    let writers = usize::try_from(writers).unwrap_or(usize::MAX).max(1);
+    NonZeroUsize::new((processors / 2).min(8) / writers).unwrap_or(NonZeroUsize::MIN)
 }
 
 fn configuration(applied: &AppliedSession, opened: &Opened) -> HardwareConfiguration {
@@ -243,4 +252,28 @@ fn configuration(applied: &AppliedSession, opened: &Opened) -> HardwareConfigura
         }));
     }
     hardware
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writer_threads;
+
+    #[test]
+    fn writers_share_at_most_half_of_the_processors() {
+        for (processors, writers, expected) in [
+            (28, 1, 8),
+            (28, 2, 4),
+            (28, 3, 2),
+            (8, 1, 4),
+            (8, 4, 1),
+            (1, 1, 1),
+            (28, u64::MAX, 1),
+        ] {
+            let threads = writer_threads(processors, writers).get();
+            assert_eq!(
+                threads, expected,
+                "{processors} processors, {writers} writers"
+            );
+        }
+    }
 }
