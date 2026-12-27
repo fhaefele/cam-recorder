@@ -39,7 +39,9 @@ impl SessionFile {
         at: SystemTime,
         change: impl FnOnce(),
     ) -> Result<Saved, crate::SaveError> {
-        self.save_with(applied, at, change, |new, path| fs::rename(new, path))
+        self.save_with(applied, at, fs::File::sync_all, change, |new, path| {
+            fs::rename(new, path)
+        })
     }
 }
 
@@ -978,7 +980,7 @@ fn save_with_rename(
     let rig = Rig::new(SESSION);
     let file = rig.file();
     let applied = applied(file.session(), |values| gain(values, Camera2, 4.5));
-    let result = file.save_with(&applied, at(), || (), rename);
+    let result = file.save_with(&applied, at(), fs::File::sync_all, || (), rename);
     assert_eq!(
         names(&rig.root)
             .iter()
@@ -987,6 +989,23 @@ fn save_with_rename(
         0
     );
     (rig, result.map_err(|error| error.problem))
+}
+
+#[test]
+fn a_failed_rename_removes_the_temporary_file_before_reading_the_session_file() {
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, Reader, WatchFlags};
+
+    let events = inotify::init(CreateFlags::NONBLOCK).unwrap();
+    let (_rig, result) = save_with_rename(|new, path| {
+        inotify::add_watch(&events, new.parent().unwrap(), WatchFlags::DELETE)?;
+        inotify::add_watch(&events, path, WatchFlags::OPEN)?;
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+    assert!(matches!(result, Err(SaveProblem::Write(_))));
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut reader = Reader::new(events, &mut buffer);
+    assert_eq!(reader.next().unwrap().events(), ReadFlags::DELETE);
+    assert_eq!(reader.next().unwrap().events(), ReadFlags::OPEN);
 }
 
 /// The server of a network file system can rename the file and lose the answer.
@@ -1185,6 +1204,25 @@ fn a_directory_without_the_right_to_write_is_named_without_a_temporary_file() {
     let Err(error) = result else { return };
     assert!(matches!(error.problem, SaveProblem::Write(_)), "{error:?}");
     assert!(!error.to_string().contains(".session.toml."), "{error}");
+}
+
+#[test]
+fn a_save_without_a_change_still_needs_confirmation_of_the_file_itself() {
+    let rig = Rig::new(SESSION);
+    let file = rig.file();
+    let applied = applied(file.session(), |_| ());
+    let fail = |old: &fs::File| {
+        assert_eq!(old.metadata()?.ino(), fs::metadata(&rig.path)?.ino());
+        Err(std::io::Error::other("file sync failed"))
+    };
+    let saved = file
+        .save_with(&applied, at(), fail, || panic!(), |_, _| panic!())
+        .unwrap();
+    assert_eq!(
+        saved.not_synced.unwrap().error.to_string(),
+        "file sync failed"
+    );
+    assert_eq!(saved.file, file);
 }
 
 #[test]

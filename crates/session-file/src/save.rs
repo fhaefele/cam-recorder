@@ -199,7 +199,13 @@ impl SessionFile {
     /// settings already is not written, but the disk has to confirm it again. An earlier
     /// save may have ended without that.
     pub fn save(&self, applied: &AppliedSession, at: SystemTime) -> Result<Saved, SaveError> {
-        self.save_with(applied, at, || (), |new, path| fs::rename(new, path))
+        self.save_with(
+            applied,
+            at,
+            File::sync_all,
+            || (),
+            |new, path| fs::rename(new, path),
+        )
     }
 
     /// Saves and runs `before_replacing` just before the last look at the old file, which
@@ -208,10 +214,11 @@ impl SessionFile {
         &self,
         applied: &AppliedSession,
         at: SystemTime,
+        sync_file: impl FnOnce(&File) -> io::Result<()>,
         before_replacing: impl FnOnce(),
         rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<Saved, SaveError> {
-        self.replace(applied, at, before_replacing, rename)
+        self.replace(applied, at, sync_file, before_replacing, rename)
             .map_err(|problem| SaveError {
                 path: self.loaded.opened.clone(),
                 problem,
@@ -222,13 +229,14 @@ impl SessionFile {
         &self,
         applied: &AppliedSession,
         at: SystemTime,
+        sync_file: impl FnOnce(&File) -> io::Result<()>,
         before_replacing: impl FnOnce(),
         rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<Saved, SaveProblem> {
         let path = self.path();
         let old = self.unchanged()?;
         if self.has(applied) {
-            let synced = old.sync_all().and_then(|()| self.sync_directory());
+            let synced = sync_file(&old).and_then(|()| self.sync_directory());
             return Ok(Saved {
                 file: self.clone(),
                 not_synced: self.not_synced(synced),
@@ -265,7 +273,7 @@ impl SessionFile {
             .map_err(SaveProblem::Write)?;
         // Writing takes some rights away, such as the bits that set the user or the group.
         rights.give_to(new.as_file()).map_err(SaveProblem::Rights)?;
-        new.as_file().sync_all().map_err(SaveProblem::Write)?;
+        sync_file(new.as_file()).map_err(SaveProblem::Write)?;
         let written = read_again(new.as_file_mut())?;
         // The session keeps the recording directory that it found at the start, also if
         // a link leads to another one now.
