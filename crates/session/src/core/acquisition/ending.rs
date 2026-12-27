@@ -146,8 +146,11 @@ impl Core {
         let deliveries = &mut self.capture.deliveries;
         let mut found = Vec::new();
         for (index, name) in self.cameras.names.iter().enumerate() {
-            let Some(Ok(lost)) = end.lost.get(name) else {
-                continue;
+            // Without the count of the end, the last image tells what is known at least.
+            let known = &deliveries.discarded[index];
+            let lost = match end.lost.get(name) {
+                Some(Ok(lost)) => lost.max(known),
+                _ => known,
             };
             let unseen = lost.saturating_sub(deliveries.gaps[index]);
             if unseen == 0 {

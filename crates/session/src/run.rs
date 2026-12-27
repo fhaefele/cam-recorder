@@ -33,6 +33,8 @@ const SHORT_TURN: Duration = Duration::from_micros(200);
 /// Between two events that tell of unfinished recordings.
 const MONITOR: Duration = Duration::from_secs(1);
 
+const INPUTS_PER_TURN: usize = 64;
+
 /// Takes the events of a session in their order.
 ///
 /// It must not wait for a disk or a terminal.
@@ -255,7 +257,7 @@ impl<S: EventSink> Session<S> {
         while let Ok(answer) = self.work.try_recv() {
             self.take_answer(answer);
         }
-        loop {
+        for _ in 0..INPUTS_PER_TURN {
             match inputs.try_recv() {
                 Ok(input) => self.core.input(input, now()),
                 Err(TryRecvError::Empty) => return,

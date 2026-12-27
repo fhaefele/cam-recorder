@@ -39,8 +39,7 @@ pub const IMAGES_UNKNOWN: &str = "it is not known whether images still arrive be
 /// How long a start waits at most for the first images.
 const FIRST_IMAGES_LIMIT: Duration = Duration::from_secs(1);
 /// How long the threads of a capture have at least to end. They notice it within
-/// some milliseconds, unless a call to the cameras takes longer. Only one that can have
-/// an image is waited for any longer.
+/// some milliseconds, unless a call to the cameras takes longer.
 const ENDING_TIME: Duration = Duration::from_secs(1);
 
 /// The threads between a start and a stop of the acquisition.
@@ -374,7 +373,8 @@ impl<C: Cameras> Capture<C> {
         self.ask_to_end();
         let least = Instant::now() + ENDING_TIME;
         let has_ended = wait_until(give_up.max(least), || self.has_delivered());
-        self.wait_for_observers(least);
+        // Without their last reading of the counters nobody can prove the last images.
+        self.wait_for_observers(give_up.max(least));
         let later = self.context.read_counts(true, || has_ended);
         let lost = self.context.names.iter();
         let last = LastCounts {

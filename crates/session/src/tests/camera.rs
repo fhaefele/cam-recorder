@@ -127,6 +127,8 @@ pub enum Trouble {
     Unsettled,
     /// They have one image of each camera less than came, which cannot be.
     ImageUncounted,
+    /// Nobody can read at the end how many images the driver has lost.
+    LossesUnknown,
     /// The counts before the first pulse are not final, for so many starts.
     UnsettledStart {
         starts: u64,
@@ -159,7 +161,7 @@ impl Trouble {
             | Self::NoReports { ms }
             | Self::Dies { ms } => ms * MS,
             // It only concerns what was not proven before.
-            Self::Unsettled | Self::ImageUncounted => return None,
+            Self::Unsettled | Self::ImageUncounted | Self::LossesUnknown => return None,
         })
     }
 }
@@ -798,7 +800,10 @@ impl Cameras {
         let missing = u64::from(self.troubles.contains(&Trouble::ImageUncounted));
         let counted: Vec<u64> = running.sent.iter().map(|sent| sent - missing).collect();
         let boundaries = self.boundaries(COUNT_BEFORE + running.made, &counted, is_complete);
-        let lost = running.lost.iter().map(|&lost| Ok(lost));
+        let is_known = !self.troubles.contains(&Trouble::LossesUnknown);
+        let unknown = || CameraError::Failed("a synthetic refusal".into());
+        let lost = running.lost.iter();
+        let lost = lost.map(|&lost| is_known.then_some(lost).ok_or_else(unknown));
         let end = CaptureEnd {
             triggers_stopped: Ok(()),
             boundaries,

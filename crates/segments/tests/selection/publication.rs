@@ -269,7 +269,7 @@ fn unproven() -> Rig {
 }
 
 const NEVER_PROVEN: &str = "Frame Trigger correspondence could not be confirmed: \
-                            nothing proved it within 0.200 s after the last frame";
+                            nothing proved it in time after the last frame";
 
 /// It would block the only slot for as long as the pulses run.
 #[test]
@@ -279,8 +279,8 @@ fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
         if tuning {
             rig.selector.begin_tuning().unwrap();
         }
-        // The limit is ten periods, and only more than that is too long.
-        rig.groups(10);
+        // The limit is ten periods and five seconds, and only more than that is too long.
+        rig.groups(260);
         assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
         assert!(!rig.selector.is_eligible());
         rig.groups(1);
@@ -321,6 +321,25 @@ fn a_group_that_comes_late_still_proves_a_segment() {
     rig.reads = false;
     assert_eq!(rig.observe_group(group).faults, []);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
+}
+
+/// The first call for the counter took a second. The readings after it prove the segment.
+#[test]
+fn a_pause_in_the_readings_does_not_count_as_waiting() {
+    let mut rig = unproven();
+    rig.groups(50);
+    assert_eq!(rig.hand_over().unwrap_err(), Waiting::ForPairing);
+    rig.reads = true;
+    let mut groups = 0;
+    let handoff = loop {
+        rig.groups(1);
+        groups += 1;
+        assert!(groups < 40, "no proof after the pause");
+        if let Ok(handoff) = rig.hand_over() {
+            break handoff;
+        }
+    };
+    assert_eq!(handoff.provisional_outcome, SegmentOutcome::Valid);
 }
 
 /// The timestamps show no fault up to the gap, but they are no proof.

@@ -183,6 +183,22 @@ impl Operator {
         self.wait_until(name, |body| body.name() == name)
     }
 
+    /// Asks for recordings faster than the session can refuse them.
+    pub fn press_until(&self, name: &str) {
+        let give_up = Instant::now() + PATIENCE;
+        while !self
+            .events
+            .try_iter()
+            .any(|event| event.body.name() == name)
+        {
+            assert!(Instant::now() < give_up, "{name} did not happen");
+            for _ in 0..300 {
+                self.press();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn wait_until_armed(&self) {
         self.wait_until(
             "armed",

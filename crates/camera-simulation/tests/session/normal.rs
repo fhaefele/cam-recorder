@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use cam_recorder_camera_simulation::Step;
+use cam_recorder_camera_simulation::{Fault, PlannedFault, Step};
 use cam_recorder_events::{Decision, Event, EventBody, RejectionReason, RequestSource};
 use cam_recorder_model::CameraName;
 use cam_recorder_requests::StopCause;
@@ -170,6 +170,36 @@ fn the_front_input_makes_a_recording_for_each_edge() {
 
 /// Two equal cameras report the same, so only their names tell that the images of each one
 /// would be stored under the hardware ID of the other.
+/// Only the last reading of the counters proves this recording.
+#[test]
+fn slow_counters_at_the_stop_do_not_cost_a_recording() {
+    let slow = Fault::Slow(Duration::from_millis(800));
+    let done = Setup {
+        // The first report has both cameras.
+        faults: vec![PlannedFault::new(Step::ReadCounters, slow).after(2)],
+        ..Setup::default()
+    }
+    .run(|operator| {
+        operator.wait_until_armed();
+        operator.press();
+        operator.wait_for("acknowledgement");
+        operator.stop(StopCause::CtrlC);
+    });
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+}
+
+#[test]
+fn requests_without_end_cannot_hold_up_a_stop() {
+    let done = Setup::default().run(|operator| {
+        operator.wait_until_armed();
+        operator.stop(StopCause::CtrlC);
+        operator.press_until("acquisition-stopped");
+    });
+    assert_eq!(done.outcome.problem, None);
+}
+
 #[test]
 fn cameras_that_were_exchanged_since_they_were_opened_are_refused() {
     let refusal = Setup {
