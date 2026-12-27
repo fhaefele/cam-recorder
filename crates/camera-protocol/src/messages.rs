@@ -86,6 +86,9 @@ pub enum FromCameras {
     /// No further group arrives until the next start. The process stops the pulses
     /// right after this message, and the end of the capture still has all counts. A
     /// capture that fails before the pulses run is an error of the start instead.
+    ///
+    /// The front input is not read any more either, and only its last samples can still
+    /// follow. So the recorder may take as long as it needs until it stops the capture.
     Fault(CaptureFault),
 
     /// The only message of a cleanup process.
@@ -206,7 +209,7 @@ pub struct StartCapture {
     /// An image on its way is in no reading, so less than
     /// [`Opened::shortest_quiet`] is refused.
     pub quiet: Duration,
-    /// Whether to read the front input during the capture.
+    /// Whether to read the front input from here to the stop or a fault.
     pub watch_front_input: bool,
 }
 

@@ -84,6 +84,8 @@ enum Phase {
     Failed(CameraError),
     /// The error is a message of its own.
     Started,
+    /// This message was sent.
+    Reported,
 }
 
 impl<C: Cameras> Capture<C> {
@@ -136,7 +138,7 @@ impl<C: Cameras> Capture<C> {
         })?;
         if request.watch_front_input {
             self.spawn("read front input", |context| {
-                let stopped = || context.ending();
+                let stopped = || context.ending() || context.has_failed();
                 front_input::watch(&*context.cameras, stopped, &context.shared.out);
             })?;
         }
@@ -229,7 +231,7 @@ impl<C: Cameras> Capture<C> {
     pub fn check(&self) -> Result<(), CameraError> {
         match &*self.context.phase() {
             Phase::Failed(error) => Err(error.clone()),
-            Phase::Starting | Phase::Started => Ok(()),
+            Phase::Starting | Phase::Started | Phase::Reported => Ok(()),
         }
     }
 
@@ -282,6 +284,10 @@ impl<C: Cameras> Context<C> {
     fn phase(&self) -> MutexGuard<'_, Phase> {
         // Every change is complete before anything can panic.
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has_failed(&self) -> bool {
+        matches!(*self.phase(), Phase::Failed(_) | Phase::Reported)
     }
 
     fn pulses_since(&self) -> MutexGuard<'_, Option<Instant>> {
@@ -362,6 +368,7 @@ impl<C: Cameras> Context<C> {
             }
             self.shared.out.send(FromCameras::Fault(fault));
         }
+        *phase = Phase::Reported;
         true
     }
 

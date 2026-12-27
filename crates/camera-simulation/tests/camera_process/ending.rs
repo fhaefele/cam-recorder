@@ -156,6 +156,40 @@ fn a_recorder_that_reads_too_slowly_ends_the_process() {
     assert!(bench.board().is_safe());
 }
 
+/// Thousands of samples would fill the memory of a recorder that is busy with the fault.
+#[test]
+fn the_front_input_is_not_read_after_a_fault() {
+    let mut recorder = Recorder::start(Script {
+        front_input_flutter: Some(Duration::from_micros(200)),
+        faults: vec![PlannedFault::new(
+            TAKE_IMAGE,
+            Fault::Fail("a synthetic fault".to_owned()),
+        )],
+        ..Script::default()
+    });
+    let start = StartCapture {
+        watch_front_input: true,
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 6, start);
+    let is_input = |message: &FromCameras| {
+        use FromCameras::{Input, InputPaused};
+        matches!(message, Input(_) | InputPaused { .. })
+    };
+    let mut before = 0;
+    loop {
+        match recorder.next() {
+            FromCameras::Fault(_) => break,
+            message => before += u32::from(is_input(&message)),
+        }
+    }
+    assert!(before > 0);
+    thread::sleep(Duration::from_millis(300));
+    let after = recorder.until_now();
+    // The reading that was under way, and what had not been sent yet.
+    assert!(after.len() <= 3 && after.iter().all(is_input), "{after:?}");
+}
+
 /// The text about the wrong message can never be written, because nobody empties the
 /// pipe.
 #[test]
