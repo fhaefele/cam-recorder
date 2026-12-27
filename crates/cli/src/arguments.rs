@@ -48,17 +48,32 @@ pub struct ColorArgument {
 }
 
 /// Reads a path. A leading `~` is the home directory, because not every shell
-/// replaces it in `--config=~/session.toml`.
+/// replaces it in `--config=~/session.toml`. Without a known home directory it
+/// stays as it is.
 pub fn path() -> impl TypedValueParser<Value = PathBuf> {
     PathBufValueParser::new().map(|path| {
         let mut parts = path.components();
-        match (parts.next(), env::home_dir()) {
-            (Some(Component::Normal(first)), Some(home)) if first == "~" => {
-                home.join(parts.as_path())
-            }
-            _ => path,
+        if parts.next() != Some(Component::Normal("~".as_ref())) {
+            return path;
+        }
+        match home() {
+            Some(home) => home.join(parts.as_path()),
+            None => path,
         }
     })
+}
+
+/// `$HOME` as in a shell. The standard library would ask for the user next, and
+/// a directory service can keep that waiting while no signal is handled yet.
+#[cfg(unix)]
+fn home() -> Option<PathBuf> {
+    let home = env::var_os("HOME").filter(|home| !home.is_empty());
+    home.map(PathBuf::from)
+}
+
+#[cfg(not(unix))]
+fn home() -> Option<PathBuf> {
+    env::home_dir()
 }
 
 /// Reads the arguments of the program, without its name.

@@ -204,6 +204,7 @@ fn a_panic_that_ends_the_process_is_still_reported() {
 const STALLED_SYSTEM: &str = r#"
     #define _GNU_SOURCE
     #include <fcntl.h>
+    #include <pwd.h>
     #include <stdlib.h>
     #include <string.h>
     #include <sys/stat.h>
@@ -229,6 +230,12 @@ const STALLED_SYSTEM: &str = r#"
         const char *name = strrchr(path, '/');
         if (is_stalled("session file") && name && !strcmp(name, "/session.toml")) stall();
         return openat(AT_FDCWD, path, flags, 0666);
+    }
+    int getpwuid_r(uid_t user, struct passwd *entry, char *text, size_t size,
+                   struct passwd **found) {
+        if (is_stalled("user database")) stall();
+        *found = 0;
+        return 0;
     }
     int isatty(int file) {
         struct termios settings;
@@ -296,6 +303,17 @@ impl Stalled {
         child
     }
 
+    /// Runs `record` to its end without a home directory in the environment.
+    fn run_without_home(&self, what: &str, config: &str) -> Output {
+        command("", &["record", "--json", "--config", config])
+            .env("LD_PRELOAD", &self.library)
+            .env("STALLED", what)
+            .env("WAITING", self.session.directory.path().join("waiting"))
+            .env_remove("HOME")
+            .output()
+            .unwrap()
+    }
+
     fn file(&self, name: &str) -> (PathBuf, File) {
         let path = self.session.directory.path().join(name);
         let file = File::create(&path).unwrap();
@@ -352,6 +370,18 @@ fn a_command_that_waits_for_the_system_can_be_ended() {
         if what == "terminal" {
             keyboard("true", "false");
         }
+    }
+}
+
+/// The arguments are read before the command can be ended, so they must not wait
+/// for a directory service that knows the users.
+#[test]
+fn a_path_is_read_without_asking_for_the_user() {
+    let stalled = Stalled::new();
+    for (config, code) in [(&*stalled.session.config, 0), ("~/session.toml", 2)] {
+        let output = stalled.run_without_home("user database", config);
+        assert_eq!(output.status.code(), Some(code), "{config}: {output:?}");
+        assert!(!stalled.session.directory.path().join("waiting").exists());
     }
 }
 
