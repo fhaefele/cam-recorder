@@ -3,7 +3,8 @@
 //! [`Selector`] is the only owner of the recording state. It takes camera
 //! groups, Recording Trigger Requests and faults, and gives away finished
 //! [`Segment`]s. It has no threads, reads no clock and performs no I/O, so every
-//! order of events can be tested. Times are arguments.
+//! order of events can be tested. Times are arguments, and all of them come from the
+//! monotonic clock of the host.
 //!
 //! # Windows
 //!
@@ -32,7 +33,10 @@
 //! records, it is handed over as invalid.
 //!
 //! Every frame that was received is counted, also after a fault, because the
-//! numbers of pulses and frames can refute or prove what the timestamps say.
+//! numbers of pulses and frames can refute or prove what the timestamps say. If they
+//! contradict each other, the call that finds it returns a fault. No segment that this
+//! refutes leaves as valid from then on, whether it is captured, waits or is written.
+//! All groups and readings have to be passed on before the counts of the end.
 //!
 //! Every group and every reading of a counter names the start of the pulses that it
 //! belongs to. Those of another start are refused and change nothing. A group keeps

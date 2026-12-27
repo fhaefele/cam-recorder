@@ -10,7 +10,10 @@ use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{CaptureId, PulseReading, Refused};
 use proptest::prelude::*;
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Duration,
+};
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -138,7 +141,7 @@ struct Incidents {
     /// The groups in which the camera was last late.
     late: [Option<u64>; 4],
     /// Receive time of the last frame of each camera.
-    received: [Option<HostNanos>; 4],
+    received: [u64; 4],
     /// Cameras with a frame that had a time.
     has_time: [bool; 4],
     /// A camera did not answer a pulse, but numbers its frames as if it had.
@@ -350,10 +353,12 @@ impl Session {
         let incidents = self.incidents.last_mut().unwrap();
         for (camera, slot) in group.frames.iter_mut().enumerate() {
             let what = arrival[camera];
-            if let (Some(frame), Some(last)) = (slot.as_mut(), incidents.received[camera])
-                && index % 3 == 1
-            {
-                frame.received_ns = last;
+            if let Some(frame) = slot {
+                // The program gets every third group together with the next one.
+                if comes_with_next(index) {
+                    frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
+                }
+                frame.received_ns.0 = frame.received_ns.0.max(incidents.received[camera]);
             }
             match what {
                 Incident::Damage { has_time } => {
@@ -372,7 +377,7 @@ impl Session {
                 _ => {}
             }
             if let Some(frame) = slot {
-                incidents.received[camera] = Some(frame.received_ns);
+                incidents.received[camera] = frame.received_ns.0;
                 incidents.has_time[camera] |= frame.timestamp_ns.is_some();
             }
         }
@@ -450,7 +455,9 @@ impl Session {
         let newest = self.rig.next_group.checked_sub(1);
         let incidents = self.incidents();
         // A late group is received only after the reading.
-        let is_late = newest.is_some_and(|newest| incidents.late.contains(&Some(newest)));
+        let is_late = newest.is_some_and(|newest| {
+            incidents.late.contains(&Some(newest)) || comes_with_next(newest)
+        });
         let must_contradict = newest >= Some(count) && !is_late && !has_fault;
         assert!(incidents.impossible || !must_contradict);
     }
@@ -807,8 +814,13 @@ impl Session {
     }
 }
 
+/// The program gets some groups only together with the next one.
+const fn comes_with_next(group: u64) -> bool {
+    group % 3 == 1
+}
+
 fn contradicts(fault: &Fault) -> bool {
-    fault.reason.contains("is refuted, because")
+    fault.reason.starts_with(CONTRADICTION)
 }
 
 fn no_usable_time() -> impl Strategy<Value = Incident> {

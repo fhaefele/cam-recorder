@@ -12,7 +12,7 @@ use cam_recorder_events::{Capacity, Decision, Fault, HostNanos, RejectionLimit, 
 use cam_recorder_timing::{
     CaptureId, OtherCapture, PulseCountError, PulseReading, QuietBoundary, Refused, WrongBoundary,
 };
-use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Instant};
+use std::{collections::VecDeque, num::NonZeroU64, sync::Arc, time::Duration};
 
 /// What the recorder is doing. Whether a request would be accepted is told by
 /// [`Selector::is_eligible`], because that also needs a free recording slot and
@@ -217,7 +217,8 @@ impl<H> Selector<H> {
 
     /// Takes the next group of the acquisition, also if cameras are missing in it
     /// or a fault was found before, because every frame counts for the pairing.
-    /// Groups after the end are released.
+    /// Pass all of them on before the end. The frames of a later one are released,
+    /// but it can still show a fault or a contradiction.
     ///
     /// Missing and damaged frames, gaps and wrong pairing are found here. What a
     /// group cannot show is reported with [`fault`](Self::fault). A group that
@@ -226,10 +227,6 @@ impl<H> Selector<H> {
     /// A group of another acquisition is released and changes nothing.
     pub fn observe(&mut self, group: Group<H>) -> Result<Observed, OtherCapture> {
         let mut observed = Observed::default();
-        let pairing = &self.acquisition.evidence.pairing;
-        if pairing.has_ended() {
-            return pairing.accept(group.capture).map(|()| observed);
-        }
         let (name, findings) = self.acquisition.assess(&group, &self.camera_ids)?;
         if let Some(mut capture) = self.capture.take() {
             capture.push(name, group);
@@ -250,21 +247,17 @@ impl<H> Selector<H> {
 
     /// Compares a reading of the pulse counter with the groups, see
     /// [`PulseRun::read_pulses`](cam_recorder_timing::PulseRun::read_pulses). Pass the
-    /// readings in the order in which they were taken. Those after the end change
-    /// nothing.
+    /// readings in the order in which they were taken, and all of them before the end.
     ///
-    /// Returns a fault if pulses and frames contradict each other. It is already
-    /// applied, and no segment of this acquisition is valid that is not published
-    /// yet. After an error nothing more is proven before the pulses stop.
+    /// Returns a fault if this reading is the first to show that pulses and frames
+    /// contradict each other. It is already applied, and no segment of this acquisition
+    /// is valid that is not published yet. A count that cannot be true is an error. It
+    /// proves nothing, and the next one is compared again.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
         let pairing = &mut self.acquisition.evidence.pairing;
-        if pairing.has_ended() {
-            pairing.accept(reading.capture)?;
-            return Ok(None);
-        }
         let Some(contradiction) = pairing.read_pulses(reading, &self.camera_ids)? else {
             return Ok(None);
         };
@@ -276,12 +269,12 @@ impl<H> Selector<H> {
         Ok(self.apply(findings).pop())
     }
 
-    /// Runs `command`, which stops the pulses. `began` is a time before that: pass
-    /// `Instant::now()`.
+    /// Runs `command`, which stops the pulses. `began` is a time before that, so read
+    /// the clock directly before this call.
     ///
     /// Groups and readings from before the command can still follow. Later readings
     /// are not compared, because no pulse comes any more.
-    pub fn stop_generator<T>(&mut self, began: Instant, command: impl FnOnce() -> T) -> T {
+    pub fn stop_generator<T>(&mut self, began: HostNanos, command: impl FnOnce() -> T) -> T {
         self.acquisition.evidence.pairing.stop_generator(began);
         command()
     }
@@ -294,7 +287,8 @@ impl<H> Selector<H> {
         }
     }
 
-    /// Closes admission because of what a group shows.
+    /// Closes admission because of what a group or a reading shows. After the end of
+    /// the acquisition it is closed already, and the next one starts afresh.
     fn apply(&mut self, findings: Findings) -> Vec<Fault> {
         let after = match (findings.rest, self.auto_recovery) {
             (Rest::Impossible, _) | (Rest::Useless, false) => AfterFault::Stop,
@@ -313,7 +307,9 @@ impl<H> Selector<H> {
                 }
             }
         }
-        self.close(after);
+        if !self.acquisition.evidence.pairing.has_ended() {
+            self.close(after);
+        }
         findings.faults
     }
 
@@ -546,15 +542,16 @@ impl<H> Selector<H> {
     /// Counts of another acquisition or of other cameras change nothing, and the
     /// acquisition has not ended.
     ///
-    /// Returns a fault if the numbers of pulses and frames contradict each other in a
-    /// way that no earlier fault has shown. It also casts doubt on segments of this
-    /// acquisition that are already published, unless they were compared while the
-    /// pulses ran and the counts only show that frames are missing.
+    /// Returns a fault if these counts are the first to show that pulses and frames
+    /// contradict each other. It also casts doubt on segments of this acquisition that
+    /// are already published, unless they were compared while the pulses ran and
+    /// frames are only missing. A late group can then still show a second one that
+    /// refutes every segment.
     #[must_use = "a contradiction has to be reported"]
     pub fn end_acquisition(
         &mut self,
         end: Result<QuietBoundary, NoFinalCounts>,
-        read: Instant,
+        read: HostNanos,
     ) -> Result<Option<Fault>, EndRefused> {
         let pairing = &mut self.acquisition.evidence.pairing;
         let contradiction = pairing.end(end, read, &self.camera_ids)?;
@@ -578,7 +575,7 @@ impl<H> Selector<H> {
     /// A segment that nothing has proven in time is invalid and stays so. Otherwise
     /// it could block the only recording slot for as long as the pulses run. Once
     /// they are about to stop, the counts at the end are awaited instead.
-    pub fn hand_over(&mut self, now: Instant) -> Result<Handoff<H>, Waiting> {
+    pub fn hand_over(&mut self, now: HostNanos) -> Result<Handoff<H>, Waiting> {
         let oldest = self.captured.front().ok_or(Waiting::ForSegment)?;
         let Progress::Finished(acknowledgement) = &oldest.acknowledgement else {
             return Err(Waiting::ForAcknowledgement);
@@ -612,12 +609,12 @@ impl<H> Selector<H> {
 
     /// Only a session that records or drains keeps the pulses running until every
     /// segment is written.
-    fn has_waited_too_long(&self, segment: &Capture<H>, now: Instant) -> bool {
+    fn has_waited_too_long(&self, segment: &Capture<H>, now: HostNanos) -> bool {
         let limit = self.acquisition.evidence.pairing.longest_wait();
         let waited = segment.last_received;
-        let waited = waited.map(|received| now.saturating_duration_since(received));
+        let waited = waited.map(|received| now.0.saturating_sub(received.0));
         matches!(self.phase, Phase::Open | Phase::Draining)
-            && waited.is_some_and(|waited| waited > limit)
+            && waited.is_some_and(|waited| Duration::from_nanos(waited) > limit)
     }
 
     /// Asks for the outcome of a segment again. Do this immediately before it

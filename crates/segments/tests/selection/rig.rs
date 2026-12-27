@@ -12,14 +12,14 @@ use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
 use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CameraTiming, CaptureGroups, CaptureId, FrameRate,
-    PairingMonitor, PulseReading, PulseRun, QuietBoundary,
+    PulseReading, PulseRun, QuietBoundary,
 };
 use std::{
     cell::RefCell,
     collections::{BTreeSet, VecDeque},
     num::NonZeroU64,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// The images that are not released yet, as (acquisition, group, camera).
@@ -147,7 +147,7 @@ pub struct Rig {
     /// The last count that was read.
     pub last_count: u64,
     /// The host clock at the first pulse.
-    first_pulse: Instant,
+    first_pulse: HostNanos,
     rate: FrameRate,
     clock: u64,
     /// Every complete group, in any acquisition.
@@ -181,7 +181,7 @@ impl Rig {
         let rate = FrameRate::from_hz(hz).unwrap();
         let ids = (0..cameras).map(camera_id).collect();
         let capacity = NonZeroU64::new(capacity).unwrap();
-        let first_pulse = Instant::now();
+        let first_pulse = HostNanos(1_000_000_000);
         let start = start(CaptureId(1), cameras, window, rate, first_pulse);
         let clock = 1000;
         Self {
@@ -217,7 +217,7 @@ impl Rig {
     }
 
     pub fn settling_groups(&self) -> u64 {
-        PairingMonitor::settling_groups(self.rate)
+        PulseRun::settling_groups(self.rate)
     }
 
     pub fn settle(&mut self) {
@@ -230,24 +230,23 @@ impl Rig {
     }
 
     /// The pulses until all frames of the groups so far were exposed.
-    fn pulses(&self) -> u64 {
+    pub fn pulses(&self) -> u64 {
         self.next_group + self.skipped.iter().max().unwrap()
     }
 
     /// The host clock just before the next pulse.
-    pub fn host_now(&self) -> Instant {
-        self.first_pulse + self.periods(self.pulses()) - Duration::from_micros(1)
+    pub fn host_now(&self) -> HostNanos {
+        HostNanos(self.first_pulse.0 + self.periods(self.pulses()) - 1000)
     }
 
-    fn periods(&self, count: u64) -> Duration {
-        Duration::from_nanos(count * self.rate.period_ns() as u64)
+    fn periods(&self, count: u64) -> u64 {
+        count * self.rate.period_ns() as u64
     }
 
     /// The next group. Cameras are received one nanosecond after another.
     pub fn next(&mut self) -> Group<Image> {
         let index = self.next_group;
         self.next_group += 1;
-        let received = self.now().0;
         let period = self.rate.period_ns();
         let settling = self.settling_groups();
         let frame = |camera: usize| {
@@ -257,17 +256,21 @@ impl Rig {
             Some(Frame {
                 frame_id: SETTLED_ID + 1 + index + self.lost_ids[camera] - settling,
                 timestamp_ns: Some(DeviceNanos(transfer.try_into().unwrap())),
-                received_ns: HostNanos(received + camera as u64),
+                received_ns: HostNanos(0),
                 image: Ok(self.ledger.lend((self.acquisition, index, camera))),
             })
         };
-        let frames: Vec<_> = (0..self.cameras).map(frame).collect();
+        let mut frames: Vec<_> = (0..self.cameras).map(frame).collect();
         let times = frames.iter().flatten().filter_map(|f| f.timestamp_ns);
-        let last = Duration::from_nanos(times.max().unwrap().0 + FRAME_NS);
+        let last = times.max().unwrap().0 + FRAME_NS;
+        let received = self.first_pulse.0 + last - FIRST_TRANSFER_NS as u64;
+        for (camera, frame) in (0..).zip(frames.iter_mut().flatten()) {
+            frame.received_ns = HostNanos(received + camera);
+        }
+        self.clock = self.clock.max(received + self.cameras as u64);
         Group {
             capture: CaptureId(self.acquisition),
             frames,
-            received: self.first_pulse + last - Duration::from_nanos(FIRST_TRANSFER_NS as u64),
         }
     }
 
@@ -277,9 +280,18 @@ impl Rig {
     }
 
     pub fn observe_group(&mut self, group: Group<Image>) -> Observed {
+        self.count_silent(&group);
+        self.observe_counted(group)
+    }
+
+    pub fn count_silent(&mut self, group: &Group<Image>) {
         for (silent, frame) in self.silent.iter_mut().zip(&group.frames) {
             *silent += u64::from(frame.is_none());
         }
+    }
+
+    /// Observes a group whose missing frames were counted before.
+    pub fn observe_counted(&mut self, group: Group<Image>) -> Observed {
         let mut observed = self.selector.observe(group).unwrap();
         if self.reads {
             let fault = self.read_pulses(self.pulses());
@@ -336,18 +348,23 @@ impl Rig {
     }
 
     pub fn end_after(&mut self, pulses: u64) -> Option<Fault> {
+        self.end_showing(pulses, pulses)
+    }
+
+    /// The counter shows `count` after that many `pulses`.
+    pub fn end_showing(&mut self, count: u64, pulses: u64) -> Option<Fault> {
         let missing = self.skipped.iter().zip(&self.silent);
         let received = missing.map(|(skipped, silent)| pulses.saturating_sub(skipped + silent));
-        let end = boundary(self.capture(), pulses, received);
+        let end = boundary(self.capture(), count, received);
         let read = self.stop_generator();
         self.selector.end_acquisition(Ok(end), read).unwrap()
     }
 
     /// Returns a time at which the counts are quiet.
-    pub fn stop_generator(&mut self) -> Instant {
+    pub fn stop_generator(&mut self) -> HostNanos {
         let now = self.host_now();
         self.selector.stop_generator(now, || ());
-        now + self.periods(2)
+        HostNanos(now.0 + self.periods(2))
     }
 
     /// Stops the pulses, but the counts cannot be read.
@@ -452,7 +469,7 @@ impl Rig {
 
     pub fn restart(&mut self, window: SegmentWindow) -> Result<(), RestartRefused> {
         let capture = CaptureId(self.acquisition + 1);
-        let first_pulse = self.host_now() + Duration::from_secs(1);
+        let first_pulse = later(self.host_now(), Duration::from_secs(1));
         let start = start(capture, self.cameras, window, self.rate, first_pulse);
         self.selector.restart(start)?;
         self.first_pulse = first_pulse;
@@ -472,7 +489,7 @@ pub fn start(
     cameras: usize,
     window: SegmentWindow,
     frame_rate: FrameRate,
-    first_pulse: Instant,
+    first_pulse: HostNanos,
 ) -> AcquisitionStart {
     let timing = CameraTiming::new(EXPOSURE_US, READOUT_US).unwrap();
     AcquisitionStart {
@@ -483,6 +500,13 @@ pub fn start(
         baseline: boundary(capture, 0, std::iter::repeat_n(0, cameras)),
         baseline_read: first_pulse,
     }
+}
+
+/// How every reason starts that the pulse run gives for a contradiction.
+pub const CONTRADICTION: &str = "imaWorx pulses and frames contradict each other: ";
+
+pub fn later(time: HostNanos, by: Duration) -> HostNanos {
+    HostNanos(time.0 + by.as_nanos() as u64)
 }
 
 pub fn boundary(

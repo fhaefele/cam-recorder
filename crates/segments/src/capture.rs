@@ -6,7 +6,7 @@ use crate::{
 use cam_recorder_events::{HostNanos, SegmentRef};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_timing::{CaptureGroups, OtherCapture};
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{collections::VecDeque, sync::Arc};
 
 /// An accepted segment that still belongs to the selector.
 pub(crate) struct Capture<H> {
@@ -20,7 +20,7 @@ pub(crate) struct Capture<H> {
     first: Option<CaptureGroups>,
     last: CaptureGroups,
     /// When the last group was received, if one came after the boundary.
-    pub last_received: Option<Instant>,
+    pub last_received: Option<HostNanos>,
     /// The first group whose frames were cut.
     cut_from: u64,
     /// By camera, then by position.
@@ -85,7 +85,7 @@ impl<H> Capture<H> {
     pub fn push(&mut self, name: CaptureGroups, group: Group<H>) {
         self.first.get_or_insert_with(|| name.clone());
         self.last = name;
-        self.last_received = Some(group.received);
+        self.last_received = group.received_ns().max(self.last_received);
         self.append(group.frames);
     }
 

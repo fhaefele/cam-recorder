@@ -32,7 +32,7 @@ impl Evidence {
             Ok(Some(groups)) if !groups.numbers().is_empty() => {
                 self.pairing.objections(groups, camera_ids)
             }
-            Ok(_) => Some(self.pairing.contradiction().into_iter().collect()),
+            Ok(_) => Some(self.pairing.contradiction(camera_ids).into_iter().collect()),
             Err(other) => Some(vec![format!(
                 "Frame Trigger correspondence could not be judged: {other}"
             )]),

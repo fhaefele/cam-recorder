@@ -10,7 +10,8 @@ use cam_recorder_segments::*;
 use cam_recorder_timing::PulseReading;
 use std::time::{Duration, Instant};
 
-const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers";
+const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers: \
+                       frames of cam-green came too late for their group";
 
 fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
     match outcome {
@@ -21,8 +22,9 @@ fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
 
 #[test]
 fn the_end_decides_about_groups_that_no_later_group_proves() {
-    let refuted = "Frame Trigger correspondence is refuted, because the counts contradict the \
-                   received frames: 8 Frame Triggers were generated, but cam-green delivered 7 frames";
+    let refuted = "imaWorx pulses and frames contradict each other: at least 8 Frame Triggers \
+                   were generated, but only 7 of cam-green frames were received, and no timestamp \
+                   shows why";
     let unknown = "Frame Trigger correspondence could not be confirmed: no pulse count";
     let short = "Frame Trigger correspondence could not be confirmed: \
                  every camera delivered one frame for each of 8 Frame Triggers";
@@ -38,8 +40,8 @@ fn the_end_decides_about_groups_that_no_later_group_proves() {
         rig.silent[1] = 1;
         rig.end()
     };
-    let impossible = "Frame Trigger correspondence is refuted, because the counts contradict the \
-                      received frames: 7 Frame Triggers were generated, but cam-green delivered 6 frames";
+    let impossible = "imaWorx pulses and frames contradict each other: 7 frames of cam-green \
+                      were received, but only 6 were counted";
     // A group is still queued.
     let more: fn(&mut Rig) -> bool = |rig| rig.end_after(8).is_some();
     let cases = [
@@ -103,7 +105,7 @@ fn a_pulse_count_that_was_lost_on_the_way_proves_nothing() {
         rig.trigger();
         rig.delay_next();
         rig.groups(1);
-        let now = rig.host_now() + Duration::from_secs(elapsed_s);
+        let now = later(rig.host_now(), Duration::from_secs(elapsed_s));
         let reading = PulseReading {
             capture: rig.capture(),
             pulse_count: 7,
@@ -739,7 +741,7 @@ fn a_segment_without_frames_is_only_incomplete() {
         let mut losses = loss_texts(&outcome);
         assert_eq!(losses.pop(), Some(format!("capture incomplete: {cause}")));
         assert_eq!(losses.len(), usize::from(counts_are_wrong));
-        assert!(losses.iter().all(|loss| loss.contains("is refuted")));
+        assert!(losses.iter().all(|loss| loss.starts_with(CONTRADICTION)));
     }
 }
 

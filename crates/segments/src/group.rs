@@ -1,6 +1,5 @@
 use cam_recorder_events::{DeviceNanos, Fault, FaultEvidence, FrameStatus, HostNanos};
 use cam_recorder_timing::{CaptureGroups, CaptureId};
-use std::time::Instant;
 
 /// The next frame of every camera.
 #[derive(Debug)]
@@ -11,9 +10,14 @@ pub struct Group<H> {
     /// One entry per camera, in the order given to the selector. `None` if the
     /// camera delivered nothing before the capture deadline.
     pub frames: Vec<Option<Frame<H>>>,
-    /// A time after the last of these frames was taken from the driver, to compare
-    /// them with the pulse counter.
-    pub received: Instant,
+}
+
+impl<H> Group<H> {
+    /// When the program had the last of these frames.
+    pub(crate) fn received_ns(&self) -> Option<HostNanos> {
+        let frames = self.frames.iter().flatten();
+        frames.map(|frame| frame.received_ns).max()
+    }
 }
 
 #[derive(Debug)]
@@ -22,12 +26,17 @@ pub struct Frame<H> {
     pub frame_id: u64,
     /// End of the transfer. `None` if the driver does not know it.
     pub timestamp_ns: Option<DeviceNanos>,
-    /// When the host received the frame or noticed its damage.
+    /// When the driver gave the frame or reported its damage. Read the clock directly
+    /// after that, and not after the image was copied or a message about it arrived.
     ///
-    /// The newest one of a [`Boundary`] is stored with the trigger. Pairing does not
-    /// use it, and `frame_id` alone gives the order of the frames. So two frames of a
-    /// camera may have the same time, but an earlier one than before ends the session,
-    /// because then the clock or the origin of the frames is wrong.
+    /// The newest one of a group ties the group to the readings of the pulse counter.
+    /// An earlier time than the real one could prove a wrong group, and a later one
+    /// delays every proof. The newest one of a [`Boundary`] is also stored with the
+    /// trigger.
+    ///
+    /// `frame_id` alone gives the order of the frames. So two frames of a camera may
+    /// have the same time, but an earlier one than before ends the session, because then
+    /// the clock or the origin of the frames is wrong.
     pub received_ns: HostNanos,
     pub image: Result<H, Damage>,
 }

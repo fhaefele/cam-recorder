@@ -176,7 +176,7 @@ fn a_group_that_cannot_follow_ends_the_session() {
         (
             |group| {
                 let frame = group.frames[1].as_mut().unwrap();
-                frame.received_ns = HostNanos(frame.received_ns.0 - 1000);
+                frame.received_ns = HostNanos(frame.received_ns.0 - 30_000_000);
             },
             "the receive time of frames went back for cam-green",
         ),
@@ -213,18 +213,18 @@ fn frames_of_a_camera_may_have_the_same_receive_time() {
     let mut rig = Rig::new(2, 1, 2, 1);
     rig.groups(1);
     rig.trigger();
-    let first = rig.next();
-    let times: Vec<_> = first
+    // The program is late and gets the frames of two groups at once.
+    let mut first = rig.next();
+    let second = rig.next();
+    let times = second
         .frames
         .iter()
         .flatten()
-        .map(|f| f.received_ns)
-        .collect();
-    assert_eq!(rig.observe_group(first).faults, []);
-    let mut second = rig.next();
-    for (frame, &time) in second.frames.iter_mut().flatten().zip(&times) {
+        .map(|frame| frame.received_ns);
+    for (frame, time) in first.frames.iter_mut().flatten().zip(times) {
         frame.received_ns = time;
     }
+    assert_eq!(rig.observe_group(first).faults, []);
     assert_eq!(rig.observe_group(second).faults, []);
     assert_eq!(rig.publish().1, SegmentOutcome::Valid);
 }
@@ -303,7 +303,8 @@ fn closing_admission_releases_the_history() {
         let handoff = rig.hand_over().unwrap();
         rig.groups(2);
         close(&mut rig);
-        rig.groups(1);
+        // After the end this is a fault, but nothing keeps the images either.
+        let _ = rig.observe();
         assert_eq!([rig.ledger.live(0), rig.ledger.live(1)], [4, 4]);
         drop(handoff.segment);
         assert_eq!(rig.ledger.groups(), 0);

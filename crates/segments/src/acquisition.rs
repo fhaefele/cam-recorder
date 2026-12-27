@@ -10,7 +10,7 @@ use cam_recorder_timing::{
     CameraTiming, CaptureGroups, CaptureId, FrameRate, OtherCapture, QuietBoundary, Unsettled,
     WrongBoundary,
 };
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
 
 /// What one start of the pulses depends on. The rate and the timings are those
 /// read back from the hardware.
@@ -26,7 +26,7 @@ pub struct AcquisitionStart {
     /// The counts directly before the pulses start.
     pub baseline: QuietBoundary,
     /// A time before the later reading of `baseline`.
-    pub baseline_read: Instant,
+    pub baseline_read: HostNanos,
 }
 
 /// Why there are no counts at the end of an acquisition.

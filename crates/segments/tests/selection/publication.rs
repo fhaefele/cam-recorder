@@ -1,9 +1,8 @@
 //! The outcome of a segment can change until it is published.
 
 use crate::rig::*;
-use cam_recorder_events::Fault;
+use cam_recorder_events::{Fault, HostNanos};
 use cam_recorder_segments::*;
-use std::time::Duration;
 
 /// A segment with the frames 1 and 2 that is written while the cameras go on.
 fn written(rig: &mut Rig) -> (Slot, SegmentOutcome) {
@@ -181,17 +180,17 @@ const NEVER_PROVEN: &str = "Frame Trigger correspondence could not be confirmed:
 fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
     for tuning in [false, true] {
         let mut rig = unproven();
-        let received = rig.host_now() - Duration::from_millis(20) + Duration::from_micros(8681);
+        let received = rig.selector.boundary().unwrap().timestamp_ns;
         if tuning {
             rig.selector.begin_tuning().unwrap();
         }
-        let limit = received + rig.longest_wait();
+        let limit = later(received, rig.longest_wait());
         assert_eq!(
             rig.selector.hand_over(limit).unwrap_err(),
             Waiting::ForPairing
         );
         assert!(!rig.selector.is_eligible());
-        let late = limit + Duration::from_nanos(1);
+        let late = HostNanos(limit.0 + 1);
         let handoff = rig.selector.hand_over(late).unwrap();
         let written = handoff.provisional_outcome;
         assert_eq!(loss_texts(&written), [NEVER_PROVEN]);
@@ -237,7 +236,7 @@ fn a_session_that_stops_waits_for_the_end() {
     for close in cases {
         let mut rig = unproven();
         close(&mut rig);
-        let later = rig.host_now() + 100 * rig.longest_wait();
+        let later = later(rig.host_now(), 100 * rig.longest_wait());
         assert_eq!(
             rig.selector.hand_over(later).unwrap_err(),
             Waiting::ForPairing
@@ -247,30 +246,34 @@ fn a_session_that_stops_waits_for_the_end() {
     }
 }
 
-const TOO_EARLY: &str = "Frame Trigger correspondence is refuted, because a frame had ended \
-                         before its Frame Trigger was counted";
-
 /// The first segment is at the writer, the second one waits for its acknowledgement
 /// and the third one is being captured.
 #[test]
 fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
     type Contradict = fn(&mut Rig) -> Vec<Fault>;
-    let cases: [Contradict; 2] = [
+    let cases: [(Contradict, &str); 2] = [
         // The counter stands still, but another group comes.
-        |rig| {
-            rig.reads = false;
-            assert_eq!(rig.observe().faults, []);
-            rig.read_pulses(rig.next_group - 1).into_iter().collect()
-        },
+        (
+            |rig| {
+                rig.reads = false;
+                assert_eq!(rig.observe().faults, []);
+                rig.read_pulses(rig.next_group - 1).into_iter().collect()
+            },
+            "15 groups were received, but only 14 Frame Triggers were counted",
+        ),
         // The frames of all cameras come 5 ms sooner than their exposure allows.
-        |rig| {
-            rig.delays
-                .iter_mut()
-                .for_each(|delays| delays.push_back(-25));
-            rig.observe().faults
-        },
+        (
+            |rig| {
+                rig.delays
+                    .iter_mut()
+                    .for_each(|delays| delays.push_back(-25));
+                rig.observe().faults
+            },
+            "the frame of cam-red in group 14 ended 3380.1 us before its Frame Trigger can have caused it",
+        ),
     ];
-    for contradict in cases {
+    for (contradict, problem) in cases {
+        let reason = format!("{CONTRADICTION}{problem}");
         for (auto_recovery, state) in [(true, State::Recovering), (false, State::Stopping)] {
             let mut rig = match auto_recovery {
                 true => Rig::new(2, 1, 3, 3),
@@ -288,7 +291,7 @@ fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
             rig.trigger();
             let faults = contradict(&mut rig);
             assert_eq!(faults.len(), 1);
-            assert_eq!(faults[0].reason, TOO_EARLY);
+            assert_eq!(faults[0].reason, reason);
             assert_eq!(rig.selector.state(), state);
             // It is reported once.
             rig.reads = false;
@@ -299,12 +302,12 @@ fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
             let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
                 panic!("the slot is known");
             };
-            assert_eq!(loss_texts(&outcome), [TOO_EARLY]);
-            assert_eq!(loss_texts(&rig.publish().1), [TOO_EARLY]);
+            assert_eq!(loss_texts(&outcome), [reason.as_str()]);
+            assert_eq!(loss_texts(&rig.publish().1), [reason.as_str()]);
             let (segment, outcome) = rig.publish();
             assert_eq!(segment.cameras()[0].frames.len(), 2);
-            let ended = format!("capture incomplete: {TOO_EARLY}");
-            assert_eq!(loss_texts(&outcome), [TOO_EARLY, &ended]);
+            let ended = format!("capture incomplete: {reason}");
+            assert_eq!(loss_texts(&outcome), [reason.as_str(), &ended]);
         }
     }
 }

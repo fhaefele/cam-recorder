@@ -437,12 +437,13 @@ fn nothing_from_another_acquisition_counts() {
     late_group.capture = old;
     assert_eq!(rig.selector.observe(late_group), Err(other));
     assert_eq!(rig.selector.read_pulses(reading), refusal);
-    // This count would be too low, but nobody asks any more.
+    // All readings have to come before the counts of the end.
     let late_reading = PulseReading {
         capture: rig.capture(),
         ..reading
     };
-    assert_eq!(rig.selector.read_pulses(late_reading), Ok(None));
+    let refused = rig.selector.read_pulses(late_reading);
+    assert!(matches!(refused, Err(Refused::Failed(_))));
 }
 
 /// Counts of other cameras decide nothing, so the right ones can still follow.
