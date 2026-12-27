@@ -91,21 +91,25 @@ pub(super) fn write_images(
         loop {
             let buffer = lock(&empty).recv();
             let Ok(mut buffer) = buffer else { break };
-            let next = lock(&work).next();
-            let Some((number, chunk)) = next else { break };
+            // A panic that stayed here would leave the writer waiting for the
+            // chunk whose turn it was.
             let encoded = catch_unwind(AssertUnwindSafe(|| {
+                let next = lock(&work).next();
+                let (number, chunk) = next?;
                 let first = chunk.place.row;
                 let rows = first..first + chunk.rows;
                 let image = chunk.frame.image;
                 let samples = encoder.load(&image, rows, chunk.chunk_rows);
                 probe.samples(chunk.place, samples);
-                encoder.encode(image.shape().format().bytes_per_sample() == 2, &mut buffer)
+                let has_two_bytes = image.shape().format().bytes_per_sample() == 2;
+                let encoded = encoder.encode(has_two_bytes, &mut buffer);
+                Some(encoded.map(|()| (number, chunk.place, buffer)))
             }));
-            // A panic that stayed here would leave the writer waiting for this
-            // chunk.
+            let Some(encoded) = encoded.transpose() else {
+                break;
+            };
             let ended = encoded.is_err();
-            let encoded = encoded.map(|result| result.map(|()| buffer));
-            if finish.send((number, chunk.place, encoded)).is_err() || ended {
+            if finish.send(encoded).is_err() || ended {
                 break;
             }
         }
@@ -132,8 +136,9 @@ pub(super) fn write_images(
 
         let mut waiting = BTreeMap::new();
         let mut next = 0;
-        for (number, place, encoded) in finished {
-            let stored = encoded.unwrap_or_else(|panic| resume_unwind(panic))?;
+        for encoded in finished {
+            let encoded = encoded.unwrap_or_else(|panic| resume_unwind(panic));
+            let (number, place, stored) = encoded?;
             waiting.insert(number, (place, stored));
             while let Some((place, stored)) = waiting.remove(&next) {
                 next += 1;

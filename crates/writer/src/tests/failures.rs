@@ -2,13 +2,16 @@
 
 use std::{
     env, io,
+    num::NonZeroUsize,
     os::unix::process::ExitStatusExt as _,
     path::Path,
-    process::Command,
+    process::{self, Command},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
+    thread,
+    time::Duration,
 };
 
 use cam_recorder_model::PixelFormat;
@@ -143,6 +146,37 @@ fn a_panic_while_images_are_compressed_costs_only_one_recording() {
     }
     let mut rig = Rig::new(Setup::small());
     let error = failure(rig.store_with(Arc::new(Panicking)));
+    assert!(error.contains("synthetic panic"), "{error}");
+    assert_only_one_is_lost(rig, Step::ChunkWritten);
+}
+
+/// The other threads go on with later chunks, but the writer needs this one
+/// first.
+#[test]
+fn a_panic_while_a_thread_takes_a_chunk_costs_only_one_recording() {
+    struct Panicking(AtomicU32);
+    impl Probe for Panicking {
+        fn source(&self, _: usize, image: u64) -> u64 {
+            assert!(self.0.fetch_add(1, Relaxed) != 0, "synthetic panic");
+            image
+        }
+    }
+    let test = "a_panic_while_a_thread_takes_a_chunk_costs_only_one_recording";
+    if env::var(CHILD).is_err() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = child(test, "", directory.path());
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    // Waiting forever must not keep the other tests from ending.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(20));
+        eprintln!("the writer waits forever");
+        process::abort();
+    });
+    let mut rig = Rig::new(Setup::small());
+    rig.threads = NonZeroUsize::new(2).unwrap();
+    let error = failure(rig.store_with(Arc::new(Panicking(AtomicU32::new(0)))));
     assert!(error.contains("synthetic panic"), "{error}");
     assert_only_one_is_lost(rig, Step::ChunkWritten);
 }
