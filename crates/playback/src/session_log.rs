@@ -256,6 +256,11 @@ fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Conf
             Decoded::Event(EventBody::TuningUnlocked(event)) => {
                 explicit |= event.explicit_restarts;
             }
+            Decoded::Event(EventBody::TuningLocked(event)) => {
+                // A fresh history count also identifies an explicit session
+                // when the unlock and restart markers have been lost.
+                explicit |= event.pre_trigger_frames.is_some();
+            }
             Decoded::Event(EventBody::TuningRestarting(_)) => {
                 explicit = true;
                 configured = Err("the new acquisition has no hardware configuration".into());
@@ -304,7 +309,10 @@ fn configuration_at(request: &AcceptedRequest, log: impl BufRead) -> Result<Conf
             Decoded::Invalid(problem)
                 if matches!(
                     record.name.as_str(),
-                    "hardware-configuration" | "tuning-restarting" | "tuning-unlocked"
+                    "hardware-configuration"
+                        | "tuning-restarting"
+                        | "tuning-unlocked"
+                        | "tuning-locked"
                 ) =>
             {
                 explicit |= record.name != "hardware-configuration";
@@ -496,6 +504,11 @@ mod tests {
                 .map(|found| found.hardware["SYN-LEFT"]["camera"]["sensor_readout_time_us"].clone())
         };
         assert_eq!(read(&log), Ok(json!(23.5)));
+        let mut unmarked = log.clone();
+        unmarked.retain(|line| {
+            line["event"] != "tuning-unlocked" && line["event"] != "tuning-restarting"
+        });
+        assert!(read(&unmarked).is_err());
         for index in [first - 1, first, hardware, hardware + 1, hardware + 2] {
             let mut damaged = log.clone();
             damaged.remove(index);

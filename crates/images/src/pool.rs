@@ -6,7 +6,7 @@ use std::{
     ops::Range,
     os::fd::OwnedFd,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, Ordering, fence},
     },
 };
@@ -301,6 +301,19 @@ impl SharedLedger {
 #[derive(Clone, Debug)]
 pub struct ImageLease(Arc<RetainedSlot>);
 
+/// Distinguishes a repeated offer of the same group from a later use of the
+/// same slot. Keeps neither the images, their slot nor the pool alive.
+#[derive(Debug)]
+pub struct LeaseIdentity(Weak<RetainedSlot>);
+
+impl PartialEq for LeaseIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for LeaseIdentity {}
+
 struct RetainedSlot {
     slots: Arc<Slots>,
     cameras: BTreeSet<CameraName>,
@@ -350,6 +363,11 @@ impl RetainedSlot {
 }
 
 impl ImageLease {
+    /// Compares equal for all clones of this group without retaining a slot.
+    pub fn identity(&self) -> LeaseIdentity {
+        LeaseIdentity(Arc::downgrade(&self.0))
+    }
+
     /// The image of a camera, or `None` if the group has none.
     pub fn image(&self, camera: CameraName) -> Option<Image<'_>> {
         Some(self.0.image(self.0.placement(camera)?))
