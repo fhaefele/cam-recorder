@@ -254,7 +254,6 @@ impl Supervisor {
         if report.exit == Exit::StillRunning {
             self.stuck = Some(child);
         } else if !given_back {
-            self.keep_device();
             self.begin_clean_up();
         }
         let found = match discovery {
@@ -307,7 +306,6 @@ impl Supervisor {
         if child.wait(Duration::ZERO) == Exit::StillRunning {
             self.stuck = Some(child);
         } else if may_have_begun {
-            self.keep_device();
             self.begin_clean_up();
         }
         Err(error)
@@ -329,7 +327,6 @@ impl Supervisor {
                 }));
                 self.stuck = Some(child);
             } else {
-                self.keep_device();
                 self.begin_clean_up();
                 self.wait_for_clean_up();
             }
@@ -355,11 +352,14 @@ impl Supervisor {
         self.settled_at = Some(Instant::now() + BOARD_SETTLES);
     }
 
-    /// The previous process has ended.
+    /// The previous process has ended. Until the cleanup is complete the device stays open.
     fn begin_clean_up(&mut self) {
         match CleanUp::start(&self.program, &self.limits, &self.device) {
             Ok(clean_up) => self.clean_up = Some(clean_up),
-            Err(end) => self.last_clean_up = Some(*end),
+            Err(end) => {
+                self.keep_device();
+                self.last_clean_up = Some(*end);
+            }
         }
     }
 }

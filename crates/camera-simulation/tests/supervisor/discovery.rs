@@ -1,6 +1,6 @@
 //! Looking for cameras without a session.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
     CameraError, Discovery, ExitReason, FromCameras, Hello, Inventory, ReleaseReport, encode,
@@ -223,4 +223,61 @@ fn what_the_program_prints_reaches_the_caller_whatever_the_search_finds() {
         error.contains("code 7") && !error.contains("printed"),
         "{error}"
     );
+}
+
+/// Until a cleanup has succeeded, the board may still write to the memory of the computer, so
+/// the device file stays open for a while.
+#[test]
+fn a_board_that_a_successful_search_leaves_unsafe_is_cleaned_up() {
+    let good = ReleaseReport {
+        triggers_stopped: Ok(()),
+        acknowledgement_low: Ok(()),
+        released: Ok(()),
+    };
+    let bad = || Err(CameraError::Failed("synthetic reason".to_owned()));
+    let unknown = ExitReason::OutputsUnknown;
+    for (released, reason) in [
+        (
+            ReleaseReport {
+                triggers_stopped: bad(),
+                ..good.clone()
+            },
+            unknown,
+        ),
+        (
+            ReleaseReport {
+                acknowledgement_low: bad(),
+                ..good.clone()
+            },
+            unknown,
+        ),
+        (
+            ReleaseReport {
+                released: bad(),
+                ..good.clone()
+            },
+            ExitReason::Finished,
+        ),
+    ] {
+        let bench = Bench::new();
+        let answer = bench.path("answer");
+        let discovery = Discovery {
+            found: Ok(inventory()),
+            released: Some(released),
+        };
+        let mut bytes = Hello::of_this_process().into_bytes().to_vec();
+        bytes.extend(encode(FromCameras::Found(discovery)).unwrap());
+        std::fs::write(&answer, bytes).unwrap();
+        // It can only search.
+        let script = format!(
+            "[ $1 = discover ] || exit 1; cat \"$0\" >&0; exit {}",
+            reason.code()
+        );
+        let mut supervisor = bench.supervisor(shell(&script, &answer), long_limits());
+        assert_eq!(supervisor.discover().found.unwrap(), inventory());
+        assert!(!supervisor.settle().unwrap().outputs_are_safe());
+        let begin = Instant::now();
+        drop(supervisor);
+        assert!(begin.elapsed() >= Duration::from_millis(500));
+    }
 }

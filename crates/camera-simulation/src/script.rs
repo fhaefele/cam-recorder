@@ -138,6 +138,8 @@ pub enum Step {
     Close,
     CleanUp,
     Discover,
+    /// Setting all outputs to ground, right after the board was opened.
+    MakeSafe,
 }
 
 /// A fault and when it happens.
@@ -274,6 +276,7 @@ wire_enum!(Step {
     17 => ReadLinkErrors { camera },
     18 => GroundTriggerOutput,
     19 => Discover,
+    20 => MakeSafe,
 });
 wire_struct!(PlannedFault {
     step,

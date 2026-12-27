@@ -130,9 +130,9 @@ fn a_recorder_killed_at_any_step_leaves_safe_outputs_and_no_process() {
 #[test]
 fn the_board_stays_locked_until_the_process_of_a_killed_recorder_has_ended() {
     let bench = Bench::new();
-    let slow = Fault::Slow(Duration::from_secs(1));
+    // It ends itself after a while.
     let script = Script {
-        faults: vec![PlannedFault::new(Step::Close, slow)],
+        faults: vec![PlannedFault::new(Step::Close, Fault::Hang)],
         board_is_shared: true,
         ..bench.script()
     };
@@ -148,7 +148,7 @@ fn the_board_stays_locked_until_the_process_of_a_killed_recorder_has_ended() {
     assert!(start().unwrap_err().is_in_use());
     assert!(!has_ended(&process));
     let _supervisor = eventually("the end of the lock", || start().ok());
-    assert!(bench.board().closed);
+    assert!(!bench.board().pulses_running);
 }
 
 /// Nothing is sent while the cameras are open and idle, so only the missing sign of

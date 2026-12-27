@@ -245,12 +245,15 @@ impl Hardware {
 
     fn make_safe(&self) -> ReleaseReport {
         // Opening a board that the previous process left behind stops its pulses.
-        self.board.note(PULSES_OFF);
-        self.board.note(ACKNOWLEDGEMENT_LOW);
-        self.board.note(TRIGGER_OUTPUT_LOW);
+        let safe = self.call(Step::MakeSafe, || {
+            self.board.note(PULSES_OFF);
+            self.board.note(ACKNOWLEDGEMENT_LOW);
+            self.board.note(TRIGGER_OUTPUT_LOW);
+            Ok(())
+        });
         ReleaseReport {
-            triggers_stopped: Ok(()),
-            acknowledgement_low: Ok(()),
+            triggers_stopped: safe.clone(),
+            acknowledgement_low: safe,
             released: Ok(()),
         }
     }

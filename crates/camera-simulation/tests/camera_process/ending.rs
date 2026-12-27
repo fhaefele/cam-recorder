@@ -662,3 +662,27 @@ fn a_cleanup_says_whether_it_has_succeeded() {
         },
     );
 }
+
+/// The cameras that it has found are no reason to call the outputs safe.
+#[test]
+fn a_search_ends_with_the_state_of_the_outputs() {
+    let refuse = Fault::Fail("stays high".to_owned());
+    for (faults, reason) in [
+        (vec![], ExitReason::Finished),
+        (
+            vec![PlannedFault::new(Step::MakeSafe, refuse)],
+            ExitReason::OutputsUnknown,
+        ),
+    ] {
+        let bench = Bench::new();
+        bench.leave_outputs_on();
+        let script = Script {
+            faults,
+            ..bench.script()
+        };
+        let mut recorder = Recorder::silent(script, Role::Discover);
+        recorder.write(&Hello::of_this_process().into_bytes());
+        assert_eq!(recorder.reason(), Some(reason));
+        assert_eq!(bench.board().is_safe(), reason == ExitReason::Finished);
+    }
+}
