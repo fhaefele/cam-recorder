@@ -254,7 +254,7 @@ compile_error!("the preview needs panic = \"unwind\"");
 mod tests {
     use super::*;
     use crate::{
-        handover::Feed,
+        handover,
         simulation::{Cameras, settings},
         status,
     };
@@ -264,8 +264,7 @@ mod tests {
         let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         let cameras = Cameras::new(&settings, 1);
         let (_reporter, reports) = status::channel();
-        let handover = Handover::new();
-        let mut feed = Feed::new(Arc::clone(&handover), Duration::from_millis(1));
+        let (mut feed, handover) = handover::channel(Duration::from_millis(1));
         let images = ImageThread::new(&settings, Arc::new(Board::new(reports)), handover);
         assert_eq!(feed.take_failure(), None);
 
@@ -301,7 +300,7 @@ mod tests {
         let settings = settings(&cameras, PixelFormat::Mono12, 5, preview);
         let (_reporter, reports) = status::channel();
         let board = Arc::new(Board::new(reports));
-        let images = ImageThread::new(&settings, board, Handover::new());
+        let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
         // Two groups with the largest pictures there can be.
         let pixels = MAX_CROP_PIXELS + 2 * 1920 * 1080;
         let bytes = 2.0 * pixels as f64 * FILE_BYTES_PER_PIXEL;

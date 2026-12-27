@@ -1,6 +1,6 @@
 use crate::{
     board::{Board, End},
-    handover::{Feed, Handover},
+    handover::{self, Feed},
     image_thread::ImageThread,
     limits,
     routes::Routes,
@@ -70,9 +70,8 @@ impl Preview {
 
         let (reporter, reports) = status::channel();
         let board = Arc::new(Board::new(reports));
-        let handover = Handover::new();
         let period = Duration::from_secs(1) / u32::from(settings.preview.frame_rate_hz.max(1));
-        let feed = Feed::new(Arc::clone(&handover), period);
+        let (feed, handover) = handover::channel(period);
 
         let images = ImageThread::new(settings, Arc::clone(&board), handover);
         let routes = Routes::new(settings, run_directory, &images);

@@ -12,7 +12,8 @@
 //! moment, an image is lost for the preview. The preview has a low priority and
 //! can be suspended anywhere, so the recorder must not wait for anything that
 //! it holds. For the same reason the preview never drops the last reference to a
-//! group, because that takes the lock of the image pool.
+//! group, because that takes the lock of the image pool. Only when the recorder
+//! has dropped its feed is nobody else left to do that.
 //!
 //! The recorder does not wake the preview either. That would be a system call,
 //! and on a busy computer the recorder can be suspended there for longer than the
@@ -22,7 +23,7 @@ use cam_recorder_events::PreviewFailure;
 use cam_recorder_images::ImageLease;
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
@@ -42,7 +43,9 @@ const BUSY: u8 = 2;
 
 pub(crate) struct Handover {
     wish: AtomicU8,
-    exchange: Mutex<Exchange>,
+    /// Owned by the feed, and by the preview only while it looks into it. So what
+    /// is in it is given back with the feed, whatever the preview does then.
+    exchange: Weak<Mutex<Exchange>>,
     /// Tells the recorder without the lock that a group came back.
     has_returned: AtomicBool,
     dropped: AtomicU64,
@@ -61,36 +64,47 @@ struct Offered {
     since: Instant,
 }
 
+/// `None` if the other end uses it at this moment.
+fn try_lock(exchange: &Mutex<Exchange>) -> Option<MutexGuard<'_, Exchange>> {
+    match exchange.try_lock() {
+        Ok(exchange) => Some(exchange),
+        Err(TryLockError::Poisoned(exchange)) => Some(exchange.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Only for the preview, because it waits. It does not sleep on the lock, or the
+/// recorder would have to wake it.
+fn lock(exchange: &Mutex<Exchange>) -> MutexGuard<'_, Exchange> {
+    loop {
+        if let Some(exchange) = try_lock(exchange) {
+            return exchange;
+        }
+        thread::sleep(LOOK_INTERVAL);
+    }
+}
+
+/// Both ends. The feed offers at most one group per `period`.
+pub(crate) fn channel(period: Duration) -> (Feed, Arc<Handover>) {
+    let exchange = Arc::default();
+    let handover = Arc::new(Handover {
+        wish: AtomicU8::new(NOTHING),
+        exchange: Arc::downgrade(&exchange),
+        has_returned: AtomicBool::new(false),
+        dropped: AtomicU64::new(0),
+        failure: OnceLock::new(),
+    });
+    let feed = Feed {
+        handover: Arc::clone(&handover),
+        exchange,
+        pace: Pace::new(period),
+        dropping: Pace::new(period),
+        is_failure_told: false,
+    };
+    (feed, handover)
+}
+
 impl Handover {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            wish: AtomicU8::new(NOTHING),
-            exchange: Mutex::default(),
-            has_returned: AtomicBool::new(false),
-            dropped: AtomicU64::new(0),
-            failure: OnceLock::new(),
-        })
-    }
-
-    fn try_lock(&self) -> Option<MutexGuard<'_, Exchange>> {
-        match self.exchange.try_lock() {
-            Ok(exchange) => Some(exchange),
-            Err(TryLockError::Poisoned(exchange)) => Some(exchange.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// Only for the preview, because it waits. It does not sleep on the lock, or
-    /// the recorder would have to wake it.
-    fn lock(&self) -> MutexGuard<'_, Exchange> {
-        loop {
-            if let Some(exchange) = self.try_lock() {
-                return exchange;
-            }
-            thread::sleep(LOOK_INTERVAL);
-        }
-    }
-
     /// Waits for an image. Nothing if `is_stopped`, which is asked again and again.
     pub(crate) fn take(&self, is_stopped: impl Fn() -> bool) -> Option<Borrowed<'_>> {
         self.wish.store(WANTED, Ordering::Relaxed);
@@ -99,9 +113,13 @@ impl Handover {
                 self.want_nothing();
                 return None;
             }
-            let mut exchange = self.lock();
-            if let Some(Offered { images, since }) = exchange.offered.take() {
+            let offered = self.exchange.upgrade().and_then(|exchange| {
+                let mut exchange = lock(&exchange);
+                let offered = exchange.offered.take()?;
                 exchange.is_taken = true;
+                Some(offered)
+            });
+            if let Some(Offered { images, since }) = offered {
                 self.wish.store(BUSY, Ordering::Relaxed);
                 return Some(Borrowed {
                     handover: self,
@@ -109,7 +127,6 @@ impl Handover {
                     since,
                 });
             }
-            drop(exchange);
             thread::sleep(LOOK_INTERVAL);
         }
     }
@@ -150,7 +167,11 @@ impl Borrowed<'_> {
 
 impl Drop for Borrowed<'_> {
     fn drop(&mut self) {
-        let mut exchange = self.handover.lock();
+        // Without a feed, the images are given back right here.
+        let Some(exchange) = self.handover.exchange.upgrade() else {
+            return;
+        };
+        let mut exchange = lock(&exchange);
         exchange.returned = self.images.take();
         exchange.is_taken = false;
         self.handover.has_returned.store(true, Ordering::Relaxed);
@@ -163,6 +184,7 @@ impl Drop for Borrowed<'_> {
 /// its browsers do.
 pub struct Feed {
     handover: Arc<Handover>,
+    exchange: Arc<Mutex<Exchange>>,
     pace: Pace,
     /// So that images count as dropped at the rate of the preview and not at
     /// that of the cameras.
@@ -171,15 +193,6 @@ pub struct Feed {
 }
 
 impl Feed {
-    pub(crate) fn new(handover: Arc<Handover>, period: Duration) -> Self {
-        Self {
-            handover,
-            pace: Pace::new(period),
-            dropping: Pace::new(period),
-            is_failure_told: false,
-        }
-    }
-
     /// Offers the newest group. The preview borrows it if it needs one now.
     ///
     /// At most one group is borrowed at a time. It is given back by one of the
@@ -205,7 +218,7 @@ impl Feed {
     }
 
     fn hand_over(&self, images: &ImageLease, now: Instant) -> bool {
-        let Some(mut exchange) = self.handover.try_lock() else {
+        let Some(mut exchange) = try_lock(&self.exchange) else {
             return false;
         };
         // One group at most is lent.
@@ -225,7 +238,7 @@ impl Feed {
     }
 
     fn drop_returned(&self) {
-        let returned = self.handover.try_lock().and_then(|mut exchange| {
+        let returned = try_lock(&self.exchange).and_then(|mut exchange| {
             self.handover.has_returned.store(false, Ordering::Relaxed);
             exchange.returned.take()
         });
@@ -237,7 +250,7 @@ impl Feed {
     /// means that the preview is copying from them. That takes a few
     /// milliseconds, so ask again. Do not offer images of that pool any more.
     pub fn withdraw(&mut self) -> bool {
-        let Some(mut exchange) = self.handover.try_lock() else {
+        let Some(mut exchange) = try_lock(&self.exchange) else {
             return false;
         };
         let images = (exchange.offered.take(), exchange.returned.take());
@@ -255,12 +268,6 @@ impl Feed {
         let message = self.handover.failure.get()?.clone();
         self.is_failure_told = true;
         Some(PreviewFailure { message })
-    }
-}
-
-impl Drop for Feed {
-    fn drop(&mut self) {
-        self.withdraw();
     }
 }
 
@@ -293,6 +300,43 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simulation::{Cameras, settings};
+    use cam_recorder_model::PixelFormat;
+
+    fn cameras(slots: u32) -> Cameras {
+        let settings = settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        Cameras::new(&settings, slots)
+    }
+
+    #[test]
+    fn a_dropped_feed_leaves_no_images_with_the_preview() {
+        let cameras = cameras(1);
+        let retained = || cameras.pool.usage().retained;
+        let offered = || {
+            let (mut feed, handover) = channel(Duration::ZERO);
+            handover.wish.store(WANTED, Ordering::Relaxed);
+            feed.offer(&cameras.group(|_, _, _| 7).unwrap());
+            assert_eq!(retained(), 1);
+            (feed, handover)
+        };
+        // While the preview copies, after that, and before it.
+        let (feed, handover) = offered();
+        let borrowed = handover.take(|| false).unwrap();
+        drop(feed);
+        assert_eq!(retained(), 1, "the preview still reads them");
+        drop(borrowed);
+        assert_eq!(retained(), 0);
+
+        let (feed, handover) = offered();
+        drop(handover.take(|| false));
+        assert_eq!(retained(), 1, "the recorder gives them back");
+        drop(feed);
+        assert_eq!(retained(), 0);
+
+        let (feed, _handover) = offered();
+        drop(feed);
+        assert_eq!(retained(), 0);
+    }
 
     /// How many of the images at these times are taken at 30 Hz.
     fn taken(times: impl Iterator<Item = Duration>) -> usize {
