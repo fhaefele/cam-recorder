@@ -53,13 +53,34 @@ impl ConnectedCameras {
         }
     }
 
+    fn program(&self) -> Result<(CameraProgram, PathBuf), String> {
+        match &self.chosen {
+            Some(chosen) => Ok(chosen.clone()),
+            None => Ok((own_program()?, BOARD.into())),
+        }
+    }
+
+    /// Dispatch the private device holder before parsing recorder arguments.
+    pub fn run(&mut self, arguments: &[std::ffi::OsString]) -> std::process::ExitCode {
+        use cam_recorder_camera_supervisor::{KEEPER_ARGUMENT, keep_device};
+        use std::process::ExitCode;
+        if matches!(arguments, [arg] if arg == KEEPER_ARGUMENT) {
+            cam_recorder_cli::keep_version_in_use();
+            let Ok((program, board)) = self.program() else {
+                return ExitCode::FAILURE;
+            };
+            return match keep_device(program, board) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        crate::run(arguments, self)
+    }
+
     /// Opens the board for camera processes. The error is for the operator.
     pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
-        let (program, board) = match &self.chosen {
-            Some(chosen) => chosen.clone(),
-            None => (own_program()?, BOARD.into()),
-        };
-        Supervisor::new(program, Path::new(&board), Limits::default())
+        let (program, board) = self.program()?;
+        Supervisor::guarded(program, Path::new(&board), Limits::default())
             .map_err(|error| error_text(&error))
     }
 

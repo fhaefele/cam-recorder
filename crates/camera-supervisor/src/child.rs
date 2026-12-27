@@ -276,7 +276,17 @@ impl Child {
     }
 
     /// Exchanges the versions.
-    pub fn greet(&self, socket: &UnixStream, deadline: Instant) -> Result<(), GreetError> {
+    pub fn greet(
+        &self,
+        socket: &UnixStream,
+        deadline: Instant,
+        keeper: Option<&crate::Keeper>,
+    ) -> Result<(), GreetError> {
+        if let Some(keeper) = keeper {
+            keeper
+                .watch(self.id, deadline)
+                .map_err(GreetError::Keeper)?;
+        }
         let mut bytes = [0; Hello::BYTES];
         // A program that ended already may still have left its version, which says
         // more than this error.
@@ -337,7 +347,7 @@ impl Drop for Child {
 }
 
 /// Runs in the new process before the program.
-fn separate() -> io::Result<()> {
+pub(super) fn separate() -> io::Result<()> {
     // Without the terminal of the recorder, a Ctrl-C there does not end the
     // cameras in the middle of a recording.
     setsid()?;
@@ -379,6 +389,7 @@ impl Report {
 
 #[derive(Debug)]
 pub enum GreetError {
+    Keeper(io::Error),
     Wrong(WrongHello),
     /// Its end or the time limit came first.
     NoAnswer,

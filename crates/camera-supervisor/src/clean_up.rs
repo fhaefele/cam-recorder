@@ -8,7 +8,7 @@ use std::{
 use cam_recorder_camera_protocol::{FromCameras, ReleaseReport, Role};
 
 use crate::{
-    CameraProgram, Exit, LaunchId, Limits, Output, StartError,
+    CameraProgram, Exit, Keeper, LaunchId, Limits, Output, StartError,
     child::{Child, Stuck},
 };
 
@@ -58,13 +58,14 @@ impl CleanUp {
         program: &CameraProgram,
         limits: &Limits,
         device: &Arc<File>,
+        keeper: Option<Arc<Keeper>>,
         launch: Option<LaunchId>,
     ) -> Result<Self, Box<CleanUpEnd>> {
         let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let thread = thread::Builder::new().name("camera cleanup".to_owned());
         thread
             .spawn(move || {
-                let (mut end, stuck) = run(&program, &limits, &device);
+                let (mut end, stuck) = run(&program, &limits, &device, keeper.as_deref());
                 end.launch = launch;
                 (end, stuck)
             })
@@ -88,6 +89,7 @@ pub(super) fn run(
     program: &CameraProgram,
     limits: &Limits,
     device: &Arc<File>,
+    keeper: Option<&Keeper>,
 ) -> (CleanUpEnd, Option<Stuck>) {
     let deadline = Instant::now() + limits.clean_up;
     let (mut child, socket) = match Child::start_until(program, Role::CleanUp, device, deadline) {
@@ -98,7 +100,10 @@ pub(super) fn run(
         }
     };
     // Another version can mean something else with the same bytes.
-    let greeted = child.greet(&socket, deadline).is_ok();
+    // If the keeper itself has died, this recorder is the only one that
+    // can still stop the outputs. Cleanup can never start an acquisition.
+    let keeper = keeper.filter(|keeper| !keeper.exited());
+    let greeted = child.greet(&socket, deadline, keeper).is_ok();
     let mut answer = child.report(&socket, deadline, limits.kill);
     let report = match answer.message.take() {
         Some(FromCameras::CleanedUp(report)) if greeted => Ok(report),
@@ -109,6 +114,12 @@ pub(super) fn run(
         report,
         output: child.output(),
     };
+    if greeted
+        && answer.exit != Exit::StillRunning
+        && let Some(keeper) = keeper
+    {
+        keeper.retired(end.is_complete());
+    }
     (
         end,
         (answer.exit == Exit::StillRunning).then_some(Stuck::Running(child)),
