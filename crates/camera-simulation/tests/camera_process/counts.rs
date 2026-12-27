@@ -7,7 +7,7 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CounterReading, Frame, FromCameras, ImageStatus,
-    MonotonicNanos, PulseReading, StartCapture, StopCapture, ToCameras,
+    LinkErrorRise, MonotonicNanos, PulseReading, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{
     FIRST_PULSE_COUNT, Fault, Incident, Pace, PlannedFault, Script, Step, TRANSFER_ERROR,
@@ -170,6 +170,79 @@ fn no_image_waits_for_a_reading_of_the_pulses() {
     };
     assert!(reading.ended.since(reading.began) >= slow);
     assert!(groups > 6, "{groups}");
+}
+
+/// The values themselves are higher for the camera without errors.
+#[test]
+fn the_errors_that_a_camera_counts_are_given_for_each_capture() {
+    let bad = Incident::LinkErrors {
+        camera: Camera1,
+        per_pulse: 3,
+    };
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![bad],
+        ..Script::default()
+    });
+    let rise = |errors| {
+        Ok(vec![LinkErrorRise {
+            counter: "SimulatedErrors".to_owned(),
+            errors: Ok(errors),
+        }])
+    };
+    let pool = recorder.capture(&request(2), 6, START);
+    let mut before = FIRST_PULSE_COUNT as u16;
+    for _ in 0..2 {
+        let (_, end) = stop(&mut recorder, &pool);
+        // Otherwise no trigger would have crossed the bad connection.
+        let count = end.boundaries.later.pulse_count.clone().unwrap() as u16;
+        let pulses = u64::from(count.wrapping_sub(before));
+        assert!(pulses > 0);
+        before = count;
+        let expected = [(Camera1, rise(3 * pulses)), (Camera2, rise(0))];
+        assert_eq!(end.link_errors, expected.into());
+        assert!(end.boundaries.settled());
+        recorder.grant(&pool);
+        recorder.send(ToCameras::Start(START));
+    }
+}
+
+/// Unknown is not 0, and the recording is as good as without the counters.
+#[test]
+fn unknown_errors_of_a_connection_are_no_fault() {
+    let step = Step::ReadLinkErrors { camera: Camera2 };
+    let failing = PlannedFault::new(step, Fault::Fail("no answer".to_owned()));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![failing],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(2));
+    let (_, end) = stop(&mut recorder, &pool);
+    let unknown = Err(CameraError::Failed("no answer".to_owned()));
+    assert_eq!(end.link_errors[&Camera2], unknown);
+    assert!(end.link_errors[&Camera1].is_ok() && end.boundaries.settled());
+    assert_eq!(end.acquisition_stopped, Ok(()));
+}
+
+/// The commands to a camera could disturb what is still on its way.
+#[test]
+fn no_errors_are_read_while_an_image_may_still_come() {
+    let mut recorder = Recorder::start(Script::default());
+    let pool = recorder.capture(&request(2), 7, START);
+    take_seven(&mut recorder, &pool);
+    // Without slots an image stays in the process.
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = loop {
+        match recorder.next() {
+            FromCameras::Stopped(end) => break end.unwrap(),
+            FromCameras::Group(_) => panic!("a group without a slot"),
+            _ => {}
+        }
+    };
+    assert!(!end.boundaries.settled());
+    assert_eq!(end.link_errors.len(), 2);
+    let text = "pulses or images may still have been on their way";
+    let unknown = Err(CameraError::NotPossibleNow(text.to_owned()));
+    assert!(end.link_errors.values().all(|errors| *errors == unknown));
 }
 
 #[test]

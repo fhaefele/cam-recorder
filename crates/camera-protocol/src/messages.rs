@@ -184,6 +184,9 @@ pub struct CameraFacts {
     pub highest_acquisition_rate_hz: f64,
     /// The highest rate that the connection to the board allows with them.
     pub highest_transfer_rate_hz: f64,
+    /// Speed and number of the links in use, in the words of the camera, such as
+    /// `CXP12_X1`.
+    pub link: Result<String, CameraError>,
 }
 
 impl Opened {
@@ -305,6 +308,25 @@ pub struct CaptureEnd {
     /// An error also if the capture could not be ended in time. It counts as running
     /// then, and another request to stop tries again.
     pub acquisition_stopped: Result<(), CameraError>,
+    /// What each camera counted from before the first pulse until after the last image,
+    /// one entry for each of its counters. An error is a reason why nothing is known.
+    ///
+    /// They are a hint at a bad cable and no fault of the recording. A link can have such
+    /// errors for each image and lose none.
+    pub link_errors: BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>>,
+}
+
+/// Errors of the connection to the board that a camera counted on its own side.
+///
+/// The board only counts errors in what it receives. A trigger that is damaged on its way
+/// to the camera can show here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkErrorRise {
+    /// The vendor's name for the counter.
+    pub counter: String,
+    /// If this is an error, the counters may have begun anew, and the numbers of the
+    /// others are not certain either.
+    pub errors: Result<u64, CameraError>,
 }
 
 /// One image of each camera in the order of their arrival.
@@ -464,9 +486,20 @@ pub struct CameraCounters {
     pub packet_buffer_overflows: CounterReading,
     pub frames_lost: CounterReading,
     pub frames_corrupt: CounterReading,
-    /// Trigger packets that the camera did not confirm. It may have skipped the pulse
-    /// then, and its frame numbers do not show that.
+    /// Trigger packets that the camera did not confirm. It probably got no trigger then and
+    /// skipped the pulse, and its frame numbers do not show that. Only the number of its
+    /// images proves it.
     pub trigger_acks_missing: CounterReading,
+    /// Triggers that the board did not send, because it was still sending the one before.
+    pub triggers_skipped: CounterReading,
+    /// Errors in the header or trailer of packets from the camera that the board
+    /// corrected. Like the next two this says nothing about packets to the camera, see
+    /// [`LinkErrorRise`] for those.
+    pub errors_corrected: CounterReading,
+    /// Such errors that it could not correct.
+    pub errors_uncorrected: CounterReading,
+    /// Packets from the camera with a wrong checksum.
+    pub crc_errors: CounterReading,
     pub period_limit_exceeded: CounterReading,
     pub pulses_in: CounterReading,
     pub pulses_out: CounterReading,
@@ -483,6 +516,10 @@ impl CameraCounters {
             frames_lost: reading.clone(),
             frames_corrupt: reading.clone(),
             trigger_acks_missing: reading.clone(),
+            triggers_skipped: reading.clone(),
+            errors_corrected: reading.clone(),
+            errors_uncorrected: reading.clone(),
+            crc_errors: reading.clone(),
             period_limit_exceeded: reading.clone(),
             pulses_in: reading.clone(),
             pulses_out: reading.clone(),
@@ -696,6 +733,7 @@ wire_struct!(CameraFacts {
     sensor_readout_us,
     highest_acquisition_rate_hz,
     highest_transfer_rate_hz,
+    link,
 });
 wire_struct!(StartCapture {
     group_limit,
@@ -719,7 +757,9 @@ wire_struct!(CaptureEnd {
     boundaries,
     lost,
     acquisition_stopped,
+    link_errors,
 });
+wire_struct!(LinkErrorRise { counter, errors });
 wire_struct!(CompletedGroup {
     slot,
     frames,
@@ -763,6 +803,10 @@ wire_struct!(CameraCounters {
     frames_lost,
     frames_corrupt,
     trigger_acks_missing,
+    triggers_skipped,
+    errors_corrected,
+    errors_uncorrected,
+    crc_errors,
     period_limit_exceeded,
     pulses_in,
     pulses_out,

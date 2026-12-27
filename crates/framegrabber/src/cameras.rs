@@ -9,7 +9,7 @@ use basler_framegrabber::{
         TRIGGER_EXCEEDED_PERIOD_LIMITS, TRIGGER_STATE, TriggerState,
     },
 };
-use cam_recorder_camera_process::{Cameras, CapturedImage, ImageFacts};
+use cam_recorder_camera_process::{Cameras, CapturedImage, ImageFacts, LinkErrorCounts};
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, CounterReading, FailedImage, Opened,
 };
@@ -154,6 +154,10 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
             frames_lost: self.count(channel, Counter::FramesLost),
             frames_corrupt: self.count(channel, Counter::FramesCorrupt),
             trigger_acks_missing: self.count(channel, Counter::TriggerAcksMissing),
+            triggers_skipped: self.count(channel, Counter::TriggersSkipped),
+            errors_corrected: self.count(channel, Counter::ErrorsCorrected),
+            errors_uncorrected: self.count(channel, Counter::ErrorsUncorrected),
+            crc_errors: self.count(channel, Counter::CrcErrors),
             period_limit_exceeded: flag(TRIGGER_EXCEEDED_PERIOD_LIMITS),
             pulses_in: self.count(channel, Counter::PulsesIn),
             pulses_out: of_generator(self.count(channel, Counter::PulsesOut)),
@@ -162,6 +166,14 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
             ),
             missing_response: of_generator(flag(MISSING_CAMERA_FRAME_RESPONSE)),
         }
+    }
+
+    fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError> {
+        let counts = self.named(self.grabber.link_errors(self.channel(camera)?))?;
+        let counts = counts.into_iter();
+        Ok(counts
+            .map(|(counter, count)| (counter.to_owned(), self.named(count)))
+            .collect())
     }
 
     fn front_input(&self) -> Result<bool, CameraError> {

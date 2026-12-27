@@ -39,6 +39,7 @@ mod contact;
 mod copying;
 mod first_pulses;
 mod front_input;
+mod link_errors;
 mod outbox;
 mod outputs;
 mod session;
@@ -69,6 +70,7 @@ use crate::{
 
 pub use alarm::{ENDING_LIMIT, OPENING_LIMIT};
 pub use cameras::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
+pub use link_errors::LinkErrorCounts;
 pub use outbox::READING_LIMIT;
 pub use signals::tool;
 

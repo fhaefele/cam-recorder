@@ -5,6 +5,8 @@ use cam_recorder_camera_protocol::{
 };
 use cam_recorder_model::CameraName;
 
+use crate::link_errors::LinkErrorCounts;
+
 /// Access to a frame grabber that was not opened yet.
 ///
 /// Both methods use it up, because a process can open the board only once.
@@ -113,6 +115,13 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     fn pulse_count(&self) -> Result<u64, CameraError>;
 
     fn counters(&self, camera: CameraName) -> CameraCounters;
+
+    /// Reads the counters for errors of the connection that the camera has itself.
+    ///
+    /// This is only called while no pulses come and no image is on its way, on the thread
+    /// that starts and stops the generator. It sends commands over the connection that also
+    /// carries the triggers. An error means that nothing is known, and is no fault.
+    fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError>;
 
     /// The level of the front input for recording requests.
     fn front_input(&self) -> Result<bool, CameraError>;

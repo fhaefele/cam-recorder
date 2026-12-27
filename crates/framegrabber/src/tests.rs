@@ -148,6 +148,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
         assert_eq!(facts.sensor_readout_us, 4_700.0);
         assert_eq!(facts.highest_acquisition_rate_hz, 260.0);
         assert_eq!(facts.highest_transfer_rate_hz, 240.0);
+        assert_eq!(facts.link, Ok(format!("CXP12_X{}", 5 - connector)));
     }
 }
 
@@ -211,9 +212,13 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
             assert!(named && text.contains(owner), "{call}: {text}");
         }
     }
-    // A camera without this setting does not need it.
+    // A camera without these settings does not need them.
     let probe = ["read 0 TriggerActivation", "read 1 TriggerActivation"];
-    assert_eq!(accepted["Error"], probe);
+    let link = [
+        "read 0 CxpLinkConfigurationStatus",
+        "read 1 CxpLinkConfigurationStatus",
+    ];
+    assert_eq!(accepted["Error"], [probe, link].concat());
     // The rest is read after the last check, only to report it.
     let reported = &accepted["OtherValue"];
     let last_check = calls.iter().rposition(|call| call.contains("FrontGPO0"));
@@ -428,6 +433,7 @@ fn images_arrive_with_their_facts_or_with_what_was_wrong() {
     let cameras = cameras(&fake);
     cameras.start_acquisition().unwrap();
     let frame = Frame {
+        session: 1,
         number: 7,
         missing_before: 2,
         lost_since_start: 5,
@@ -522,6 +528,10 @@ fn counters_come_from_the_channel_that_counts() {
         count(channel, Counter::PacketBufferOverflows, Count::Valid(base));
         count(channel, Counter::FramesLost, Count::Overflowed);
         count(channel, Counter::TriggerAcksMissing, Count::Valid(base + 3));
+        count(channel, Counter::TriggersSkipped, Count::Valid(base + 6));
+        count(channel, Counter::ErrorsCorrected, Count::Valid(base + 7));
+        count(channel, Counter::ErrorsUncorrected, Count::Valid(base + 8));
+        count(channel, Counter::CrcErrors, Count::Valid(base + 9));
         count(channel, Counter::PulsesIn, Count::Valid(base + 4));
         count(channel, Counter::PulsesOut, Count::Valid(base + 5));
     }
@@ -541,6 +551,10 @@ fn counters_come_from_the_channel_that_counts() {
         // It cannot be read, which is no error.
         frames_corrupt: unreadable(Camera1),
         trigger_acks_missing: value(13),
+        triggers_skipped: value(16),
+        errors_corrected: value(17),
+        errors_uncorrected: value(18),
+        crc_errors: value(19),
         period_limit_exceeded: value(0),
         pulses_in: value(14),
         pulses_out: idle(15),
@@ -551,6 +565,10 @@ fn counters_come_from_the_channel_that_counts() {
     let of_generator = CameraCounters {
         packet_buffer_overflows: value(20),
         trigger_acks_missing: value(23),
+        triggers_skipped: value(26),
+        errors_corrected: value(27),
+        errors_uncorrected: value(28),
+        crc_errors: value(29),
         period_limit_exceeded: value(1),
         pulses_in: value(24),
         pulses_out: value(25),
@@ -561,6 +579,23 @@ fn counters_come_from_the_channel_that_counts() {
     };
     assert_eq!(cameras.counters(Camera2), of_generator);
     assert_eq!(cameras.pulse_count(), Ok(25));
+}
+
+#[test]
+fn the_counters_of_a_camera_come_from_its_own_channel() {
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    let counters = vec![("ControlPacketCrc", Some(12)), ("ConnectionLockLoss", None)];
+    fake.state().link_errors.insert(1, counters);
+    let counts = cameras.link_errors(Camera2).unwrap();
+    assert_eq!(counts["ControlPacketCrc"], Ok(12));
+    let error = counts["ConnectionLockLoss"].clone().unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("could not read camera2 parameter ConnectionLockLoss"));
+    // This one has no counters, and the other one does not answer.
+    fake.state().link_errors.insert(1, vec![]);
+    assert_eq!(cameras.link_errors(Camera2), Ok([].into()));
+    cameras.link_errors(Camera1).unwrap_err();
 }
 
 #[test]

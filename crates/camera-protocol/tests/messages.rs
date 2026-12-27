@@ -6,9 +6,9 @@ use cam_recorder_camera_protocol::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,
     CaptureFault, CompletedGroup, CounterReading, CounterReport, Deliveries, ExitReason,
     FailedImage, Frame, FrameFacts, FromCameras, Hello, ImageStatus, Input, InputSample,
-    MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened, PulseReading,
-    QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema, StartCapture,
-    StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
+    LinkErrorRise, MAX_MESSAGE_BYTES, MessageReader, MonotonicNanos, OpenRequest, Opened,
+    PulseReading, QuietBoundaries, ReadError, ReleaseReport, RequestedCamera, Role, Schema,
+    StartCapture, StopCapture, Switched, ToCameras, VERSION, Wire, WrongHello, encode,
 };
 use cam_recorder_config::{CameraReadback, CameraSettings, Hardware, Readback};
 use cam_recorder_images::{FilledSlot, Grant, ImagePool, ImageShape, SlotLayout};
@@ -151,6 +151,7 @@ fn from_cameras() -> Vec<FromCameras> {
                     driver_buffers: 12,
                     highest_acquisition_rate_hz: 220.5,
                     highest_transfer_rate_hz: 213.5,
+                    link: Ok("CXP12_X1".to_owned()),
                 },
             )]),
             generator: CameraName::Camera2,
@@ -166,6 +167,23 @@ fn from_cameras() -> Vec<FromCameras> {
             triggers_stopped: Err(error()),
             lost: [(CameraName::Camera1, Ok(2))].into(),
             acquisition_stopped: Ok(()),
+            link_errors: [
+                (
+                    CameraName::Camera1,
+                    Ok(vec![
+                        LinkErrorRise {
+                            counter: "SyntheticErrors".to_owned(),
+                            errors: Ok(91),
+                        },
+                        LinkErrorRise {
+                            counter: "OtherErrors".to_owned(),
+                            errors: Err(error()),
+                        },
+                    ]),
+                ),
+                (CameraName::Camera2, Err(error())),
+            ]
+            .into(),
         })),
         FromCameras::PoolReturned(Err(CameraError::NotPossibleNow("capturing".to_owned()))),
         FromCameras::AcknowledgementRaised(Ok(switched)),
@@ -311,7 +329,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (8, 10_040_783_679_041_716_757, 13_707_568_436_147_201_056),
+        (8, 7_102_613_320_788_737_011, 16_991_883_011_188_927_649),
         "{structure}"
     );
 }

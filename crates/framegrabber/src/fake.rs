@@ -56,6 +56,9 @@ pub struct State {
     /// The channels that were started, with their buffers.
     pub acquiring: BTreeMap<u32, u32>,
     pub counts: BTreeMap<(u32, &'static str), Count>,
+    /// The counters of each camera, of which `None` cannot be read. A camera that is not
+    /// here does not answer.
+    pub link_errors: BTreeMap<u32, Vec<(&'static str, Option<u64>)>>,
     pub closed: bool,
 }
 
@@ -136,12 +139,15 @@ impl Fake {
             image_error: None,
             acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
+            link_errors: BTreeMap::new(),
             closed: false,
         })));
         for channel in 0..4 {
             fake.put(channel, p::RESULTING_ACQUISITION_FRAME_RATE, 260.0);
             fake.put(channel, p::RESULTING_TRANSFER_FRAME_RATE, 240.0);
             fake.put(channel, p::SENSOR_READOUT_TIME, 4_700.0);
+            let link = format!("CXP12_X{}", channel + 1);
+            fake.put(channel, p::LINK_CONFIGURATION_STATUS, link);
             fake.put(channel, p::TRIGGER_EXCEEDED_PERIOD_LIMITS, false);
             fake.put(channel, p::MISSING_CAMERA_FRAME_RESPONSE, channel != 0);
         }
@@ -364,6 +370,20 @@ impl FrameGrabber for Fake {
             parameter: counter.name(),
             fault: fault("not readable"),
         })
+    }
+
+    fn link_errors(&self, channel: u32) -> Result<Vec<(&'static str, Result<u64>)>> {
+        let unreadable = |parameter| Error::Unreadable {
+            channel,
+            parameter,
+            fault: fault("not readable"),
+        };
+        let counts = self.state().link_errors.get(&channel).cloned();
+        let counts = counts.ok_or_else(|| unreadable("CxpErrorCounterSelector"))?;
+        let counts = counts.into_iter();
+        Ok(counts
+            .map(|(name, count)| (name, count.ok_or_else(|| unreadable(name))))
+            .collect())
     }
 
     fn count_missed_events(&self, channel: u32) -> Result<()> {

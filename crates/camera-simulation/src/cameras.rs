@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cam_recorder_camera_process::{CameraDriver, Cameras, CapturedImage, ImageFacts, OpenFailure};
+use cam_recorder_camera_process::{
+    CameraDriver, Cameras, CapturedImage, ImageFacts, LinkErrorCounts, OpenFailure,
+};
 use cam_recorder_camera_protocol::{
     BoardFacts, CameraCounters, CameraError, CameraFacts, CounterReading, FailedImage, ImageStatus,
     MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
@@ -162,6 +164,7 @@ impl Hardware {
                 | Step::ReadFrontInput
                 | Step::ReadCounters
                 | Step::ReadLostImages { .. }
+                | Step::ReadLinkErrors { .. }
                 | Step::ReadPulseCount
         );
         // Thousands of lines would hide the others.
@@ -292,6 +295,8 @@ struct Stream {
     /// Counters of the board, which no start sets back.
     lost_on_board: u64,
     trigger_acks_missing: u64,
+    /// Counted by the camera since the process began.
+    link_errors: u64,
     waiting: VecDeque<Arrived>,
     held: usize,
     /// Those that no held image occupies, so an image waits in some of them.
@@ -337,6 +342,7 @@ fn set_up(
             driver_buffers: driver_buffers(shape, request.hardware.frame_rate_hz),
             highest_acquisition_rate_hz: 1e6 / sensor_readout_us,
             highest_transfer_rate_hz: 1.25e6 / sensor_readout_us,
+            link: Ok("simulated".to_owned()),
         };
         facts.insert(name, camera_facts);
         let readback = CameraReadback {
@@ -431,6 +437,7 @@ impl SimulatedCameras {
         while stream.pulse < generator.sent {
             let pulse = stream.pulse + 1;
             let (mut skipped, mut lost, mut late) = (false, false, Duration::ZERO);
+            let mut link_errors = 0;
             for incident in &self.hardware.script.incidents {
                 match *incident {
                     Incident::SkippedPulse { camera, pulse: at } => {
@@ -449,6 +456,9 @@ impl SimulatedCameras {
                         pulse: at,
                         by,
                     } if (camera, at) == (name, pulse) => late = by,
+                    Incident::LinkErrors { camera, per_pulse } if camera == name => {
+                        link_errors += per_pulse;
+                    }
                     Incident::HalfRate => skipped |= pulse.is_multiple_of(2),
                     Incident::LateImage { .. }
                     | Incident::StrayImage { .. }
@@ -456,7 +466,8 @@ impl SimulatedCameras {
                     | Incident::LostAfterStop { .. }
                     | Incident::ShortImage { .. }
                     | Incident::CorruptImage { .. }
-                    | Incident::NoPulseCount => {}
+                    | Incident::NoPulseCount
+                    | Incident::LinkErrors { .. } => {}
                 }
             }
             let after_start = (pulse - generator.base) as f64 * self.period_ns;
@@ -470,6 +481,7 @@ impl SimulatedCameras {
                 return;
             }
             stream.pulse = pulse;
+            stream.link_errors += link_errors;
             if skipped {
                 continue;
             }
@@ -568,6 +580,7 @@ impl Cameras for SimulatedCameras {
                     free_buffers: std::mem::take(&mut stream.free_buffers),
                     lost_on_board: stream.lost_on_board,
                     trigger_acks_missing: stream.trigger_acks_missing,
+                    link_errors: stream.link_errors,
                     ..Stream::default()
                 };
                 if self.has(&Incident::StrayImage { camera }) {
@@ -732,6 +745,10 @@ impl Cameras for SimulatedCameras {
                 frames_lost: count(stream.map_or(0, |stream| stream.lost_on_board)),
                 frames_corrupt: count(0),
                 trigger_acks_missing: count(stream.map_or(0, |stream| stream.trigger_acks_missing)),
+                triggers_skipped: count(0),
+                errors_corrected: count(0),
+                errors_uncorrected: count(0),
+                crc_errors: count(0),
                 period_limit_exceeded: count(0),
                 pulses_in: count(0),
                 pulses_out: of_generator(pulses),
@@ -740,6 +757,24 @@ impl Cameras for SimulatedCameras {
             })
         });
         counters.unwrap_or_else(CameraCounters::unavailable)
+    }
+
+    fn link_errors(&self, camera: CameraName) -> Result<LinkErrorCounts, CameraError> {
+        self.hardware.call(Step::ReadLinkErrors { camera }, || {
+            let state = self.state();
+            let is_busy = |stream: &Stream| stream.held > 0 || !stream.waiting.is_empty();
+            if state.generator.running || state.streams.values().any(is_busy) {
+                let text = "the counters of a camera are read while triggers or images come";
+                return Err(CameraError::failed(text));
+            }
+            let errors = state
+                .streams
+                .get(&camera)
+                .map_or(0, |stream| stream.link_errors);
+            // Each camera has seen other cables before.
+            let count = 1000 * (camera as u64 + 1) + errors;
+            Ok([("SimulatedErrors".to_owned(), Ok(count))].into())
+        })
     }
 
     fn front_input(&self) -> Result<bool, CameraError> {

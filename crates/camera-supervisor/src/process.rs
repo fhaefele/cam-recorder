@@ -40,7 +40,7 @@ pub enum Event {
     /// The pulses run. Groups can arrive earlier.
     Started(Result<QuietBoundaries, CameraError>),
     /// All groups of the capture have arrived.
-    Stopped(Result<CaptureEnd, CameraError>),
+    Stopped(Result<Box<CaptureEnd>, CameraError>),
     /// All slots without a lease are free. After an error the process keeps the
     /// pool.
     PoolReturned(Result<ImagePool, CameraError>),
@@ -605,7 +605,7 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Stopped(result) => {
                 self.answered(Operation::Stop)?;
-                Event::Stopped(result)
+                Event::Stopped(result.map(Box::new))
             }
             FromCameras::PoolReturned(result) => {
                 self.answered(Operation::ReturnPool)?;
