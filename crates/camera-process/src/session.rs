@@ -424,7 +424,7 @@ impl<D: CameraDriver> Session<D> {
             lost,
             has_last_counters,
             has_ended,
-        } = capture.finish(request.limit);
+        } = capture.finish(request.limit, triggers_stopped.is_ok());
         Ok((
             capture.id(),
             CaptureEnd {
