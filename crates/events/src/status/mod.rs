@@ -391,7 +391,7 @@ impl RecordStatus {
                     Some(RecordingResult::Unproven) => "not proven valid",
                     Some(RecordingResult::Invalid) => "invalid",
                     Some(RecordingResult::Incomplete) => "incomplete",
-                    Some(RecordingResult::Failed) => "not stored",
+                    Some(RecordingResult::Failed) => "publication failed",
                     None => "without a known result",
                 };
                 Some((path, problem))

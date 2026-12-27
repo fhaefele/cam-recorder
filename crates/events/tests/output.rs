@@ -207,7 +207,7 @@ fn a_client_gets_the_documented_events_and_one_final_verdict() {
         format!(
             "Not every recording is valid: 3 of 4 in {RUN}\n  \
              clip-000002.h5: invalid\n  clip-000003.h5: incomplete\n  \
-             clip-000004.h5: not stored\n"
+             clip-000004.h5: publication failed\n"
         )
     );
     let lines = json_lines(&output);
@@ -275,7 +275,7 @@ fn an_error_ends_both_streams_with_the_totals_if_there_are_any() {
     };
     let account = format!(
         "Recording failed: disk full\nNot every recording is valid: 2 of 3 in {RUN}\n  \
-         clip-000002.h5: not stored\n  clip-000003.h5: without a known result\n"
+         clip-000002.h5: publication failed\n  clip-000003.h5: without a known result\n"
     );
     let (output, errors) = show(RecordStatus::json, session);
     assert_eq!(errors, account);
@@ -877,7 +877,10 @@ fn a_contradiction_does_not_change_what_happened_to_the_recordings() {
     ] {
         let (summary, errors) = totals(&events);
         assert_eq!(summary, *expected, "{errors}");
-        assert!(errors.contains("clip-000005.h5: not stored"), "{errors}");
+        assert!(
+            errors.contains("clip-000005.h5: publication failed"),
+            "{errors}"
+        );
         let is_named = errors.contains("clip-000002.h5: not proven valid");
         assert_eq!(is_named, expected == &unproven, "{errors}");
         assert!(!errors.contains(" in \n"), "{errors}");

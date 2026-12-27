@@ -361,6 +361,41 @@ fn check_refuted_publication(done: &Done) {
     assert!(done.outcome.problem.is_some());
 }
 
+#[test]
+fn a_failed_sync_does_not_hide_a_later_fault_in_a_visible_recording() {
+    let done = play(&Story {
+        requests_ms: vec![400],
+        troubles: vec![Trouble::ImageUncounted],
+        disk: vec![DiskTurn {
+            fate: Fate::SyncFails,
+            ..DiskTurn::PROMPT
+        }],
+        ..Story::default()
+    });
+    let summary = done.outcome.summary;
+    assert_eq!(summary.publication_failures, 1, "{}", done.log());
+    assert_eq!((summary.saved_valid, summary.saved_invalid), (0, 0));
+    assert_eq!(done.count("writer-failure"), 1);
+    assert_eq!(done.count("writer-complete"), 0);
+    let path = &done.accepted[0].path;
+    assert!(Path::new(path).exists());
+    assert!(
+        done.outcome.notices.iter().any(|message| {
+            message.contains(path) && message.contains("not use it as a valid recording")
+        }),
+        "{:?}",
+        done.outcome.notices
+    );
+    assert!(
+        done.events.iter().any(|event| {
+            matches!(&event.body, EventBody::IntegrityFault(fault)
+            if fault.segment.as_ref().is_some_and(|segment| segment.event_id.as_str() == path))
+        }),
+        "{}",
+        done.log()
+    );
+}
+
 /// Then nobody knows what the board has counted in the meantime.
 #[test]
 fn a_recording_is_not_valid_if_the_camera_process_ends_before_the_next_counter_report() {
