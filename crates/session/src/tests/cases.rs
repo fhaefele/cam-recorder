@@ -960,6 +960,19 @@ fn settings_that_the_open_cameras_do_not_have_are_refused() {
     let revision = revision.unwrap();
     assert!(Cameras::new(&revision, &opened(&names, readback.clone())).is_ok());
 
+    let mut extra = opened(&names, readback.clone());
+    let unexpected = cam_recorder_model::CameraName::Camera4;
+    assert!(
+        extra
+            .cameras
+            .insert(unexpected, extra.cameras[&names[0]].clone())
+            .is_none()
+    );
+    assert!(matches!(
+        Cameras::new(&revision, &extra),
+        Err(PlanError::OtherCameras(name)) if name == unexpected
+    ));
+
     let mut swapped = opened(&names, readback.clone());
     let second = swapped.cameras[&names[1]].serial.clone();
     swapped.cameras.get_mut(&names[0]).unwrap().serial = second;

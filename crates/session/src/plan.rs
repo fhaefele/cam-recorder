@@ -171,6 +171,13 @@ impl Cameras {
 
     pub fn new(revision: &Revision, opened: &Opened) -> Result<Self, PlanError> {
         let settings = revision.settings();
+        if let Some(extra) = opened
+            .cameras
+            .keys()
+            .find(|name| !settings.cameras.contains_key(name))
+        {
+            return Err(PlanError::OtherCameras(*extra));
+        }
         let rate = FrameRate::from_hz(settings.hardware.frame_rate_hz)?;
         // The link can renegotiate on every opening. As in the driver,
         // allow for the generator rounding the requested rate either way.
