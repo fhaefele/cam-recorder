@@ -45,9 +45,6 @@ pub struct Listed {
     pub id: RecordingId,
     pub path: PathBuf,
     pub state: EntryState,
-    /// Stays the same if the file only gets another name. Nothing if there was no
-    /// file.
-    pub file_key: Option<String>,
 }
 
 /// What is at a path at one moment.
@@ -302,7 +299,6 @@ impl Entries {
             id: entry.id,
             path: entry.file.path.clone(),
             state: entry.state.clone(),
-            file_key: entry.file.file.as_ref().map(|(_, file)| file.file_key()),
         });
         Overview {
             recordings: recordings.collect(),

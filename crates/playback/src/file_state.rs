@@ -1,11 +1,6 @@
 //! Telling the content of a file from another one under the same name.
 
-use std::{
-    fs::Metadata,
-    hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
-    time::SystemTime,
-};
+use std::{fs::Metadata, path::Path, time::SystemTime};
 
 /// Changes when the file is written to or replaced by another one.
 ///
@@ -29,15 +24,6 @@ impl FileState {
             modified: metadata.modified().ok(),
             changed: system::changed(metadata),
         }
-    }
-
-    /// The same for a file that was not written to as far as length and time of
-    /// modification tell. This is no proof, but good enough to find the file again
-    /// if its name has changed.
-    pub(crate) fn file_key(&self) -> String {
-        let mut hasher = DefaultHasher::new();
-        (self.file, self.bytes, self.modified).hash(&mut hasher);
-        format!("{:x}", hasher.finish())
     }
 
     /// Whether an open file has the same content as before. If it has lost its last

@@ -101,7 +101,6 @@ impl Player {
                     "label": labels[&*listed.path],
                     "state": state,
                     "error": error,
-                    "file_key": listed.file_key,
                 })
             })
             .collect();

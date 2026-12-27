@@ -45,9 +45,7 @@ const collection = new Collection({
 
 // ---- The recording ----
 
-/** The same file under another name goes on where it was. */
-function openRecording(opened, isSameFile = false) {
-  const {wanted, source: old} = playhead;
+function openRecording(opened) {
   change?.abort();
   change = null;
   recording = opened;
@@ -56,9 +54,7 @@ function openRecording(opened, isSameFile = false) {
   showLabel(opened.label);
   const {collection_id, recording_id} = opened;
   history.replaceState({...history.state, recording: {collection_id, recording_id}}, '');
-  const goesOn = isSameFile && old !== null && !opened[old.order].error;
-  const order = goesOn ? old.order : opened.alignment;
-  if (order) playhead.open(source(order), {position: goesOn ? wanted : 0});
+  if (opened.alignment) playhead.open(source(opened.alignment));
   showRecording();
 }
 
@@ -112,7 +108,7 @@ async function changeOrder(order) {
   let problem = null;
   try {
     const frame = await next.load(Math.max(0, Math.min(next.count - 1, position)), signal);
-    if (!signal.aborted) playhead.open(next, {frame});
+    if (!signal.aborted) playhead.open(next, frame);
     release(frame);
   } catch (error) {
     problem = error;
