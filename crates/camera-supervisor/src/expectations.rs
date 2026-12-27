@@ -84,14 +84,27 @@ impl Expectations {
         }
     }
 
-    /// Ends an operation whose answer has `arrived`. Returns whether this can be the answer:
-    /// the process has begun with the operation, and not before the request.
-    pub fn answer(&mut self, operation: Operation, arrived: Instant) -> bool {
+    /// Changes the time of an operation, if it is expected.
+    pub fn set_limit(&mut self, operation: Operation, limit: Duration) {
+        let waiting = self.waiting.iter_mut();
+        for expected in waiting.filter(|expected| expected.operation == operation) {
+            expected.limit = limit;
+        }
+    }
+
+    /// Whether something that has `arrived` can come from this operation: the process has begun
+    /// with it, and not before the request.
+    pub fn can_answer(&self, operation: Operation, arrived: Instant) -> bool {
         let mut waiting = self.waiting.iter();
         let first = waiting.find(|expected| expected.operation == operation);
-        let is_answer = first
+        first
             .and_then(|expected| expected.begun)
-            .is_some_and(|begun| begun <= arrived);
+            .is_some_and(|begun| begun <= arrived)
+    }
+
+    /// Ends an operation whose answer has `arrived`. Returns whether this can be the answer.
+    pub fn answer(&mut self, operation: Operation, arrived: Instant) -> bool {
+        let is_answer = self.can_answer(operation, arrived);
         if is_answer {
             self.end(operation, arrived);
         }

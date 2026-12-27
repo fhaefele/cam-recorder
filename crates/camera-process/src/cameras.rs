@@ -140,6 +140,10 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     /// time and on any thread, also while another call hangs.
     fn set_acknowledgement(&self, high: bool) -> Result<(), CameraError>;
 
+    /// Puts the output to ground that passes the pulses on to other devices, and reads it back.
+    /// It is called once at the end, after the pulses were stopped.
+    fn ground_trigger_output(&self) -> Result<(), CameraError>;
+
     /// Gives cameras and board back. Pulses, acquisition and acknowledgement were
     /// stopped before, but that may have failed.
     fn close(self) -> Result<(), CameraError>;

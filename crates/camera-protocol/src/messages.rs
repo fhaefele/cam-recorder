@@ -18,7 +18,11 @@ pub enum ToCameras {
     /// The bytes of [`ImagePool::send_to`](cam_recorder_images::ImagePool::send_to)
     /// follow directly. Answered by [`FromCameras::PoolTaken`]. The process must
     /// not have a pool.
-    TakePool,
+    TakePool {
+        /// The recorder gives each handover another number. The answers repeat it, so that
+        /// none can be taken for that of another handover.
+        handover: u64,
+    },
     /// Slots that may be filled. Those that arrive while the process has no pool
     /// are discarded.
     Grants(Vec<Grant>),
@@ -60,12 +64,18 @@ pub enum ToCameras {
 #[derive(Debug, PartialEq)]
 pub enum FromCameras {
     Opened(Result<Opened, CameraError>),
-    PoolTaken,
+    PoolTaken {
+        handover: u64,
+    },
     Started(Result<QuietBoundaries, CameraError>),
     /// The error means that there was nothing to stop. Otherwise [`Self::LinkErrors`] follows.
     Stopped(Result<CaptureEnd, CameraError>),
-    /// The process has no access to the slots any more.
-    PoolReturned(Result<(), CameraError>),
+    /// The process has no access to the slots any more, unless this is an error.
+    PoolReturned {
+        /// That of the pool which it had, or `None` if it had none.
+        handover: Option<u64>,
+        result: Result<(), CameraError>,
+    },
     AcknowledgementRaised(Result<Switched, CameraError>),
     AcknowledgementLowered(Result<Switched, CameraError>),
     /// The last message. A request that has no answer until then gets none any more. `None`
@@ -81,9 +91,10 @@ pub enum FromCameras {
     /// What each camera counted from before the first pulse until after the last image, one
     /// entry for each of its counters. An error is a reason why nothing is known.
     ///
-    /// It comes once after each stop and before the answer to any later request. The counts of
-    /// the stop do not wait for it, because the cameras can take long to answer. After
-    /// [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
+    /// It comes once after each stop and before the answer to a later request to start, to
+    /// return the image slots or to close. An acknowledgement and new image slots do not wait
+    /// for it. Neither do the counts of the stop, because the cameras can take long to answer.
+    /// After [`LINK_ERRORS_LIMIT`] they are not waited for any more, which is no fault.
     ///
     /// They are a hint at a bad cable and no fault of the recording. A link can have such
     /// errors for each image and lose none.
@@ -282,7 +293,9 @@ pub struct QuietBoundaries {
     pub is_complete: bool,
     /// Whether each camera has as many images as pulses were counted since the start, with
     /// those that cannot be used and those that the driver lost, or
-    /// [`Self::LATEST_IMAGE`] has passed since the pulses were stopped.
+    /// [`Self::LATEST_IMAGE`] had passed since the pulses were stopped when the reading began.
+    /// Only the time counts if 65,536 pulses can have come, because the counter wraps then
+    /// and equal numbers prove nothing.
     pub is_none_on_its_way: bool,
 }
 
@@ -291,7 +304,7 @@ impl QuietBoundaries {
     /// some milliseconds.
     ///
     /// A [limit](StopCapture::limit) that is shorter cannot give settled counts if a camera
-    /// has skipped a pulse.
+    /// has skipped a pulse, or after about 65,000 pulses.
     pub const LATEST_IMAGE: Duration = Duration::from_millis(500);
 
     /// Whether the readings are complete and equal, no image waits, and none is on its way.
@@ -655,7 +668,7 @@ pub struct Switched {
 /// The result of each step that makes the hardware safe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseReport {
-    /// The generator is stopped, which was read back.
+    /// The generator is stopped and the output for its pulses is low, which was read back.
     pub triggers_stopped: Result<(), CameraError>,
     /// The acknowledgement is low, which was read back.
     pub acknowledgement_low: Result<(), CameraError>,
@@ -731,7 +744,7 @@ impl Error for CameraError {}
 
 wire_enum!(ToCameras {
     1 => Open(request),
-    2 => TakePool,
+    2 => TakePool { handover },
     3 => Grants(grants),
     4 => Start(capture),
     5 => Stop(capture),
@@ -743,10 +756,10 @@ wire_enum!(ToCameras {
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
-    2 => PoolTaken,
+    2 => PoolTaken { handover },
     3 => Started(result),
     4 => Stopped(result),
-    5 => PoolReturned(result),
+    5 => PoolReturned { handover, result },
     6 => AcknowledgementRaised(result),
     7 => AcknowledgementLowered(result),
     8 => Closed(report),

@@ -9,7 +9,8 @@ const IMAGES: usize = 3;
 /// Whether the cameras answer the first pulses of a capture one by one.
 ///
 /// A camera that is still busy with the image before ignores a pulse. Neither its
-/// image numbers nor any counter show that. Only the time between two images does.
+/// image numbers nor a counter of errors show that. The images come in longer intervals then,
+/// and there are fewer of them than pulses.
 #[derive(Debug)]
 pub struct FirstPulses {
     period_ns: f64,
@@ -26,7 +27,15 @@ impl FirstPulses {
 
     /// An image that was lost on the way was still an answer, so the comparison
     /// begins anew after it.
-    pub fn add(&mut self, camera: CameraName, facts: &FrameFacts) -> Result<(), CameraError> {
+    ///
+    /// Late transfers can look like longer intervals. So `are_pulses_unanswered` is asked then,
+    /// and if it does not confirm this, the next image decides.
+    pub fn add(
+        &mut self,
+        camera: CameraName,
+        facts: &FrameFacts,
+        are_pulses_unanswered: impl FnOnce() -> bool,
+    ) -> Result<(), CameraError> {
         let Some(times) = self.transferred_ns.get_mut(&camera) else {
             return Ok(());
         };
@@ -45,6 +54,10 @@ impl FirstPulses {
         // One pulse alone can stay without an answer for another reason.
         let fewest = periods.fold(f64::INFINITY, f64::min).round();
         if fewest < 2.0 {
+            return Ok(());
+        }
+        if !are_pulses_unanswered() {
+            times.remove(0);
             return Ok(());
         }
         let answered = if fewest == 2.0 {
@@ -89,7 +102,7 @@ mod tests {
                 missing_before,
                 lost: 0,
             };
-            first.add(camera, &facts)
+            first.add(camera, &facts, || true)
         })
     }
 
@@ -122,6 +135,22 @@ mod tests {
         let mut first = at_200_hz();
         let error = add(&mut first, Camera1, &[(0.0, 0), (15.0, 0), (30.0, 0)]).unwrap_err();
         assert!(error.to_string().contains("one of 3 pulses"), "{error}");
+    }
+
+    #[test]
+    fn late_images_are_no_missing_answers() {
+        let mut first = FirstPulses::new([Camera1].into_iter(), 200.0);
+        for (at_ms, is_confirmed) in [(0, false), (8, false), (16, false), (18, true)] {
+            let facts = FrameFacts {
+                number: 1,
+                transferred_ns: 7_000_000_000 + at_ms * 1_000_000,
+                received: MonotonicNanos(0),
+                missing_before: 0,
+                lost: 0,
+            };
+            first.add(Camera1, &facts, || false).unwrap();
+            assert_eq!(first.are_confirmed(), is_confirmed, "{at_ms}");
+        }
     }
 
     #[test]

@@ -75,8 +75,9 @@ pub enum Incident {
     /// The cameras answer only the pulses with an odd number. Nothing else shows
     /// it. Real cameras do this if they make more images than the link can carry.
     HalfRate,
-    /// The camera delivers an image after each start before any pulse.
-    StrayImage { camera: CameraName },
+    /// The camera delivers an image without a pulse this long after each start of the
+    /// acquisition.
+    StrayImage { camera: CameraName, after: Duration },
     /// Something else sends pulses during every acquisition, whatever the generator
     /// was asked to do.
     ForeignPulses,
@@ -131,6 +132,7 @@ pub enum Step {
     ReadLinkErrors {
         camera: CameraName,
     },
+    GroundTriggerOutput,
     Close,
     CleanUp,
     Discover,
@@ -142,6 +144,8 @@ pub struct PlannedFault {
     pub step: Step,
     pub fault: Fault,
     pub moment: Moment,
+    /// How many such calls go well before the first one that does not.
+    pub after: u32,
     /// How many times it happens. `None` is always.
     pub times: Option<u32>,
 }
@@ -161,6 +165,7 @@ impl PlannedFault {
             step,
             fault,
             moment: Moment::BeforeEffect,
+            after: 0,
             times: None,
         }
     }
@@ -168,6 +173,13 @@ impl PlannedFault {
     pub fn after_effect(self) -> Self {
         Self {
             moment: Moment::AfterEffect,
+            ..self
+        }
+    }
+
+    pub fn after(self, calls: u32) -> Self {
+        Self {
+            after: calls,
             ..self
         }
     }
@@ -230,7 +242,7 @@ wire_enum!(Incident {
     3 => LateImage { camera, pulse, by },
     4 => Silent { camera, from_pulse },
     5 => HalfRate,
-    6 => StrayImage { camera },
+    6 => StrayImage { camera, after },
     7 => ForeignPulses,
     8 => LostAfterStop { camera },
     9 => ShortImage { camera, pulse },
@@ -257,12 +269,14 @@ wire_enum!(Step {
     15 => ReadLostImages { camera },
     16 => ReadPulseCount,
     17 => ReadLinkErrors { camera },
-    18 => Discover,
+    18 => GroundTriggerOutput,
+    19 => Discover,
 });
 wire_struct!(PlannedFault {
     step,
     fault,
     moment,
+    after,
     times,
 });
 wire_enum!(Moment { 1 => BeforeEffect, 2 => AfterEffect });

@@ -34,7 +34,7 @@ use crate::{
         assert_group, capture, capture_into, group, groups, long_limits, next, open, shell,
         short_limits, simulated,
     },
-    support::{Bench, PROGRAM, QUIET, START, STOP, eventually, pool, request},
+    support::{Bench, PATIENCE, PROGRAM, QUIET, START, STOP, eventually, pool, request},
 };
 
 const FOREVER: Duration = Duration::from_secs(1000);
@@ -284,6 +284,26 @@ fn a_crash_at_any_step_is_reported() {
     });
 }
 
+/// The pulses are stopped then, but the other devices may still see a high level.
+#[test]
+fn an_output_for_the_pulses_that_is_not_at_ground_is_cleaned_up() {
+    let bench = Bench::new();
+    let step = Step::GroundTriggerOutput;
+    let script = Script {
+        faults: vec![PlannedFault::new(step, Fault::Fail("still high".into()))],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    whole_session(&mut process).unwrap();
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::OutputsUnknown));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    let error = end.release.unwrap().triggers_stopped.unwrap_err();
+    assert_eq!(error.to_string(), "still high");
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
 #[test]
 fn an_error_at_a_start_is_an_answer_and_the_session_goes_on() {
     let bench = Bench::new();
@@ -432,7 +452,7 @@ fn only_a_process_that_keeps_the_rules_has_left_the_outputs_untouched() {
     let bench = Bench::new();
     let file = bench.path("messages");
     let hello = Hello::of_this_process().into_bytes().to_vec();
-    let unasked = encode(FromCameras::PoolTaken).unwrap();
+    let unasked = encode(FromCameras::PoolTaken { handover: 1 }).unwrap();
     for (messages, outputs) in [
         (hello.clone(), Outputs::Untouched),
         ([hello, unasked].concat(), Outputs::Unknown),
@@ -619,12 +639,14 @@ fn a_cleanup_that_contradicts_itself_has_not_made_the_outputs_safe() {
     };
     let safe = report(Ok(()));
     let unsafe_one = report(Err(CameraError::Failed("still high".to_owned())));
+    let part = safe[..1].to_vec();
     let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
     for (messages, reason, is_safe) in [
         (vec![&safe], finished, true),
         (vec![&safe], unknown, false),
         (vec![&safe, &unsafe_one], finished, false),
         (vec![&safe, &safe], finished, false),
+        (vec![&safe, &part], finished, false),
     ] {
         fs::write(&file, hello).unwrap();
         let cleaned: Vec<u8> = messages.into_iter().flatten().copied().collect();
@@ -784,7 +806,9 @@ fn a_process_that_returns_its_slots_gets_no_other() {
     capture(&mut process, &request(2), 2, START).unwrap();
     let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
     process.stop_capture(STOP).unwrap();
-    while !matches!(next(&mut process).unwrap(), Event::Stopped(Ok(_))) {}
+    // The last message of the stop, so nothing else is on its way.
+    let mut any = || process.next(Instant::now() + PATIENCE).unwrap().unwrap();
+    while !matches!(any(), Event::LinkErrors(_)) {}
     stop(&process);
     process.request_pool().unwrap();
     drop(held);
@@ -841,6 +865,9 @@ fn ending_during_a_stop_still_gets_all_groups() {
     capture(&mut process, &request(2), 6, START).unwrap();
     let held: Vec<_> = (0..6).map(|_| group(&mut process).unwrap()).collect();
     process.stop_capture(STOP).unwrap();
+    // It would get no more slots then.
+    let refused = Err(RequestError::NotAnsweredYet(Operation::Stop));
+    assert_eq!(process.request_pool(), refused);
     // The process has asked for a slot in vain by now.
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
@@ -1286,9 +1313,12 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
     let time = MonotonicNanos(77);
     let valid = (0..10_u8).prop_map(move |kind| {
         let message = match kind {
-            0 => FromCameras::PoolTaken,
+            0 => FromCameras::PoolTaken { handover: 1 },
             1 => FromCameras::Opened(Err(failed())),
-            2 => FromCameras::PoolReturned(Ok(())),
+            2 => FromCameras::PoolReturned {
+                handover: Some(1),
+                result: Ok(()),
+            },
             3 => FromCameras::AcknowledgementRaised(Err(failed())),
             4 => FromCameras::AcknowledgementLowered(Err(failed())),
             5 => FromCameras::Closed(Some(report.clone())),

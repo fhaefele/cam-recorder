@@ -5,10 +5,9 @@ use std::time::Duration;
 use basler_framegrabber::{
     Camera, Error, OpenFailure as NotOpened, OutputState,
     parameter::{
-        EXPOSURE_TIME, FRONT_INPUTS, FRONT_OUTPUT_1, FrontOutput, Generator,
-        LINK_CONFIGURATION_STATUS, PULSE_GENERATOR_WIDTH, RESULTING_ACQUISITION_FRAME_RATE,
-        RESULTING_TRANSFER_FRAME_RATE, SENSOR_READOUT_TIME, TRIGGER_OUTPUT_FREQUENCY,
-        TRIGGER_STATE, TriggerState,
+        FRONT_INPUTS, FRONT_OUTPUT_0, FRONT_OUTPUT_1, FrontOutput, Generator,
+        LINK_CONFIGURATION_STATUS, RESULTING_ACQUISITION_FRAME_RATE, RESULTING_TRANSFER_FRAME_RATE,
+        SENSOR_READOUT_TIME, TRIGGER_STATE, TriggerState,
     },
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure};
@@ -16,7 +15,7 @@ use cam_recorder_camera_protocol::{
     CameraError, CameraFacts, CameraLimits, Discovery, OpenRequest, Opened, ReleaseReport,
     RequestedCamera, driver_buffers,
 };
-use cam_recorder_config::{CameraReadback, Hardware, Readback, TimingLimit};
+use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::CameraName;
 
@@ -56,7 +55,12 @@ impl<I: Installation> CameraDriver for Driver<I> {
     const LONGEST_OPENING: Duration = BOARD_AND_CAMERAS.saturating_add(gpio_bank::LONGEST_READ);
 
     fn open(self, request: &OpenRequest) -> Result<(Self::Cameras, Opened), OpenFailure> {
-        check_pulse(&request.hardware).map_err(|error| OpenFailure {
+        let Hardware {
+            pulse_width_us,
+            frame_rate_hz,
+            ..
+        } = request.hardware;
+        check_pulse(pulse_width_us, frame_rate_hz).map_err(|error| OpenFailure {
             error,
             released: None,
         })?;
@@ -166,41 +170,34 @@ impl<I: Installation> Driver<I> {
             .ok_or_else(|| CameraError::failed("the board has no such channel"))?;
         let (hardware, format) = (&request.hardware, request.pixel_format);
         let all: Vec<_> = cameras.iter().map(|&(_, camera)| camera).collect();
-        configuration::apply(grabber, hardware, format, &all, source).map_err(library)?;
+        let applied = configuration::apply(grabber, hardware, format, &all, source);
+        let applied = applied.map_err(library)?;
+        // The board rounds the width, which can make it as long as the period.
+        check_pulse(applied.pulse_width_us, applied.frame_rate_hz)?;
         // The generators of the other cameras run idle, and nobody asks about them.
         grabber
             .count_missed_events(triggering.channel)
             .map_err(library)?;
 
-        let read = |channel, parameter| grabber.read(channel, parameter).map_err(library);
         let mut opened = Opened {
             board: grabber.board(),
-            applied: Readback {
-                frame_rate_hz: read(triggering.channel, TRIGGER_OUTPUT_FREQUENCY)?,
-                pulse_width_us: read(triggering.channel, PULSE_GENERATOR_WIDTH)?,
-                cameras: [].into(),
-            },
+            applied,
             cameras: [].into(),
             generator,
             warnings: Vec::new(),
         };
         for (name, camera) in cameras {
-            let applied = configuration::read_back(grabber, camera.channel).map_err(library)?;
-            let applied = applied.map_err(|reason| {
-                CameraError::failed(format_args!("{name} has unusable settings: {reason}"))
-            })?;
+            let applied = &opened.applied.cameras[&camera.request.hardware_id];
             let facts = inspect(
                 grabber,
                 channels,
                 name,
                 camera.channel,
-                &applied,
+                applied,
                 hardware.frame_rate_hz,
             )?;
             opened.warnings.extend(slow_link(name, &facts));
             opened.cameras.insert(name, facts);
-            let hardware_id = camera.request.hardware_id.clone();
-            opened.applied.cameras.insert(hardware_id, applied);
         }
         self.check_connection(request, &mut opened)?;
         Ok((opened, triggering.channel))
@@ -266,18 +263,18 @@ fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(
 }
 
 /// Two pulses without a pause between them would be one for the cameras.
-fn check_pulse(hardware: &Hardware) -> Result<(), CameraError> {
+fn check_pulse(pulse_width_us: f64, frame_rate_hz: f64) -> Result<(), CameraError> {
     let limit = TimingLimit {
         field: "hardware.pulse_width_us".to_owned(),
-        actual_us: hardware.pulse_width_us,
-        frame_period_us: 1e6 / hardware.frame_rate_hz,
+        actual_us: pulse_width_us,
+        frame_period_us: 1e6 / frame_rate_hz,
     };
     if limit.is_met() {
         return Ok(());
     }
     Err(CameraError::failed(format_args!(
-        "{} of {} must be shorter than the time between two frames, which is {:.1} us at {} Hz",
-        limit.field, limit.actual_us, limit.frame_period_us, hardware.frame_rate_hz
+        "{} of {} must be shorter than the time between two frames, which is {:.1} us at {frame_rate_hz} Hz",
+        limit.field, limit.actual_us, limit.frame_period_us
     )))
 }
 
@@ -334,7 +331,8 @@ fn inspect(
     applied: &CameraReadback,
     frame_rate_hz: f64,
 ) -> Result<CameraFacts, CameraError> {
-    let limits = limits(grabber, channel).map_err(|error| channels.error(error))?;
+    let limits = limits(grabber, channel, applied.settings.exposure_time_us);
+    let limits = limits.map_err(|error| channels.error(error))?;
     for (value, setting) in [
         (limits.sensor_hz, RESULTING_ACQUISITION_FRAME_RATE.name()),
         (limits.link_hz, RESULTING_TRANSFER_FRAME_RATE.name()),
@@ -368,12 +366,16 @@ fn inspect(
     })
 }
 
-/// What the camera reports for its current settings.
-pub fn limits(grabber: &impl FrameGrabber, channel: u32) -> Result<CameraLimits, Error> {
+/// What the camera reports for its current settings, of which this is the exposure.
+pub fn limits(
+    grabber: &impl FrameGrabber,
+    channel: u32,
+    exposure_us: f64,
+) -> Result<CameraLimits, Error> {
     Ok(CameraLimits {
         sensor_hz: grabber.read(channel, RESULTING_ACQUISITION_FRAME_RATE)?,
         link_hz: grabber.read(channel, RESULTING_TRANSFER_FRAME_RATE)?,
-        exposure_us: grabber.read(channel, EXPOSURE_TIME)?,
+        exposure_us,
         readout_us: grabber.read(channel, SENSOR_READOUT_TIME)?,
     })
 }
@@ -398,7 +400,7 @@ fn give_back(
     channels: &Channels,
     bank: Result<(), CameraError>,
 ) -> ReleaseReport {
-    let triggers_stopped = stop_generators(&grabber);
+    let triggers_stopped = stop_generators(&grabber).and(ground_trigger_output(&grabber));
     let acknowledgement_low = grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_1, FrontOutput::Ground);
     let released = grabber.close();
     let done = |result: Result<(), Error>| result.map_err(|error| channels.error(error));
@@ -415,6 +417,12 @@ pub fn stop_generators(grabber: &impl FrameGrabber) -> Result<(), Error> {
     let cameras = grabber.cameras();
     let stop = |camera: Camera| grabber.write(camera.dma, TRIGGER_STATE, TriggerState::SyncStop);
     cameras.into_iter().map(stop).fold(Ok(()), Result::and)
+}
+
+/// The library does this as well when it gives the board back, but its error does not say
+/// whether an output or something else failed.
+pub fn ground_trigger_output(grabber: &impl FrameGrabber) -> Result<(), Error> {
+    grabber.write(FRONT_CONNECTOR, FRONT_OUTPUT_0, FrontOutput::Ground)
 }
 
 /// Takes ground for low.

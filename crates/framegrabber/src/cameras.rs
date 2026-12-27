@@ -16,7 +16,7 @@ use cam_recorder_camera_protocol::{
 use cam_recorder_model::CameraName;
 
 use crate::{
-    driver::{HIGH_REFERENCE, stop_generators},
+    driver::{HIGH_REFERENCE, ground_trigger_output, stop_generators},
     error::Channels,
     grabber::{FRONT_CONNECTOR, FrameGrabber, GrabbedImage},
 };
@@ -198,6 +198,10 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
             ));
         }
         Ok(())
+    }
+
+    fn ground_trigger_output(&self) -> Result<(), CameraError> {
+        self.named(ground_trigger_output(&self.grabber))
     }
 
     fn close(self) -> Result<(), CameraError> {

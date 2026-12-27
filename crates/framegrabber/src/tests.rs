@@ -240,6 +240,37 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
     );
 }
 
+/// The recording would describe itself with values that nobody has compared.
+#[test]
+fn a_last_reading_of_a_setting_that_differs_is_refused() {
+    let probe = Fake::new(&SERIALS);
+    assert!(open(&probe).is_ok());
+    let calls = probe.state().calls.clone();
+    for setting in [
+        "0 OffsetX",
+        "1 Width",
+        "0 PixelFormat",
+        "1 ExposureTime",
+        "0 Gain",
+        "1 BlackLevel",
+        "0 Gamma",
+        "1 ReverseY",
+        "1 TriggerOutputFrequency",
+        "1 TriggerPulseFormGenerator0Width",
+    ] {
+        let read = format!("read {setting}");
+        let last = calls.iter().rposition(|call| *call == read).unwrap();
+        let fake = Fake::new(&SERIALS);
+        fake.state().trouble = Some((last, Trouble::OtherValue));
+        let failure = error(open(&fake));
+        assert!(
+            matches!(failure.error, CameraError::SettingDiffers { .. }),
+            "{setting}: {}",
+            failure.error
+        );
+    }
+}
+
 #[test]
 fn hardware_that_cannot_do_the_recording_is_refused() {
     let check = |change: &dyn Fn(&Fake), expected: &str| {
@@ -323,6 +354,26 @@ fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is
                  frames, which is 4761.9 us at 210 Hz"
             );
             assert!(failure.released.is_none() && fake.state().calls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_pulse_that_the_board_rounds_to_the_time_between_two_frames_is_refused() {
+    for (width, is_refused) in [(4999.9968, false), (4999.999, true)] {
+        let fake = Fake::new(&SERIALS);
+        fake.state().pulse_width_step_us = Some(0.0032);
+        let mut request = request();
+        request.hardware.frame_rate_hz = 200.0;
+        request.hardware.pulse_width_us = width;
+        let opening = Driver::new(fake.clone()).open(&request);
+        assert_eq!(opening.is_err(), is_refused, "{width}");
+        if is_refused {
+            let failure = error(opening);
+            let text = failure.error.to_string();
+            assert!(text.contains("5000.0 us at 200 Hz"), "{text}");
+            assert!(failure.released.unwrap().outputs_are_safe());
+            assert!(fake.is_given_back());
         }
     }
 }
@@ -467,6 +518,7 @@ fn a_search_reads_all_cameras_and_changes_none() {
         [
             "write 0 TriggerState SyncStop",
             "write 2 TriggerState SyncStop",
+            "write 0 TriggerOutSelectFrontGPO0 GND",
             "write 0 TriggerOutSelectFrontGPO1 GND",
         ]
     );
@@ -555,6 +607,7 @@ fn a_cleanup_tries_every_step_and_reports_each() {
             "front GPIO bank 0",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
+            "write 0 TriggerOutSelectFrontGPO0 GND",
             "write 0 TriggerOutSelectFrontGPO1 GND",
             "close 0",
         ]
@@ -571,12 +624,34 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         ];
         // Without the first answer nobody knows what ground means.
         let expected = [
-            [2, 3].contains(&number),
-            [1, 4].contains(&number),
-            number == 5,
+            [2, 3, 4].contains(&number),
+            [1, 5].contains(&number),
+            number == 6,
         ];
         assert_eq!(failed, expected, "{}", calls[number]);
     }
+}
+
+/// Devices that listen to it can still see a high level, although no pulse comes any more.
+#[test]
+fn an_output_for_the_pulses_that_is_not_at_ground_is_not_safe() {
+    let check = |error: CameraError| {
+        let text = error.to_string();
+        assert!(text.contains("TriggerOutSelectFrontGPO0"), "{text}");
+    };
+    // The opening ends after this output has got its signal.
+    let fake = Fake::new(&SERIALS);
+    fake.put(0, p::RESULTING_TRANSFER_FRAME_RATE, 105.0);
+    fake.state().trigger_output_stays = true;
+    let report = error(open(&fake)).released.unwrap();
+    assert!(!report.outputs_are_safe());
+    check(report.triggers_stopped.unwrap_err());
+
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    fake.state().trigger_output_stays = true;
+    cameras.stop_triggers().unwrap();
+    check(cameras.ground_trigger_output().unwrap_err());
 }
 
 /// With inverted outputs ground is a high level.

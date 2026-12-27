@@ -230,15 +230,21 @@ pub struct CameraProcess<'a> {
     life: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Present while the process can write to it.
     pool: Option<ImagePool>,
+    /// How many pools were handed over. This is the number of the last handover.
+    handovers: u64,
     /// Whether [`Self::end`] was called.
     is_ending: bool,
     expected: Expectations,
     failure: Option<Failure>,
     open_requested: bool,
+    /// From the answer to a start until the answer to its stop.
+    is_capturing: bool,
     /// The times of the capture that was started last.
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
     requested: Option<CaptureTimes>,
+    /// The limit in the last request to stop.
+    stopping: Duration,
     /// Whether the process has told of something that it did with the board.
     has_used_board: bool,
     /// The last message, once it has arrived.
@@ -286,12 +292,15 @@ impl<'a> CameraProcess<'a> {
             reader: Some(reader),
             life: Some((life, showing)),
             pool: None,
+            handovers: 0,
             is_ending: false,
             expected: Expectations::default(),
             failure: None,
             open_requested: false,
+            is_capturing: false,
             running: CaptureTimes::default(),
             requested: None,
+            stopping: Duration::ZERO,
             has_used_board: false,
             closed: None,
             is_trusted: true,
@@ -325,8 +334,10 @@ impl<'a> CameraProcess<'a> {
             return Err(HandOverRefused { pool, reason });
         }
         self.expect(Operation::TakePool, self.supervisor.limits.pool);
+        self.handovers += 1;
+        let handover = self.handovers;
         self.write(|socket| {
-            let take = encode(ToCameras::TakePool).map_err(io::Error::other)?;
+            let take = encode(ToCameras::TakePool { handover }).map_err(io::Error::other)?;
             send_all(socket, &take)?;
             pool.send_to(socket)
         });
@@ -378,22 +389,22 @@ impl<'a> CameraProcess<'a> {
 
     /// Answered by [`Event::Stopped`].
     pub fn stop_capture(&mut self, stop: StopCapture) -> Result<(), RequestError> {
-        // The last pair of readings can begin at the end of the limit.
-        // The answer to a start can still be on its way.
-        let requested = self.requested.unwrap_or_default();
-        let quiet = self.running.quiet.max(requested.quiet);
-        let own = stop.limit.saturating_add(quiet);
-        let limit = self.supervisor.limits.stop.saturating_add(own);
-        self.request(Operation::Stop, limit, ToCameras::Stop(stop))?;
+        let own = stop.limit;
+        self.request(Operation::Stop, self.stop_limit(own), ToCameras::Stop(stop))?;
+        self.stopping = own;
         self.expected.end(Operation::DeliverGroup, Instant::now());
         Ok(())
     }
 
     /// Asks for the pool while no capture runs. Answered by
-    /// [`Event::PoolReturned`].
+    /// [`Event::PoolReturned`]. An earlier stop must have its answer.
     pub fn request_pool(&mut self) -> Result<(), RequestError> {
         if self.pool.is_none() {
             return Err(RequestError::NoPool);
+        }
+        // The process gets no more slots after this, and the last images may still need some.
+        if self.expected.has(Operation::Stop) {
+            return Err(RequestError::NotAnsweredYet(Operation::Stop));
         }
         let limit = self.supervisor.limits.pool;
         self.request(Operation::ReturnPool, limit, ToCameras::ReturnPool)
@@ -548,6 +559,16 @@ impl<'a> CameraProcess<'a> {
         self.expected.want_slots(self.is_ending) && self.pool.as_ref().is_some_and(no_slot)
     }
 
+    /// How long a stop may take that has this limit itself.
+    fn stop_limit(&self, own: Duration) -> Duration {
+        // The last pair of readings can begin at the end of the limit.
+        // The answer to a start can still be on its way.
+        let requested = self.requested.unwrap_or_default();
+        let quiet = self.running.quiet.max(requested.quiet);
+        let own = own.saturating_add(quiet);
+        self.supervisor.limits.stop.saturating_add(own)
+    }
+
     /// How long the next group of the running capture may take.
     fn group_limit(&self) -> Duration {
         // The process itself waits so long for the first image of a group, and once
@@ -616,7 +637,8 @@ impl<'a> CameraProcess<'a> {
                 self.has_used_board |= result.is_ok();
                 Event::Opened(result)
             }
-            FromCameras::PoolTaken => {
+            FromCameras::PoolTaken { handover } => {
+                self.check_handover(Some(handover))?;
                 self.answered(Operation::TakePool, arrived)?;
                 return Ok(None);
             }
@@ -626,6 +648,7 @@ impl<'a> CameraProcess<'a> {
                 // An error can also mean that an earlier capture goes on.
                 if result.is_ok() {
                     self.has_used_board = true;
+                    self.is_capturing = true;
                     self.running = requested;
                     let is_ending = [Operation::Stop, Operation::Close]
                         .iter()
@@ -636,13 +659,18 @@ impl<'a> CameraProcess<'a> {
                             .expect(Operation::DeliverGroup, limit, arrived);
                     }
                 }
+                // A stop that waits stops only the capture that is running now.
+                let limit = self.stop_limit(self.stopping);
+                self.expected.set_limit(Operation::Stop, limit);
                 Event::Started(result)
             }
             FromCameras::Stopped(result) => {
                 self.answered(Operation::Stop, arrived)?;
+                self.is_capturing = false;
                 Event::Stopped(result.map(Box::new))
             }
-            FromCameras::PoolReturned(result) => {
+            FromCameras::PoolReturned { handover, result } => {
+                self.check_handover(handover)?;
                 self.answered(Operation::ReturnPool, arrived)?;
                 if !self.is_trusted {
                     // The slots stay here until the process has ended.
@@ -674,7 +702,11 @@ impl<'a> CameraProcess<'a> {
                 Event::AcknowledgementLowered(result)
             }
             FromCameras::Closed(report) => {
-                // It also comes without a request, if the process has to end.
+                // It also comes without a request, if the process has to end. Nothing can be
+                // asked of it any more then, also if it hangs before its end.
+                if !self.expected.has(Operation::Close) {
+                    self.failure.get_or_insert(Failure::Ended);
+                }
                 self.expected.end(Operation::Close, arrived);
                 let denies_use = report.is_none() && self.has_used_board;
                 self.closed = Some(report);
@@ -684,6 +716,10 @@ impl<'a> CameraProcess<'a> {
                 return Ok(None);
             }
             FromCameras::Group(group) => {
+                // The first ones can come before the answer to the start.
+                if !self.is_capturing && !self.expected.can_answer(Operation::Start, arrived) {
+                    return Err("a group outside of a capture".to_owned());
+                }
                 self.expected.renew(Operation::DeliverGroup, arrived);
                 Event::Group(self.accept(group, at)?)
             }
@@ -711,6 +747,15 @@ impl<'a> CameraProcess<'a> {
             Ok(())
         } else {
             Err(format!("an answer to {operation} that nobody asked for"))
+        }
+    }
+
+    /// A late answer for an earlier pool says nothing about the one that the process has.
+    fn check_handover(&self, handover: Option<u64>) -> Result<(), String> {
+        if handover == Some(self.handovers) {
+            Ok(())
+        } else {
+            Err("an answer about other image slots than those of the last handover".to_owned())
         }
     }
 
@@ -854,13 +899,13 @@ fn sending_failed(error: &SendError) -> Failure {
 const fn ends(message: &FromCameras, operation: Operation) -> bool {
     match message {
         FromCameras::Opened(_) => matches!(operation, Operation::Open),
-        FromCameras::PoolTaken => matches!(operation, Operation::TakePool),
+        FromCameras::PoolTaken { .. } => matches!(operation, Operation::TakePool),
         FromCameras::Started(_) => matches!(operation, Operation::Start),
         FromCameras::Group(_) | FromCameras::Fault(_) => {
             matches!(operation, Operation::DeliverGroup)
         }
         FromCameras::Stopped(_) => matches!(operation, Operation::Stop),
-        FromCameras::PoolReturned(_) => matches!(operation, Operation::ReturnPool),
+        FromCameras::PoolReturned { .. } => matches!(operation, Operation::ReturnPool),
         FromCameras::AcknowledgementRaised(_) => {
             matches!(operation, Operation::RaiseAcknowledgement)
         }
@@ -876,15 +921,19 @@ const fn ends(message: &FromCameras, operation: Operation) -> bool {
 /// Receives messages as soon as they arrive, so that their time is right.
 fn read(connection: &Connection, arrivals: &Sender) {
     let mut reader = MessageReader::new();
+    let mut has_closed = false;
     loop {
         let message = match reader.read(connection.socket()) {
             Ok(Some(message)) => Ok(message),
+            // Nothing at all may follow the last message.
+            Err(error @ ReadError::CutOff) if has_closed => Err(error.to_string()),
             // A process that dies can leave a part of a message, or messages that it
             // has not read, which is an error here.
             Ok(None) | Err(ReadError::Io(_) | ReadError::CutOff) => return,
             Err(error) => Err(error.to_string()),
         };
         let last = message.is_err();
+        has_closed |= matches!(message, Ok(FromCameras::Closed(_)));
         let arrival = Arrival {
             at: MonotonicNanos::now(),
             arrived: Instant::now(),

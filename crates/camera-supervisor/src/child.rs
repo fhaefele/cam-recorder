@@ -207,7 +207,7 @@ impl Child {
         // The connection has ended with the process.
         let is_last = matches!(
             next(Instant::now() + kill),
-            Ok(None) | Err(ReadError::Io(_) | ReadError::CutOff)
+            Ok(None) | Err(ReadError::Io(_))
         );
         let is_denied = exit == Exit::Reason(ExitReason::OutputsUnknown)
             && message.as_ref().is_some_and(says_that_outputs_are_safe);

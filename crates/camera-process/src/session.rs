@@ -59,9 +59,15 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
-/// What no driver has to check. It reserves memory for the images before it knows whether
+/// What no driver has to check. It divides by the frame rate. It reserves memory for the images before it knows whether
 /// it gets them. And two names for one camera would share its settings.
 fn check(request: &OpenRequest) -> Result<(), CameraError> {
+    let rate = request.hardware.frame_rate_hz;
+    if !(rate.is_finite() && rate > 0.0) {
+        return Err(CameraError::failed(format_args!(
+            "a frame rate of {rate} Hz is not possible"
+        )));
+    }
     let mut names = BTreeMap::new();
     for (name, camera) in &request.cameras {
         if let Some(other) = names.insert(&camera.hardware_id, name) {
@@ -122,6 +128,7 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
             Ok(Some(ToCameras::Close)) => {
                 // At once, whatever the main thread still has to do before.
+                shared.outputs.closing();
                 let _ = shared.acknowledgement.send(Command::End);
                 Work::Close
             }
@@ -140,16 +147,16 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 }
                 continue;
             }
-            Ok(Some(ToCameras::TakePool)) => {
+            Ok(Some(ToCameras::TakePool { handover })) => {
                 if shared.slots.current().is_some() {
                     return wrong(&"image slots arrived before the previous ones were returned");
                 }
                 match CameraPool::receive_from(socket) {
-                    Ok(pool) => shared.slots.set(pool),
+                    Ok(pool) => shared.slots.set(handover, pool),
                     Err(error) => return wrong(&error),
                 }
                 shared.out.contact().received_pool(Instant::now());
-                shared.out.send(FromCameras::PoolTaken);
+                shared.out.send(FromCameras::PoolTaken { handover });
                 continue;
             }
             // It has told the contact everything that it says.
@@ -238,12 +245,16 @@ impl<D: CameraDriver> Session<D> {
                     self.shared.out.send(FromCameras::Stopped(end));
                     match (is_silent, &mut self.state) {
                         (Some(is_silent), State::Open(open)) => {
-                            FromCameras::LinkErrors(open.link_errors_since_start(is_silent))
+                            let errors = open.link_errors_since_start(&self.shared.out, is_silent);
+                            FromCameras::LinkErrors(errors)
                         }
                         _ => continue,
                     }
                 }
-                Work::ReturnPool => FromCameras::PoolReturned(self.return_pool()),
+                Work::ReturnPool => FromCameras::PoolReturned {
+                    handover: self.shared.slots.handover(),
+                    result: self.return_pool(),
+                },
                 Work::Close | Work::End => break,
             };
             self.shared.out.send(answer);
@@ -423,6 +434,10 @@ impl<D: CameraDriver> Session<D> {
             let _ = thread.join();
         }
         let acknowledgement_low = outputs.turn_off(Output::Acknowledgement).map(drop);
+        let grounded = open.cameras.ground_trigger_output();
+        if grounded.is_err() {
+            self.shared.alarm.raise(ExitReason::OutputsUnknown);
+        }
         outputs.disconnect();
         let mut shared = open.cameras;
         // Only a guard of the outputs or a thread that reads something for a capture can
@@ -438,7 +453,7 @@ impl<D: CameraDriver> Session<D> {
         };
         let released = cameras.close();
         Some(ReleaseReport {
-            triggers_stopped,
+            triggers_stopped: triggers_stopped.and(grounded),
             acknowledgement_low,
             released: acquisition.and(released),
         })
@@ -466,6 +481,11 @@ impl<C: Cameras> Open<C> {
         let Acquisition::Captured(capture) = &self.acquisition else {
             unreachable!("it was assigned just now");
         };
+        // This can take long, so it comes before the proof that no image arrives.
+        let cameras = self.layout.iter().flat_map(SlotLayout::shapes);
+        self.link_errors = cameras
+            .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
+            .collect();
         let limit = BASELINE_LIMIT.max(2 * request.quiet);
         let boundaries = capture.boundaries(limit);
         // It must not go on without somebody who takes the images.
@@ -477,10 +497,6 @@ impl<C: Cameras> Open<C> {
             let error = boundaries.failure().cloned();
             return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));
         }
-        let cameras = self.layout.iter().flat_map(SlotLayout::shapes);
-        self.link_errors = cameras
-            .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
-            .collect();
         let still_on = |error: CameraError, off: Result<_, CameraError>| match off {
             Ok(_) => error,
             Err(off) => CameraError::failed(format_args!(
@@ -502,11 +518,16 @@ impl<C: Cameras> Open<C> {
     /// Reads nothing unless the connection `is_silent`.
     fn link_errors_since_start(
         &mut self,
+        out: &Outbox,
         is_silent: bool,
     ) -> BTreeMap<CameraName, Result<Vec<LinkErrorRise>, CameraError>> {
         let names = self.link_errors.keys().copied().collect();
         let mut later = if is_silent {
-            let (counts, reading) = link_errors::read(&self.cameras, names, LINK_ERRORS_LIMIT);
+            let give_up = Instant::now() + LINK_ERRORS_LIMIT;
+            // A crash of the reading must not take the counts of the stop with it.
+            out.flush(Some(LINK_ERRORS_LIMIT));
+            let limit = give_up.saturating_duration_since(Instant::now());
+            let (counts, reading) = link_errors::read(&self.cameras, names, limit);
             self.reading_link_errors = reading;
             counts
         } else {

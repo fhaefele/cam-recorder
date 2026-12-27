@@ -8,8 +8,10 @@ use cam_recorder_camera_protocol::{
     BoardConnection, CameraState, FoundCamera, Inventory, SettingRange, SettingRanges,
     TriggerRouting,
 };
+use cam_recorder_config::{CameraReadback, CameraSettings};
+use cam_recorder_model::{PixelFormat, ReadoutRegion};
 
-use crate::{configuration, driver, error::Channels, grabber::FrameGrabber};
+use crate::{driver, error::Channels, grabber::FrameGrabber};
 
 pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection>) -> Inventory {
     let mut cameras = grabber.cameras();
@@ -65,8 +67,8 @@ fn state(grabber: &impl FrameGrabber, channel: u32) -> Result<CameraState> {
         pulse_width_us: numbers(p::PULSE_GENERATOR_WIDTH)?,
     };
     Ok(CameraState {
-        settings: configuration::read_back(grabber, channel)?,
-        limits: driver::limits(grabber, channel)?,
+        settings: read_back(grabber, channel)?,
+        limits: driver::limits(grabber, channel, grabber.read(channel, p::EXPOSURE_TIME)?)?,
         ranges,
         trigger: TriggerRouting {
             area_trigger_mode: grabber.read(channel, p::AREA_TRIGGER_MODE)?.to_string(),
@@ -82,5 +84,51 @@ fn range<T: Number>(limits: Limits<T>, number: impl Fn(T) -> f64) -> SettingRang
         lowest: number(limits.min),
         highest: number(limits.max),
         step: limits.increment.map(number),
+    }
+}
+
+/// The settings in effect, or the reason why they cannot describe a recording.
+fn read_back(
+    grabber: &impl FrameGrabber,
+    channel: u32,
+) -> Result<std::result::Result<CameraReadback, String>> {
+    let read = |parameter| grabber.read(channel, parameter);
+    let [x, y, width, height] = [
+        read(p::OFFSET_X)?,
+        read(p::OFFSET_Y)?,
+        read(p::WIDTH)?,
+        read(p::HEIGHT)?,
+    ]
+    .map(|pixels| u64::try_from(pixels).unwrap_or(0));
+    let format = grabber.read(channel, p::PIXEL_FORMAT)?;
+    let settings = |readout_region| {
+        Ok::<_, Error>(CameraSettings {
+            readout_region,
+            exposure_time_us: grabber.read(channel, p::EXPOSURE_TIME)?,
+            gain_db: grabber.read(channel, p::GAIN)?,
+            black_level: grabber.read(channel, p::BLACK_LEVEL)?,
+            gamma: grabber.read(channel, p::GAMMA)?,
+            reverse_horizontal: grabber.read(channel, p::REVERSE_X)?,
+            reverse_vertical: grabber.read(channel, p::REVERSE_Y)?,
+        })
+    };
+    let region = match ReadoutRegion::new(x, y, width, height) {
+        Ok(region) => region,
+        Err(error) => return Ok(Err(error.to_string())),
+    };
+    let Some(pixel_format) = format.clone().known().map(of_model) else {
+        return Ok(Err(format!("pixel format {format} is not supported")));
+    };
+    Ok(Ok(CameraReadback {
+        pixel_format,
+        settings: settings(region)?,
+    }))
+}
+
+fn of_model(format: p::PixelFormat) -> PixelFormat {
+    match format {
+        p::PixelFormat::Mono8 => PixelFormat::Mono8,
+        p::PixelFormat::Mono10 => PixelFormat::Mono10,
+        p::PixelFormat::Mono12 => PixelFormat::Mono12,
     }
 }

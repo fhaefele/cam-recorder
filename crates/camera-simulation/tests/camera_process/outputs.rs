@@ -7,9 +7,10 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, ReleaseReport, ToCameras,
+    CameraError, ExitReason, FromCameras, ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_images::ImagePool;
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
@@ -75,20 +76,32 @@ fn a_capture_that_fails_before_the_pulses_is_an_error_of_the_start() {
 fn images_before_the_pulses_are_an_error_of_the_start() {
     let not_quiet = "images or pulses arrive although the generator is stopped";
     let missing = "camera1 delivered no image within 40 ms after the others";
-    let start = cam_recorder_camera_protocol::StartCapture {
+    let start = StartCapture {
         group_limit: Duration::from_millis(40),
         ..START
     };
-    let stray = |camera| Incident::StrayImage { camera };
-    for (incidents, expected) in [
-        (vec![stray(Camera2)], missing),
+    let stray = |camera| Incident::StrayImage {
+        camera,
+        after: Duration::ZERO,
+    };
+    let later = |camera| Incident::StrayImage {
+        camera,
+        after: Duration::from_millis(100),
+    };
+    let step = Step::ReadLinkErrors { camera: Camera1 };
+    let slow = PlannedFault::new(step, Fault::Slow(Duration::from_millis(250)));
+    for (incidents, faults, expected) in [
+        (vec![stray(Camera2)], vec![], missing),
         // Together they look like the first group.
-        (vec![stray(Camera1), stray(Camera2)], not_quiet),
-        (vec![Incident::ForeignPulses], not_quiet),
+        (vec![stray(Camera1), stray(Camera2)], vec![], not_quiet),
+        (vec![Incident::ForeignPulses], vec![], not_quiet),
+        // While the counters of the connections are read.
+        (vec![later(Camera1), later(Camera2)], vec![slow], not_quiet),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
             incidents,
+            faults,
             ..bench.script()
         });
         let pool = recorder.capture(&request(2), 4, start);
@@ -106,6 +119,37 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         close(recorder);
         assert!(!bench.board().log.contains(&"pulses on".to_owned()));
     }
+}
+
+/// Between two readings of the counts it leaves the driver, and it is in none of them until the
+/// call that takes it has returned.
+#[test]
+fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
+    let bench = Bench::new();
+    let (camera, pulse) = (Camera1, 0);
+    let mut recorder = Recorder::start(Script {
+        incidents: vec![Incident::StrayImage {
+            camera,
+            after: Duration::from_millis(100),
+        }],
+        faults: vec![PlannedFault::new(
+            Step::TakeImage { camera, pulse },
+            Fault::Slow(Duration::from_millis(250)),
+        )],
+        ..bench.script()
+    });
+    let start = StartCapture {
+        group_limit: Duration::from_millis(40),
+        quiet: Duration::from_millis(200),
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 4, start);
+    assert_eq!(
+        start_error(&mut recorder),
+        "camera2 delivered no image within 40 ms after the others"
+    );
+    close(recorder);
+    assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
 /// The board was opened, so what an earlier process left on is off.
@@ -329,6 +373,22 @@ fn every_pulse_is_lowered_once_and_by_its_own_end() {
     assert_eq!(acknowledgements, ["raised", "lowered"].repeat(3));
 }
 
+/// Without more slots the fault does not come before the start is answered.
+fn fault_after_the_start(recorder: &mut Recorder, pool: &ImagePool) {
+    let mut has_started = false;
+    loop {
+        match recorder.next() {
+            FromCameras::Fault(_) => return,
+            FromCameras::Started(Ok(_)) => has_started = true,
+            FromCameras::Group(group) => drop(accept(pool, group)),
+            other => panic!("unexpected {other:?}"),
+        }
+        if has_started {
+            recorder.grant(pool);
+        }
+    }
+}
+
 /// The recorder is healthy and in no hurry, so nothing else would ever end this.
 #[test]
 fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
@@ -354,19 +414,7 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
         ..bench.script()
     });
     let pool = recorder.capture(&request(2), 7, START);
-    // Without more slots the fault does not come before the start is answered.
-    let mut has_started = false;
-    loop {
-        match recorder.next() {
-            FromCameras::Fault(_) => break,
-            FromCameras::Started(Ok(_)) => has_started = true,
-            FromCameras::Group(group) => drop(accept(&pool, group)),
-            other => panic!("unexpected {other:?}"),
-        }
-        if has_started {
-            recorder.grant(&pool);
-        }
-    }
+    fault_after_the_start(&mut recorder, &pool);
     assert!(bench.board().pulses_running);
     end(&bench, recorder);
 
@@ -376,6 +424,57 @@ fn switching_off_that_hangs_ends_the_process_whoever_asked_for_it() {
     recorder.open(&request(2));
     recorder.raise_acknowledgement(Duration::from_millis(5));
     end(&bench, recorder);
+}
+
+/// Its pulse would never end, because its length counts from the return of the call. No
+/// message is missing, so the recorder has no reason to do anything.
+#[test]
+fn raising_the_acknowledgement_that_hangs_ends_the_process() {
+    let bench = Bench::new();
+    let hang = PlannedFault::new(Step::RaiseAcknowledgement, Fault::Hang);
+    let mut recorder = with_faults(&bench, [hang.after_effect()]);
+    recorder.open(&request(2));
+    recorder.raise_acknowledgement(Duration::from_millis(1));
+    bench.wait_for_board("a high output", |board| board.acknowledgement_high);
+    let begin = Instant::now();
+    while recorder.receive_if_any().is_some() {
+        let limit = SWITCH_OFF_LIMIT + ENDING_LIMIT + Duration::from_secs(5);
+        assert!(begin.elapsed() < limit, "the process goes on");
+    }
+    assert!(bench.board().is_safe());
+    // The call that hangs could still raise it.
+    assert_eq!(recorder.reason(), Some(ExitReason::OutputsUnknown));
+}
+
+/// The call that hangs keeps its thread, and with it the capture, although the output is off.
+#[test]
+fn a_switch_off_that_succeeds_does_not_hide_one_that_hangs() {
+    let bench = Bench::new();
+    let hang = PlannedFault::new(Step::StopTriggers, Fault::Hang).times(1);
+    let mut recorder = Recorder::start(Script {
+        faults: vec![hang],
+        incidents: vec![Incident::CorruptImage {
+            camera: Camera2,
+            pulse: 15,
+        }],
+        ..bench.script()
+    });
+    let pool = recorder.capture(&request(2), 7, START);
+    fault_after_the_start(&mut recorder, &pool);
+    bench.wait_for_board("the call that hangs", |board| {
+        board.has_begun(Step::StopTriggers)
+    });
+    recorder.send(ToCameras::Stop(StopCapture {
+        limit: Duration::from_millis(30),
+    }));
+    recorder.send(ToCameras::Close);
+    bench.wait_for_board("the end of the pulses", |board| !board.pulses_running);
+    let begin = Instant::now();
+    while recorder.receive_if_any().is_some() {
+        let limit = SWITCH_OFF_LIMIT + ENDING_LIMIT + Duration::from_secs(5);
+        assert!(begin.elapsed() < limit, "the process goes on");
+    }
+    assert_eq!(recorder.reason(), Some(ExitReason::Hung));
 }
 
 /// It must not stay high because of a call that has nothing to do with it.
@@ -407,4 +506,32 @@ fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
         assert!(!bench.board().acknowledgement_high);
         assert!(recorder.process.try_wait().unwrap().is_none());
     }
+}
+
+/// The request to close overtakes a pulse that waits because lowering the one before is slow.
+#[test]
+fn a_pulse_that_waits_is_not_raised_after_the_request_to_close() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let lowering = PlannedFault::new(Step::LowerAcknowledgement, slow);
+    let mut recorder = with_faults(&bench, [lowering.after_effect()]);
+    recorder.open(&request(2));
+    recorder.raise_acknowledgement(FOREVER);
+    let raised = recorder.next();
+    assert!(matches!(raised, FromCameras::AcknowledgementRaised(Ok(_))));
+    recorder.send(ToCameras::LowerAcknowledgement);
+    bench.wait_for_board("a low output", |board| !board.acknowledgement_high);
+    recorder.raise_acknowledgement(FOREVER);
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    let refused = |message: &_| {
+        matches!(
+            message,
+            FromCameras::AcknowledgementRaised(Err(CameraError::NotPossibleNow(_)))
+        )
+    };
+    assert!(messages.iter().any(refused), "{messages:?}");
+    let raised = bench.board().log;
+    let raised = raised.iter().filter(|line| *line == "acknowledgement high");
+    assert_eq!(raised.count(), 1);
 }

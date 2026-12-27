@@ -135,12 +135,14 @@ fn a_search_that_contradicts_itself_is_no_answer() {
         released: Ok(()),
     }));
     let untouched = found(None);
+    let part = safe[..1].to_vec();
     let (finished, unknown) = (ExitReason::Finished, ExitReason::OutputsUnknown);
     for (messages, reason, is_answer) in [
         (vec![&safe], finished, true),
         (vec![&safe], unknown, false),
         (vec![&untouched], unknown, false),
         (vec![&safe, &untouched], finished, false),
+        (vec![&safe, &part], finished, false),
     ] {
         let bench = Bench::new();
         let answer = bench.path("answer");
