@@ -5,3 +5,4 @@ mod reading;
 mod refused;
 mod report;
 mod storage;
+mod torn;
