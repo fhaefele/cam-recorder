@@ -161,9 +161,9 @@ proptest! {
         for &camera in request.cameras.keys() {
             let counted = &later.cameras[&camera];
             let delivered = seen.delivered.get(&camera).copied().unwrap_or_default();
-            prop_assert_eq!(delivered, counted.received, "{:?}", seen);
             let failed = in_fault.iter().filter(|(of, _)| *of == camera).count() as u64;
-            let known = delivered + failed
+            prop_assert_eq!(delivered + failed, counted.received, "{:?}", seen);
+            let known = counted.received
                 + counted.queued.clone().unwrap() + end.lost[&camera].clone().unwrap();
             prop_assert_eq!(known, made(&incidents, camera, pulses), "{} {:?}", camera, seen);
         }

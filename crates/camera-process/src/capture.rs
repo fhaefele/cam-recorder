@@ -94,11 +94,10 @@ struct Sent {
 /// Images of one camera since the start.
 #[derive(Clone, Copy, Debug, Default)]
 struct Delivered {
-    sent: u64,
-    /// Taken from the driver, and neither in a group nor in a fault yet.
+    /// In a group, or in a fault because they cannot be used.
+    reported: u64,
+    /// Taken from the driver, and not reported yet.
     in_hand: u64,
-    /// In a fault, because they cannot be used.
-    failed: u64,
 }
 
 /// One reading of all counts.
@@ -429,12 +428,11 @@ impl<C: Cameras> Context<C> {
             if let Some(pulses) = pulses {
                 let lost = self.cameras.lost_images(camera);
                 let known = queued.as_ref().ok().zip(lost.ok());
-                let made =
-                    known.map(|(queued, lost)| delivered.sent + delivered.failed + queued + lost);
+                let made = known.map(|(queued, lost)| delivered.reported + queued + lost);
                 all_answered &= made.map(|made| made as u16) == Some(pulses);
             }
             let deliveries = Deliveries {
-                received: delivered.sent,
+                received: delivered.reported,
                 queued,
             };
             (camera, deliveries)
@@ -480,7 +478,7 @@ impl<C: Cameras> Context<C> {
             for (camera, _) in fault.images() {
                 let images = sent.images.entry(camera).or_default();
                 images.in_hand = 0;
-                images.failed += 1;
+                images.reported += 1;
             }
             self.shared.out.send(FromCameras::Fault(fault));
         }
@@ -553,9 +551,11 @@ impl<C: Cameras> Context<C> {
             frames,
             finished: MonotonicNanos::now(),
         }));
-        for (camera, images) in &mut sent.images {
+        // Those that failed stay in hand until the fault is sent.
+        for camera in delivered {
+            let images = sent.images.entry(camera).or_default();
             images.in_hand = 0;
-            images.sent += u64::from(delivered.contains(camera));
+            images.reported += 1;
         }
         drop(sent);
         failures.into_result().map(|()| true)
