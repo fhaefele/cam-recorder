@@ -275,6 +275,9 @@ mod tests {
                 feed.offer(&group);
             }
         });
+        // The recorder releases what came back, so that takes a call of it.
+        assert!(feed.withdraw());
+        assert_eq!(cameras.pool.usage().retained, 0);
         feed.offer(&cameras.group(|_, _, _| 8).expect("the only slot is free"));
         assert_eq!(cameras.pool.usage().retained, 0);
         let failure = feed.take_failure().unwrap().message;
