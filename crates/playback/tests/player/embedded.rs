@@ -358,7 +358,16 @@ fn an_alignment_retry_shows_invalidation_even_when_the_publication_poll_stalls()
         "!document.querySelector('#session-verdict').hidden &&
          document.querySelector('#session-verdict').textContent.includes('synthetic mismatch')",
     );
+    // The failed retry temporarily reports the alignment error in the
+    // transport bar. The verdict must outlast it and the next position.
+    browser
+        .wait_for("document.querySelector('#validity').textContent.includes('synthetic mismatch')");
+    browser.press("ArrowRight");
     browser.wait_for("document.querySelector('#status').textContent.includes('Invalid recording')");
+    assert_eq!(
+        browser.run("document.querySelector('#session-verdict').hidden"),
+        false
+    );
     assert!(running.stop(Duration::from_secs(1)));
 }
 
