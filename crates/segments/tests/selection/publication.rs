@@ -81,7 +81,7 @@ fn faults_after_a_proven_segment_do_not_concern_it() {
         group.frames[camera] = None;
         let _ = rig.observe_group(group);
     }
-    let cases: [Later; 7] = [
+    let cases: [Later; 6] = [
         |rig| {
             gap(rig, 0);
             gap(rig, 1);
@@ -104,11 +104,6 @@ fn faults_after_a_proven_segment_do_not_concern_it() {
             let _ = rig.observe();
             let _ = rig.observe();
             rig.skipped[0] += 1;
-            let _ = rig.observe();
-        },
-        // The frame comes before its pulse, so the expected time was wrong.
-        |rig| {
-            rig.delays[1].push_back(-60);
             let _ = rig.observe();
         },
         |rig| {
@@ -248,6 +243,49 @@ fn a_session_that_stops_waits_for_the_end() {
     }
 }
 
+/// The frame of one camera comes 12 ms before its pulse. So the expected time was wrong,
+/// and nothing that was compared before is certain.
+#[test]
+fn a_fault_and_a_contradiction_of_one_group_are_both_reported() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    rig.delays[1].push_back(-60);
+    let faults = rig.observe().faults;
+    let [fault, contradiction] = &faults[..] else {
+        panic!("expected two faults, not {faults:?}");
+    };
+    assert!(
+        fault
+            .reason
+            .contains("a frame arrived before its Frame Trigger")
+    );
+    assert!(contradiction.reason.starts_with(CONTRADICTION));
+    rig.groups(1);
+    assert!(!rig.end());
+    let refusal = rig.selector.clear_for_publication(slot, &valid);
+    let NotCleared::Changed { outcome, .. } = refusal.unwrap_err() else {
+        panic!("the slot is known");
+    };
+    assert_eq!(loss_texts(&outcome), [contradiction.reason.as_str()]);
+}
+
+/// The first fault ends the use of the frames, but not what they can refute.
+#[test]
+fn a_group_after_a_fault_can_show_a_contradiction() {
+    let mut rig = Rig::new(2, 1, 1, 1);
+    let (slot, valid) = written(&mut rig);
+    rig.lose(1, 1);
+    assert_eq!(rig.observe().faults.len(), 1);
+    for delays in &mut rig.delays {
+        delays.push_back(-25);
+    }
+    let faults = rig.observe().faults;
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].reason.starts_with(CONTRADICTION));
+    let refusal = rig.selector.clear_for_publication(slot, &valid);
+    assert!(matches!(refusal, Err(NotCleared::Changed { .. })));
+}
+
 /// The first segment is at the writer, the second one waits for its acknowledgement
 /// and the third one is being captured.
 #[test]
@@ -271,7 +309,7 @@ fn a_contradiction_while_pulses_run_refutes_every_segment_at_once() {
                     .for_each(|delays| delays.push_back(-25));
                 rig.observe().faults
             },
-            "the frame of camera cam-red in group 14 ended 3380.1 us before its Frame Trigger can \
+            "the frame of camera cam-red in group 14 ended 3370.1 us before its Frame Trigger can \
              have caused it. Either the generator is faster than its setting, or a setting of the \
              camera differs from the one read back, or the counter misses pulses",
         ),

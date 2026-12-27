@@ -550,7 +550,8 @@ impl Session {
         let is_late = newest.is_some_and(|newest| {
             incidents.late.contains(&Some(newest)) || comes_with_next(newest)
         });
-        let must_contradict = newest >= Some(count) && !is_late && !has_fault;
+        // The counter may show the first pulse only after its frames have ended.
+        let must_contradict = newest >= Some(count.max(1)) && !is_late && !has_fault;
         assert!(incidents.impossible || !must_contradict);
     }
 

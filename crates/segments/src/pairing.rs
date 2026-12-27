@@ -5,7 +5,7 @@ use cam_recorder_events::{CorrespondenceFault, DeviceNanos, Fault, FaultEvidence
 use cam_recorder_timing::{
     CaptureGroups, CaptureId, Contradiction, Delivery, FrameEvidence, GroupEvidence, OtherCapture,
     PairingFault, PairingFaultCause, PulseCountError, PulseReading, PulseRun, QuietBoundary,
-    ReceivedGroup, Refused, SegmentProof, StoppedRun, WrongBoundary,
+    Refused, SegmentProof, StoppedRun, WrongBoundary,
 };
 use std::{ops::Deref, time::Duration};
 
@@ -154,11 +154,8 @@ impl Pairing {
         // group. After the latest possible time no later reading proves anything.
         let last_received = last_received.unwrap_or(HostNanos(u64::MAX));
         let run = self.run_mut();
-        let ReceivedGroup {
-            group: name,
-            status,
-            contradiction,
-        } = run.observe(group.capture, &deliveries, last_received)?;
+        let received = run.observe(group.capture, &deliveries, last_received)?;
+        let (name, status, contradiction) = received.into_parts();
         self.last_received = last_received;
         let fault = status.err().filter(|_| !had_fault);
         Ok(JudgedGroup {
@@ -231,7 +228,7 @@ impl Pairing {
         reading: PulseReading,
         camera_ids: &[String],
     ) -> Result<Option<Fault>, Refused<PulseCountError>> {
-        let found = self.run_mut().read_pulses(reading)?.contradiction;
+        let (_, found) = self.run_mut().read_pulses(reading)?.into_parts();
         Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
     }
 
@@ -263,7 +260,7 @@ impl Pairing {
         let Some(Run::Stopped(run)) = &mut self.run else {
             return Err(EndRefused::StillRunning);
         };
-        let found = run.stop(end, read)?.contradiction;
+        let (_, found) = run.stop(end, read)?.into_parts();
         Ok(found.map(|found| self.contradiction_fault(&found, camera_ids)))
     }
 
