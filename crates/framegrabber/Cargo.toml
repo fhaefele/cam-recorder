@@ -20,7 +20,7 @@ cam-recorder-config.workspace = true
 cam-recorder-images.workspace = true
 cam-recorder-model.workspace = true
 roxmltree.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 cam-recorder-camera-supervisor.workspace = true

@@ -29,7 +29,7 @@ export class LiveStage extends Stage {
     const ready = cards.map((card, index) => card.prepareImage(images[index]));
     for (const card of this.cards) {
       card.isMissing = !cards.includes(card);
-      if (card.isMissing) card.showAge(card.target, null, null);
+      if (card.isMissing) card.showAge(card.target, card.reason, null);
     }
     for (const show of ready) show();
     return true;
@@ -54,6 +54,7 @@ class LiveCard extends Card {
   constructor(camera, select) {
     super(camera, select);
     this.taken = null;
+    this.reason = null;
     this.isMissing = false;
     /** Of the image on the screen, every so many pixels. */
     this.step = null;
@@ -84,7 +85,7 @@ class LiveCard extends Card {
     return () => {
       Object.assign(this, {taken, step});
       // First, because the line takes room from the view.
-      this.showAge(this.target, null, null);
+      this.showAge(this.target, this.reason, null);
       show();
       this.count();
     };
@@ -98,6 +99,8 @@ class LiveCard extends Card {
 
   showAge(target, reason, problem) {
     this.target = target;
+    // The last image can finish decoding after the session has ended.
+    this.reason = reason;
     if (this.isMissing) reason ??= 'missing from this group';
     const now = performance.now();
     const age = this.taken === null ? null : now - this.taken;

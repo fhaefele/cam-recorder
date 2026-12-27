@@ -102,14 +102,36 @@ impl Images {
         self.chunks.iter().copied().flatten()
     }
 
+    // Fletcher32 of a hole is zero, just like the four bytes after it.
+    // Even nonzero bytes may belong to a previous use of the disk.
+    pub(crate) fn hidden(&self, container: &Container) -> Option<&'static str> {
+        let compressed = self
+            .filters
+            .iter()
+            .any(|f| matches!(f, Filter::Deflate { .. }));
+        (container.recovering() && !compressed && self.rows > 0).then_some(
+            "uncompressed images are hidden because unwritten space in an unfinished file can look like valid samples"
+        )
+    }
+
+    fn missing_reason(&self, container: &Container) -> Option<&'static str> {
+        if self.damaged_index {
+            Some("cannot be located in the damaged index")
+        } else if container.recovering() {
+            Some("cannot be read in full from the saved index and data")
+        } else {
+            None
+        }
+    }
+
     /// Says which images lack at least one chunk.
-    pub(crate) fn missing(&self) -> Option<String> {
+    pub(crate) fn missing(&self, container: &Container) -> Option<String> {
         let [rows, ..] = self.chunk;
         let layers = self.chunks.chunks(self.chunks_per_layer() as usize);
         let layers = (0..).step_by(rows as usize).zip(layers);
         let missing = layers.filter(|(_, chunks)| chunks.contains(&None));
         name_missing(
-            self.damaged_index,
+            self.missing_reason(container),
             missing.map(|(start, _)| start..(start + rows).min(self.rows)),
         )
     }
@@ -219,6 +241,9 @@ impl Images {
         if row >= self.rows {
             return Err("there is no such image".into());
         }
+        if let Some(problem) = self.hidden(container) {
+            return Err(problem.into());
+        }
         if format.bytes_per_sample() != usize::from(self.sample_bytes) {
             return Err("the pixel format does not match the stored samples".into());
         }
@@ -232,8 +257,9 @@ impl Images {
         let mut frame = vec![0; self.height as usize * line_bytes];
         for down in 0..down {
             for (across, &chunk) in (0..across).zip(&mut chunks) {
-                let chunk =
-                    chunk.ok_or_else(|| FrameError(missing_image(row, self.damaged_index)))?;
+                let chunk = chunk.ok_or_else(|| {
+                    FrameError(missing_image(row, self.missing_reason(container)))
+                })?;
                 let stored = container.read_chunk(chunk)?;
                 let chunk = undo_filters(stored, &self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
@@ -262,17 +288,15 @@ impl Images {
 }
 
 /// The number is not a position, which counts lost frames too.
-fn missing_image(row: u64, damaged: bool) -> String {
-    if damaged {
-        return format!(
-            "stored image {row}, counted from 0, cannot be located in the damaged index"
-        );
+fn missing_image(row: u64, reason: Option<&str>) -> String {
+    if let Some(reason) = reason {
+        return format!("stored image {row}, counted from 0, {reason}");
     }
     format!("stored image {row}, counted from 0, or a part of it was never written")
 }
 
 /// Names images that are missing, which are in order.
-fn name_missing(damaged: bool, images: impl Iterator<Item = Range<u64>>) -> Option<String> {
+fn name_missing(reason: Option<&str>, images: impl Iterator<Item = Range<u64>>) -> Option<String> {
     let mut runs: Vec<Range<u64>> = Vec::new();
     let mut and_others = "";
     for next in images {
@@ -290,7 +314,7 @@ fn name_missing(damaged: bool, images: impl Iterator<Item = Range<u64>>) -> Opti
     if let [Range { start, end }] = runs[..]
         && end - start == 1
     {
-        return Some(missing_image(start, damaged));
+        return Some(missing_image(start, reason));
     }
     let names = runs.iter().map(|run| match run.end - 1 {
         last if last == run.start => last.to_string(),
@@ -298,8 +322,8 @@ fn name_missing(damaged: bool, images: impl Iterator<Item = Range<u64>>) -> Opti
     });
     let names = names.collect::<Vec<_>>().join(", ");
     (!names.is_empty()).then(|| {
-        if damaged {
-            return format!("stored images {names}{and_others}, counted from 0, cannot be located in the damaged index");
+        if let Some(reason) = reason {
+            return format!("stored images {names}{and_others}, counted from 0, {reason}");
         }
         format!(
             "stored images {names}{and_others}, counted from 0, or parts of them were never written"
@@ -565,7 +589,7 @@ mod tests {
 
     #[test]
     fn missing_images_are_named_once_and_not_without_end() {
-        let missing = |rows: &[u64]| name_missing(false, rows.iter().map(|&row| row..row + 1));
+        let missing = |rows: &[u64]| name_missing(None, rows.iter().map(|&row| row..row + 1));
         assert_eq!(missing(&[]), None);
         let text = missing(&[0, 2, 3, 4, 6, 7]).unwrap();
         let expected =
