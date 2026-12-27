@@ -338,6 +338,25 @@ fn a_region_that_no_camera_has_is_refused_before_the_board_is_used() {
     }
 }
 
+/// One of the two would get the images of the other with the wrong size.
+#[test]
+fn two_names_for_one_camera_are_refused_before_the_board_is_used() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(bench.script());
+    let mut wrong = request(3);
+    let first = wrong.cameras[&Camera1].hardware_id.clone();
+    wrong.cameras.get_mut(&Camera3).unwrap().hardware_id = first;
+    recorder.send(ToCameras::Open(wrong));
+    let FromCameras::Opened(Err(error)) = recorder.next() else {
+        panic!("opened");
+    };
+    let expected = "camera1 and camera3 are the same camera synthetic-1";
+    assert_eq!(error.to_string(), expected);
+    assert!(bench.board().log.is_empty());
+    recorder.open(&request(3));
+    close(recorder);
+}
+
 #[test]
 fn requests_at_the_wrong_time_are_refused_and_change_nothing() {
     let mut recorder = Recorder::start(Script::default());

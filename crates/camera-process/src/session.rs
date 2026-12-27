@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     mem,
     os::unix::net::UnixStream,
     sync::{
@@ -53,9 +54,17 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
-/// A driver reserves memory for the images before it knows whether it gets them.
-fn check_images(request: &OpenRequest) -> Result<(), CameraError> {
+/// What no driver has to check. It reserves memory for the images before it knows whether
+/// it gets them. And two names for one camera would share its settings.
+fn check(request: &OpenRequest) -> Result<(), CameraError> {
+    let mut names = BTreeMap::new();
     for (name, camera) in &request.cameras {
+        if let Some(other) = names.insert(&camera.hardware_id, name) {
+            return Err(CameraError::failed(format_args!(
+                "{other} and {name} are the same camera {}",
+                camera.hardware_id
+            )));
+        }
         let region = camera.settings.readout_region;
         let shape = ImageShape::new(region, request.pixel_format);
         if !shape.is_ok_and(|shape| shape.bytes() <= MOST_IMAGE_BYTES) {
@@ -215,7 +224,7 @@ impl<D: CameraDriver> Session<D> {
                 return Err(not_now("the cameras were opened before"));
             }
         };
-        if let Err(error) = check_images(request) {
+        if let Err(error) = check(request) {
             self.state = State::Unopened(driver);
             return Err(error);
         }
