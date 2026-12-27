@@ -40,11 +40,21 @@
 //!   delete the files at any time, also after publication. Linux cannot remove a
 //!   name under the condition that it leads to a certain file. A file that takes
 //!   the place of another between the check and the removal is therefore lost.
-//!   For a directory this can only happen if the new one is empty.
+//!   For a directory this can only happen if the new one is empty. A recording
+//!   that loses its final name in the moment before its temporary name is
+//!   removed is lost as well, and the error says so.
 //! - If a new directory is replaced by another one within the few microseconds
-//!   until it is opened, the run uses the other one. It still replaces nothing.
+//!   until it is opened, the run uses the other one, and removes it if the run
+//!   stays unused and it is empty. Linux cannot create and open a directory in
+//!   one step. It still replaces nothing.
+//! - What is said about a power failure refers to the names that the recorder
+//!   gave. If another program takes the temporary or the final name away from a
+//!   recording and gives it back between two steps, the name counts as synced
+//!   although it may not be.
 //! - A recording directory on a network file system can be changed by other
-//!   computers, and the guarantees are those of its server.
+//!   computers, and the guarantees are those of its server. It can report an
+//!   error although it created a file or directory. That one is empty and stays
+//!   without being named in the error.
 //! - The system needs `/proc`. Without it the probe fails.
 
 mod directory;
@@ -52,14 +62,16 @@ mod probe;
 mod run;
 mod segment;
 mod staged;
+mod state;
 
 #[cfg(test)]
 mod tests;
 
-pub use directory::NameState;
+pub use directory::{NameState, Retained};
 pub use probe::{OutputAccess, OutputError, ProbeError, check_output};
 pub use run::{
     KeptReason, MovedError, Removal, RemovalError, RunDirectory, RunFileError, SavedSettings,
 };
 pub use segment::{CreateError, PublishError, ReserveError, SegmentFile, SegmentReservation};
 pub use staged::PublishStep;
+pub use state::{DataLocation, Durability, FileState, Published};

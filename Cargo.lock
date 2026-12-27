@@ -88,6 +88,8 @@ version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-config",
  "cam-recorder-images",
+ "cam-recorder-model",
+ "libc",
  "rustix",
 ]
 
@@ -121,6 +123,7 @@ name = "cam-recorder-images"
 version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-model",
+ "libc",
  "proptest",
  "rustix",
 ]
@@ -154,6 +157,16 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "cam-recorder-requests"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "libc",
+ "proptest",
+ "rustix",
 ]
 
 [[package]]

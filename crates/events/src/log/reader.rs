@@ -1,5 +1,12 @@
-use super::MAX_LINE_BYTES;
-use crate::{Event, EventBody, HostNanos, RecordingSummary, json::Fields, style::one_line};
+use super::{
+    MAX_LINE_BYTES,
+    session::{Session, SessionEnd, UnknownEnd},
+};
+use crate::{
+    Event, EventBody, HostNanos,
+    json::{self, Fields},
+    style::one_line,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -11,14 +18,17 @@ use std::{
 /// Reads `runtime.jsonl` line by line.
 ///
 /// A damaged line and an unknown event are reported in their place and reading
-/// goes on. Reading ends early only if the input fails, if it is larger than
-/// [`ReadLimits::total_bytes`], or if the first event has another version than
-/// [`Event::VERSION`], because then the whole log was written by another
-/// recorder version.
+/// goes on. After a damaged line the end of the session is unknown, because the
+/// line can have said anything. Reading ends early only if the input fails, if
+/// it is larger than [`ReadLimits::total_bytes`], or if its first two events
+/// have the same other version than [`Event::VERSION`], because then the whole
+/// log was written by another recorder version. A single one can be a damaged
+/// line.
 ///
 /// A line with half of a surrogate pair, such as `\udcff`, counts as damaged.
 /// The Python recorder writes one for a path that is not UTF-8, and a Rust
-/// string cannot hold it.
+/// string cannot hold it. A line with a repeated key counts as damaged too,
+/// because its two values can contradict each other.
 ///
 /// After the last line, [`session_end`](Self::session_end) tells how the
 /// session ended.
@@ -28,7 +38,7 @@ pub struct LogReader<R> {
     lines: u64,
     bytes: u64,
     position: Position,
-    version_seen: bool,
+    version: LogVersion,
     session: Session,
 }
 
@@ -42,32 +52,25 @@ enum Position {
     Abandoned,
 }
 
-/// What the lines so far say about the session.
-#[derive(Clone, Copy)]
-enum Session {
-    /// There was no line yet.
-    Empty,
-    Running,
-    /// The last line was `shutdown-complete`.
-    Stopped(RecordingSummary),
-    /// The lines are not those of one whole session.
-    Unclear(UnknownEnd),
+/// The recorder version that wrote the log, as far as its events tell.
+enum LogVersion {
+    NoEvent,
+    /// The last event has this version, or none.
+    Other(Option<Value>),
+    Supported,
 }
 
-impl Session {
-    fn after(self, line: Option<&EventBody>) -> Self {
-        match (self, line) {
-            (Self::Empty, Some(EventBody::SessionStart(_))) => Self::Running,
-            (Self::Empty, _) => Self::Unclear(UnknownEnd::NoStart),
-            (Self::Running, Some(EventBody::SessionStart(_))) => {
-                Self::Unclear(UnknownEnd::SeveralStarts)
+impl LogVersion {
+    /// Takes note of an event of another version. Returns true if the event
+    /// before it had the same one. One event alone can be a damaged line.
+    fn is_confirmed_by(&mut self, found: &Option<Value>) -> bool {
+        match self {
+            Self::Supported => false,
+            Self::Other(last) if last == found => true,
+            Self::NoEvent | Self::Other(_) => {
+                *self = Self::Other(found.clone());
+                false
             }
-            (Self::Running, Some(EventBody::ShutdownComplete(shutdown))) => {
-                Self::Stopped(shutdown.summary)
-            }
-            (Self::Running, _) => Self::Running,
-            (Self::Stopped(_), _) => Self::Unclear(UnknownEnd::LinesAfterShutdown),
-            (Self::Unclear(_), _) => self,
         }
     }
 }
@@ -114,8 +117,9 @@ pub enum Decoded {
     Event(EventBody),
     /// This version knows no event of that name.
     Unknown,
-    /// The facts of a known event are missing or wrong. The reason is one
-    /// line without control characters.
+    /// The facts of a known event are missing or wrong, or the event says
+    /// itself that some were left out. The reason is one line without control
+    /// characters.
     Invalid(String),
 }
 
@@ -128,6 +132,7 @@ pub enum LineProblem {
     TooLong {
         limit: u64,
     },
+    /// The reason is one line without control characters.
     Malformed(String),
     /// The version that was found, or nothing if there is none.
     UnsupportedVersion(Option<Value>),
@@ -161,34 +166,11 @@ impl fmt::Display for LineProblem {
                     "the log is longer than {limit} bytes, the rest is not read"
                 )
             }
-            Self::Read(error) => write!(f, "cannot read the log: {error}"),
+            Self::Read(error) => {
+                write!(f, "cannot read the log: {}", one_line(&error.to_string()))
+            }
         }
     }
-}
-
-/// How a session ended, as far as its log can prove.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SessionEnd {
-    /// The log has one session from `session-start` in the first line to
-    /// `shutdown-complete` in the last.
-    Stopped(RecordingSummary),
-    Unknown(UnknownEnd),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnknownEnd {
-    /// The first line is not a readable `session-start` event.
-    NoStart,
-    /// There is a second `session-start` before the session ended.
-    SeveralStarts,
-    /// The log ends without a readable `shutdown-complete` event.
-    NoShutdown,
-    /// `shutdown-complete` is not the last line.
-    LinesAfterShutdown,
-    /// The last line was cut off.
-    Truncated,
-    /// The log was not read to its end.
-    NotRead,
 }
 
 impl<R: BufRead> LogReader<R> {
@@ -203,19 +185,17 @@ impl<R: BufRead> LogReader<R> {
             lines: 0,
             bytes: 0,
             position: Position::Reading,
-            version_seen: false,
-            session: Session::Empty,
+            version: LogVersion::NoEvent,
+            session: Session::default(),
         }
     }
 
     pub fn session_end(&self) -> SessionEnd {
-        SessionEnd::Unknown(match (self.position, self.session) {
-            (Position::Reading | Position::Abandoned, _) => UnknownEnd::NotRead,
-            (Position::Truncated, _) => UnknownEnd::Truncated,
-            (Position::End, Session::Stopped(summary)) => return SessionEnd::Stopped(summary),
-            (Position::End, Session::Empty | Session::Running) => UnknownEnd::NoShutdown,
-            (Position::End, Session::Unclear(reason)) => reason,
-        })
+        match self.position {
+            Position::Reading | Position::Abandoned => SessionEnd::Unknown(UnknownEnd::NotRead),
+            Position::Truncated => SessionEnd::Unknown(UnknownEnd::Truncated),
+            Position::End => self.session.end(),
+        }
     }
 
     /// Nothing at the end of the input.
@@ -263,6 +243,11 @@ impl<R: BufRead> LogReader<R> {
             if available.is_empty() {
                 return Err(LineProblem::Truncated);
             }
+            // One byte more than allowed is enough to see that the log is too long.
+            let allowed = (self.limits.total_bytes - self.bytes).saturating_add(1);
+            let visible = usize::try_from(allowed)
+                .map_or(available.len(), |allowed| allowed.min(available.len()));
+            let available = &available[..visible];
             let end = available.iter().position(|&byte| byte == b'\n');
             let used = end.map_or(available.len(), |at| at + 1);
             self.input.consume(used);
@@ -275,20 +260,17 @@ impl<R: BufRead> LogReader<R> {
     }
 
     fn parse(&mut self, line: &[u8]) -> Result<Record, LineProblem> {
-        let malformed = |error: serde_json::Error| LineProblem::Malformed(error.to_string());
-        let fields: Fields = serde_json::from_slice(line).map_err(malformed)?;
-        if !fields.contains_key("event") {
-            return Err(LineProblem::Malformed("missing field `event`".into()));
+        let malformed =
+            |error: serde_json::Error| LineProblem::Malformed(one_line(&error.to_string()).into());
+        let fields = json::object(line).map_err(malformed)?;
+        if !matches!(fields.get("event"), Some(Value::String(_))) {
+            return Err(LineProblem::Malformed("`event` is not a text".into()));
         }
         let version = fields.get("event_version");
         if version != Some(&Event::VERSION.into()) {
-            let version = version.cloned();
-            if !self.version_seen {
-                self.position = Position::Abandoned;
-            }
-            return Err(LineProblem::UnsupportedVersion(version));
+            return Err(LineProblem::UnsupportedVersion(version.cloned()));
         }
-        self.version_seen = true;
+        self.version = LogVersion::Supported;
         Record::new(fields).map_err(malformed)
     }
 }
@@ -320,14 +302,18 @@ impl Record {
             configuration_revision: u64,
         }
         let common = Common::deserialize(&fields)?;
-        let body = match EventBody::from_fields(&common.event, fields.clone()) {
-            // Only a client that cannot take the whole event gets a shorter one.
-            Some(_) if fields.contains_key("details_omitted") => {
-                Decoded::Invalid("the event is not complete (details_omitted)".into())
+        // Only a client that cannot take the whole event gets a shorter one.
+        let body = if fields.contains_key("details_omitted") {
+            Decoded::Invalid("the event is not complete (details_omitted)".into())
+        } else {
+            match EventBody::from_fields(&common.event, &fields) {
+                Some(Ok(body)) => match json::confirm(&body, &fields) {
+                    Ok(()) => Decoded::Event(body),
+                    Err(reason) => Decoded::Invalid(one_line(&reason).into()),
+                },
+                Some(Err(error)) => Decoded::Invalid(one_line(&error.to_string()).into()),
+                None => Decoded::Unknown,
             }
-            Some(Ok(body)) => Decoded::Event(body),
-            Some(Err(error)) => Decoded::Invalid(one_line(&error.to_string()).into()),
-            None => Decoded::Unknown,
         };
         Ok(Self {
             name: common.event,
@@ -364,17 +350,19 @@ impl<R: BufRead> Iterator for LogReader<R> {
                 Err(problem)
             }
         };
+        if let Err(LineProblem::UnsupportedVersion(found)) = &content
+            && self.version.is_confirmed_by(found)
+        {
+            // The event before has already told the version.
+            self.position = Position::Abandoned;
+            return None;
+        }
         self.lines += 1;
-        self.session = self.session.after(match &content {
-            Ok(Record {
-                body: Decoded::Event(body),
-                ..
-            }) => Some(body),
-            _ => None,
-        });
-        Some(Entry {
+        let entry = Entry {
             line: self.lines,
             content,
-        })
+        };
+        self.session.observe(&entry);
+        Some(entry)
     }
 }

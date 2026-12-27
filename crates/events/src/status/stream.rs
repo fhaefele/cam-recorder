@@ -1,5 +1,9 @@
 use super::shorten::shorten;
-use crate::queue::{Limits, LineQueue, Sink};
+use crate::{
+    json,
+    queue::{Limits, LineQueue, Sink},
+};
+use serde::Serialize;
 use std::{
     fs::File,
     io::{self, ErrorKind, Write},
@@ -23,6 +27,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 /// process ends while the reader is stalled. For this a line is limited to the
 /// size that the system writes atomically. A longer event is shortened, keeps
 /// its identity and first cause, and has the key `details_omitted`.
+/// A missing key means nothing then.
 pub struct StatusStream {
     /// Nothing if the stream could not be opened.
     lines: Option<LineQueue>,
@@ -70,10 +75,15 @@ impl StatusStream {
         }
     }
 
-    pub(super) fn send_json(&self, line: String) {
+    /// Sends an event as one line, shortened if it is too long. `label` is
+    /// empty or the first part of its `message`, as for [`shorten`].
+    pub(super) fn send_json(&self, event: &impl Serialize, label: &str) {
+        let line = json::line(event);
         self.send_text(match self.line_limit {
             // The line end is written too.
-            Some(limit) if line.len() >= limit => shorten(&line, limit - 1),
+            Some(limit) if line.len() >= limit => {
+                shorten(&json::fields(event), label, limit.saturating_sub(1))
+            }
             _ => line,
         });
     }

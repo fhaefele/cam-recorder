@@ -2,7 +2,9 @@
 
 mod crashes;
 mod failures;
+mod names;
 mod swaps;
+mod unused;
 
 use std::{
     collections::BTreeSet,
@@ -11,14 +13,15 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
-    OutputError, PublishError, RunDirectory, RunFileError,
+    CreateError, DataLocation, OutputError, PublishError, Retained, RunDirectory, RunFileError,
+    SegmentFile,
     directory::{Gate, Step},
 };
 
@@ -84,7 +87,8 @@ fn names(directory: &Path) -> BTreeSet<String> {
 }
 
 /// Calls `action` before step number `first` and, if `repeat` is set, before
-/// every later one. The counter tells how many steps there were.
+/// every later one. The counter tells how many steps there were. Steps that only
+/// look do not count.
 fn gate_at(
     first: usize,
     repeat: bool,
@@ -93,6 +97,9 @@ fn gate_at(
     let count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&count);
     let gate = move |step, name: &OsStr| {
+        if step == Step::Examine {
+            return Ok(());
+        }
         let index = counter.fetch_add(1, Ordering::Relaxed);
         if index == first || (repeat && index > first) {
             action(step, name)
@@ -103,15 +110,62 @@ fn gate_at(
     (Arc::new(gate), count)
 }
 
+/// Calls `action` once, before the first step `then` after the step `first`.
+fn gate_after(
+    first: (Step, &'static str),
+    then: Step,
+    action: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> Gate {
+    // 0: before `first`, 1: after it, 2: done
+    let phase = AtomicUsize::new(0);
+    Arc::new(move |step, name: &OsStr| {
+        let current = phase.load(Ordering::Relaxed);
+        if current == 0 && (step, name) == (first.0, OsStr::new(first.1)) {
+            phase.store(1, Ordering::Relaxed);
+        } else if current == 1 && step == then {
+            phase.store(2, Ordering::Relaxed);
+            return action();
+        }
+        Ok(())
+    })
+}
+
+type Steps = Arc<Mutex<Vec<(Step, String)>>>;
+
+/// Writes down every step that does more than look.
+fn gate_that_records() -> (Gate, Steps) {
+    let steps = Steps::default();
+    let seen = Arc::clone(&steps);
+    let gate = move |step, name: &OsStr| {
+        if step != Step::Examine {
+            let name = name.to_str().unwrap().to_owned();
+            seen.lock().unwrap().push((step, name));
+        }
+        Ok(())
+    };
+    (Arc::new(gate), steps)
+}
+
+/// The segment `s` of a new run with all of its data.
+fn segment(scene: &Scene, gate: &Gate) -> SegmentFile {
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), gate).unwrap();
+    let segment = run.reserve("s").unwrap().create().unwrap();
+    segment.file().write_all(FINISHED).unwrap();
+    segment
+}
+
 /// What a session achieved.
 #[derive(Default)]
 struct Session {
     created: Option<Result<(), OutputError>>,
     log: Option<Result<(), RunFileError>>,
     settings: Vec<Result<PathBuf, RunFileError>>,
-    finished: Option<Result<PathBuf, PublishError>>,
-    unfinished: Option<Result<PathBuf, PublishError>>,
+    /// `None` if the name was refused.
+    finished: Option<Stored>,
+    unfinished: Option<Stored>,
 }
+
+type Stored = Result<Result<PathBuf, PublishError>, CreateError>;
 
 /// Goes through everything that a run does with its files. A failure only ends
 /// what depends on it.
@@ -133,16 +187,35 @@ fn record(recordings: &Path, gate: &Gate, written: impl Fn()) -> Session {
         let saved = run.save_settings(revision, toml);
         session.settings.push(saved.map(|saved| saved.path));
     }
-    if let Ok(segment) = run.reserve("finished").unwrap().create() {
-        segment.file().write_all(FINISHED).unwrap();
-        written();
-        session.finished = Some(assert_stored(segment.publish(), FINISHED));
-    }
-    if let Ok(segment) = run.reserve("unfinished").unwrap().create() {
-        segment.file().write_all(UNFINISHED).unwrap();
-        session.unfinished = Some(assert_stored(segment.keep_incomplete(), UNFINISHED));
-    }
+    let create = |run: &mut RunDirectory, stem, content: &[u8]| {
+        let created = run.reserve(stem).ok()?.create();
+        Some(created.inspect(|segment| segment.file().write_all(content).unwrap()))
+    };
+    session.finished = create(&mut run, "finished", FINISHED).map(|created| {
+        created.map(|segment| {
+            written();
+            assert_stored(segment.publish(), FINISHED)
+        })
+    });
+    session.unfinished = create(&mut run, "unfinished", UNFINISHED)
+        .map(|created| created.map(|segment| assert_stored(segment.keep_incomplete(), UNFINISHED)));
     session
+}
+
+/// The path that the error gives for the data.
+fn data(error: &PublishError) -> &Path {
+    match &error.state.data {
+        DataLocation::At(path) => path,
+        _ => panic!("no path to the data: {error}"),
+    }
+}
+
+/// The path of something that could not be removed.
+fn path_of(retained: &Retained) -> &Path {
+    match retained {
+        Retained::At(path) => path,
+        Retained::Unknown => panic!("the path is not known"),
+    }
 }
 
 /// Reads the data from where the recorder says it is right now.
@@ -152,7 +225,7 @@ fn assert_stored(
 ) -> Result<PathBuf, PublishError> {
     let path = match &result {
         Ok(path) => path,
-        Err(error) => error.data.as_ref().unwrap(),
+        Err(error) => data(error),
     };
     assert_eq!(fs::read(path).unwrap(), content);
     result
@@ -179,11 +252,11 @@ fn an_undisturbed_session_leaves_exactly_its_files() {
         assert_eq!(fs::read(scene.run().join(name)).unwrap(), content, "{name}");
     }
     assert_eq!(
-        session.finished.unwrap().unwrap(),
+        session.finished.unwrap().unwrap().unwrap(),
         scene.run().join("finished.h5")
     );
     assert_eq!(
-        session.unfinished.unwrap().unwrap(),
+        session.unfinished.unwrap().unwrap().unwrap(),
         scene.run().join("unfinished.incomplete.h5")
     );
 }
@@ -193,14 +266,7 @@ fn an_undisturbed_session_leaves_exactly_its_files() {
 #[test]
 fn a_recording_is_synced_before_its_name_and_its_name_before_the_removal() {
     let scene = Scene::new();
-    let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = Arc::clone(&steps);
-    let gate: Gate = Arc::new(move |step, name| {
-        seen.lock()
-            .unwrap()
-            .push((step, name.to_str().unwrap().to_owned()));
-        Ok(())
-    });
+    let (gate, steps) = gate_that_records();
     record(&scene.recordings(), &gate, || ());
     let steps = steps.lock().unwrap();
     let created = steps
@@ -208,9 +274,11 @@ fn a_recording_is_synced_before_its_name_and_its_name_before_the_removal() {
         .position(|step| *step == (Step::CreateFile, "finished.incomplete.h5".to_owned()))
         .unwrap();
     assert_eq!(
-        steps[created + 1..created + 6],
+        steps[created + 1..created + 8],
         [
+            (Step::SyncDirectory, RUN),
             (Step::SyncFile, "finished.incomplete.h5"),
+            (Step::SyncDirectory, RUN),
             (Step::Link, "finished.h5"),
             (Step::SyncDirectory, RUN),
             (Step::RemoveFile, "finished.incomplete.h5"),

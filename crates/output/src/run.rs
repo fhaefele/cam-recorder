@@ -17,10 +17,14 @@ use rustix::fs::OFlags;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    directory::{self, DIRECTORY_MODE, Directory, Gate, NameState, NotCreated, open_gate},
-    probe::{OutputError, probe},
+    directory::{
+        self, DIRECTORY_MODE, Directory, Fingerprint, Gate, NameState, Nearest, NotCreated,
+        Retained, open_gate, what_remains, write_retained,
+    },
+    probe::{OutputError, open_usable, probe},
     segment::{ReserveError, SegmentNames, SegmentReservation},
-    staged::Staged,
+    staged::{NotStored, PublishStep, Staged},
+    state::{DataLocation, FileState},
 };
 
 const LOG_NAME: &str = "runtime.jsonl";
@@ -64,6 +68,10 @@ pub enum Removal {
 
 #[derive(Debug)]
 pub enum KeptReason {
+    /// The file of a segment was created in the run, wherever it is now.
+    Recorded,
+    /// A reservation still allows to create the file of a segment.
+    Reserved,
     /// The directory holds something besides the log and the first settings.
     HoldsOtherFile(OsString),
     /// The log or the settings are not known to be what the run wrote.
@@ -78,7 +86,9 @@ impl RunDirectory {
     /// creating what is missing of that directory and probing it.
     ///
     /// Never uses an existing directory. If this fails, the run directory does
-    /// not exist, or the error names it. Directories above it stay.
+    /// not exist, or the error names it. The exception is a network file system
+    /// that creates the directory and still reports an error: an empty directory
+    /// then stays at the path in the message. Directories above it stay.
     pub fn create(recordings: &Path, start: SystemTime) -> Result<Self, OutputError> {
         Self::create_with(recordings, start, &open_gate())
     }
@@ -92,10 +102,12 @@ impl RunDirectory {
             directory: recordings.to_owned(),
             source,
         };
-        let (mut parent, missing) = Directory::open_nearest(recordings, gate).map_err(access)?;
-        // Probing here first keeps an unusable file system free of new
-        // directories.
-        probe(&parent)?;
+        // This keeps an unusable file system free of new directories.
+        let Nearest {
+            directory: mut parent,
+            missing,
+            ..
+        } = open_usable(recordings, gate)?;
         if !missing.is_empty() {
             for name in missing {
                 parent = parent.open_or_create_directory(&name).map_err(access)?;
@@ -104,17 +116,17 @@ impl RunDirectory {
         }
         let name = OsString::from(run_name(start.into()));
         let path = recordings.join(&name);
-        let fail = |source, retained| OutputError::Run {
+        let fail = |source, leftovers| OutputError::Run {
             path: path.clone(),
             source,
-            retained,
+            retained: what_remains(leftovers),
         };
-        let directory = parent.create_directory(&name, DIRECTORY_MODE).map_err(
-            |NotCreated { source, leftover }| fail(source, leftover.map(|leftover| leftover.path)),
-        )?;
+        let directory = parent
+            .create_directory(&name, DIRECTORY_MODE)
+            .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
         if let Err(source) = parent.sync() {
             let leftover = parent.remove_directory(&directory).err();
-            return Err(fail(source, leftover.map(|leftover| leftover.path)));
+            return Err(fail(source, Vec::from_iter(leftover)));
         }
         Ok(Self {
             parent,
@@ -131,24 +143,24 @@ impl RunDirectory {
 
     /// Creates the empty `runtime.jsonl` and opens it for appending.
     pub fn create_log(&mut self) -> Result<File, RunFileError> {
-        let fail = |source, retained| RunFileError {
-            path: self.directory.path().join(LOG_NAME),
+        let fail = |source, leftovers| RunFileError {
+            path: self.directory.current_path().join(LOG_NAME),
             source,
-            retained,
+            retained: what_remains(leftovers),
         };
         // Reading is only needed to compare the content before removal.
         let file = self
             .directory
             .create_file(LOG_NAME, OFlags::RDWR | OFlags::APPEND)
-            .map_err(|source| fail(source, Vec::new()))?;
-        match self.directory.sync().and_then(|()| file.try_clone()) {
+            .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
+        match file.try_clone() {
             Ok(log) => {
                 self.log = Some(file);
                 Ok(log)
             }
             Err(source) => {
-                let retained = remove_names(&self.directory, &file, &[LOG_NAME]);
-                Err(fail(source, retained))
+                let left = self.directory.discard_file(&[LOG_NAME], &[&file]);
+                Err(fail(source, left))
             }
         }
     }
@@ -165,26 +177,21 @@ impl RunDirectory {
         effective_toml: &str,
     ) -> Result<SavedSettings, RunFileError> {
         if revision == 0 {
-            let file = self.save(SETTINGS_NAME, effective_toml)?;
-            self.settings = Some(OwnFile {
+            let (path, staged) = self.save(SETTINGS_NAME, effective_toml)?;
+            // A handle that was opened by the temporary name would keep that
+            // name alive on a network file system. Without a handle the
+            // settings count as a foreign file, which keeps the directory.
+            self.settings = staged.into_published_file().map(|file| OwnFile {
                 file,
                 sha256: Some(Sha256::digest(effective_toml).into()),
             });
-            return Ok(SavedSettings {
-                revision,
-                path: self.directory.path().join(SETTINGS_NAME),
-            });
+            return Ok(SavedSettings { revision, path });
         }
         let last = revision.saturating_add(MAX_REVISION_ATTEMPTS - 1);
         for revision in revision..=last {
             let name = revision_name(revision);
             match self.save(&name, effective_toml) {
-                Ok(_) => {
-                    return Ok(SavedSettings {
-                        revision,
-                        path: self.directory.path().join(name),
-                    });
-                }
+                Ok((path, _)) => return Ok(SavedSettings { revision, path }),
                 Err(error)
                     if error.source.kind() == io::ErrorKind::AlreadyExists
                         && error.retained.is_empty() => {}
@@ -192,17 +199,17 @@ impl RunDirectory {
             }
         }
         Err(RunFileError {
-            path: self.directory.path().join(revision_name(revision)),
+            path: self.directory.current_path().join(revision_name(revision)),
             source: io::Error::other("configuration revision reservations exhausted"),
             retained: Vec::new(),
         })
     }
 
-    fn save(&self, name: &str, content: &str) -> Result<File, RunFileError> {
-        let fail = |source, retained| RunFileError {
-            path: self.directory.path().join(name),
+    fn save(&self, name: &str, content: &str) -> Result<(PathBuf, Staged), RunFileError> {
+        let fail = |source, leftovers| RunFileError {
+            path: self.directory.current_path().join(name),
             source,
-            retained,
+            retained: what_remains(leftovers),
         };
         match self.directory.is_taken(name) {
             Ok(false) => {}
@@ -210,18 +217,36 @@ impl RunDirectory {
             Err(source) => return Err(fail(source, Vec::new())),
         }
         let temporary_name = format!("{name}.incomplete");
-        let mut staged = Staged::create(&self.directory, temporary_name.clone())
-            .map_err(|source| fail(source, Vec::new()))?;
-        let result = staged
-            .write(content.as_bytes())
-            .and_then(|()| staged.publish(name).map_err(|(_, error)| error));
-        match result {
-            Ok(()) => Ok(staged.into_file()),
-            Err(source) => {
-                let names = [name, &temporary_name];
-                let retained = remove_names(&self.directory, staged.file(), &names);
-                Err(fail(source, retained))
+        let mut staged = Staged::create(&self.directory, temporary_name, name.to_owned())
+            .map_err(|NotCreated { source, leftovers }| fail(source, leftovers))?;
+        if let Err(source) = staged.write(content.as_bytes()) {
+            return Err(fail(source, staged.discard()));
+        }
+        match staged.publish() {
+            Ok(path) => Ok((path, staged)),
+            // They are stored, and nothing says that another file has their name. That
+            // the system does not tell more is no reason to remove them.
+            Err(NotStored {
+                step: PublishStep::Confirm,
+                state:
+                    FileState {
+                        final_name: NameState::ThisFile | NameState::Unknown,
+                        data: data @ (DataLocation::At(_) | DataLocation::Unknown),
+                        ..
+                    },
+                source,
+                ..
+            }) => {
+                let source = io::Error::other(format!("the settings are complete, but {source}"));
+                Err(RunFileError {
+                    retained: vec![match data {
+                        DataLocation::At(path) => Retained::At(path),
+                        DataLocation::Unknown | DataLocation::Lost => Retained::Unknown,
+                    }],
+                    ..fail(source, Vec::new())
+                })
             }
+            Err(error) => Err(fail(error.source, staged.discard())),
         }
     }
 
@@ -230,14 +255,19 @@ impl RunDirectory {
     ///
     /// A name is taken if the finished or the unfinished recording of an
     /// earlier reservation or any entry of the directory has it, also in other
-    /// letter case. This lists the directory, about 0.3 ms per 1000 files if
+    /// letter case. A request is refused if the run directory was deleted or
+    /// became read-only, or if the name is too long for the file system. A full
+    /// disk is only noticed when the file is created.
+    ///
+    /// This lists the directory, about 0.3 ms per 1000 files if
     /// they are cached, and can wait for the disk. Do it outside of code with
     /// a deadline.
     pub fn reserve(&mut self, stem: &str) -> Result<SegmentReservation, ReserveError> {
         self.names.reserve(&self.directory, stem)
     }
 
-    /// Makes the names of a rejected Recording Trigger available again.
+    /// Makes the names of a rejected Recording Trigger available again. Drops a
+    /// reservation of another run, where its names stay taken.
     pub fn release(&mut self, reservation: SegmentReservation) {
         self.names.release(reservation);
     }
@@ -258,8 +288,15 @@ impl RunDirectory {
     ///
     /// The caller has to know that the log holds nothing of interest, closes it
     /// and passes the SHA-256 of everything written to it. Without a hash an
-    /// existing log is kept. In doubt everything is kept.
-    pub fn remove_unused(self, log_sha256: Option<[u8; 32]>) -> Result<Removal, RemovalError> {
+    /// existing log is kept.
+    ///
+    /// In doubt everything is kept, so a run in which the file of a segment was
+    /// created always stays. An error means that some files were removed before
+    /// something unexpected happened.
+    pub fn remove_unused(mut self, log_sha256: Option<[u8; 32]>) -> Result<Removal, RemovalError> {
+        if let Some(reason) = self.names.in_use() {
+            return Ok(Removal::Kept(reason));
+        }
         // The log goes last because it explains what happened.
         let settings = self.settings.map(|own| (SETTINGS_NAME, own));
         let log = self.log.map(|file| OwnFile {
@@ -270,15 +307,19 @@ impl RunDirectory {
             .into_iter()
             .chain(log.map(|own| (LOG_NAME, own)))
             .collect();
-        if let Err(reason) = check_unused(&self.directory, &files) {
-            return Ok(Removal::Kept(reason));
-        }
+        let checked = [&self.parent, &*self.directory]
+            .into_iter()
+            .try_for_each(|directory| Ok(directory.check_writable()?))
+            .and_then(|()| check_unused(&self.directory, files));
+        let files = match checked {
+            Ok(files) => files,
+            Err(reason) => return Ok(Removal::Kept(reason)),
+        };
         let mut removed_any = false;
         let result = files
             .iter()
-            .try_for_each(|(name, own)| {
-                check_unchanged(&self.directory, name, own)?;
-                self.directory.remove_file(name, &own.file)?;
+            .try_for_each(|(name, unchanged)| {
+                self.directory.remove_closed_file(name, *unchanged)?;
                 removed_any = true;
                 Ok(())
             })
@@ -294,7 +335,7 @@ impl RunDirectory {
                 Ok(Removal::Removed)
             }
             Err(reason) if removed_any => Err(RemovalError {
-                path: self.directory.path().to_owned(),
+                path: self.directory.current_path(),
                 reason,
             }),
             Err(reason) => Ok(Removal::Kept(reason)),
@@ -320,22 +361,12 @@ fn revision_name(revision: u32) -> String {
     format!("effective-session-{revision:04}.toml")
 }
 
-/// Removes the names that lead to `file` and returns the paths that remain.
-fn remove_names(directory: &Directory, file: &File, names: &[&str]) -> Vec<PathBuf> {
-    names
-        .iter()
-        .filter(|name| {
-            directory.remove_file(name, file).is_err()
-                && directory.state_of(name, file) != NameState::OtherFile
-        })
-        .map(|name| directory.path().join(name))
-        .collect()
-}
-
+/// Closes the files and returns how to recognize them if the directory holds
+/// nothing else and nobody changed them.
 fn check_unused(
     directory: &Directory,
-    files: &[(&'static str, OwnFile)],
-) -> Result<(), KeptReason> {
+    files: Vec<(&'static str, OwnFile)>,
+) -> Result<Vec<(&'static str, Fingerprint)>, KeptReason> {
     if !directory.is_at_its_path() {
         return Err(KeptReason::Moved);
     }
@@ -345,20 +376,23 @@ fn check_unused(
         }
     }
     files
-        .iter()
-        .try_for_each(|(name, own)| check_unchanged(directory, name, own))
+        .into_iter()
+        .map(|(name, own)| Ok((name, check_unchanged(directory, name, &own)?)))
+        .collect()
 }
 
 fn check_unchanged(
     directory: &Directory,
     name: &'static str,
     own: &OwnFile,
-) -> Result<(), KeptReason> {
+) -> Result<Fingerprint, KeptReason> {
+    // Taken first, so that it does not cover a change after the comparison.
+    let fingerprint = directory::fingerprint(&own.file)?;
     let unchanged = directory.state_of(name, &own.file) == NameState::ThisFile
         && directory::link_count(&own.file)? == 1
         && own.sha256 == Some(sha256(&own.file)?);
     if unchanged {
-        Ok(())
+        Ok(fingerprint)
     } else {
         Err(KeptReason::FileChanged(name))
     }
@@ -386,17 +420,15 @@ fn sha256(file: &File) -> io::Result<[u8; 32]> {
 pub struct RunFileError {
     pub path: PathBuf,
     pub source: io::Error,
-    /// Files of the failed attempt that could not be removed again.
-    pub retained: Vec<PathBuf>,
+    /// Files of the failed attempt that are still there: one that could not be
+    /// removed again, or complete settings whose path is not known.
+    pub retained: Vec<Retained>,
 }
 
 impl fmt::Display for RunFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "cannot create {}: {}", self.path.display(), self.source)?;
-        for path in &self.retained {
-            write!(f, ". {} remains", path.display())?;
-        }
-        Ok(())
+        write_retained(f, &self.retained)
     }
 }
 
@@ -444,6 +476,8 @@ impl Error for RemovalError {}
 impl fmt::Display for KeptReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Recorded => f.write_str("a recording was started in it or failed to start"),
+            Self::Reserved => f.write_str("the name of a recording is still reserved in it"),
             Self::HoldsOtherFile(name) => write!(f, "it also holds {}", name.display()),
             Self::FileChanged(name) => write!(f, "{name} is not known to be as the run wrote it"),
             Self::Moved => f.write_str("it was moved or replaced"),

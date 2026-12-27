@@ -11,10 +11,12 @@ use std::{
     sync::Arc,
 };
 
-use rustix::fs::Mode;
+use rustix::{fs::Mode, io::Errno};
 
 use crate::{
-    directory::{Directory, Gate, Leftover, NotCreated, open_gate},
+    directory::{
+        Directory, Gate, Leftover, Nearest, NotCreated, Retained, open_gate, write_retained,
+    },
     staged::Staged,
 };
 
@@ -49,7 +51,7 @@ pub enum OutputError {
         path: PathBuf,
         source: io::Error,
         /// An empty directory that could not be removed again.
-        retained: Option<PathBuf>,
+        retained: Vec<Retained>,
     },
 }
 
@@ -57,7 +59,7 @@ pub enum OutputError {
 #[derive(Debug)]
 pub struct ProbeError {
     problem: Option<(Phase, io::Error)>,
-    leftover: Option<Leftover>,
+    leftovers: Vec<Leftover>,
     directory: PathBuf,
 }
 
@@ -69,8 +71,8 @@ enum Phase {
 
 impl ProbeError {
     /// What the probe created and could not remove.
-    pub fn retained_path(&self) -> Option<&Path> {
-        self.leftover.as_ref().map(|leftover| &*leftover.path)
+    pub fn retained(&self) -> impl Iterator<Item = &Retained> {
+        self.leftovers.iter().map(|leftover| &leftover.retained)
     }
 }
 
@@ -88,14 +90,13 @@ impl fmt::Display for ProbeError {
                 )?,
             }
         }
-        if let Some(Leftover { path, source }) = &self.leftover {
-            if self.problem.is_some() {
+        for (index, Leftover { retained, source }) in self.leftovers.iter().enumerate() {
+            if index > 0 || self.problem.is_some() {
                 f.write_str(". ")?;
             }
             write!(
                 f,
-                "Output probe cleanup failed, retained {}: {source}",
-                path.display()
+                "Output probe cleanup failed, retained {retained}: {source}"
             )?;
         }
         Ok(())
@@ -129,10 +130,7 @@ impl fmt::Display for OutputError {
                     "Cannot create recording session {}: {source}",
                     path.display()
                 )?;
-                match retained {
-                    Some(retained) => write!(f, ". {} remains", retained.display()),
-                    None => Ok(()),
-                }
+                write_retained(f, retained)
             }
         }
     }
@@ -141,54 +139,86 @@ impl fmt::Display for OutputError {
 // The messages contain those of the system, so there is no `source`.
 impl Error for OutputError {}
 
+/// The longest path that Linux gives for an open file.
+const MAX_PATH: usize = 4095;
+/// `/record-20240229T235959.000042Z/` and the longest name of a file in there.
+const MAX_PATH_IN_RECORDINGS: usize = "/record-20240229T235959.000042Z/".len() + 255;
+
 /// Finds out whether a session can be recorded in the absolute `directory`,
 /// without creating it.
+///
+/// Starting a session goes through all of this again, so that it refuses
+/// nothing that passed here unless something has changed since. Only creating
+/// missing directories comes on top. Their names are tried here as far as that
+/// is possible without creating them.
 ///
 /// The probe takes the same steps as a recording: it creates a directory with a
 /// file, syncs both, gives the file a second name without overwriting and
 /// removes the first one. Then it removes everything that it created. A file
 /// system that cannot sync a directory or has no hard links is refused.
+///
+/// It also syncs the directory and those above it on the same disk, because an
+/// earlier run may have created them and have been killed before that.
 pub fn check_output(directory: &Path) -> Result<OutputAccess, OutputError> {
     check_with(directory, &open_gate())
 }
 
 pub(crate) fn check_with(directory: &Path, gate: &Gate) -> Result<OutputAccess, OutputError> {
-    let (nearest, missing) =
-        Directory::open_nearest(directory, gate).map_err(|source| OutputError::Access {
-            directory: directory.to_owned(),
-            source,
-        })?;
-    probe(&nearest)?;
+    let nearest = open_usable(directory, gate)?;
     Ok(OutputAccess {
-        probed: nearest.path().to_owned(),
-        will_create: !missing.is_empty(),
+        probed: nearest.directory.path().to_owned(),
+        will_create: !nearest.missing.is_empty(),
     })
 }
 
+/// Opens the closest existing directory of `recordings` if a session can be
+/// recorded there. Everything that can refuse a session before it creates
+/// something that stays belongs in here.
+pub(crate) fn open_usable(recordings: &Path, gate: &Gate) -> Result<Nearest, OutputError> {
+    let access = |source| OutputError::Access {
+        directory: recordings.to_owned(),
+        source,
+    };
+    // Otherwise a finished recording could not be found by its path.
+    if recordings.as_os_str().len() > MAX_PATH - MAX_PATH_IN_RECORDINGS {
+        return Err(access(Errno::NAMETOOLONG.into()));
+    }
+    let nearest = Directory::open_nearest(recordings, gate).map_err(access)?;
+    probe(&nearest.directory)?;
+    nearest.sync().map_err(access)?;
+    Ok(nearest)
+}
+
 pub(crate) fn probe(directory: &Directory) -> Result<(), ProbeError> {
-    let fail = |problem, leftover| ProbeError {
+    let fail = |problem, leftovers| ProbeError {
         problem,
-        leftover,
+        leftovers,
         directory: directory.path().to_owned(),
     };
-    let private = create_private(directory).map_err(|NotCreated { source, leftover }| {
-        fail(Some((Phase::CreateDirectory, source)), leftover)
+    let private = create_private(directory).map_err(|NotCreated { source, leftovers }| {
+        fail(Some((Phase::CreateDirectory, source)), leftovers)
     })?;
     let private = Arc::new(private);
-    let (published, emptied) = publish(&private);
+    let (published, left) = publish(&private);
     let problem = published.err().map(|error| (Phase::Publish, error));
-    let leftover = directory
-        .remove_directory(&private)
-        .err()
-        .map(|leftover| Leftover {
+    let place = private.current_path();
+    let (inside, mut leftovers): (Vec<_>, Vec<_>) = left.into_iter().partition(
+        |leftover| matches!(&leftover.retained, Retained::At(path) if path.parent() == Some(&place)),
+    );
+    if let Err(leftover) = directory.remove_directory(&private) {
+        leftovers.push(Leftover {
             // A file that stayed is the reason why its directory did.
-            source: emptied.err().unwrap_or(leftover.source),
+            source: match inside.into_iter().next() {
+                Some(file) => file.source,
+                None => leftover.source,
+            },
             ..leftover
         });
-    if problem.is_none() && leftover.is_none() {
+    }
+    if problem.is_none() && leftovers.is_empty() {
         Ok(())
     } else {
-        Err(fail(problem, leftover))
+        Err(fail(problem, leftovers))
     }
 }
 
@@ -209,16 +239,15 @@ fn create_private(directory: &Directory) -> Result<Directory, NotCreated> {
     }
 }
 
-/// Publishes a small file and removes it. Returns the results of both.
-fn publish(private: &Arc<Directory>) -> (io::Result<()>, io::Result<()>) {
-    let mut staged = match Staged::create(private, TEMPORARY_NAME.to_owned()) {
-        Ok(staged) => staged,
-        Err(error) => return (Err(error), Ok(())),
-    };
-    let published = staged
-        .write(CONTENT)
-        .and_then(|()| staged.publish(FINAL_NAME).map_err(|(_, error)| error));
-    let final_name = staged.remove(FINAL_NAME);
-    let temporary_name = staged.remove(TEMPORARY_NAME);
-    (published, final_name.and(temporary_name))
+/// Publishes a small file and removes it. Returns what may be left of it.
+fn publish(private: &Arc<Directory>) -> (io::Result<()>, Vec<Leftover>) {
+    match Staged::create(private, TEMPORARY_NAME.to_owned(), FINAL_NAME.to_owned()) {
+        Ok(mut staged) => {
+            let published = staged
+                .write(CONTENT)
+                .and_then(|()| staged.publish().map_err(|error| error.source));
+            (published.map(drop), staged.discard())
+        }
+        Err(NotCreated { source, leftovers }) => (Err(source), leftovers),
+    }
 }

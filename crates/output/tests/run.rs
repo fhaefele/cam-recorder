@@ -2,16 +2,18 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io::{Read as _, Write as _},
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 use cam_recorder_output::{
-    KeptReason, NameState, PublishStep, Removal, ReserveError, RunDirectory, SegmentFile,
+    DataLocation, KeptReason, NameState, PublishError, PublishStep, Removal, ReserveError,
+    RunDirectory, SegmentFile,
 };
+use rustix::process::geteuid;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
@@ -39,6 +41,14 @@ fn write_segment(run: &mut RunDirectory, stem: &str, content: &[u8]) -> SegmentF
     let segment = run.reserve(stem).unwrap().create().unwrap();
     segment.file().write_all(content).unwrap();
     segment
+}
+
+/// The path that the error gives for the data.
+fn data(error: &PublishError) -> &Path {
+    match &error.state.data {
+        DataLocation::At(path) => path,
+        _ => panic!("no path to the data: {error}"),
+    }
 }
 
 /// The name that a segment called `stem` gets.
@@ -118,6 +128,16 @@ fn a_rejected_request_gives_its_name_back() {
 }
 
 #[test]
+fn a_reservation_only_frees_names_of_its_own_run() {
+    let ((_guard, mut run), (_other_guard, mut other)) = (new_run(), new_run());
+    let live = run.reserve("s").unwrap();
+    run.release(other.reserve("s").unwrap());
+    assert_eq!(reserved(&mut run, "s"), "s-001.h5");
+    assert_eq!(reserved(&mut other, "s"), "s-001.h5");
+    live.create().unwrap().publish().unwrap();
+}
+
+#[test]
 fn stems_cannot_leave_the_directory_or_look_unfinished() {
     let (_guard, mut run) = new_run();
     let too_long = "n".repeat(238);
@@ -140,6 +160,38 @@ fn stems_cannot_leave_the_directory_or_look_unfinished() {
     let longest = &too_long[1..];
     drop(run.reserve(longest).unwrap());
     write_segment(&mut run, longest, b"").publish().unwrap();
+}
+
+#[test]
+fn a_name_is_only_given_if_its_file_can_be_created() {
+    let refusal = |run: &mut RunDirectory| {
+        let error = run.reserve("s").err().unwrap();
+        assert!(matches!(error, ReserveError::Unavailable { .. }), "{error}");
+        let path = run.path().join("s.h5");
+        let text = error.to_string();
+        let start = format!("cannot create the recording {}: ", path.display());
+        assert!(text.starts_with(&start), "{text}");
+        text
+    };
+    let (_guard, mut run) = new_run();
+    fs::remove_dir(run.path()).unwrap();
+    assert!(refusal(&mut run).ends_with("the directory was deleted"));
+    // Another directory at the same path does not help, because the run does
+    // not write into it.
+    fs::create_dir(run.path()).unwrap();
+    refusal(&mut run);
+
+    if geteuid().is_root() {
+        return;
+    }
+    let (_guard, mut run) = new_run();
+    let set_mode = |mode| fs::set_permissions(run.path(), Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    refusal(&mut run);
+    let path = run.path().to_owned();
+    fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    // The refused name is still free.
+    assert_eq!(reserved(&mut run, "s"), "s.h5");
 }
 
 #[test]
@@ -169,11 +221,21 @@ fn a_target_that_appears_while_writing_is_never_replaced() {
     let error = segment.publish().unwrap_err();
     assert_eq!(error.step, PublishStep::Link);
     assert_eq!(
-        (error.published, error.incomplete),
+        (error.state.final_name, error.state.temporary_name),
         (NameState::OtherFile, NameState::ThisFile)
     );
     assert_eq!(fs::read(run.path().join("s.h5")).unwrap(), b"foreign");
-    assert_eq!(fs::read(error.data.unwrap()).unwrap(), b"recording");
+    assert_eq!(fs::read(data(&error)).unwrap(), b"recording");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the recording is complete but does not have its final name {}: File exists (os \
+             error 17). Its data is in {}",
+            run.path().join("s.h5").display(),
+            run.path().join("s.incomplete.h5").display()
+        )
+    );
+    assert!(error.into_unpublished().is_none());
 }
 
 #[test]
@@ -185,29 +247,29 @@ fn a_replaced_or_linked_temporary_file_is_not_published() {
     fs::rename(segment.incomplete_path(), path.join("aside")).unwrap();
     fs::write(segment.incomplete_path(), "foreign").unwrap();
     let error = segment.publish().unwrap_err();
-    assert_eq!(error.step, PublishStep::Check);
+    assert_eq!(error.step, PublishStep::CheckTemporaryName);
     assert_eq!(
-        (error.published, error.incomplete),
+        (error.state.final_name, error.state.temporary_name),
         (NameState::Missing, NameState::OtherFile)
     );
-    assert_eq!(error.data, Some(path.join("aside")));
+    assert_eq!(data(&error), path.join("aside"));
     let foreign = path.join("moved.incomplete.h5");
     assert_eq!(fs::read(foreign).unwrap(), b"foreign");
 
     let segment = write_segment(&mut run, "linked", b"recording");
     fs::hard_link(segment.incomplete_path(), path.join("second")).unwrap();
     let error = segment.publish().unwrap_err();
-    assert_eq!(error.step, PublishStep::Check);
-    assert_eq!(error.incomplete, NameState::ThisFile);
+    assert_eq!(error.step, PublishStep::CheckTemporaryName);
+    assert_eq!(error.state.temporary_name, NameState::ThisFile);
 
     let segment = write_segment(&mut run, "deleted", b"recording");
     fs::remove_file(segment.incomplete_path()).unwrap();
     let error = segment.publish().unwrap_err();
     assert_eq!(
-        (error.published, error.incomplete),
+        (error.state.final_name, error.state.temporary_name),
         (NameState::Missing, NameState::Missing)
     );
-    assert_eq!(error.data, None);
+    assert_eq!(error.state.data, DataLocation::Lost);
     let mut content = Vec::new();
     let segment = error.into_unpublished().unwrap();
     File::open(segment.library_path())
@@ -230,6 +292,14 @@ fn a_moved_run_directory_keeps_its_files_together_and_is_reported() {
 
     assert_eq!(segment.publish().unwrap(), moved.join("s.h5"));
     run.create_log().unwrap();
+    for (revision, name) in [
+        (0, "effective-session.toml"),
+        (1, "effective-session-0001.toml"),
+    ] {
+        let saved = run.save_settings(revision, TOML).unwrap();
+        assert_eq!(saved.path, moved.join(name));
+        fs::remove_file(saved.path).unwrap();
+    }
     assert_eq!(names(&moved), set(["runtime.jsonl", "s.h5"]));
     assert_eq!(names(run.path()), set([]));
     let error = run.check_location().unwrap_err();

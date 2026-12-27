@@ -20,36 +20,41 @@ use cam_recorder_images::{
     BeginError, CameraPool, FilledSlot, Grant, ImageLease, ImagePool, InvalidMessage,
 };
 use cam_recorder_model::{
-    CameraName::{self, Camera1, Camera2},
+    CameraName::{Camera1, Camera2},
     PixelFormat::{Mono8, Mono12},
 };
 
-use crate::synthetic::{allocate, assert_holds, delivered, fill, layout};
+use crate::synthetic::{allocate, assert_holds, connect, delivered, fill, layout};
 
 const ROLE: &str = "CAM_RECORDER_IMAGES_TEST_CAMERA_PROCESS";
+const RECORDER: &str = "CAM_RECORDER_IMAGES_TEST_RECORDER_WIDTH";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-const POOL: u64 = 1;
-const GRANT: u64 = 2;
-const FILL: u64 = 3;
-const STOP_WHILE_FILLING: u64 = 4;
+/// A pool follows.
+const POOL: u8 = 1;
+/// A grant follows.
+const GRANT: u8 = 2;
+/// The number of the group follows, for this request and the next.
+const FILL: u8 = 3;
+const STOP_WHILE_FILLING: u8 = 4;
 
-const FILLED: u64 = 1;
-const EXHAUSTED: u64 = 2;
-const FILLING: u64 = 3;
+/// A filled slot follows.
+const FILLED: u8 = 1;
+const NO_SLOT: u8 = 2;
+const FILLING: u8 = 3;
 
-fn send(mut socket: &UnixStream, message: [u64; 5]) {
-    let bytes: Vec<u8> = message.into_iter().flat_map(u64::to_le_bytes).collect();
-    socket.write_all(&bytes).unwrap();
+fn send(mut socket: &UnixStream, kind: u8, content: &[u8]) {
+    socket.write_all(&[&[kind], content].concat()).unwrap();
 }
 
-fn receive(mut socket: &UnixStream) -> io::Result<[u64; 5]> {
-    let mut bytes = [0; 40];
+fn receive<const BYTES: usize>(mut socket: &UnixStream) -> io::Result<[u8; BYTES]> {
+    let mut bytes = [0; BYTES];
     socket.read_exact(&mut bytes)?;
-    let mut numbers = bytes
-        .chunks(8)
-        .map(|field| u64::from_le_bytes(field.try_into().unwrap()));
-    Ok(std::array::from_fn(|_| numbers.next().unwrap()))
+    Ok(bytes)
+}
+
+fn receive_group(socket: &UnixStream) -> u64 {
+    u64::from_le_bytes(receive(socket).unwrap())
 }
 
 /// Runs only when this test program was started as camera process.
@@ -61,7 +66,7 @@ fn camera_process() {
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
     let mut pool = None;
     loop {
-        let [request, first, second, third, _] = match receive(&socket) {
+        let [request] = match receive(&socket) {
             Ok(request) => request,
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return,
             Err(error) => panic!("{error}"),
@@ -74,38 +79,29 @@ fn camera_process() {
         }
         let pool = pool.as_ref().unwrap();
         match request {
-            GRANT => pool
-                .add_grant(Grant {
-                    generation: first,
-                    slot: second as u32,
-                    number: third,
-                })
-                .unwrap(),
-            FILL => match pool.begin() {
-                Ok(slot) => {
-                    drop(slot);
-                    let filled = fill(pool, first, &[Camera1, Camera2]);
-                    let cameras = filled.cameras.iter().map(|&camera| 1 << camera as u64);
-                    send(
-                        &socket,
-                        [
-                            FILLED,
-                            filled.grant.generation,
-                            u64::from(filled.grant.slot),
-                            filled.grant.number,
-                            cameras.sum(),
-                        ],
-                    );
+            GRANT => {
+                let grant = receive::<{ Grant::BYTES }>(&socket).unwrap();
+                pool.add_grant(Grant::from_bytes(&grant).unwrap()).unwrap();
+            }
+            FILL => {
+                let group = receive_group(&socket);
+                match pool.begin() {
+                    Ok(slot) => {
+                        drop(slot);
+                        let filled = fill(pool, group, &[Camera1, Camera2]);
+                        send(&socket, FILLED, &filled.into_bytes());
+                    }
+                    Err(BeginError::NoGrantedSlot) => send(&socket, NO_SLOT, &[]),
+                    Err(error) => panic!("{error}"),
                 }
-                Err(BeginError::Exhausted { .. }) => send(&socket, [EXHAUSTED, 0, 0, 0, 0]),
-                Err(error) => panic!("{error}"),
-            },
+            }
             STOP_WHILE_FILLING => {
+                let group = receive_group(&socket);
                 let mut slot = pool.begin().unwrap();
                 let image = slot.images().next().unwrap();
-                let source = delivered(first, image.camera(), image.shape());
+                let source = delivered(group, image.camera(), image.shape());
                 image.fill(&source).unwrap();
-                send(&socket, [FILLING, 0, 0, 0, 0]);
+                send(&socket, FILLING, &[]);
                 thread::sleep(PATIENCE);
             }
             other => panic!("unknown request {other}"),
@@ -137,34 +133,23 @@ impl CameraProcess {
     }
 
     fn give(&self, pool: &ImagePool) {
-        send(&self.socket, [POOL, 0, 0, 0, 0]);
+        send(&self.socket, POOL, &[]);
         pool.send_to(&self.socket).unwrap();
     }
 
     fn grant_all(&self, pool: &ImagePool) {
         while let Some(grant) = pool.grant() {
-            let slot = u64::from(grant.slot);
-            send(
-                &self.socket,
-                [GRANT, grant.generation, slot, grant.number, 0],
-            );
+            send(&self.socket, GRANT, &grant.into_bytes());
         }
     }
 
     /// `None` if the camera process has no slot.
     fn fill(&self, group: u64) -> Option<FilledSlot> {
-        send(&self.socket, [FILL, group, 0, 0, 0]);
-        let [answer, generation, slot, number, cameras] = receive(&self.socket).unwrap();
-        (answer == FILLED).then(|| FilledSlot {
-            grant: Grant {
-                generation,
-                slot: slot as u32,
-                number,
-            },
-            cameras: CameraName::ALL
-                .into_iter()
-                .filter(|&camera| cameras & (1 << camera as u64) != 0)
-                .collect(),
+        send(&self.socket, FILL, &group.to_le_bytes());
+        let [answer] = receive(&self.socket).unwrap();
+        (answer == FILLED).then(|| {
+            let filled = receive::<{ FilledSlot::BYTES }>(&self.socket).unwrap();
+            FilledSlot::from_bytes(&filled).unwrap()
         })
     }
 
@@ -175,6 +160,55 @@ impl CameraProcess {
     fn finish(self) {
         let Self { mut child, socket } = self;
         drop(socket);
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// Runs only when this test program was started as another recorder.
+///
+/// It fills the first slot of its first pool and then gets the message about
+/// the slot of the other recorder.
+#[test]
+fn recorder_process() {
+    let Some(width) = env::var_os(RECORDER) else {
+        return;
+    };
+    let width = width.to_str().unwrap().parse().unwrap();
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let pool = allocate(layout(&[(Camera1, width, 8, Mono8)]), 1).unwrap();
+    let camera_side = connect(&pool);
+    camera_side.add_grant(pool.grant().unwrap()).unwrap();
+    let own = fill(&camera_side, 1, &[Camera1]).into_bytes();
+    (&socket).write_all(&own).unwrap();
+
+    let foreign = receive::<{ FilledSlot::BYTES }>(&socket).unwrap();
+    let refused = pool.accept(FilledSlot::from_bytes(&foreign).unwrap());
+    assert!(
+        matches!(refused, Err(InvalidMessage::OtherPool { .. })),
+        "{refused:?}"
+    );
+    pool.accept(FilledSlot::from_bytes(&own).unwrap()).unwrap();
+}
+
+#[test]
+fn a_message_from_another_recorder_is_refused() {
+    let recorders = ["16", "24"].map(|width| {
+        let (socket, theirs) = UnixStream::pair().unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "two_processes::recorder_process"])
+            .env(RECORDER, width)
+            .stdout(Stdio::null())
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .spawn()
+            .unwrap();
+        (child, socket)
+    });
+    let messages = recorders
+        .each_ref()
+        .map(|(_, socket)| receive::<{ FilledSlot::BYTES }>(socket).unwrap());
+    for ((mut child, mut socket), foreign) in recorders.into_iter().zip(messages.iter().rev()) {
+        socket.write_all(foreign).unwrap();
         assert!(child.wait().unwrap().success());
     }
 }
@@ -221,30 +255,34 @@ fn images_cross_the_process_boundary_until_the_pool_is_exhausted() {
 }
 
 #[test]
-fn a_killed_camera_process_costs_only_the_slot_it_was_filling() {
-    let pool = pool(3);
+fn a_killed_camera_process_costs_only_groups_not_accepted_before_reclaiming() {
+    let pool = pool(4);
     let mut camera = CameraProcess::start(&pool);
     camera.grant_all(&pool);
     let kept = camera.capture(&pool, 7);
-    let unread = camera.fill(8).unwrap();
-    send(&camera.socket, [STOP_WHILE_FILLING, 9, 0, 0, 0]);
-    assert_eq!(receive(&camera.socket).unwrap()[0], FILLING);
+    let sent = camera.fill(8).unwrap();
+    let forgotten = camera.fill(9).unwrap();
+    send(&camera.socket, STOP_WHILE_FILLING, &10_u64.to_le_bytes());
+    assert_eq!(receive(&camera.socket).unwrap(), [FILLING]);
     camera.child.kill().unwrap();
     assert_eq!(camera.child.wait().unwrap().signal(), Some(9));
 
+    let last = pool.accept(sent).unwrap();
     pool.reclaim_granted();
     assert_eq!(pool.usage().free, 2);
     let next = CameraProcess::start(&pool);
     next.grant_all(&pool);
+    let id = forgotten.id();
     assert_eq!(
-        pool.accept(unread.clone()).unwrap_err(),
-        InvalidMessage::NotGranted(unread.grant)
+        pool.accept(forgotten).unwrap_err(),
+        InvalidMessage::NotGranted(id)
     );
     let after = [20, 21].map(|group| (group, next.capture(&pool, group)));
     assert_eq!(next.fill(22), None);
     next.finish();
 
     assert_holds(&kept, 7);
+    assert_holds(&last, 8);
     for (group, lease) in &after {
         assert_holds(lease, *group);
     }

@@ -1,35 +1,43 @@
-use std::{
-    collections::BTreeSet, fs, io, os::unix::fs::MetadataExt as _, sync::atomic::Ordering,
-    time::Duration,
-};
+use std::{collections::BTreeSet, fs, io, os::unix::fs::MetadataExt as _, sync::atomic::Ordering};
 
 use rustix::io::Errno;
 
 use super::*;
 use crate::{
-    KeptReason, NameState, PublishStep, Removal, SegmentFile, check_output, probe::check_with,
-    segment::PublishError,
+    Durability, NameState, PublishStep, ReserveError, check_output,
+    directory::{Directory, open_gate},
+    probe::check_with,
 };
 
 fn no_space() -> io::Error {
     Errno::NOSPC.into()
 }
 
+fn retained_paths(error: &RunFileError) -> Vec<PathBuf> {
+    let paths = error.retained.iter().map(path_of);
+    paths.map(Path::to_owned).collect()
+}
+
 /// Checks what a failed or successful publication says against the disk, and
 /// adds the files it accounts for.
-fn check_publication(
-    result: &Result<PathBuf, PublishError>,
-    stem: &str,
-    run: &Path,
-    accounted: &mut BTreeSet<String>,
-) {
+fn check_publication(result: &Stored, stem: &str, run: &Path, accounted: &mut BTreeSet<String>) {
     let (published, incomplete) = (format!("{stem}.h5"), format!("{stem}.incomplete.h5"));
     match result {
-        Ok(path) => {
+        Err(error) => {
+            let retained = error.retained.iter();
+            accounted.extend(retained.map(path_of).map(|path| {
+                assert!(error.to_string().contains(path.to_str().unwrap()));
+                path.file_name().unwrap().to_str().unwrap().to_owned()
+            }));
+        }
+        Ok(Ok(path)) => {
             accounted.insert(path.file_name().unwrap().to_str().unwrap().to_owned());
         }
-        Err(error) => {
-            for (name, state) in [(published, error.published), (incomplete, error.incomplete)] {
+        Ok(Err(error)) => {
+            for (name, state) in [
+                (published, error.state.final_name),
+                (incomplete, error.state.temporary_name),
+            ] {
                 let expected = if run.join(&name).exists() {
                     accounted.insert(name);
                     NameState::ThisFile
@@ -38,7 +46,7 @@ fn check_publication(
                 };
                 assert_eq!(state, expected, "{error}");
             }
-            let data = error.data.as_ref().unwrap();
+            let data = data(error);
             assert!(
                 error
                     .to_string()
@@ -79,11 +87,13 @@ fn every_failure_reports_the_files_that_exist() {
             if let Err(error) = session.created.unwrap() {
                 let named: Vec<PathBuf> = match &error {
                     OutputError::Probe(error) => error
-                        .retained_path()
-                        .map(Path::to_owned)
-                        .into_iter()
+                        .retained()
+                        .map(|retained| path_of(retained).to_owned())
                         .collect(),
-                    OutputError::Run { retained, .. } => retained.clone().into_iter().collect(),
+                    OutputError::Run { retained, .. } => retained
+                        .iter()
+                        .map(|retained| path_of(retained).to_owned())
+                        .collect(),
                     OutputError::Access { .. } => Vec::new(),
                 };
                 let run = scene.run().exists().then(|| scene.run());
@@ -104,7 +114,7 @@ fn every_failure_reports_the_files_that_exist() {
             };
             match &session.log.unwrap() {
                 Ok(()) => account(&[scene.run().join("runtime.jsonl")]),
-                Err(error) => account(&error.retained),
+                Err(error) => account(&retained_paths(error)),
             }
             for (saved, content) in session.settings.iter().zip(SETTINGS) {
                 match saved {
@@ -112,7 +122,7 @@ fn every_failure_reports_the_files_that_exist() {
                         account(std::slice::from_ref(path));
                         assert_eq!(fs::read_to_string(path).unwrap(), content);
                     }
-                    Err(error) => account(&error.retained),
+                    Err(error) => account(&retained_paths(error)),
                 }
             }
             if let Some(result) = &session.finished {
@@ -143,13 +153,6 @@ fn stop_publication(scene: &Scene, stop: Step, error: fn() -> io::Error) -> Publ
     segment(scene, &gate).publish().unwrap_err()
 }
 
-fn segment(scene: &Scene, gate: &Gate) -> SegmentFile {
-    let mut run = RunDirectory::create_with(&scene.recordings(), start(), gate).unwrap();
-    let segment = run.reserve("s").unwrap().create().unwrap();
-    segment.file().write_all(FINISHED).unwrap();
-    segment
-}
-
 /// The system reports lost writes once, so a second attempt would succeed.
 #[test]
 fn a_recording_that_failed_to_sync_is_never_published() {
@@ -166,6 +169,8 @@ fn a_recording_that_failed_to_sync_is_never_published() {
     });
     let error = segment(&scene, &gate).publish().unwrap_err();
     assert_eq!(error.step, PublishStep::SyncFile);
+    assert_eq!(error.state.durability, Durability::Damaged);
+    assert!(error.to_string().contains("Parts of it may be missing"));
     let error = error.into_unpublished().unwrap().publish().unwrap_err();
     assert_eq!(error.step, PublishStep::SyncFile);
     let error = error
@@ -178,11 +183,14 @@ fn a_recording_that_failed_to_sync_is_never_published() {
 }
 
 #[test]
-fn a_recording_that_was_not_linked_can_be_marked_and_stored() {
+fn a_recording_that_was_not_to_be_linked_yet_can_be_marked_and_stored() {
     let scene = Scene::new();
-    let error = stop_publication(&scene, Step::Link, no_space);
+    let written = (Step::SyncFile, "s.incomplete.h5");
+    let gate = gate_after(written, Step::SyncDirectory, || Err(no_space()));
+    let error = segment(&scene, &gate).publish().unwrap_err();
     let incomplete = scene.run().join("s.incomplete.h5");
-    assert_eq!(error.data.as_deref(), Some(&*incomplete));
+    assert_eq!(error.step, PublishStep::SyncTemporaryName);
+    assert_eq!(data(&error), incomplete);
     let segment = error.into_unpublished().unwrap();
     segment.file().write_all(b", failed").unwrap();
     assert_eq!(segment.keep_incomplete().unwrap(), incomplete);
@@ -232,6 +240,30 @@ fn a_link_that_exists_despite_an_error_counts() {
     assert_eq!(names(&scene.run()), ["s.h5".to_owned()].into());
 }
 
+/// Some file systems, for example encrypted ones, allow fewer than 255 bytes.
+#[test]
+fn a_name_that_is_too_long_for_the_file_system_is_refused() {
+    const LIMIT: usize = 143;
+    let scene = Scene::new();
+    let gate: Gate = Arc::new(|step, name| match step {
+        Step::TryName | Step::CreateFile if name.len() > LIMIT => Err(Errno::NAMETOOLONG.into()),
+        _ => Ok(()),
+    });
+    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+    let longest = LIMIT - ".incomplete.h5".len();
+    run.reserve(&"n".repeat(longest)).unwrap().create().unwrap();
+    // The final name of this one would still fit.
+    let error = run.reserve(&"m".repeat(longest + 1)).err().unwrap();
+    assert!(matches!(error, ReserveError::Unavailable { .. }), "{error}");
+    // Here the number makes the name too long.
+    assert!(run.reserve(&"n".repeat(longest)).is_err());
+
+    // The system is really asked.
+    let nearest = Directory::open_nearest(&scene.root(), &open_gate()).unwrap();
+    let error = nearest.directory.is_taken(&"n".repeat(256)).unwrap_err();
+    assert_eq!(Errno::from_io_error(&error), Some(Errno::NAMETOOLONG));
+}
+
 #[test]
 fn a_file_system_without_hard_links_is_refused_before_anything_is_created() {
     let scene = Scene::new();
@@ -262,6 +294,46 @@ fn a_file_system_without_hard_links_is_refused_before_anything_is_created() {
     }
 }
 
+/// The start repeats the whole check before it creates anything that stays.
+#[test]
+fn whatever_stops_the_check_stops_the_start() {
+    // Each probe has a different name.
+    let without_number = |text: &str| {
+        let mut parts = text.split(".cam-recorder-check-");
+        let first = parts.next().unwrap().to_owned();
+        parts.fold(first, |text, part| text + "PROBE" + &part[16..])
+    };
+    for recordings in ["above/recordings", "above/new/recordings"] {
+        let scene = Scene::new();
+        fs::create_dir_all(scene.root().join("above/recordings")).unwrap();
+        let recordings = scene.root().join(recordings);
+        let start_with = |gate: &Gate| RunDirectory::create_with(&recordings, start(), gate);
+
+        let steps_of = |run: &dyn Fn(&Gate)| {
+            let (gate, steps) = gate_that_records();
+            run(&gate);
+            let steps = steps.lock().unwrap();
+            let steps = steps.iter();
+            Vec::from_iter(steps.map(|(step, name)| (*step, without_number(name))))
+        };
+        let checked = steps_of(&|gate| drop(check_with(&recordings, gate).unwrap()));
+        assert!(checked.contains(&(Step::SyncDirectory, "above".to_owned())));
+
+        for (index, step) in checked.iter().enumerate() {
+            let fail = || gate_at(index, false, |_, _| Err(Errno::IO.into())).0;
+            let check = check_with(&recordings, &fail()).map(drop);
+            let start = start_with(&fail()).map(drop);
+            let text = |result: Result<(), OutputError>| {
+                result.map_err(|error| without_number(&error.to_string()))
+            };
+            assert_eq!(text(check), text(start), "{step:?}");
+        }
+
+        let started = steps_of(&|gate| drop(start_with(gate).unwrap()));
+        assert_eq!(started[..checked.len()], checked);
+    }
+}
+
 /// Changes the directory of the probe when it is about to be removed.
 fn check_with_disturbed_cleanup(
     scene: &Scene,
@@ -285,7 +357,10 @@ fn retained(error: &OutputError) -> PathBuf {
     let OutputError::Probe(probe) = error else {
         panic!("{error}");
     };
-    let path = probe.retained_path().unwrap().to_owned();
+    let retained: Vec<_> = probe.retained().map(path_of).collect();
+    let [path] = retained[..] else {
+        panic!("{error}");
+    };
     assert!(
         error.to_string().starts_with(&format!(
             "Output probe cleanup failed, retained {}: ",
@@ -293,7 +368,7 @@ fn retained(error: &OutputError) -> PathBuf {
         )),
         "{error}"
     );
-    path
+    path.to_owned()
 }
 
 #[test]
@@ -312,6 +387,47 @@ fn the_probe_names_what_it_cannot_remove() {
     });
     assert_eq!(retained(&error), scene.root().join("moved"));
     assert_eq!(names(&scene.root()).len(), 3, "both directories stay");
+
+    let scene = Scene::new();
+    let error = check_with_disturbed_cleanup(&scene, |probe| {
+        fs::rename(probe.join("probe"), probe.with_file_name("escaped")).unwrap();
+    });
+    assert_eq!(retained(&error), scene.root().join("escaped"));
+
+    // Two things remain: the file has a second name, and the directory is not
+    // empty.
+    let scene = Scene::new();
+    let error = check_with_disturbed_cleanup(&scene, |probe| {
+        fs::hard_link(probe.join("probe"), probe.with_file_name("second")).unwrap();
+        fs::write(probe.join("foreign"), "of another program").unwrap();
+    });
+    let OutputError::Probe(probe) = &error else {
+        panic!("{error}");
+    };
+    let retained: Vec<_> = probe.retained().collect();
+    assert!(
+        matches!(retained[..], [Retained::Unknown, Retained::At(_)]),
+        "{error}"
+    );
+    assert_eq!(error.to_string().matches("cleanup failed").count(), 2);
+}
+
+#[test]
+fn a_name_that_is_taken_after_the_listing_is_not_given() {
+    for taken in ["s.h5", "s.incomplete.h5"] {
+        let scene = Scene::new();
+        let path = scene.run().join(taken);
+        let gate: Gate = Arc::new(move |step, name| {
+            if step == Step::TryName && name == "s.incomplete.h5" {
+                fs::write(&path, "of another program")?;
+            }
+            Ok(())
+        });
+        let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
+        let reservation = run.reserve("s").unwrap();
+        assert_eq!(reservation.path(), scene.run().join("s-001.h5"));
+        reservation.create().unwrap();
+    }
 }
 
 #[test]
@@ -320,34 +436,4 @@ fn a_probe_that_succeeds_leaves_nothing_behind() {
     let access = check_output(&scene.recordings()).unwrap();
     assert_eq!((access.probed, access.will_create), (scene.root(), true));
     assert_eq!(names(&scene.root()), ["elsewhere".to_owned()].into());
-}
-
-#[test]
-fn an_unused_run_that_cannot_be_removed_completely_keeps_its_log() {
-    let scene = Scene::new();
-    let gate: Gate = Arc::new(|step, name| match step {
-        Step::RemoveFile if name == "runtime.jsonl" => Err(Errno::ACCESS.into()),
-        _ => Ok(()),
-    });
-    let mut run = RunDirectory::create_with(&scene.recordings(), start(), &gate).unwrap();
-    drop(run.create_log().unwrap());
-    run.save_settings(0, SETTINGS[0]).unwrap();
-    let nothing = <sha2::Sha256 as sha2::Digest>::digest(b"").into();
-    let error = run.remove_unused(Some(nothing)).unwrap_err();
-    assert!(
-        error.to_string().starts_with(&format!(
-            "Could not finish cleaning up {}: ",
-            scene.run().display()
-        )),
-        "{error}"
-    );
-    assert_eq!(names(&scene.run()), ["runtime.jsonl".to_owned()].into());
-
-    // Nothing is removed if the first removal fails already.
-    let mut run =
-        RunDirectory::create_with(&scene.recordings(), start() + Duration::from_secs(1), &gate)
-            .unwrap();
-    drop(run.create_log().unwrap());
-    let removal = run.remove_unused(Some(nothing)).unwrap();
-    assert!(matches!(removal, Removal::Kept(KeptReason::Failed(_))));
 }

@@ -2,6 +2,7 @@ use super::MAX_LINE_BYTES;
 use crate::{
     Event, EventBody, FrameLoss,
     queue::{Limits, LineQueue, Sink, Stop},
+    style::one_line,
 };
 use std::{fmt, fs::File, io, io::Write, sync::Arc, time::Duration};
 
@@ -24,6 +25,11 @@ const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// certain order between their events have to agree on it before they call. The
 /// event time is taken by the caller, so times of different threads can be
 /// slightly out of order.
+///
+/// A reader checks some of the order, see
+/// [`SessionEnd::Stopped`](super::SessionEnd::Stopped): an accepted request
+/// comes before every other event of its recording, and no event of an
+/// acquisition comes after the `recovery-restarting` that ends it.
 ///
 /// # Failures
 ///
@@ -105,8 +111,14 @@ pub enum LogFailure {
 impl fmt::Display for LogFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Write(error) => write!(f, "cannot write the session log: {error}"),
-            Self::Sync(error) => write!(f, "cannot sync the session log: {error}"),
+            Self::Write(error) => {
+                let error = error.to_string();
+                write!(f, "cannot write the session log: {}", one_line(&error))
+            }
+            Self::Sync(error) => {
+                let error = error.to_string();
+                write!(f, "cannot sync the session log: {}", one_line(&error))
+            }
             Self::TooSlow => f.write_str("the disk is too slow for the session log"),
             Self::Unfinished => f.write_str("the disk did not finish the session log in time"),
             Self::EventTooLarge => write!(
@@ -228,7 +240,8 @@ fn with_fewer_losses(event: &Event) -> Option<String> {
             return None;
         }
         let kept = summary.losses.len() / 2;
-        summary.losses_omitted += (summary.losses.len() - kept) as u64;
+        let removed = (summary.losses.len() - kept) as u64;
+        summary.losses_omitted = summary.losses_omitted.checked_add(removed)?;
         summary.losses.truncate(kept);
         let json = event.to_json();
         if json.len() < MAX_LINE_BYTES {

@@ -1,4 +1,10 @@
-use std::{fs, os::unix::fs::symlink, sync::atomic::Ordering};
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::{PermissionsExt as _, symlink},
+    sync::atomic::Ordering,
+};
+
+use rustix::process::geteuid;
 
 use super::*;
 
@@ -101,7 +107,7 @@ fn a_name_that_appears_in_the_last_moment_is_kept() {
             let failed = [
                 session.log.unwrap().is_err(),
                 session.settings[0].is_err(),
-                !matches!(session.finished, Some(Ok(_))),
+                !matches!(session.finished, Some(Ok(Ok(_)))),
             ];
             assert_eq!(failed.iter().filter(|failed| **failed).count(), 1, "{name}");
         }
@@ -128,9 +134,36 @@ fn a_run_directory_replaced_while_it_is_created_is_refused() {
             .contains("moved or replaced by another program"),
         "{error}"
     );
+    // The path of the new directory leads to the one of the other program now.
+    let OutputError::Run { retained, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(*retained, [Retained::Unknown]);
     assert_eq!(
         names(&scene.recordings()),
         ["moved".to_owned(), RUN.to_owned()].into(),
         "neither directory is removed"
     );
+}
+
+#[test]
+fn a_new_directory_that_cannot_be_examined_is_named() {
+    if geteuid().is_root() {
+        return;
+    }
+    let scene = Scene::new();
+    let recordings = scene.recordings();
+    let gate: Gate = Arc::new(move |step, name| {
+        if step == Step::OpenDirectory && name == RUN {
+            fs::set_permissions(&recordings, Permissions::from_mode(0o000))?;
+        }
+        Ok(())
+    });
+    let created = RunDirectory::create_with(&scene.recordings(), start(), &gate);
+    fs::set_permissions(scene.recordings(), Permissions::from_mode(0o755)).unwrap();
+    let Some(OutputError::Run { retained, .. }) = created.err() else {
+        panic!("the run directory cannot be opened");
+    };
+    assert_eq!(retained, [Retained::At(scene.run())]);
+    assert!(scene.run().is_dir());
 }

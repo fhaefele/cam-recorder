@@ -4,11 +4,7 @@ use super::{
     AcknowledgementOutput, ErrorType, FrameIdSource, FrameSource, FrameStatus, PerCamera,
     SegmentRef, StopReason,
 };
-use crate::{
-    DeviceNanos, Diagnostic, Event,
-    clock::seconds,
-    json::{Fields, nullable},
-};
+use crate::{DeviceNanos, Diagnostic, Event, clock::seconds, json::Fields};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, Error},
@@ -38,7 +34,6 @@ pub struct TransportCounters {
 /// A reading of the transport counters, at most once per second.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegrityCounters {
-    #[serde(deserialize_with = "nullable")]
     pub error: Option<String>,
     /// The keys of the counters without a value.
     pub unavailable: PerCamera<Vec<String>>,
@@ -53,7 +48,6 @@ pub struct IntegrityCounters {
 /// and reads back as unknown.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameTiming {
-    #[serde(deserialize_with = "nullable")]
     pub configured_rate_hz: Option<f64>,
     /// Over the last 64 frames, by the clock in `clock_source`.
     pub observed_rate_hz: Option<f64>,
@@ -67,11 +61,9 @@ pub struct FrameTiming {
     pub drift_ns: i64,
     /// Over the whole acquisition, despite the name.
     pub segment_rate_hz: Option<f64>,
-    #[serde(deserialize_with = "nullable")]
     pub interval_stddev_ns: Option<f64>,
     /// Intervals longer than the capture timeout.
     pub stall_count: u64,
-    #[serde(deserialize_with = "nullable")]
     pub drift_ppm: Option<f64>,
     pub sustained_drift: bool,
 }
@@ -169,16 +161,12 @@ pub struct TransportFault {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObservationFault {
     pub camera_id: String,
-    #[serde(deserialize_with = "nullable")]
     pub previous_frame_id: Option<u64>,
-    #[serde(deserialize_with = "nullable")]
     pub frame_id: Option<u64>,
     pub source: FrameSource,
     pub frame_id_source: FrameIdSource,
     pub status: FrameStatus,
-    #[serde(deserialize_with = "nullable")]
     pub error_code: Option<i64>,
-    #[serde(deserialize_with = "nullable")]
     pub error_description: Option<String>,
 }
 
@@ -222,7 +210,6 @@ impl TryFrom<Fields> for IntegrityFault {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AcquisitionStopped {
     /// `None` if the Frame Triggers could not be stopped for certain.
-    #[serde(deserialize_with = "nullable")]
     pub frame_triggers_stopped: Option<bool>,
     pub preallocated_image_bytes: u64,
     pub camera_timing: CameraTimings,
@@ -233,16 +220,11 @@ pub struct AcquisitionStopped {
     pub observed_counts: PerCamera<u64>,
     pub observation_losses: u64,
     pub outstanding_segments: u64,
-    #[serde(deserialize_with = "nullable")]
     pub transport_counters: Option<PerCamera<TransportCounters>>,
-    #[serde(deserialize_with = "nullable")]
     pub transport_counter_error: Option<String>,
     pub integrity_faults: Vec<Fault>,
-    #[serde(deserialize_with = "nullable")]
     pub preview_failure_message: Option<String>,
-    #[serde(deserialize_with = "nullable")]
     pub ready_frame_counts: Option<PerCamera<u64>>,
-    #[serde(deserialize_with = "nullable")]
     pub ready_frame_count_error: Option<String>,
     #[serde(flatten)]
     pub resources: ProcessResources,
@@ -279,7 +261,6 @@ pub struct PublicationMonitor {
 pub struct Stopped {
     pub acknowledgement_output: AcknowledgementOutput,
     /// `None` if they never started or could not be stopped for certain.
-    #[serde(deserialize_with = "nullable")]
     pub frame_triggers_stopped: Option<bool>,
     pub outstanding_segments: u64,
 }

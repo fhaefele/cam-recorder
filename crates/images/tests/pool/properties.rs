@@ -1,15 +1,19 @@
-use cam_recorder_images::{CameraPool, FilledSlot, ImageLease, ImagePool};
+use cam_recorder_images::{CameraPool, FilledSlot, Grant, ImageLease, ImagePool, PoolId};
 use cam_recorder_model::{
     CameraName::{self, Camera1, Camera2, Camera4},
     PixelFormat::{Mono8, Mono10, Mono12},
 };
 use proptest::prelude::*;
 
-use crate::synthetic::{allocate, assert_holds, connect, fill, layout};
+use crate::synthetic::{
+    Sent, allocate, assert_holds, connect, fill, layout, send_filled, send_grant,
+};
 
 #[derive(Clone, Debug)]
 enum Step {
     Grant,
+    /// Sends one of all grants so far to the camera process again.
+    RepeatGrant(usize),
     /// Fills a slot for some cameras and keeps the message.
     Fill(Vec<CameraName>),
     AbandonSlot,
@@ -25,6 +29,7 @@ fn step() -> impl Strategy<Value = Step> {
     let cameras = proptest::sample::subsequence(vec![Camera1, Camera2, Camera4], 0..=3);
     prop_oneof![
         8 => Just(Step::Grant),
+        3 => any::<usize>().prop_map(Step::RepeatGrant),
         8 => cameras.prop_map(Step::Fill),
         1 => Just(Step::AbandonSlot),
         9 => any::<usize>().prop_map(Step::Deliver),
@@ -53,9 +58,13 @@ fn new_pool(choice: usize) -> ImagePool {
 struct World {
     pool: ImagePool,
     camera_side: CameraPool,
+    /// Every grant ever issued. Each was sent once to its camera process.
+    grants: Vec<Sent<{ Grant::BYTES }>>,
     /// Every message ever made, and whether it may still be accepted.
-    messages: Vec<(u64, FilledSlot, bool)>,
-    /// Leases of all generations with the group they belong to.
+    messages: Vec<(u64, Sent<{ FilledSlot::BYTES }>, bool)>,
+    /// The pool of every group.
+    pools: Vec<PoolId>,
+    /// Leases of all pools with the group they belong to.
     leases: Vec<(u64, ImageLease)>,
     waiting: u32,
 }
@@ -67,9 +76,7 @@ impl World {
             .leases
             .iter()
             .map(|(group, _)| *group)
-            .filter(|&group| {
-                self.messages[group as usize].1.grant.generation == self.pool.generation()
-            })
+            .filter(|&group| self.pools[group as usize] == self.pool.id())
             .collect();
         groups.sort_unstable();
         groups.dedup();
@@ -80,11 +87,19 @@ impl World {
         match step {
             Step::Grant => match self.pool.grant() {
                 Some(grant) => {
-                    self.camera_side.add_grant(grant).unwrap();
+                    let grant = send_grant(grant);
+                    self.camera_side.add_grant(grant.receive()).unwrap();
+                    self.grants.push(grant);
                     self.waiting += 1;
                 }
                 None => prop_assert_eq!(self.pool.usage().free, 0),
             },
+            Step::RepeatGrant(_) if self.grants.is_empty() => {}
+            Step::RepeatGrant(pick) => {
+                let grant = self.grants[pick % self.grants.len()].receive();
+                let id = grant.id();
+                prop_assert!(self.camera_side.add_grant(grant).is_err(), "{}", id);
+            }
             Step::Fill(_) | Step::AbandonSlot if self.waiting == 0 => {
                 prop_assert!(self.camera_side.begin().is_err());
             }
@@ -92,14 +107,15 @@ impl World {
             Step::Fill(cameras) => {
                 let group = self.messages.len() as u64;
                 let filled = fill(&self.camera_side, group, &cameras);
-                self.messages.push((group, filled, true));
+                self.messages.push((group, send_filled(filled), true));
+                self.pools.push(self.pool.id());
                 self.waiting -= 1;
             }
             Step::Deliver(_) if self.messages.is_empty() => {}
             Step::Deliver(pick) => {
                 let pick = pick % self.messages.len();
                 let (group, message, open) = &mut self.messages[pick];
-                let lease = self.pool.accept(message.clone());
+                let lease = self.pool.accept(message.receive());
                 prop_assert_eq!(lease.is_ok(), *open);
                 *open = false;
                 self.leases.extend(lease.ok().map(|lease| (*group, lease)));
@@ -146,7 +162,9 @@ proptest! {
         let mut world = World {
             camera_side: connect(&pool),
             pool,
+            grants: Vec::new(),
             messages: Vec::new(),
+            pools: Vec::new(),
             leases: Vec::new(),
             waiting: 0,
         };

@@ -4,11 +4,7 @@ use super::{
     AcknowledgementPhase, AcknowledgementRoute, BoundaryStage, Capacity, ErrorType, RejectionLimit,
     RejectionReason, RequestSource, SegmentRef,
 };
-use crate::{
-    HostNanos,
-    clock::zero_is_none,
-    json::{explicit, nullable},
-};
+use crate::{HostNanos, clock::zero_is_none, json::explicit};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
@@ -78,9 +74,7 @@ struct RequestFields {
     #[serde(flatten)]
     capacity: Capacity,
     decision_timestamp_ns: HostNanos,
-    #[serde(deserialize_with = "nullable")]
     rejection_reason: Option<String>,
-    #[serde(deserialize_with = "nullable")]
     boundary_committed_ns: Option<HostNanos>,
     /// Empty for a rejected request.
     event_id: String,
@@ -169,11 +163,6 @@ impl TryFrom<RequestFields> for Request {
                     .boundary_committed_ns
                     .ok_or_else(|| required("boundary_committed_ns"))?,
             }
-        } else if fields
-            .rejection_reason
-            .is_none_or(|reason| reason.is_empty())
-        {
-            return Err("a rejected request needs rejection_reason".into());
         } else {
             Decision::Rejected {
                 reason: fields.decision.into(),
@@ -211,7 +200,6 @@ pub struct Acknowledgement {
     #[serde(flatten)]
     pub segment: SegmentRef,
     pub phase: AcknowledgementPhase,
-    #[serde(deserialize_with = "nullable")]
     pub failure: Option<String>,
     /// The failure was reported before.
     pub repeated_failure: bool,

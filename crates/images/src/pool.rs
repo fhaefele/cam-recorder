@@ -15,9 +15,11 @@ use cam_recorder_model::CameraName;
 
 use crate::{
     grant::{FilledSlot, Grant, InvalidMessage},
-    layout::{ImageShape, PAGE_BYTES, SlotLayout, TooLarge},
+    handover::{self, SendError},
+    layout::{ImageShape, PAGE_BYTES, Placement, SlotLayout, TooLarge},
     ledger::{Ledger, Usage},
-    mapping::{self, Mapping},
+    mapping::{self, Mapping, Side},
+    pool_id::PoolId,
     samples,
 };
 
@@ -26,23 +28,27 @@ use crate::{
 /// The memory belongs to the recorder, so accepted images outlive the camera
 /// process. The recorder decides about every slot and only reads images.
 ///
-/// Dropping the pool ends one generation. Leases keep their images, and the
-/// memory is freed after the last of them.
+/// Leases keep their images after the pool is dropped, and the memory is freed
+/// after the last of them.
 #[derive(Debug)]
 pub struct ImagePool {
-    shared: Arc<Shared>,
+    slots: Arc<Slots>,
+    ledger: Arc<SharedLedger>,
     pages: PageResidence,
 }
 
+/// The memory of one pool. It is freed with the last reference.
 #[derive(Debug)]
-struct Shared {
-    generation: u64,
-    slots: u32,
+struct Slots {
+    id: PoolId,
+    count: u32,
     layout: SlotLayout,
     memory: OwnedFd,
     mapping: Mapping,
-    ledger: Mutex<Ledger>,
 }
+
+#[derive(Debug)]
+struct SharedLedger(Mutex<Ledger>);
 
 /// Whether the system may move images out of memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,14 +68,12 @@ impl ImagePool {
     /// for more is refused at once, because the kernel would first end other
     /// programs to satisfy the request.
     ///
-    /// Every pool of this process has a generation of its own.
+    /// Every pool gets an identifier that no other pool has.
     pub fn allocate(
         layout: SlotLayout,
         slots: NonZeroU32,
         available_bytes: u64,
     ) -> Result<Self, AllocateError> {
-        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-
         let page_bytes = rustix::param::page_size();
         if page_bytes != PAGE_BYTES {
             return Err(AllocateError::PageSize(page_bytes));
@@ -86,41 +90,50 @@ impl ImagePool {
             bytes: bytes as u64,
             source,
         };
+        let id = PoolId::random().map_err(failed)?;
         let memory = mapping::create_memory(bytes).map_err(failed)?;
-        let mapping = Mapping::new(&memory, bytes).map_err(failed)?;
+        let mapping = Mapping::new(&memory, bytes, Side::Recorder).map_err(failed)?;
         let pages = match mapping.lock() {
             Ok(()) => PageResidence::Locked,
             Err(_) => PageResidence::Present,
         };
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
-            shared: Arc::new(Shared {
-                generation,
-                slots,
+            slots: Arc::new(Slots {
+                id,
+                count: slots,
                 layout,
                 memory,
                 mapping,
-                ledger: Mutex::new(Ledger::new(generation, slots)),
             }),
+            ledger: Arc::new(SharedLedger(Mutex::new(Ledger::new(id, slots)))),
             pages,
         })
     }
 
-    pub fn generation(&self) -> u64 {
-        self.shared.generation
+    pub fn id(&self) -> PoolId {
+        self.slots.id
     }
 
     pub fn slots(&self) -> u32 {
-        self.shared.slots
+        self.slots.count
     }
 
     pub fn layout(&self) -> &SlotLayout {
-        &self.shared.layout
+        &self.slots.layout
     }
 
-    /// The memory this pool occupies.
+    /// The size of all slots.
     pub fn bytes(&self) -> u64 {
-        u64::from(self.shared.slots) * self.shared.layout.slot_bytes() as u64
+        u64::from(self.slots.count) * self.slots.layout.slot_bytes() as u64
+    }
+
+    /// The part of the pool that is in memory now.
+    ///
+    /// It is less than [`Self::bytes`] only if the system has swapped pages out,
+    /// which it cannot do to a [locked](PageResidence::Locked) pool. Freeing the
+    /// pool makes this much memory available.
+    pub fn resident_bytes(&self) -> io::Result<u64> {
+        Ok(self.slots.mapping.resident_bytes()? as u64)
     }
 
     pub fn page_residence(&self) -> PageResidence {
@@ -128,66 +141,156 @@ impl ImagePool {
     }
 
     pub(crate) fn memory(&self) -> &OwnedFd {
-        &self.shared.memory
+        &self.slots.memory
+    }
+
+    /// Makes every earlier handover outdated and returns the number of the new
+    /// one.
+    pub(crate) fn start_handover(&self) -> Result<u64, SendError> {
+        let mut ledger = self.ledger.lock();
+        let number = ledger
+            .start_handover()
+            .map_err(|granted| SendError::SlotsGranted { granted })?;
+        handover::announce(&self.slots.memory, number)?;
+        Ok(number)
     }
 
     /// Lets the camera process fill one more slot, if one is free.
     ///
     /// The caller has to send the grant. `None` means that leases and earlier
     /// grants hold all slots.
+    #[must_use = "the slot stays granted, even if no camera process gets the grant"]
     pub fn grant(&self) -> Option<Grant> {
-        self.shared.ledger().grant()
+        self.ledger.lock().grant().map(Grant::new)
     }
 
-    /// Takes over a slot that the camera process says it has filled.
+    /// Takes over a slot that the camera process has filled.
     pub fn accept(&self, filled: FilledSlot) -> Result<ImageLease, InvalidMessage> {
-        let FilledSlot { grant, cameras } = filled;
-        if grant.generation == self.shared.generation {
+        let (grant, cameras) = filled.into_parts();
+        if grant.pool == self.slots.id {
             for &camera in &cameras {
-                if self.shared.layout.placement(camera).is_none() {
+                if self.slots.layout.placement(camera).is_none() {
                     return Err(InvalidMessage::UnknownCamera { camera, grant });
                 }
             }
         }
-        self.shared.ledger().retain(grant)?;
-        // Pairs with the fence before the camera process sends the message.
+        self.ledger.lock().retain(grant)?;
+        // Pairs with the fence before the camera process sends the message, if
+        // the channel uses atomic values.
         fence(Ordering::Acquire);
         Ok(ImageLease(Arc::new(RetainedSlot {
-            shared: Arc::clone(&self.shared),
-            slot: grant.slot,
+            slots: Arc::clone(&self.slots),
             cameras,
+            entry: LedgerEntry {
+                ledger: Arc::clone(&self.ledger),
+                slot: grant.slot,
+            },
         })))
     }
 
     /// Takes back all slots that the camera process holds.
     ///
-    /// Call this only after the process has ended, which waiting for it proves.
-    /// Until then it could still write to these slots after they were granted
-    /// again.
+    /// Call this only when the process can no longer write to the slots:
+    ///
+    /// - after it has ended, which waiting for it proves, or
+    /// - after it has confirmed that it dropped its
+    ///   [`CameraPool`](crate::CameraPool). It may continue to run and get this
+    ///   pool or another one.
+    ///
+    /// Before that it could still write to slots that were granted again.
+    /// Children that it forked do not have the slots.
+    ///
+    /// First [accept](Self::accept) every message that the process sent before
+    /// its end or its confirmation. Those groups are complete, but after this
+    /// call their messages are refused.
+    ///
+    /// To use this pool again, grant no slot until [`send_to`](Self::send_to) has
+    /// returned.
     pub fn reclaim_granted(&self) {
-        self.shared.ledger().reclaim_granted();
+        self.ledger.lock().reclaim_granted();
     }
 
     pub fn usage(&self) -> Usage {
-        self.shared.ledger().usage()
+        self.ledger.lock().usage()
     }
 
-    /// Frees the memory now, or returns the pool if leases still use it.
+    /// Frees the memory now, or returns the unchanged pool if that fails.
     ///
-    /// The system has the memory back once the camera process has dropped its
-    /// side too.
-    pub fn free(self) -> Result<(), Self> {
-        let Self { shared, pages } = self;
-        Arc::try_unwrap(shared)
-            .map(drop)
-            .map_err(|shared| Self { shared, pages })
+    /// Leases prevent it until [`Self::usage`] shows no retained slot. The system
+    /// has the memory back once the camera process has dropped its side too. A
+    /// handover that nobody read also holds the memory until its socket is
+    /// closed, so close the sockets of ended camera processes first. A pool that
+    /// is dropped instead does not report a failure.
+    pub fn free(self) -> Result<(), FreeError> {
+        let Self {
+            slots,
+            ledger,
+            pages,
+        } = self;
+        let pool = |slots| Self {
+            slots,
+            ledger,
+            pages,
+        };
+        let slots = match Arc::try_unwrap(slots) {
+            Ok(slots) => slots,
+            Err(slots) => return Err(FreeError::ImagesInUse(pool(slots))),
+        };
+        let Slots {
+            id,
+            count,
+            layout,
+            memory,
+            mapping,
+        } = slots;
+        mapping
+            .unmap()
+            .map_err(|(mapping, source)| FreeError::System {
+                pool: pool(Arc::new(Slots {
+                    id,
+                    count,
+                    layout,
+                    memory,
+                    mapping,
+                })),
+                source,
+            })
     }
 }
 
-impl Shared {
-    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+/// The memory of a pool is still in use. The pool works as before.
+#[derive(Debug)]
+pub enum FreeError {
+    /// Leases keep images of the pool.
+    ImagesInUse(ImagePool),
+    /// The system did not take the memory back.
+    System { pool: ImagePool, source: io::Error },
+}
+
+impl fmt::Display for FreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImagesInUse(_) => f.write_str("images of the pool are still in use"),
+            Self::System { pool, .. } => {
+                write!(f, "cannot free {} B of image memory", pool.bytes())
+            }
+        }
+    }
+}
+
+impl Error for FreeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ImagesInUse(_) => None,
+            Self::System { source, .. } => Some(source),
+        }
+    }
+}
+
+impl SharedLedger {
+    fn lock(&self) -> MutexGuard<'_, Ledger> {
         // Every change of the ledger is complete before anything can panic.
-        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -198,42 +301,97 @@ impl Shared {
 #[derive(Clone, Debug)]
 pub struct ImageLease(Arc<RetainedSlot>);
 
-#[derive(Debug)]
 struct RetainedSlot {
-    shared: Arc<Shared>,
-    slot: u32,
+    slots: Arc<Slots>,
     cameras: BTreeSet<CameraName>,
+    /// Dropped last, so that a slot counts as retained for as long as the
+    /// memory is in use.
+    entry: LedgerEntry,
 }
 
-impl Drop for RetainedSlot {
+/// Returns the slot to the ledger when it is dropped.
+#[derive(Debug)]
+struct LedgerEntry {
+    ledger: Arc<SharedLedger>,
+    slot: u32,
+}
+
+impl Drop for LedgerEntry {
     fn drop(&mut self) {
-        self.shared.ledger().release(self.slot);
+        self.ledger.lock().release(self.slot);
+    }
+}
+
+impl fmt::Debug for RetainedSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedSlot")
+            .field("pool", &self.slots.id)
+            .field("slot", &self.entry.slot)
+            .field("cameras", &self.cameras)
+            .finish()
+    }
+}
+
+impl RetainedSlot {
+    /// Where the image of a camera is, or `None` if the group has none.
+    fn placement(&self, camera: CameraName) -> Option<Placement> {
+        self.cameras
+            .contains(&camera)
+            .then(|| self.slots.layout.placement(camera))?
+    }
+
+    fn image(&self, placement: Placement) -> Image<'_> {
+        let range = self.slots.layout.image_range(self.entry.slot, placement);
+        Image {
+            shape: placement.shape,
+            words: self.slots.mapping.words(range),
+        }
     }
 }
 
 impl ImageLease {
     /// The image of a camera, or `None` if the group has none.
     pub fn image(&self, camera: CameraName) -> Option<Image<'_>> {
-        let RetainedSlot {
-            shared,
-            slot,
-            cameras,
-        } = &*self.0;
-        if !cameras.contains(&camera) {
-            return None;
-        }
-        let placement = shared.layout.placement(camera)?;
-        Some(Image {
-            shape: placement.shape,
-            words: shared
-                .mapping
-                .words(shared.layout.image_range(*slot, placement)),
+        Some(self.0.image(self.0.placement(camera)?))
+    }
+
+    /// A handle for the image of one camera, or `None` if the group has none.
+    pub fn camera_image(&self, camera: CameraName) -> Option<CameraImage> {
+        Some(CameraImage {
+            camera,
+            placement: self.0.placement(camera)?,
+            slot: Arc::clone(&self.0),
         })
     }
 
     /// The cameras whose image is present.
     pub fn cameras(&self) -> &BTreeSet<CameraName> {
         &self.0.cameras
+    }
+}
+
+/// Keeps the image of one camera.
+///
+/// It keeps the whole group in memory, as every [`ImageLease`] does. The slot
+/// becomes free when all leases and handles of the group are dropped.
+#[derive(Clone, Debug)]
+pub struct CameraImage {
+    camera: CameraName,
+    placement: Placement,
+    slot: Arc<RetainedSlot>,
+}
+
+impl CameraImage {
+    pub fn camera(&self) -> CameraName {
+        self.camera
+    }
+
+    pub fn shape(&self) -> ImageShape {
+        self.placement.shape
+    }
+
+    pub fn image(&self) -> Image<'_> {
+        self.slot.image(self.placement)
     }
 }
 

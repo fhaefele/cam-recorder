@@ -302,6 +302,22 @@ fn thousands_of_losses_fit_into_one_readable_line() {
 }
 
 #[test]
+fn reducing_losses_cannot_wrap_the_omitted_count() {
+    let log = SessionLog::start(tempfile::tempfile().unwrap()).unwrap();
+    let mut large = event("frame-loss");
+    let EventBody::FrameLoss(FrameLoss::SegmentSummary(summary)) = &mut large.body else {
+        unreachable!()
+    };
+    summary.valid = false;
+    summary.losses_omitted = u64::MAX;
+    summary.losses = vec!["x".repeat(1024 * 1024)];
+    assert!(matches!(log.append(&large), Err(LogFailure::EventTooLarge)));
+    let report = log.close(LONG);
+    assert_eq!((report.written, report.lost), (0, 1));
+    assert!(!report.synced);
+}
+
+#[test]
 fn an_event_that_fits_no_line_ends_the_log() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("runtime.jsonl");
@@ -325,7 +341,7 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
     let extended = event("preview-failure")
         .to_json()
         .replace("\"message\"", "\"operator\":\"syn\",\"message\"");
-    let later = session.replace("\"event_version\":2", "\"event_version\":3");
+    let later = extended.replace("\"event_version\":2", "\"event_version\":3");
     let unpaired = extended.replace("syn", "\\udcff");
     let log = [
         session.as_bytes(),
@@ -367,7 +383,10 @@ fn damaged_and_unknown_lines_do_not_hide_the_others() {
         &entries[10].content,
         Err(LineProblem::UnsupportedVersion(Some(version))) if version == 3
     ));
-    assert!(matches!(reader.session_end(), SessionEnd::Stopped(_)));
+    assert_eq!(
+        reader.session_end(),
+        SessionEnd::Unknown(UnknownEnd::Unreadable { line: 2 })
+    );
     // Only a decoded event can be shown again.
     let shown: Vec<_> = entries
         .into_iter()
@@ -407,6 +426,35 @@ fn a_log_of_another_version_is_refused_with_its_version() {
 }
 
 #[test]
+fn a_damaged_first_line_does_not_hide_the_session() {
+    let count = SESSION.lines().count();
+    let first = &SESSION[..SESSION.find('\n').unwrap() + 1];
+    let version = "\"event_version\":2";
+    for damaged in [
+        "{\"event\":null}\n".into(),
+        "{\"event\":null}\n{\"event\":7,\"event_version\":1}\n".into(),
+        first.replace(version, "\"event_version\":3"),
+        first.replace(version, "\"event_version\":\"2\""),
+        first.replace(version, "\"event-version\":2"),
+        // Two damaged versions that are not the same are no other version.
+        [
+            first.replace(version, "\"event_version\":3"),
+            first.replace(version, "\"event_version\":null"),
+        ]
+        .concat(),
+    ] {
+        let log = [&*damaged, SESSION].concat();
+        let entries: Vec<_> = LogReader::new(log.as_bytes()).collect();
+        let unreadable = damaged.lines().count();
+        assert_eq!(entries.len(), unreadable + count, "{damaged}");
+        let (before, session) = entries.split_at(unreadable);
+        assert!(before.iter().all(|entry| entry.content.is_err()));
+        assert!(session.iter().all(|entry| entry.content.is_ok()));
+        assert!(matches!(end_of(log), SessionEnd::Unknown(_)));
+    }
+}
+
+#[test]
 fn only_a_final_shutdown_event_proves_the_outcome() {
     let without_last = &SESSION[..SESSION.trim_end().rfind('\n').unwrap() + 1];
     let last = &SESSION[without_last.len()..];
@@ -432,10 +480,6 @@ fn only_a_final_shutdown_event_proves_the_outcome() {
     let rest = &SESSION[first.len()..];
     assert_eq!(end_of(rest), unknown(UnknownEnd::NoStart));
     assert_eq!(
-        end_of([&first[1..], rest].concat()),
-        unknown(UnknownEnd::NoStart)
-    );
-    assert_eq!(
         end_of([without_last, SESSION].concat()),
         unknown(UnknownEnd::SeveralStarts)
     );
@@ -445,6 +489,133 @@ fn only_a_final_shutdown_event_proves_the_outcome() {
             unknown(UnknownEnd::LinesAfterShutdown)
         );
     }
+}
+
+/// Lines that this version cannot read, each made from an intact one.
+fn unreadable(line: &str) -> [String; 6] {
+    [
+        // A torn line, also with the next one behind it.
+        line[1..].into(),
+        format!("{{\"event\":\"req{line}"),
+        // One damaged character within the name of the event.
+        line.replacen("\",\"event_version\"", "!,\"event_version\"", 1),
+        line.replacen("\"event_version\":2", "\"event_version\":3", 1),
+        // The facts of the event are not complete.
+        line.replacen('}', ",\"details_omitted\":true}", 1),
+        "x".repeat(1024 * 1024) + "\n",
+    ]
+}
+
+#[test]
+fn an_unreadable_line_makes_the_outcome_unknown_wherever_it_is() {
+    let line = |number: usize| SESSION.lines().nth(number - 1).unwrap().to_owned() + "\n";
+    let count = SESSION.lines().count();
+    let lifecycle = line(8);
+    assert!(lifecycle.contains("lifecycle"));
+    let read = |log: String| {
+        let mut reader = LogReader::new(log.as_bytes());
+        let decoded = reader
+            .by_ref()
+            .filter_map(|entry| entry.content.ok()?.into_event())
+            .count();
+        (decoded, reader.session_end())
+    };
+    let unreadable_line = |line| SessionEnd::Unknown(UnknownEnd::Unreadable { line });
+
+    for damaged in unreadable(&lifecycle) {
+        // The other events are decoded in every case.
+        let before = [&*damaged, SESSION].concat();
+        assert_eq!(read(before), (count, unreadable_line(1)), "{damaged:.80}");
+        let inside = SESSION.replacen(&lifecycle, &damaged, 1);
+        assert_eq!(read(inside), (count - 1, unreadable_line(8)));
+        let after = [SESSION, &damaged].concat();
+        let end = SessionEnd::Unknown(UnknownEnd::LinesAfterShutdown);
+        assert_eq!(read(after), (count, end));
+    }
+    // Both ends of the session, and the start of a second one.
+    let without_last = &SESSION[..SESSION.len() - line(count).len()];
+    for damaged in unreadable(&line(1)) {
+        let session = SESSION.replacen(&line(1), &damaged, 1);
+        assert_eq!(end_of(&session), unreadable_line(1));
+        let second = [without_last, &session].concat();
+        assert_eq!(end_of(second), unreadable_line(count as u64));
+    }
+    for damaged in unreadable(&line(count)) {
+        let session = [without_last, &damaged].concat();
+        assert_eq!(end_of(session), unreadable_line(count as u64));
+    }
+    let reason = UnknownEnd::Unreadable { line: 8 }.to_string();
+    assert_eq!(reason, "line 8 of the log cannot be read");
+}
+
+#[test]
+fn a_line_with_a_repeated_key_is_damaged() {
+    for (key, value) in [
+        ("\"saved_valid\":", "7"),
+        ("\"event_version\":", "1"),
+        ("\"event\":", "\"lifecycle\""),
+        // The same value twice was not written by a recorder either.
+        ("\"rejected\":", "2"),
+    ] {
+        let last = SESSION.lines().last().unwrap();
+        let repeated = last.replacen(key, &format!("{key}{value},{key}"), 1);
+        assert_ne!(repeated, last);
+        let log = SESSION.replace(last, &repeated);
+        let entry = LogReader::new(log.as_bytes()).last().unwrap();
+        assert!(
+            matches!(entry.content, Err(LineProblem::Malformed(_))),
+            "{entry:?}"
+        );
+        let line = SESSION.lines().count() as u64;
+        assert_eq!(
+            end_of(log),
+            SessionEnd::Unknown(UnknownEnd::Unreadable { line })
+        );
+    }
+}
+
+#[test]
+fn no_problem_of_a_log_can_control_the_terminal() {
+    let hostile = || io::Error::other("disk\n\x1b[2J\u{9b}2J");
+    let escaped = r"disk\n\u{1b}[2J\u{9b}2J";
+    for (problem, expected) in [
+        (
+            LineProblem::Read(hostile()).to_string(),
+            format!("cannot read the log: {escaped}"),
+        ),
+        (
+            LogFailure::Write(hostile().into()).to_string(),
+            format!("cannot write the session log: {escaped}"),
+        ),
+        (
+            LogFailure::Sync(hostile().into()).to_string(),
+            format!("cannot sync the session log: {escaped}"),
+        ),
+    ] {
+        assert_eq!(problem, expected);
+    }
+    let repeated = "{\"a\\n\u{9b}2J\":1,\"a\\n\u{9b}2J\":2}\n";
+    let entry = LogReader::new(repeated.as_bytes()).next().unwrap();
+    let problem = entry.content.unwrap_err().to_string();
+    assert!(problem.contains(r"a\n\u{9b}2J"), "{problem}");
+}
+
+#[test]
+fn an_old_log_with_a_damaged_first_line_is_recognised() {
+    let old = SESSION.replace("\"event_version\":2", "\"event_version\":1");
+    let log = old.replacen("\"event_version\":1,", "", 1);
+    let mut reader = LogReader::new(log.as_bytes());
+    assert_eq!(reader.by_ref().count(), 2);
+    assert_eq!(
+        reader.session_end(),
+        SessionEnd::Unknown(UnknownEnd::NotRead)
+    );
+}
+
+#[test]
+fn an_event_of_a_later_version_does_not_make_the_outcome_unknown() {
+    let log = SESSION.replacen("\"lifecycle\"", "\"lens-changed\"", 1);
+    assert!(matches!(end_of(log), SessionEnd::Stopped(_)));
 }
 
 #[test]
@@ -470,7 +641,7 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         Err(LineProblem::TooLong { limit }) if limit == limits.line_bytes
     ));
     assert!(entries[2].content.is_ok());
-    assert!(matches!(end, SessionEnd::Stopped(_)));
+    assert_eq!(end, SessionEnd::Unknown(UnknownEnd::Unreadable { line: 2 }));
 
     let (entries, end) = read(&"x".repeat(1000));
     assert_eq!(entries.len(), 1);
@@ -497,6 +668,27 @@ fn long_lines_are_skipped_and_long_logs_are_cut() {
         reader.session_end(),
         SessionEnd::Unknown(UnknownEnd::NoShutdown)
     );
+}
+
+#[test]
+fn a_reader_takes_at_most_one_byte_more_than_allowed() {
+    // The line is too long, the log is too long, or both.
+    for (line_bytes, total_bytes) in [(1, 3), (4, 3), (3, 3), (0, 0), (1, 9)] {
+        let mut input = &b"123456789\nnext\n"[..];
+        let limits = ReadLimits {
+            line_bytes,
+            total_bytes,
+        };
+        let content = LogReader::with_limits(&mut input, limits)
+            .next()
+            .unwrap()
+            .content;
+        assert!(
+            matches!(content, Err(LineProblem::LogTooLong { limit }) if limit == total_bytes),
+            "{content:?}"
+        );
+        assert_eq!(15 - input.len() as u64, total_bytes + 1);
+    }
 }
 
 proptest! {
