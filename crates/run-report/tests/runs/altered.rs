@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 /// Facts that no other line and no file repeats, or only at another time. Damage
 /// of them can go unnoticed, and none of them says whether a recording is valid.
-const TOLD_ONCE: [&str; 33] = [
+const TOLD_ONCE: [&str; 29] = [
     "monotonic_ns",
     // About the computer and the run.
     "run_id",
@@ -26,11 +26,9 @@ const TOLD_ONCE: [&str; 33] = [
     "outstanding_segments",
     "configuration_revision",
     // Of a request that was not accepted.
-    "source",
     "detected_ns",
     "configured_input",
     "decision_timestamp_ns",
-    "decision",
     // Only the second line about an acknowledgement has them.
     "low_started_ns",
     "low_completed_ns",
@@ -47,8 +45,6 @@ const TOLD_ONCE: [&str; 33] = [
     "receive_rate_hz",
     "segment_rate_hz",
     "interval_stddev_ns",
-    "nonmonotonic_timestamps",
-    "acknowledgement_route_startup",
 ];
 
 #[derive(Clone, Copy, Debug)]
