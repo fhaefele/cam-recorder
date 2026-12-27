@@ -73,6 +73,23 @@ fn an_interrupted_save_leaves_a_complete_file() {
         let session = SessionFile::read(&path).unwrap().session().tuned_values();
         assert!([0.0, 1.5, 2.5].contains(&session.cameras[&Camera2].gain_db));
     }
+    // What stays behind has the name in the documentation and disturbs no later save.
+    let left: Vec<String> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "session.toml")
+        .collect();
+    for name in &left {
+        let random = name.strip_prefix(".session.toml.").unwrap();
+        assert_eq!(random.strip_suffix(".tmp").unwrap().len(), 6, "{name}");
+    }
+    let file = SessionFile::read(&path).unwrap();
+    let applied = applied(file.session(), |values| values.frame_rate_hz = 50.0);
+    file.save(&applied, SystemTime::now()).unwrap();
+    assert_eq!(
+        fs::read_dir(directory.path()).unwrap().count(),
+        left.len() + 1
+    );
     full_disk();
 }
 

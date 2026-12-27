@@ -1,20 +1,17 @@
 use std::{
     error::Error,
     fmt,
-    fs::{self, File, Metadata, Permissions},
-    io::{self, Read as _, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown},
+    fs::{self, File},
+    io::{self, Read as _, Seek as _, Write as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use cam_recorder_config::{AppliedSession, LoadError};
+use cam_recorder_config::{AppliedSession, ConfigError, DeclaredSession, LoadedSession};
 use rustix::fs::{Access, OFlags, access};
 
-use crate::{SessionFile, edit};
-
-/// The extended attribute in which Linux keeps the rights of further users.
-const ACCESS_LIST: &str = "system.posix_acl_access";
+use crate::{SessionFile, edit, rights::Rights};
 
 /// The file has the applied settings.
 #[derive(Debug)]
@@ -41,13 +38,16 @@ pub enum SaveProblem {
     Changed,
     /// The file must not be written, although its directory would allow to replace it.
     ReadOnly,
-    /// A new file could not have the owner, the group or the rights of this one.
+    /// A new file could not have the owner, the group, the rights or the extended
+    /// attributes of this one.
     Rights(io::Error),
     Read(io::Error),
     /// Often a full disk or a directory without the right to write.
     Write(io::Error),
-    /// The new file could not be read as a session.
-    Unreadable(LoadError),
+    /// The new file was written, but could not be read again.
+    ReadAgain(io::Error),
+    /// The new file has a mistake.
+    Unreadable(ConfigError),
     /// The new file would not give the applied settings.
     Differs,
 }
@@ -64,11 +64,12 @@ impl fmt::Display for SaveError {
             SaveProblem::Rights(error) => {
                 write!(
                     f,
-                    "a new file cannot have the same owner and rights: {error}"
+                    "a new file cannot have the same owner, rights and attributes: {error}"
                 )
             }
             SaveProblem::Read(error) => error.fmt(f),
             SaveProblem::Write(error) => write!(f, "cannot write a new file: {error}"),
+            SaveProblem::ReadAgain(error) => write!(f, "cannot read the new file again: {error}"),
             SaveProblem::Unreadable(error) => write!(f, "the new file has a mistake: {error}"),
             SaveProblem::Differs => f.write_str("the new file would not give the applied settings"),
         }
@@ -107,13 +108,14 @@ impl SessionFile {
         before_replacing: impl FnOnce(),
     ) -> Result<Saved, SaveProblem> {
         let path = self.path();
-        let (old, metadata) = self.unchanged()?;
+        let old = self.unchanged()?;
         if self.session().canonical_json() == applied.canonical_json() {
             return Ok(Saved {
                 file: self.clone(),
                 not_synced: None,
             });
         }
+        let rights = self.writable(&old)?;
         // A session file is UTF-8, or it could not have been read.
         let source = String::from_utf8_lossy(&self.loaded.source);
         let text = edit::updated(&source, self.session(), applied, at);
@@ -125,44 +127,46 @@ impl SessionFile {
             .suffix(".tmp")
             .tempfile_in(directory)
             .map_err(SaveProblem::Write)?;
-        copy_rights(&old, &metadata, new.as_file()).map_err(SaveProblem::Rights)?;
+        rights.give_to(new.as_file()).map_err(SaveProblem::Rights)?;
         new.write_all(text.as_bytes())
             .and_then(|()| new.as_file().sync_all())
             .map_err(SaveProblem::Write)?;
-
-        // A file next to the old one finds the same recording directory.
-        let mut loaded = cam_recorder_config::load(new.path()).map_err(SaveProblem::Unreadable)?;
-        if loaded.source != text.as_bytes()
-            || loaded.session.canonical_json() != applied.canonical_json()
-        {
+        let written = read_again(new.as_file_mut())?;
+        // The session keeps the recording directory that it found at the start, also if
+        // a link leads to another one now.
+        let session = DeclaredSession::parse(&written)
+            .and_then(|declared| declared.with_directory(self.session().directory()))
+            .map_err(SaveProblem::Unreadable)?;
+        if written != text.as_bytes() || session.canonical_json() != applied.canonical_json() {
             return Err(SaveProblem::Differs);
         }
-        loaded.path = path.to_owned();
 
         before_replacing();
-        let (_, now) = self.unchanged()?;
-        let rights = |file: &Metadata| (file.uid(), file.gid(), file.mode());
-        if rights(&now) != rights(&metadata) {
+        if self.writable(&self.unchanged()?)? != rights {
             return Err(SaveProblem::Changed);
         }
         new.persist(path)
             .map_err(|error| SaveProblem::Write(error.error))?;
         let synced = File::open(directory).and_then(|directory| directory.sync_all());
+        let loaded = LoadedSession {
+            path: path.to_owned(),
+            source: written,
+            session,
+        };
         Ok(Saved {
-            file: loaded.into(),
+            file: Self {
+                loaded,
+                opened: self.opened.clone(),
+            },
             not_synced: synced.err(),
         })
     }
 
-    /// Opens the file if it still has the content that was read and may be written.
-    fn unchanged(&self) -> Result<(File, Metadata), SaveProblem> {
+    /// Opens the file if it still has the content that was read.
+    fn unchanged(&self) -> Result<File, SaveProblem> {
         let path = self.path();
-        let failed = |error: io::Error| match error.kind() {
-            io::ErrorKind::NotFound => SaveProblem::Gone,
-            _ => SaveProblem::Read(error),
-        };
         // A directory that became a link leads to another file.
-        if fs::canonicalize(path).map_err(failed)? != path {
+        if fs::canonicalize(path).map_err(unreadable)? != path {
             return Err(SaveProblem::Changed);
         }
         // Opening a pipe would wait for its writer.
@@ -171,8 +175,8 @@ impl SessionFile {
             .read(true)
             .custom_flags(flags as i32)
             .open(path)
-            .map_err(failed)?;
-        let metadata = file.metadata().map_err(failed)?;
+            .map_err(unreadable)?;
+        let metadata = file.metadata().map_err(unreadable)?;
         if !metadata.is_file() || metadata.len() != self.loaded.source.len() as u64 {
             return Err(SaveProblem::Changed);
         }
@@ -180,48 +184,37 @@ impl SessionFile {
         (&file)
             .take(self.loaded.source.len() as u64 + 1)
             .read_to_end(&mut content)
-            .map_err(failed)?;
-        if content != self.loaded.source {
+            .map_err(unreadable)?;
+        if content == self.loaded.source {
+            Ok(file)
+        } else {
             Err(SaveProblem::Changed)
-        } else if metadata.mode() & 0o222 == 0 || access(path, Access::WRITE_OK).is_err() {
+        }
+    }
+
+    /// The rights of the file if it may be written.
+    fn writable(&self, file: &File) -> Result<Rights, SaveProblem> {
+        let rights = Rights::of(file).map_err(unreadable)?;
+        if rights.is_read_only() || access(self.path(), Access::WRITE_OK).is_err() {
             Err(SaveProblem::ReadOnly)
         } else {
-            Ok((file, metadata))
+            Ok(rights)
         }
     }
 }
 
-/// Gives the new file the owner, group and rights of the old one.
-fn copy_rights(old: &File, metadata: &Metadata, new: &File) -> io::Result<()> {
-    let created = new.metadata()?;
-    if (created.uid(), created.gid()) != (metadata.uid(), metadata.gid()) {
-        fchown(new, Some(metadata.uid()), Some(metadata.gid()))?;
+fn unreadable(error: io::Error) -> SaveProblem {
+    match error.kind() {
+        io::ErrorKind::NotFound => SaveProblem::Gone,
+        _ => SaveProblem::Read(error),
     }
-    // Setting the mode last also corrects what a default of the directory gave.
-    copy_access_list(old, new)?;
-    new.set_permissions(Permissions::from_mode(metadata.mode() & 0o7777))
 }
 
-/// Copies the rights of further users, or takes away those that the directory gave.
-fn copy_access_list(old: &File, new: &File) -> io::Result<()> {
-    use rustix::{
-        fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr},
-        io::Errno,
-    };
-    let mut list = vec![0; 64 * 1024];
-    match fgetxattr(old, ACCESS_LIST, &mut list) {
-        Ok(length) => Ok(fsetxattr(
-            new,
-            ACCESS_LIST,
-            &list[..length],
-            XattrFlags::empty(),
-        )?),
-        Err(Errno::NODATA) => match fremovexattr(new, ACCESS_LIST) {
-            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => Ok(()),
-            Err(error) => Err(error.into()),
-        },
-        // The file system has no such lists.
-        Err(Errno::NOTSUP) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+/// The content of the new file as the system gives it back.
+pub(crate) fn read_again(file: &mut File) -> Result<Vec<u8>, SaveProblem> {
+    let mut content = Vec::new();
+    file.rewind()
+        .and_then(|()| file.read_to_end(&mut content))
+        .map_err(SaveProblem::ReadAgain)?;
+    Ok(content)
 }
