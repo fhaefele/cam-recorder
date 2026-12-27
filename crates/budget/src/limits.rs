@@ -3,7 +3,7 @@
 use rustix::process;
 use std::{
     fs, io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 /// Check task limits for this user and the service that runs the recorder.
@@ -19,8 +19,7 @@ pub fn require_free_tasks(needed: u64) -> io::Result<()> {
             .ok_or(io::ErrorKind::InvalidData)?;
         require_tasks(needed, limit, number(tasks)?, "process limit")?;
     }
-    let groups = fs::read_to_string("/proc/thread-self/cgroup")?;
-    check_groups(&groups, Path::new("/sys/fs/cgroup"), needed)
+    check_groups(&Groups::read()?, needed)
 }
 
 fn number(text: &str) -> io::Result<u64> {
@@ -38,8 +37,8 @@ fn require_tasks(needed: u64, limit: u64, used: u64, resource: &str) -> io::Resu
     Ok(())
 }
 
-fn check_groups(groups: &str, root: &Path, needed: u64) -> io::Result<()> {
-    visit_groups(groups, root, "pids", |directory, _| {
+fn check_groups(groups: &Groups, needed: u64) -> io::Result<()> {
+    groups.visit("pids", |directory, _| {
         if let Some((limit, used)) = usage(directory, "pids.max", "pids.current")? {
             require_tasks(needed, limit, used, "cgroup task limit")?;
         }
@@ -50,8 +49,7 @@ fn check_groups(groups: &str, root: &Path, needed: u64) -> io::Result<()> {
 /// Host availability, service allowance and free address space each bound
 /// the same allocation. Their current usage has already been deducted.
 pub(crate) fn recording_memory(host: u64) -> io::Result<u64> {
-    let groups = fs::read_to_string("/proc/thread-self/cgroup")?;
-    memory_after_limits(host, address_space()?, &groups, Path::new("/sys/fs/cgroup"))
+    memory_after_limits(host, address_space()?, &Groups::read()?)
 }
 
 /// Remaining virtual address space, or None without a process limit.
@@ -74,14 +72,9 @@ fn remaining_address_space(limit: u64, status: &str) -> io::Result<u64> {
     Ok(limit.saturating_sub(used))
 }
 
-fn memory_after_limits(
-    host: u64,
-    address: Option<u64>,
-    groups: &str,
-    root: &Path,
-) -> io::Result<u64> {
+fn memory_after_limits(host: u64, address: Option<u64>, groups: &Groups) -> io::Result<u64> {
     let mut least = host.min(address.unwrap_or(u64::MAX));
-    visit_groups(groups, root, "memory", |directory, unified| {
+    groups.visit("memory", |directory, unified| {
         let limits: &[(&str, &str)] = if unified {
             &[
                 ("memory.max", "memory.current"),
@@ -115,103 +108,238 @@ fn usage(directory: &Path, limit: &str, current: &str) -> io::Result<Option<(u64
     Ok(Some((limit, used)))
 }
 
-/// A service may have no limit but be in a slice with little room left.
-fn visit_groups(
-    groups: &str,
-    root: &Path,
-    name: &str,
-    mut visit: impl FnMut(&Path, bool) -> io::Result<()>,
-) -> io::Result<()> {
-    if groups.is_empty() {
-        return Err(io::ErrorKind::InvalidData.into());
+/// Membership and mounts must refer to the same namespaces.
+struct Groups {
+    membership: String,
+    mounts: Vec<u8>,
+}
+
+impl Groups {
+    fn read() -> io::Result<Self> {
+        Ok(Self {
+            membership: fs::read_to_string("/proc/thread-self/cgroup")?,
+            mounts: fs::read("/proc/thread-self/mountinfo")?,
+        })
     }
-    // On a hybrid system a controller assigned to v1 cannot also be
-    // active in v2. Its service directory may exist only on the v1 mount.
-    let controls = |list: &str| list.split(',').any(|controller| controller == name);
-    let legacy = groups
-        .lines()
-        .any(|line| line.split(':').nth(1).is_some_and(controls));
-    for line in groups.lines() {
-        let mut fields = line.splitn(3, ':');
-        let id = fields.next();
-        let controllers = fields.next().ok_or(io::ErrorKind::InvalidData)?;
-        let unified = id == Some("0") && controllers.is_empty();
-        let base = if unified && !legacy {
-            root.to_owned()
-        } else if controls(controllers) {
-            root.join(name)
-        } else {
-            continue;
-        };
-        let path = fields
-            .next()
-            .and_then(|path| path.strip_prefix('/'))
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let path = Path::new(path);
-        if !path
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
+
+    /// The service may have no limit but be in a slice with little room left.
+    fn visit(
+        &self,
+        name: &str,
+        mut visit: impl FnMut(&Path, bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.membership.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        for group in path.ancestors() {
-            visit(&base.join(group), unified)?;
+        let mut group = None;
+        for line in self.membership.lines() {
+            let mut fields = line.splitn(3, ':');
+            let id = fields.next();
+            let controllers = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+            let path = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+            // A controller assigned to v1 cannot also be active in v2.
+            if controllers.split(',').any(|controller| controller == name) {
+                group = Some((path, false));
+                break;
+            }
+            if id == Some("0") && controllers.is_empty() {
+                group = Some((path, true));
+            }
         }
+        let Some((path, unified)) = group else {
+            return Ok(());
+        };
+        let path = Path::new(path);
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (base, relative) = self.mount(path, name, unified)?;
+        for ancestor in relative.ancestors() {
+            visit(&base.join(ancestor), unified)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// The mount can expose a subtree of the hierarchy. Prefer the view
+    /// that also exposes the most ancestors if there are several mounts.
+    fn mount<'a>(
+        &self,
+        path: &'a Path,
+        name: &str,
+        unified: bool,
+    ) -> io::Result<(PathBuf, &'a Path)> {
+        let mut best: Option<(PathBuf, &Path)> = None;
+        for line in self.mounts.split(|&byte| byte == b'\n') {
+            // An unrelated mount need not even have a UTF-8 path.
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let Some((before, after)) = line.split_once(" - ") else {
+                continue;
+            };
+            let mut fields = after.split_ascii_whitespace();
+            let kind = fields.next();
+            if unified {
+                if kind != Some("cgroup2") {
+                    continue;
+                }
+            } else if kind != Some("cgroup")
+                || !fields
+                    .nth(1)
+                    .is_some_and(|options| options.split(',').any(|option| option == name))
+            {
+                continue;
+            }
+            // The fourth and fifth fields precede any optional mount tags.
+            let mut fields = before.split_ascii_whitespace().skip(3);
+            let root = mount_path(fields.next())?;
+            let point = mount_path(fields.next())?;
+            if let Ok(relative) = path.strip_prefix(root)
+                && best.as_ref().is_none_or(|(_, previous)| {
+                    relative.components().count() > previous.components().count()
+                })
+            {
+                best = Some((point, relative));
+            }
+        }
+        best.ok_or_else(|| io::Error::other(format!("no visible mount covers the {name} cgroup")))
+    }
+}
+
+/// mountinfo escapes whitespace and backslashes as octal sequences.
+fn mount_path(field: Option<&str>) -> io::Result<PathBuf> {
+    let path = field
+        .ok_or(io::ErrorKind::InvalidData)?
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\");
+    let path = PathBuf::from(path);
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn groups(root: &Path, membership: &str) -> Groups {
+        let root = root.display();
+        let mounts = format!(
+            "10 1 0:11 / {root} rw - cgroup2 cgroup rw\n\
+             11 1 0:12 / {root}/memory rw - cgroup cgroup rw,memory\n\
+             12 1 0:13 / {root}/pids rw - cgroup cgroup rw,pids\n"
+        );
+        Groups {
+            membership: membership.into(),
+            mounts: mounts.into_bytes(),
+        }
+    }
+
     #[test]
     fn both_process_and_parent_cgroup_limits_leave_room_for_recording() {
         assert!(require_tasks(80, 100, 20, "process limit").is_ok());
         assert!(require_tasks(80, 100, 21, "process limit").is_err());
         let root = tempfile::tempdir().unwrap();
-        for (directory, groups) in [
+        for (directory, membership) in [
             ("slice", "0::/slice/session"),
             ("pids/slice", "2:pids:/slice/session"),
         ] {
+            let groups = groups(root.path(), membership);
             let slice = root.path().join(directory);
             let session = slice.join("session");
             fs::create_dir_all(&session).unwrap();
             fs::write(session.join("pids.max"), "max\n").unwrap();
             fs::write(slice.join("pids.max"), "100\n").unwrap();
             fs::write(slice.join("pids.current"), "21\n").unwrap();
-            let error = check_groups(groups, root.path(), 80).unwrap_err();
+            let error = check_groups(&groups, 80).unwrap_err();
             assert!(error.to_string().contains("cgroup task limit"));
-            check_groups(groups, root.path(), 79).unwrap();
+            check_groups(&groups, 79).unwrap();
             fs::write(slice.join("pids.current"), "unknown").unwrap();
-            assert!(check_groups(groups, root.path(), 79).is_err());
+            assert!(check_groups(&groups, 79).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_cgroup2_mount_can_make_unified_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let unified = base.join("unified");
+        for (directory, maximum) in [(base, "800"), (unified.as_path(), "500")] {
+            fs::create_dir_all(directory.join("slice/service")).unwrap();
+            fs::write(directory.join("memory.max"), maximum).unwrap();
+            fs::write(directory.join("memory.current"), "100").unwrap();
+        }
+        let base = base.display();
+        let hybrid = format!(
+            "10 1 0:11 / {base} rw - tmpfs tmpfs rw\n\
+             11 10 0:12 / {base}/unified rw - cgroup2 cgroup rw\n\
+             12 10 0:13 / {base}/pids rw - cgroup cgroup rw,pids\n"
+        );
+        let pure = format!("10 1 0:11 / {base} rw - cgroup2 cgroup rw\n");
+        for membership in ["0::/", "0::/slice/service"] {
+            let groups = Groups {
+                membership: format!("3:pids:/other\n{membership}"),
+                mounts: hybrid.as_bytes().to_vec(),
+            };
+            assert_eq!(memory_after_limits(1000, None, &groups).unwrap(), 400);
+            let groups = Groups {
+                membership: membership.into(),
+                mounts: pure.as_bytes().to_vec(),
+            };
+            assert_eq!(memory_after_limits(1000, None, &groups).unwrap(), 700);
+        }
+    }
+
+    #[test]
+    fn a_subtree_mount_only_exposes_ancestors_up_to_its_root() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().display();
+        let point = root.path().join("my groups");
+        fs::create_dir_all(point.join("child")).unwrap();
+        fs::write(root.path().join("memory.max"), "invalid").unwrap();
+        fs::write(point.join("memory.max"), "700").unwrap();
+        fs::write(point.join("memory.current"), "320").unwrap();
+        let mounts = format!(
+            "10 1 0:11 /my\\040slice/child {base}/other ro - cgroup2 cgroup rw\n\
+             11 1 0:11 /my\\040slice {base}/my\\040groups rw shared:1 - cgroup2 cgroup rw\n"
+        );
+        let mut groups = Groups {
+            membership: "0::/my slice/child".into(),
+            mounts: mounts.into_bytes(),
+        };
+        assert_eq!(memory_after_limits(1000, None, &groups).unwrap(), 380);
+        groups.membership = "0::/my slice sibling/child".into();
+        assert!(memory_after_limits(1000, None, &groups).is_err());
     }
 
     #[test]
     fn service_and_parent_memory_limits_count_usage_and_throttling() {
         let root = tempfile::tempdir().unwrap();
-        let measure = |groups| memory_after_limits(u64::MAX, None, groups, root.path());
+        let measure =
+            |membership| memory_after_limits(u64::MAX, None, &groups(root.path(), membership));
         let slice = root.path().join("slice");
         let service = slice.join("service");
         fs::create_dir_all(&service).unwrap();
-        let groups = "0::/slice/service";
+        let membership = "0::/slice/service";
         fs::write(service.join("memory.max"), "max\n").unwrap();
         fs::write(service.join("memory.high"), "900\n").unwrap();
         fs::write(service.join("memory.current"), "200\n").unwrap();
-        assert_eq!(measure(groups).unwrap(), 700);
+        assert_eq!(measure(membership).unwrap(), 700);
         fs::write(slice.join("memory.max"), "1100\n").unwrap();
-        assert!(measure(groups).is_err());
+        assert!(measure(membership).is_err());
         fs::write(slice.join("memory.current"), "800\n").unwrap();
-        assert_eq!(measure(groups).unwrap(), 300);
+        assert_eq!(measure(membership).unwrap(), 300);
         for (host, address, expected) in [(400, 500, 300), (400, 200, 200), (150, 200, 150)] {
             assert_eq!(
-                memory_after_limits(host, Some(address), groups, root.path()).unwrap(),
+                memory_after_limits(host, Some(address), &groups(root.path(), membership)).unwrap(),
                 expected
             );
         }
         fs::write(slice.join("memory.current"), "bad\n").unwrap();
-        assert!(measure(groups).is_err());
+        assert!(measure(membership).is_err());
         assert!(measure("0::/../other").is_err());
         assert!(measure("").is_err());
 

@@ -273,9 +273,11 @@ const STALLED_SYSTEM: &str = r#"
         if (is_stalled("low memory limit") && name) {
             if (!strcmp(path, "/proc/thread-self/cgroup"))
                 return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
-            if (!strcmp(path, "/sys/fs/cgroup/slice/memory.max"))
+            if (!strcmp(path, "/proc/thread-self/mountinfo"))
+                return openat(AT_FDCWD, getenv("GROUP_MOUNTS"), flags, 0666);
+            if (!strcmp(path, "/sys/fs/cgroup/unified/slice/memory.max"))
                 return openat(AT_FDCWD, getenv("SLICE_MAX"), flags, 0666);
-            if (!strcmp(path, "/sys/fs/cgroup/slice/memory.current"))
+            if (!strcmp(path, "/sys/fs/cgroup/unified/slice/memory.current"))
                 return openat(AT_FDCWD, getenv("SLICE_CURRENT"), flags, 0666);
             if (!strcmp(name, "/memory.max") || !strcmp(name, "/memory.high"))
                 return openat(AT_FDCWD, getenv("UNLIMITED"), flags, 0666);

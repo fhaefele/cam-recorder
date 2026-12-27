@@ -88,6 +88,13 @@ fn service(rig: &Rig, command: Command, remaining: u64) -> Command {
     let mut command = rig.stalled_command(command, "low memory limit");
     command
         .env(
+            "GROUP_MOUNTS",
+            fixture(
+                "mountinfo",
+                "10 1 0:11 / /sys/fs/cgroup/unified rw - cgroup2 cgroup rw\n",
+            ),
+        )
+        .env(
             "SLICE_MAX",
             fixture("maximum", &format!("{}\n", (1 << 30) + remaining)),
         )
