@@ -37,6 +37,7 @@ pub(crate) const EXPOSURE: FloatLimits = limits(FloatRange::Positive, "us");
 pub(crate) const GAIN: FloatLimits = limits(FloatRange::NotNegative, "dB");
 pub(crate) const BLACK_LEVEL: FloatLimits = limits(FloatRange::Any, "level");
 pub(crate) const GAMMA: FloatLimits = limits(FloatRange::Positive, "ratio");
+pub(crate) const ORIENTATION: IntegerLimits = IntegerLimits::between(0, 270, "deg").in_steps_of(90);
 
 const fn limits(range: FloatRange, unit: &'static str) -> FloatLimits {
     FloatLimits { range, unit }
@@ -238,11 +239,7 @@ fn camera(table: Table<'_>, defaults: Table<'_>) -> Result<Camera, ConfigError> 
     // The whole value of a key comes from one of the two tables.
     let entry = |key: &str| table.entry(key).or(defaults.entry(key));
     let degrees = entry("orientation_degrees");
-    let orientation = degrees.integer(
-        quantity::DEGREES,
-        IntegerLimits::between(0, 270, "deg").in_steps_of(90),
-        0,
-    )?;
+    let orientation = degrees.integer(quantity::DEGREES, ORIENTATION, 0)?;
     Ok(Camera {
         orientation: Orientation::try_from(orientation)
             .map_err(|error| degrees.refuse(&error.to_string()))?,
@@ -264,21 +261,26 @@ fn camera(table: Table<'_>, defaults: Table<'_>) -> Result<Camera, ConfigError> 
 }
 
 fn readout_region(entry: &Entry<'_>) -> Result<ReadoutRegion, ConfigError> {
-    let malformed =
-        || entry.refuse("must be the four integers [OffsetX, OffsetY, Width, Height] in pixels");
-    let values = entry.array().ok_or_else(malformed)?;
+    checked_region(entry.path(), &entry.array().unwrap_or_default())
+}
+
+/// The region that x, y, width and height describe.
+pub(crate) fn checked_region(path: &str, values: &[Number]) -> Result<ReadoutRegion, ConfigError> {
     if values.len() != 4
         || values
             .iter()
             .any(|value| !matches!(value, Number::Integer(_)))
     {
-        return Err(malformed());
+        return Err(ConfigError::new(
+            path,
+            "must be the four integers [OffsetX, OffsetY, Width, Height] in pixels",
+        ));
     }
     let mut region = [0; 4];
     for ((component, name), value) in region
         .iter_mut()
         .zip(["x", "y", "width", "height"])
-        .zip(&values)
+        .zip(values)
     {
         let is_size = matches!(name, "width" | "height");
         if value.is_negative() || (is_size && value.is_below_one()) {
@@ -299,7 +301,7 @@ fn readout_region(entry: &Entry<'_>) -> Result<ReadoutRegion, ConfigError> {
                     },
                 )
             };
-            let path = format!("{}.{name}", entry.path());
+            let path = format!("{path}.{name}");
             return Err(ConfigError::new(path, problem).measured(
                 Actual::from(value),
                 "px",
@@ -308,11 +310,11 @@ fn readout_region(entry: &Entry<'_>) -> Result<ReadoutRegion, ConfigError> {
         }
         *component = value
             .to_i64()
-            .ok_or_else(|| beyond_64_bits(entry.path(), value, "px"))?
+            .ok_or_else(|| beyond_64_bits(path, value, "px"))?
             .unsigned_abs();
     }
     let [x, y, width, height] = region;
-    ReadoutRegion::new(x, y, width, height).map_err(|error| entry.refuse(&error.to_string()))
+    ReadoutRegion::new(x, y, width, height).map_err(|error| ConfigError::new(path, error))
 }
 
 fn recording(table: Table<'_>, frame_rate: &Decimal) -> Result<(Recording, String), ConfigError> {
@@ -433,6 +435,11 @@ fn acknowledgement_pulse(entry: &Entry<'_>) -> Result<f64, ConfigError> {
 fn window(table: Table<'_>, frame_rate: &Decimal) -> Result<SegmentWindow, ConfigError> {
     let pre = table.entry("pre_trigger_frames").frames(frame_rate, 0)?;
     let post = table.entry("post_trigger_frames").frames(frame_rate, 1)?;
+    checked_window(pre, post)
+}
+
+/// The window of two numbers of frames that are allowed on their own.
+pub(crate) fn checked_window(pre: i64, post: i64) -> Result<SegmentWindow, ConfigError> {
     let window = match (u32::try_from(pre), u32::try_from(post)) {
         (Ok(pre), Ok(post)) => SegmentWindow::new(pre, post).ok(),
         _ => None,

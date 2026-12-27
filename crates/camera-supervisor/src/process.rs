@@ -12,10 +12,10 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureFault, CompletedGroup, CounterReport, ExitReason, Frame,
-    FromCameras, InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest, Opened,
-    PulseReading, QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, Switched,
-    ToCameras, encode, send_all,
+    CameraError, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup, CounterReport, ExitReason,
+    Frame, FromCameras, InputSample, MessageReader, MessageTooLong, MonotonicNanos, OpenRequest,
+    Opened, PulseReading, ReadError, ReleaseReport, StartCapture, StopCapture, Switched, ToCameras,
+    encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -43,7 +43,7 @@ const LONGEST_WAIT: Duration = Duration::from_millis(100);
 pub enum Event {
     Opened(Result<Opened, CameraError>),
     /// The pulses run. Groups can arrive earlier.
-    Started(Result<QuietBoundaries, CameraError>),
+    Started(Result<CaptureStart, CameraError>),
     /// All groups of the capture have arrived.
     Stopped(Result<CaptureEnd, CameraError>),
     /// All slots without a lease are free. After an error the process keeps the
@@ -369,7 +369,11 @@ impl<'a> CameraProcess<'a> {
             self.grant_some();
         }
         let quiet = capture.quiet.saturating_mul(2);
-        let limit = self.supervisor.limits.start.saturating_add(quiet);
+        let limits = &self.supervisor.limits;
+        // They start one after the other.
+        let cameras = self.pool().map_or(0, |pool| pool.layout().shapes().count());
+        let cameras = limits.start_camera.saturating_mul(cameras as u32);
+        let limit = limits.start.saturating_add(cameras).saturating_add(quiet);
         let requested = CaptureTimes {
             group: capture.group_limit,
             quiet: capture.quiet,

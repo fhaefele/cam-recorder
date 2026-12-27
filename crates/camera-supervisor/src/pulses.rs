@@ -42,7 +42,9 @@ impl Pulses {
 mod tests {
     use std::collections::BTreeMap;
 
-    use cam_recorder_camera_protocol::{BoundaryReading, CaptureEnd, QuietBoundaries};
+    use cam_recorder_camera_protocol::{
+        BoundaryReading, CaptureEnd, CaptureStart, QuietBoundaries,
+    };
 
     use super::*;
 
@@ -75,7 +77,12 @@ mod tests {
     #[test]
     fn pulses_can_come_from_the_request_until_they_are_known_to_be_off() {
         let refused = || CameraError::NotPossibleNow("synthetic".to_owned());
-        let started = || FromCameras::Started(Ok(boundaries()));
+        let started = || {
+            FromCameras::Started(Ok(CaptureStart {
+                boundaries: boundaries(),
+                has_first_images: true,
+            }))
+        };
         for (messages, may_run) in [
             (vec![], true),
             (vec![started()], true),

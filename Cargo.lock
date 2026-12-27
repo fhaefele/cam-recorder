@@ -147,6 +147,7 @@ dependencies = [
  "cam-recorder-model",
  "proptest",
  "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -334,6 +335,19 @@ dependencies = [
  "cam-recorder-timing",
  "proptest",
  "serde_json",
+]
+
+[[package]]
+name = "cam-recorder-session-file"
+version = "1.0.0-dev"
+dependencies = [
+ "cam-recorder-config",
+ "cam-recorder-model",
+ "libc",
+ "proptest",
+ "rustix",
+ "tempfile",
+ "toml_parser",
 ]
 
 [[package]]

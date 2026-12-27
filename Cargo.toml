@@ -60,6 +60,7 @@ sha2 = "0.11"
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "std"] }
+toml_parser = "1.1"
 
 # Tests have to use the C library as it is released. Its debug build ends the
 # process when a disk is full.

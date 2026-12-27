@@ -15,7 +15,7 @@ use cam_recorder_camera_protocol::{
     ExitReason, FromCameras, Hello, MessageReader, Role, StartCapture, ToCameras, VERSION, encode,
     send_all,
 };
-use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_model::CameraName::Camera2;
 use rustix::{
     io::ioctl_fionread,
@@ -24,7 +24,7 @@ use rustix::{
 
 use crate::{
     numbers,
-    recorder::Recorder,
+    recorder::{Recorder, accept},
     support::{Bench, PATIENCE, PROGRAM, START, eventually, request},
 };
 
@@ -168,26 +168,32 @@ fn a_recorder_that_reads_too_slowly_ends_the_process() {
 fn the_front_input_is_not_read_after_a_fault() {
     let mut recorder = Recorder::start(Script {
         front_input_flutter: Some(Duration::from_micros(200)),
-        faults: vec![PlannedFault::new(
-            TAKE_IMAGE,
-            Fault::Fail("a synthetic fault".to_owned()),
-        )],
+        incidents: vec![Incident::CorruptImage {
+            camera: Camera2,
+            pulse: 15,
+        }],
         ..Script::default()
     });
     let start = StartCapture {
         watch_front_input: true,
         ..START
     };
-    let _pool = recorder.capture(&request(2), 6, start);
+    let pool = recorder.capture(&request(2), 7, start);
     let is_input = |message: &FromCameras| {
         use FromCameras::{Input, InputPaused};
         matches!(message, Input(_) | InputPaused { .. })
     };
-    let mut before = 0;
+    let (mut before, mut has_started) = (0, false);
     loop {
         match recorder.next() {
             FromCameras::Fault(_) => break,
+            // Without new slots the bad image cannot come before the end of the start.
+            FromCameras::Group(group) => drop(accept(&pool, group)),
+            FromCameras::Started(result) => has_started = result.is_ok(),
             message => before += u32::from(is_input(&message)),
+        }
+        if has_started {
+            recorder.grant(&pool);
         }
     }
     assert!(before > 0);
