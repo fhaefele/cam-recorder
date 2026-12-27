@@ -243,16 +243,17 @@ impl Report<'_> {
 
     /// What has to be said beside the report, which can go to a file that nobody reads.
     pub fn problem(&self) -> Option<Failure> {
-        let failure = self.failure().cloned();
-        let Some(outputs) = &self.outputs else {
-            return failure;
+        let Some(timing) = &self.broken_timing else {
+            // A search that failed names the outputs itself.
+            let outputs = self.outputs.clone().map(unsafe_outputs);
+            return self.not_found.clone().or(outputs);
         };
-        let Some(mut failure) = failure else {
-            return Some(unsafe_outputs(outputs.clone()));
-        };
-        let reasons = failure.reason.iter().chain([outputs]);
-        failure.reason = Some(reasons.cloned().collect::<Vec<_>>().join("; "));
-        Some(failure)
+        let mut problem = timing.clone();
+        let search = self.not_found.as_ref().map(ToString::to_string);
+        let reasons = problem.reason.into_iter().chain(search);
+        let reasons: Vec<_> = reasons.chain(self.outputs.clone()).collect();
+        problem.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        Some(problem)
     }
 
     fn hardware_fits(&self) -> bool {

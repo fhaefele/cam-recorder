@@ -461,6 +461,13 @@ fn outputs_that_are_not_safe_are_a_problem_of_every_result() {
             "{message}"
         );
     }
+    rig.session.change(rate, "frame_rate_hz = 1250");
+    let (code, _, errors) = rig.check_text();
+    assert_eq!(code, 2, "the exposure takes longer than the period");
+    assert!(
+        errors.contains("exposure") && errors.contains(problem),
+        "{errors}"
+    );
 }
 
 #[test]
