@@ -499,6 +499,21 @@ fn a_fault_in_roi_context_recovers_the_committed_revision_disarmed() {
 }
 
 #[test]
+fn recovery_cannot_supply_the_missing_hardware_or_acknowledgement_of_a_preview() {
+    let mut run = preview();
+    let hardware = run.place("hardware-configuration");
+    let acknowledgement = run.place("acknowledgement-startup");
+    recover_unlocked(&mut run);
+    let run = run.stop();
+    verify(&run.events, Some(Outcome::Ok));
+    for first_missing in [hardware, acknowledgement] {
+        let mut lines = run.events.clone();
+        lines.drain(first_missing..=acknowledgement);
+        verify(&lines, None);
+    }
+}
+
+#[test]
 fn legacy_roi_context_remains_an_informational_event() {
     let mut run = Recorder::new();
     run.open();

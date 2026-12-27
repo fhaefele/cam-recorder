@@ -281,7 +281,14 @@ impl Tuning {
         // Fresh hardware facts during recovery belong to the unchanged revision.
         // On return a Lock still needs a clean restart and fresh history.
         if self.unlocked() {
-            fits(self.phase != Phase::Applied)?;
+            // The replacement acquisition cannot supply missing evidence
+            // for a preview that was already announced.
+            fits(!matches!(
+                self.phase,
+                Phase::Applied
+                    | Phase::Started(Restart::RoiContext)
+                    | Phase::Hardware(Restart::RoiContext)
+            ))?;
             self.phase = Phase::Drained;
         }
         Ok(())
