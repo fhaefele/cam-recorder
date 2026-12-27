@@ -709,6 +709,12 @@ impl Loader<'_> {
         for problem in camera.timing.iter().flat_map(consistency::statistics) {
             self.findings.add(Impact::Evidence, &camera.group, problem);
         }
+        // Those of a valid recording must have certain values.
+        let counters = camera.accounting.as_ref();
+        let counters = counters.filter(|_| contents.valid() != Some(true));
+        for problem in counters.into_iter().flat_map(consistency::counts) {
+            self.findings.add(Impact::Evidence, &camera.group, problem);
+        }
         for problem in consistency::repeated(camera, &contents.configuration) {
             self.findings.add(Impact::Evidence, &camera.group, problem);
         }

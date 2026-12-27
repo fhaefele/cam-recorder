@@ -288,6 +288,15 @@ pub(crate) fn reported(
     Ok(())
 }
 
+/// Counters can contradict a recording with losses, but none counts below zero.
+pub(crate) fn counts(counters: &Attributes) -> impl Iterator<Item = String> {
+    let names = layout::ACCOUNTING.optional.iter();
+    names
+        .filter(|name| **name != "source" && counters.get(name).is_some())
+        .filter(|name| counters.integer(name).is_none_or(|count| count < 0))
+        .map(|name| format!("accounting/{name} must be a nonnegative integer"))
+}
+
 /// Compares the counters with the images and the losses that the transport
 /// reported. An invalid recording may keep a contradiction as evidence of what
 /// went wrong, but then its frame positions are unknown.

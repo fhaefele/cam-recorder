@@ -487,6 +487,28 @@ fn counters_that_contradict_the_losses_leave_the_positions_unknown() {
         copy.open().playback(),
         &Playback::PositionsUnknown(problem.into())
     );
+    assert_eq!(copy.open().findings().errors().next(), None);
+}
+
+#[test]
+fn no_counter_is_negative_even_after_a_loss() {
+    let copy = Copy::of("dropped-frame.h5").edit(|root| {
+        let accounting = root.at(CAMERA_3).at("accounting");
+        accounting.number("accepted_frames", -4);
+        accounting.number("generated_camera_triggers", -1);
+        accounting.boolean("framegrabber_buffer_count", true);
+    });
+    let recording = copy.open();
+    let errors: Vec<_> = recording.findings().errors().map(|e| &e.problem).collect();
+    let problem = |name| format!("accounting/{name} must be a nonnegative integer");
+    assert_eq!(
+        errors,
+        [
+            &problem("generated_camera_triggers"),
+            &problem("accepted_frames"),
+            &problem("framegrabber_buffer_count"),
+        ]
+    );
 }
 
 #[test]
