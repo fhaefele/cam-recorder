@@ -90,8 +90,6 @@ struct Entry {
     /// The only one that the ID had so far. It can come later, with the log.
     alignment: Option<AlignmentKey>,
     file: Found,
-    /// Stays listed if the file disappears.
-    is_explicit: bool,
     state: EntryState,
 }
 
@@ -107,7 +105,7 @@ pub(super) struct Entries {
 
 impl Entries {
     /// Adds files at the end that are not listed yet, under any name.
-    pub(super) fn add(&mut self, files: impl Iterator<Item = Found>, is_explicit: bool) {
+    pub(super) fn add(&mut self, files: impl Iterator<Item = Found>) {
         let present = self
             .all
             .iter()
@@ -122,14 +120,14 @@ impl Entries {
             let identity = file.identity().cloned();
             let is_new_file = identity.is_none_or(|identity| identities.insert(identity));
             if paths.insert(file.path.clone()) && is_new_file {
-                let entry = self.new_entry(file, is_explicit);
+                let entry = self.new_entry(file);
                 self.all.push(entry);
             }
         }
     }
 
-    /// Takes over what a directory contains now. `complete` says that a file that
-    /// was not found does not exist.
+    /// Takes over the named paths and what the directory contains now.
+    /// A complete search also tells which paths no longer exist.
     pub(super) fn update(&mut self, found: Vec<Found>, complete: bool) {
         let by_path: HashMap<_, _> = found.iter().map(|file| (&file.path, file)).collect();
         let by_identity = found
@@ -156,7 +154,7 @@ impl Entries {
                 // Somebody can have opened a newer file since the directory was
                 // read, so a difference is looked at again.
                 Some(listed) if listed.file == entry.file.file => listed.clone(),
-                None if !entry.is_explicit && (complete || is_deleted(&entry.file.path)) => {
+                None if complete || is_deleted(&entry.file.path) => {
                     if self.is_open(entry.id) {
                         self.all.push(gone(entry));
                     }
@@ -166,7 +164,7 @@ impl Entries {
             };
             self.push_changed(entry, file);
         }
-        self.add(found.into_iter(), false);
+        self.add(found.into_iter().filter(|file| file.file.is_some()));
     }
 
     pub(super) fn path(&self, id: RecordingId) -> Option<PathBuf> {
@@ -276,7 +274,7 @@ impl Entries {
             // If the content is another one, opening it shows that.
             (entry.file, entry.state) = (file, EntryState::Ready);
         } else {
-            let new = self.new_entry(file, entry.is_explicit);
+            let new = self.new_entry(file);
             if self.is_open(entry.id) {
                 self.all.push(gone(entry));
             }
@@ -285,14 +283,13 @@ impl Entries {
         self.all.push(entry);
     }
 
-    fn new_entry(&mut self, file: Found, is_explicit: bool) -> Entry {
+    fn new_entry(&mut self, file: Found) -> Entry {
         self.last_id += 1;
         Entry {
             id: RecordingId(self.last_id),
             content: None,
             alignment: None,
             file,
-            is_explicit,
             state: EntryState::Pending,
         }
     }
@@ -422,11 +419,11 @@ mod tests {
         }
         let [deleted, named, unread] = &paths;
         let mut entries = Entries::default();
-        entries.add([Found::at(named)].into_iter(), true);
-        entries.add([deleted, unread].map(Found::at).into_iter(), false);
+        entries.add([Found::at(named)].into_iter());
+        entries.add([deleted, unread].map(Found::at).into_iter());
         std::fs::remove_file(deleted).unwrap();
         std::fs::remove_file(named).unwrap();
-        entries.update(Vec::new(), false);
+        entries.update(vec![Found::at(named)], false);
         let listed = entries.overview().recordings;
         let listed: Vec<_> = listed.iter().map(|listed| &listed.path).collect();
         assert_eq!(listed, [named, unread]);

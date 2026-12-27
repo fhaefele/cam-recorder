@@ -54,11 +54,11 @@ impl Collection {
     /// there is none, unless new ones are awaited.
     pub fn open(sources: Sources) -> Result<Self, String> {
         let mut entries = Entries::default();
-        entries.add(sources.files.iter().map(Found::at), true);
+        entries.add(sources.files.iter().map(Found::at));
         if let Some(directory) = &sources.directory {
             let listing = directory.list();
             entries.directory_problem = listing.problem;
-            entries.add(listing.files.iter().map(Found::at), false);
+            entries.add(listing.files.iter().map(Found::at));
         }
         let (wake, woken) = mpsc::sync_channel(1);
         let collection = Self {
@@ -74,10 +74,9 @@ impl Collection {
             return Err(problem);
         }
         let entries = Arc::clone(&collection.entries);
-        let watched = sources.directory.filter(|_| sources.watch);
         thread::Builder::new()
             .name("find recordings".into())
-            .spawn(move || search::run(&entries, watched.as_ref(), &woken))
+            .spawn(move || search::run(&entries, &sources, &woken))
             .map_err(|error| format!("cannot start a thread: {error}"))?;
         Ok(collection)
     }

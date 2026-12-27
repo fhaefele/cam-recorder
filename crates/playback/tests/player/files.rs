@@ -94,6 +94,51 @@ fn files_come_before_the_directory_and_nothing_is_listed_twice() {
     assert_eq!(browser.recording()["label"], "clip10.h5");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_watched_link_does_not_take_the_command_line_path_or_its_session_log() {
+    let directory = tempfile::tempdir().unwrap();
+    let watched = directory.path().join("watched");
+    fs::create_dir(&watched).unwrap();
+    let path = directory.path().join("original.h5");
+    let recording = Recording::simple(1);
+    recording.write(&path);
+    let browser = Browser::open(Sources {
+        files: vec![path.clone()],
+        directory: Some(Directory {
+            path: watched.clone(),
+            recursive: false,
+        }),
+        watch: true,
+    })
+    .unwrap();
+    let id = browser.recording()["recording_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let link = watched.join("link.h5");
+    fs::hard_link(&path, &link).unwrap();
+    Recording::simple(3).write(&watched.join("other.h5"));
+    wait_until("the directory was read", || {
+        !browser.ids("other.h5").is_empty()
+    });
+    assert_eq!(browser.ids("original.h5"), std::slice::from_ref(&id));
+    assert!(browser.ids("link.h5").is_empty());
+    fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    assert_eq!(browser.select(&id).unwrap()["alignment"], "timestamps");
+
+    fs::remove_file(&path).unwrap();
+    wait_until("the recording moved", || {
+        browser.ids("link.h5") == std::slice::from_ref(&id)
+    });
+    Recording::simple(2).write(&path);
+    wait_until("the old path is checked again", || {
+        !browser.ids("original.h5").is_empty()
+    });
+    assert_eq!(shade(&browser, &id), Ok(1));
+    assert_eq!(shade(&browser, &browser.ids("original.h5")[0]), Ok(2));
+}
+
 /// Opening all recordings of a large directory would take long.
 #[test]
 fn only_the_first_recordings_are_searched_for_one_that_can_be_aligned() {
