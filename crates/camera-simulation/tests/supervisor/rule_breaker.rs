@@ -10,9 +10,9 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    BoundaryReading, CameraError, CaptureEnd, CompletedGroup, Frame, FrameFacts, FromCameras,
-    Hello, MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReleaseReport,
-    ToCameras, encode, send_all,
+    BoundaryReading, CameraError, CaptureEnd, CaptureStart, CompletedGroup, Frame, FrameFacts,
+    FromCameras, Hello, MessageReader, MonotonicNanos, OpenRequest, Opened, QuietBoundaries,
+    ReleaseReport, ToCameras, encode, send_all,
 };
 use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Failure, Limits, Outputs};
 use cam_recorder_config::{CameraReadback, Readback};
@@ -119,6 +119,7 @@ fn opened() -> Opened {
         },
         cameras: BTreeMap::new(),
         generator: Camera1,
+        warnings: vec![],
     }
 }
 
@@ -172,7 +173,10 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         finished: MonotonicNanos::now(),
     });
     if case == "after the stop" {
-        let started = FromCameras::Started(Ok(boundaries()));
+        let started = FromCameras::Started(Ok(CaptureStart {
+            boundaries: boundaries(),
+            has_first_images: true,
+        }));
         send_all(socket, &encode(started).unwrap()).unwrap();
         assert!(matches!(next(), ToCameras::Stop(_)));
         let stopped = FromCameras::Stopped(Ok(CaptureEnd {
