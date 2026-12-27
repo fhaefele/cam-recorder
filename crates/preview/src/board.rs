@@ -29,7 +29,7 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The images of one group.
 pub(crate) struct Frame {
-    /// When the recorder offered them.
+    /// When the camera process finished copying them.
     pub(crate) since: Instant,
     /// The version of the state whose display settings the pictures have.
     pub(crate) display_version: u64,

@@ -224,8 +224,8 @@ impl<'a> Log<'a> {
 }
 
 impl EventSink for &mut Log<'_> {
-    fn offer(&mut self, images: &cam_recorder_images::ImageLease) {
-        self.live.offer(images);
+    fn offer(&mut self, images: &cam_recorder_images::ImageLease, finished: MonotonicNanos) {
+        self.live.offer(images, finished);
     }
 
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {

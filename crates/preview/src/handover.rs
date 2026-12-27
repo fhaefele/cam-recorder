@@ -157,7 +157,7 @@ impl Handover {
 pub(crate) struct Borrowed<'a> {
     handover: &'a Handover,
     images: Option<ImageLease>,
-    /// When the recorder offered it.
+    /// When the camera process finished copying it.
     pub(crate) since: Instant,
 }
 
@@ -202,6 +202,12 @@ impl Feed {
     /// At most one group is borrowed at a time. It is given back by one of the
     /// next calls, by [`Self::withdraw`] or with the feed.
     pub fn offer(&mut self, images: &ImageLease) {
+        self.offer_since(images, Instant::now());
+    }
+
+    /// Like [`Self::offer`] for images copied at `since`. The time spent in
+    /// transit counts towards the age on the page, but not the preview rate.
+    pub fn offer_since(&mut self, images: &ImageLease, since: Instant) {
         let wish = self.handover.wish.load(Ordering::Relaxed);
         if wish == NOTHING {
             if self.is_lent {
@@ -212,7 +218,7 @@ impl Feed {
         let now = Instant::now();
         let due = self.pace.is_due(now);
         if due && wish == WANTED {
-            if self.hand_over(images, now) {
+            if self.hand_over(images, since) {
                 self.is_lent = true;
                 self.pace.advance(now);
                 return;
@@ -226,7 +232,7 @@ impl Feed {
         }
     }
 
-    fn hand_over(&self, images: &ImageLease, now: Instant) -> bool {
+    fn hand_over(&self, images: &ImageLease, since: Instant) -> bool {
         let Some(mut exchange) = try_lock(&self.exchange) else {
             return false;
         };
@@ -239,7 +245,7 @@ impl Feed {
         self.handover.has_returned.store(false, Ordering::Relaxed);
         let older = exchange.offered.replace(Offered {
             images: images.clone(),
-            since: now,
+            since,
         });
         drop(exchange);
         drop(returned);

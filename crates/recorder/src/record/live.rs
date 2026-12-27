@@ -1,5 +1,6 @@
 //! The optional browser follows the same events as the terminal.
 
+use cam_recorder_camera_protocol::MonotonicNanos;
 use cam_recorder_config::Settings;
 use cam_recorder_events::{
     Capacity, Decision, ErrorType, EventBody, LifecycleState, PreviewFailure, Validity,
@@ -95,10 +96,14 @@ impl Live {
         }
     }
 
-    pub fn offer(&mut self, images: &ImageLease) {
+    pub fn offer(&mut self, images: &ImageLease, finished: MonotonicNanos) {
         self.guard(|live| {
             if let Some(started) = &mut live.started {
-                started.feed.offer(images);
+                // Sample Instant first so a pause between clock reads can only age the image.
+                let now = Instant::now();
+                if let Some(since) = now.checked_sub(MonotonicNanos::now().since(finished)) {
+                    started.feed.offer_since(images, since);
+                }
             }
         });
     }

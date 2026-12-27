@@ -39,7 +39,8 @@ pub trait EventSink {
     fn append(&mut self, event: &Event);
 
     /// The delivered images of a validated group. At most one group may be borrowed.
-    fn offer(&mut self, _images: &ImageLease) {}
+    /// `finished` is when the camera process completed the copy, before delivery.
+    fn offer(&mut self, _images: &ImageLease, _finished: MonotonicNanos) {}
 
     /// Update the display even in the absence of events. Its failure is only a warning.
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
@@ -198,7 +199,7 @@ impl<S: EventSink> Session<S> {
             match next {
                 Ok(Some(event)) => {
                     if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
-                        self.sink.offer(&group.images);
+                        self.sink.offer(&group.images, group.finished);
                     }
                     self.core.camera(event, now());
                 }
