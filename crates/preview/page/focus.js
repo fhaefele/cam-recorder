@@ -204,7 +204,7 @@ export class FocusPanel {
 
     // The sample belongs to the image on this card, never to the last POST.
     const card = this.card;
-    const fresh = selected && !this.pending && !this.drag && !this.reason && card.isFresh
+    const fresh = selected && !this.pending && !this.drag && !this.reason && card?.isFresh
       && card.focus?.revision === this.active.revision;
     const sample = fresh ? card.focus : null;
     const score = sample?.score;

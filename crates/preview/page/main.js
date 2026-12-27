@@ -15,6 +15,9 @@ const $ = id => document.getElementById(id);
 /** What the recorder said last, or `null`. */
 let state = null;
 
+const bandwidth = $('low-bandwidth');
+let encodingVersion = 0;
+let changingBandwidth = false;
 const stage = new LiveStage($('stage'), () => focus.place());
 const focus = new FocusPanel(stage, fields => post('focus', fields));
 const warnings = new WarningsPanel({
@@ -42,20 +45,61 @@ const connection = new Connection({
     }
     state = newState;
     focus.update(state);
+    applyEncoding(state);
+    bandwidth.disabled = changingBandwidth || state.is_over || Boolean(state.failure);
     display.update(state.display, state.version);
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
   draw(images, displayVersion) {
-    if (!stage.draw(images)) return;
+    if (displayVersion < encodingVersion || !stage.draw(images)) return;
     focus.render();
     display.drawn(displayVersion);
     display.source(stage.selectedCard?.isFresh ? images.find(({name}) => name === stage.selected) : null);
   },
 });
 
-async function sendDisplay(camera, settings) {
-  const answer = await post('display', {camera, settings: JSON.stringify(settings)});
+// Both the POST and the Live stream can bring the new mode first. A group
+// already decoding in another turn must never replace it with an older one.
+function applyEncoding({encoding_version: version, low_bandwidth: enabled}) {
+  if (version <= encodingVersion) return;
+  encodingVersion = version;
+  $('bandwidth-problem').textContent = '';
+  bandwidth.checked = enabled;
+  $('bandwidth-status').hidden = !enabled;
+  stage.discard();
+  display.source(null);
+  focus.render();
+}
+
+bandwidth.addEventListener('change', async () => {
+  const revision = encodingVersion;
+  changingBandwidth = bandwidth.disabled = true;
+  $('bandwidth-problem').textContent = '';
+  try {
+    await sendChange('bandwidth', {revision, enabled: bandwidth.checked});
+  } catch (error) {
+    // The recorder can apply a change even if the POST reply is lost. A
+    // newer Live revision already describes the mode that actually won.
+    if (revision === encodingVersion) {
+      $('bandwidth-problem').textContent = `Bandwidth change unconfirmed. ${error.message}`;
+    }
+  } finally {
+    bandwidth.checked = !$('bandwidth-status').hidden;
+    changingBandwidth = false;
+    bandwidth.disabled = state.is_over || Boolean(state.failure);
+  }
+});
+
+function sendDisplay(camera, settings) {
+  return sendChange('display', {camera, settings: JSON.stringify(settings)});
+}
+
+async function sendChange(path, change) {
+  const answer = await post(path, change);
+  if (!Number.isSafeInteger(answer.encoding_version)
+      || typeof answer.low_bandwidth !== 'boolean') throw Error('the answer is incomplete');
+  applyEncoding(answer);
   return answer.version;
 }
 

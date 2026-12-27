@@ -10,6 +10,7 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 #connection[data-state="connected"] { background: #3fb668; }
 #connection[data-state="late"] { background: #e0a030; }
 #connection[data-state="lost"], #connection[data-state="over"] { background: #d3473a; }
+#bandwidth-status { flex: none; color: var(--warning); font-weight: 500; }
 #status span + span { margin-left: 16px; }
 #status strong { color: var(--text); font-weight: 500; }
 #status[data-problem] strong { color: var(--problem); }
@@ -28,7 +29,7 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 }
 #display-settings .clip input { min-width: 0; }
 #display-settings .clip input[type="number"] { padding: 4px; color: var(--text); }
-#display-problem { color: var(--problem); }
+#display-problem, #bandwidth-problem { color: var(--problem); }
 #reset-display { margin: 4px 0 12px; }
 
 #show-warnings { position: relative; }

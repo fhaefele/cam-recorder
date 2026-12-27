@@ -386,6 +386,163 @@ fn auto_contrast_and_clip_entry_follow_the_selected_camera() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_bandwidth_change_keeps_the_native_view_panned_while_images_are_paused() {
+    let cameras = [(1, 1600, 1200, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, x, y| {
+        if x > 900 && y > 640 { 211 } else { 42 }
+    });
+    let mut operator = open(&recorder, "?panel=adjustments");
+    let mut viewer = open(&recorder, "?layout=large");
+    viewer.resize(900, 600);
+    wait_for_images(&mut operator);
+    wait_for_images(&mut viewer);
+    viewer.click("#native");
+    viewer.run(
+        "window.view = document.querySelector('.card[data-selected] .view');
+         window.canvas = () => view.querySelector('canvas');
+         window.pixel = (x, y) => canvas().getContext('2d').getImageData(x, y, 1, 1).data[0];
+         view.scrollTo(880, 600)",
+    );
+    viewer.wait_for("canvas().width === 1600 && pixel(960, 720) === 211 && pixel(0, 0) === 0");
+    recorder.stall(true);
+    viewer.wait_for("view.closest('.card').hasAttribute('data-stale')");
+    let pan = "[view.scrollLeft, view.scrollTop]";
+    let position = viewer.run(pan);
+    operator.click("#low-bandwidth");
+    viewer.wait_for("!document.querySelector('#bandwidth-status').hidden");
+    assert_eq!(viewer.run(pan), position);
+    assert_eq!(viewer.run("pixel(960, 720)"), 0);
+    // Inspect the very first replacement. A second request could mask a
+    // wrong crop by the time the test looks at the page again.
+    viewer.run(
+        "{
+           const observer = new MutationObserver(() => {
+             window.firstPixels = [pixel(960, 720), pixel(0, 0)];
+             observer.disconnect();
+           });
+           observer.observe(view, {childList: true});
+         } 0",
+    );
+    recorder.stall(false);
+    viewer.wait_for("Boolean(window.firstPixels)");
+    assert_eq!(viewer.run("window.firstPixels"), json!([211, 0]));
+    assert_eq!(viewer.run(pan), position);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_dropped_bandwidth_reply_is_reconciled_with_live_in_either_order() {
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        still,
+    );
+    let mut browser = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut browser);
+    browser.run(
+        "{
+           const load = window.fetch;
+           window.holdLive = true;
+           window.fetch = async (url, options) => {
+             if (url.startsWith('/api/live') && window.holdLive) {
+               await new Promise(done => window.resumeLive = done);
+             }
+             const response = await load(url, options);
+             if (url.startsWith('/api/bandwidth')) {
+               await response.text();
+               if (!window.holdLive) await new Promise(done => window.dropReply = done);
+               throw Error('connection lost');
+             }
+             return response;
+           };
+         } 0",
+    );
+    // The POST was accepted but no Live answer can confirm it yet.
+    browser.wait_for("Boolean(window.resumeLive)");
+    browser.click("#low-bandwidth");
+    browser.wait_for(
+        "document.querySelector('#bandwidth-problem').textContent.includes('unconfirmed')",
+    );
+    assert_eq!(recorder.state()["low_bandwidth"], true);
+    browser.run("window.holdLive = false; window.resumeLive(); 0");
+    browser.wait_for("document.querySelector('#low-bandwidth').checked");
+    assert_eq!(text(&mut browser, "#bandwidth-problem"), "");
+
+    // This time Live confirms the mode before the POST fails.
+    browser.click("#low-bandwidth");
+    browser.wait_for(
+        "Boolean(window.dropReply) && document.querySelector('#bandwidth-status').hidden",
+    );
+    browser.run("window.dropReply(); 0");
+    browser.wait_for("!document.querySelector('#low-bandwidth').disabled");
+    assert_eq!(
+        browser.run("document.querySelector('#low-bandwidth').checked"),
+        false
+    );
+    assert_eq!(text(&mut browser, "#bandwidth-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_late_jpeg_cannot_return_after_another_viewer_turns_bandwidth_saving_off() {
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        still,
+    );
+    let mut first = open(&recorder, "?panel=adjustments");
+    let mut second = open(&recorder, "");
+    wait_for_images(&mut first);
+    wait_for_images(&mut second);
+    let original = second.run(SHOWN);
+    first.click("#low-bandwidth");
+    for browser in [&mut first, &mut second] {
+        browser.wait_for(
+            "document.querySelector('#low-bandwidth').checked &&
+                         !document.querySelector('#bandwidth-status').hidden",
+        );
+        wait_for_images(browser);
+    }
+    assert_ne!(second.run(SHOWN), original);
+    second.run(
+        "{
+        const decode = window.createImageBitmap;
+        window.createImageBitmap = async (...inputs) => {
+          const bitmap = await decode(...inputs);
+          if (inputs[0].type === 'image/jpeg') {
+            window.late = bitmap;
+            const close = bitmap.close;
+            bitmap.close = () => { window.finished = true; close.call(bitmap); };
+            await new Promise(resolve => window.resume = resolve);
+          }
+          return bitmap;
+        };
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function(image, ...args) {
+          if (image === window.late) window.drewLate = true;
+          return draw.call(this, image, ...args);
+        };
+    } 0",
+    );
+    second.wait_for("Boolean(window.resume)");
+    first.click("#low-bandwidth");
+    second.wait_for(
+        "document.querySelector('#bandwidth-status').hidden &&
+                     !document.querySelector('#low-bandwidth').checked",
+    );
+    second.run("window.resume(); 0");
+    second.wait_for("Boolean(window.finished)");
+    wait_for_images(&mut second);
+    assert_eq!(second.run("Boolean(window.drewLate)"), false);
+    assert_eq!(second.run(SHOWN), original);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn warnings_are_listed_and_counted() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);

@@ -43,6 +43,25 @@ export class LiveStage extends Stage {
     for (const card of this.cards) card.showAge(target, reason, problem);
   }
 
+  /** Clear all pictures together when their encoding has changed. */
+  discard() {
+    for (const card of this.cards) {
+      // Hiding a native canvas collapses the scroll area. The next crop
+      // would come from the corner instead of the operator's viewport.
+      if (card.isNative && !card.canvas.hidden) {
+        const context = card.canvas.getContext('2d');
+        context.resetTransform();
+        context.clearRect(0, 0, card.canvas.width, card.canvas.height);
+      } else {
+        card.hideImage();
+      }
+      card.times = [];
+      card.taken = card.step = card.focus = null;
+      card.isMissing = false;
+      card.showAge(card.target, card.reason, null);
+    }
+  }
+
   /** The part of the selected camera that is visible at 1:1, or `null`. */
   part() {
     const card = this.selectedCard;

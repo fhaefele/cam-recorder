@@ -6,6 +6,7 @@
 //! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `crop`, `histogram` | A [packet](cam_recorder_web::packet) with the newest images |
 //! | `GET /api/state` | | The state as JSON, for scripts |
 //! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
+//! | `POST /api/bandwidth` | `session`, `generation`, `revision`, `enabled` | JPEG for reduced grayscale views on all pages |
 //! | `POST /api/focus` | `session`, `generation`, `revision`, `camera`, `enabled`, `region`, `reset` | One shared region and the new revision |
 //!
 //! # Images
@@ -20,6 +21,10 @@
 //! the image that is not turned. That camera is then shown pixel by pixel.
 //! `histogram` names a camera for the source histogram and, when there is
 //! enough variation, an automatic CLAHE recommendation.
+//!
+//! Send the current `encoding_version` as the bandwidth revision. A different
+//! encoding version invalidates older images, even those still being decoded.
+//! Native crops and overlays always travel as PNG.
 //!
 //! Enabling focus takes `x,y,width,height` relative to the stored readout.
 //! Omit the region when disabling. Send the revision from the current state
@@ -98,6 +103,7 @@ impl Routes {
             "/api/live" => (Method::Get, Self::live),
             "/api/state" => (Method::Get, Self::state),
             "/api/display" => (Method::Post, Self::display),
+            "/api/bandwidth" => (Method::Post, Self::bandwidth),
             "/api/focus" => (Method::Post, Self::focus),
             _ => return page::answer(request, player),
         };
@@ -222,10 +228,31 @@ impl Routes {
         let settings = Display::from_json(text);
         let settings = settings.map_err(|error| Problem::Refused(error.to_string()))?;
         let fields = serde_json::from_str(text).map_err(|_| "invalid display settings")?;
-        let version = self
+        let change = self
             .board
             .set_display(generation(query)?, camera, fields, settings)?;
-        Ok(Response::json(&json!({ "version": version })))
+        Ok(Response::json(&change))
+    }
+
+    fn bandwidth(&self, query: &Query) -> Result<Response> {
+        if query.get("session") != Some(&self.session) {
+            return Err("the recorder was started again. Reload the page.".into());
+        }
+        let field = |key| query.get(key).ok_or("incomplete bandwidth request");
+        let generation = Generation(
+            field("generation")?
+                .parse()
+                .map_err(|_| "invalid generation")?,
+        );
+        let revision = field("revision")?
+            .parse()
+            .map_err(|_| "invalid bandwidth revision")?;
+        let enabled = field("enabled")?
+            .parse()
+            .map_err(|_| "invalid bandwidth option")?;
+        Ok(Response::json(
+            &self.board.set_bandwidth(generation, revision, enabled)?,
+        ))
     }
 
     fn focus(&self, query: &Query) -> Result<Response> {
@@ -278,6 +305,8 @@ impl Routes {
         document["run_directory"] = self.run_directory.as_str().into();
         document["generation"] = page.generation.0.to_string().into();
         document["version"] = page.version.into();
+        document["low_bandwidth"] = page.low_bandwidth.into();
+        document["encoding_version"] = page.encoding_version.into();
         document["focus"] = page.focus.document();
         document["status"] = page.status.as_ref().map(|status| status.document()).into();
         let display = page.display.iter();

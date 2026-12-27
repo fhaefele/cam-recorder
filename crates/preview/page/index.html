@@ -50,6 +50,11 @@
 <aside id="adjustments" class="panel" aria-label="Display adjustments" hidden>
   <header><h2>Display</h2><button class="close" aria-label="Close sidebar panel">✕</button></header>
   <p class="note"><strong id="adjusted-camera"></strong> · Shared by all live viewers. Recordings are unchanged.</p>
+  <section>
+    <label><input id="low-bandwidth" type="checkbox" aria-describedby="bandwidth-help" disabled> Low bandwidth (JPEG)</label>
+    <small id="bandwidth-help">For all cameras and viewers. JPEG can hide fine detail in reduced images. Native 1:1, Clipping and Edges use PNG to preserve 8-bit display values. Recordings keep their original precision.</small>
+    <p id="bandwidth-problem" role="alert"></p>
+  </section>
   <form id="display-settings">
     <section>
       <h3>Histogram</h3>
@@ -129,6 +134,7 @@
 
 <header id="status-bar">
   <i id="connection" data-state="connecting"></i>
+  <strong id="bandwidth-status" title="JPEG for reduced images without overlays" hidden>Low bandwidth (JPEG)</strong>
   <span id="status" role="status">Connecting…</span>
 </header>
 
