@@ -347,7 +347,11 @@ impl Installation {
         options: &Options,
     ) -> Vec<ShellSetup> {
         let mut setups = options.shells.clone();
-        let is_moved = saved.is_some_and(|saved| saved.commands != settings.commands);
+        let is_moved = saved.is_some_and(|saved| saved.commands != settings.commands)
+            || settings
+                .previous_commands
+                .as_ref()
+                .is_some_and(|old| *old != settings.commands);
         for block in &settings.shells {
             let old = block.setup();
             match setups.iter_mut().find(|setup| setup.shell == old.shell) {

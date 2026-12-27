@@ -835,16 +835,7 @@ fn an_interrupted_move_still_names_the_old_command_directory() {
     let scene = Scene::with_old();
     let old = scene.path("bin");
     fs::rename(&old, scene.path("away")).unwrap();
-    // From here no more writes are possible, as after a kill.
-    let stopped = Mutex::new(false);
-    let gate: Gate = Arc::new(move |step, path| {
-        let mut stopped = stopped.lock().unwrap();
-        *stopped |= step == Step::Rename && path.ends_with("current");
-        if *stopped {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
-        Ok(())
-    });
+    let gate = stop_at(|step, path| step == Step::Rename && path.ends_with("current"));
     let own = scene.path("own");
     Scene::with_gate(scene.home.path(), gate)
         .install(&scene.release(NEW), &commands_in(own.clone()))
@@ -863,4 +854,41 @@ fn an_interrupted_move_still_names_the_old_command_directory() {
         );
     }
     assert!(names(&own).is_empty());
+}
+
+#[test]
+fn repeated_interruptions_before_the_first_link_keep_the_old_directory() {
+    let scene = Scene::with_old();
+    let old = scene.path("bin");
+    fs::rename(&old, scene.path("away")).unwrap();
+    let options = commands_in(scene.path("own"));
+    let release = scene.release(NEW);
+    for _ in 0..2 {
+        let gate =
+            stop_at(|step, path| step == Step::CreateLink && path.ends_with("own/cam-recorder"));
+        Scene::with_gate(scene.home.path(), gate)
+            .install(&release, &options)
+            .unwrap_err();
+    }
+    let installation = scene.installation();
+    let plan = installation
+        .plan_install(&Source::File(release.clone()), &options)
+        .unwrap();
+    let change = installation.install(&release, &options).unwrap();
+    for notes in [plan, change.notes] {
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(old.to_str().unwrap())),
+            "{notes:?}"
+        );
+    }
+    assert!(
+        installation
+            .uninstall()
+            .unwrap()
+            .notes
+            .iter()
+            .all(|note| !note.contains(old.to_str().unwrap()))
+    );
 }

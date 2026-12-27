@@ -444,9 +444,32 @@ fn the_lines_follow_the_directory_for_the_commands() {
         commands: Some(scene.path("bin")),
         ..Options::default()
     };
-    installation
-        .install(&release(&scene, NEW), &options)
+    let release = release(&scene, NEW);
+    let gate = stop_at(|step, path| step == Step::Rename && path.ends_with("current"));
+    Scene::with_gate(scene.home.path(), gate)
+        .install(&release, &options)
+        .unwrap_err();
+    // The next attempt switches versions but cannot replace the shell lines.
+    let gate = stop_at(|step, path| step == Step::Rename && path.ends_with(".bashrc"));
+    let change = Scene::with_gate(scene.home.path(), gate)
+        .install(&release, &options)
         .unwrap();
+    assert!(
+        change
+            .notes
+            .iter()
+            .any(|note| note.contains("was not set up"))
+    );
+    let options = Options {
+        channel: Some(Channel::Stable),
+        ..Options::default()
+    };
+    let plan = installation
+        .plan_install(&Source::Loaded(release.clone()), &options)
+        .unwrap();
+    let change = installation.install_loaded(&release, &options).unwrap();
+    assert!(change.notes.iter().any(|note| note.contains("disk/own")));
+    assert!(plan.iter().any(|line| line.contains(".bashrc")), "{plan:?}");
     let text = fs::read_to_string(&bashrc).unwrap();
     assert!(!text.contains("disk/own"), "{text}");
     assert!(

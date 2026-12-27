@@ -545,17 +545,17 @@ impl Installation {
     /// What to say if the commands of an earlier installation are not where they are
     /// expected. Then they can be in another directory, which nobody remembers.
     fn other_directory(&self, saved: Option<&Settings>, settings: &Settings) -> Option<String> {
+        if let Some(note) = previous_commands(settings) {
+            return Some(note);
+        }
         let is_installed = self
             .versions()
             .current()
             .and_then(|active| self.installed(active.as_deref()))
             .is_ok_and(|installed| !installed.is_empty());
         let expected = saved.unwrap_or(settings);
-        if (is_installed || saved.is_some()) && !self.commands(expected).is_used {
-            Some(self.no_commands_in(expected))
-        } else {
-            previous_commands(expected)
-        }
+        ((is_installed || saved.is_some()) && !self.commands(expected).is_used)
+            .then(|| self.no_commands_in(expected))
     }
 
     /// Remember the old directory until the operator can be told that its commands
@@ -566,6 +566,7 @@ impl Installation {
         settings: &mut Settings,
     ) -> Result<(), Error> {
         if let Some(saved) = saved
+            && settings.previous_commands.is_none()
             && !self.commands(saved).is_used
         {
             settings.previous_commands = Some(saved.commands.clone());
@@ -574,14 +575,6 @@ impl Installation {
             settings.write(&self.disk, &self.root.join(SETTINGS))?;
         }
         Ok(())
-    }
-
-    fn reported_commands(&self, settings: &mut Settings, notes: &mut Vec<String>) {
-        if settings.previous_commands.take().is_some()
-            && let Err(error) = settings.write(&self.disk, &self.root.join(SETTINGS))
-        {
-            notes.push(error.to_string());
-        }
     }
 
     fn install_found(
@@ -629,10 +622,7 @@ impl Installation {
             notes.push("this version is active again".to_owned());
         }
         notes.extend(created.iter().map(|path| is_back(path)));
-        self.reported_commands(&mut settings, &mut notes);
-        notes.extend(new_channel(saved.as_ref(), &settings));
-        let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
-        notes.extend(self.set_up_shells(&setups, &mut settings));
+        self.finish_settings(saved.as_ref(), &mut settings, options, &mut notes);
         Ok(Change {
             active: Some(name.to_owned()),
             notes,
@@ -750,10 +740,7 @@ impl Installation {
             Ok(left) => notes.extend(left.iter().map(|(name, why)| self.still_there(name, why))),
             Err(error) => notes.push(format!("old versions were not removed: {error}")),
         }
-        self.reported_commands(&mut settings, &mut notes);
-        notes.extend(new_channel(saved.as_ref(), &settings));
-        let setups = self.shells_to_set_up(saved.as_ref(), &settings, options);
-        notes.extend(self.set_up_shells(&setups, &mut settings));
+        self.finish_settings(saved.as_ref(), &mut settings, options, &mut notes);
         if !settings
             .shells
             .iter()
@@ -799,19 +786,36 @@ impl Installation {
         Ok(program)
     }
 
-    fn set_up_shells(&self, setups: &[ShellSetup], settings: &mut Settings) -> Vec<String> {
-        let mut notes = Vec::new();
-        for setup in setups {
-            notes.push(match self.set_up_shell(*setup, settings) {
+    /// Keep the old directory until the change has reached the startup files
+    /// and the warning can go out with the result.
+    fn finish_settings(
+        &self,
+        saved: Option<&Settings>,
+        settings: &mut Settings,
+        options: &Options,
+        notes: &mut Vec<String>,
+    ) {
+        notes.extend(new_channel(saved, settings));
+        let mut complete = true;
+        for setup in self.shells_to_set_up(saved, settings, options) {
+            notes.push(match self.set_up_shell(setup, settings) {
                 Ok(file) => format!(
                     "{} is set up in {}. Start a new shell to use it",
                     setup.shell,
                     file.display()
                 ),
-                Err(error) => format!("{} was not set up: {error}", setup.shell),
+                Err(error) => {
+                    complete = false;
+                    format!("{} was not set up: {error}", setup.shell)
+                }
             });
         }
-        notes
+        if complete
+            && settings.previous_commands.take().is_some()
+            && let Err(error) = settings.write(&self.disk, &self.root.join(SETTINGS))
+        {
+            notes.push(error.to_string());
+        }
     }
 
     fn block(
