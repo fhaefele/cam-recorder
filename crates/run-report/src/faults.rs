@@ -233,17 +233,19 @@ impl Faults {
         at: Position,
         record: &Record,
         (camera, counter): (&str, &str),
-        recording: Option<usize>,
+        recording: Option<(usize, NonZeroU64)>,
     ) -> Vec<(usize, Doubt)> {
         let affected = self.rose(at, record, camera, [counter]);
         let mut indices: Vec<_> = affected.into_iter().map(|(index, _)| index).collect();
-        let acquisition = self.acquisitions.get_mut(&record.acquisition_index);
-        if let (Some(acquisition), Some(recording)) = (acquisition, recording)
-            && let Some(&from) = acquisition.order.get(&recording)
+        // The cameras can have been started again since the recording ended.
+        if let Some((recording, captured_in)) = recording
+            && let Some(acquisition) = self.acquisition(captured_in)
         {
-            let from = from.min(acquisition.judged.len());
-            let later = acquisition.judged.drain(from..);
-            indices.extend(later);
+            acquisition.first.get_or_insert(at);
+            if let Some(&from) = acquisition.order.get(&recording) {
+                let from = from.min(acquisition.judged.len());
+                indices.extend(acquisition.judged.drain(from..));
+            }
         }
         let doubted = indices.into_iter();
         doubted

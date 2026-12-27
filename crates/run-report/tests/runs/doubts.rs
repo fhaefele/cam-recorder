@@ -1105,11 +1105,10 @@ fn the_files_tell_too_which_cameras_the_readings_have_to_name() {
     }
 }
 
-/// The recorder writes a fault for such a rise, so its line is missing here.
-#[test]
-fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
-    let counters = |overflows: Value| {
-        let camera = |overflows| {
+/// The overflows of camera SYN-C before and after a recording was handed over.
+fn handed_over(before: &Value, after: &Value) -> Value {
+    let counters = |overflows: &Value| {
+        let camera = |overflows: &Value| {
             json!({"trigger_input_count": 0, "camera_trigger_output_count": 9,
                 "overflow_count": overflows, "camera_frame_lost_count": 0,
                 "camera_frame_corrupt_count": 0, "trigger_ack_missing_count": 0,
@@ -1117,8 +1116,16 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
                 "missing_camera_response_count": 0, "unavailable_reasons": {},
                 "raw_diagnostics": {}})
         };
-        json!({"SYN-A": camera(json!(7)), "SYN-C": camera(overflows)})
+        json!({"SYN-A": camera(&json!(7)), "SYN-C": camera(overflows)})
     };
+    json!({"frame_ids_before": {}, "frame_id_sources": {}, "frame_ids_after": {},
+        "transport_counters_before": counters(before), "transport_counters_after": counters(after),
+        "recorder_state": "armed", "transport_counter_errors": {"before": null, "after": null}})
+}
+
+/// The recorder writes a fault for such a rise, so its line is missing here.
+#[test]
+fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
     for (before, after, state, outcome) in [
         (json!(3), json!(3), Valid, Outcome::Complete),
         (Value::Null, Value::Null, Valid, Outcome::Complete),
@@ -1136,10 +1143,7 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
         run.about(
             "one",
             "publication-continuity",
-            json!({"frame_ids_before": {}, "frame_id_sources": {}, "frame_ids_after": {},
-                "transport_counters_before": counters(before.clone()),
-                "transport_counters_after": counters(after.clone()), "recorder_state": "armed",
-                "transport_counter_errors": {"before": null, "after": null}}),
+            handed_over(&before, &after),
         );
         run.record("after", End::Valid);
         run.stop();
@@ -1156,6 +1160,42 @@ fn counters_that_rise_while_a_recording_is_handed_over_raise_doubt() {
         );
         assert_eq!(report.outcome(), outcome, "{before} {after}");
     }
+}
+
+/// The cameras can start again before the recorder looks at the counters.
+#[test]
+fn a_rise_during_a_handover_concerns_the_acquisition_of_the_recording() {
+    let mut run = Run::start();
+    run.record("before", End::Valid);
+    run.record("one", End::Valid);
+    run.record("next", End::Valid);
+    run.accept("after");
+    run.recover();
+    read_counters(&mut run, Value::Null, &[]);
+    run.about(
+        "one",
+        "publication-continuity",
+        handed_over(&json!(0), &json!(1)),
+    );
+    run.finish("after", End::Valid);
+    for event in &mut run.events {
+        if event.get("capture_acquisition_index").is_some() {
+            event["capture_acquisition_index"] = json!(1);
+        }
+    }
+    run.stop();
+    let report = run.report();
+    assert_eq!(
+        states(&report),
+        [
+            ("before", Valid),
+            ("one", Doubtful),
+            ("next", Doubtful),
+            ("after", Doubtful)
+        ]
+    );
+    assert!(reason(&report, 1).contains("around the end of this recording"));
+    assert_eq!(report.outcome(), Outcome::Doubtful);
 }
 
 /// The names of all counters whose rise is a fault.

@@ -376,8 +376,10 @@ impl History {
             EventBody::PublicationContinuity(event) => {
                 let has_risen =
                     |change: &counters::Change| change.before.and(change.after).is_some();
-                let recording = body.segment().and_then(|it| self.by_id.get(&it.event_id));
-                let recording = recording.copied();
+                let recording = body.segment().and_then(|segment| {
+                    let index = *self.by_id.get(&segment.event_id)?;
+                    Some((index, segment.capture_acquisition_index))
+                });
                 for change in counters::changes(event).into_iter().filter(has_risen) {
                     self.faults
                         .blame(record, Place::Here, &[change.camera.to_owned()]);
