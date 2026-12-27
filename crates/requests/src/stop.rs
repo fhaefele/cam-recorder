@@ -14,8 +14,7 @@ use crate::{
     Input, MonotonicNanos, StopCause, StopRequest,
     signals::{
         Claim, Handlers, Pipe, accept_in_this_thread, forward_to_pipe, is_ignored, is_stopping,
-        note_stop, refuse_to_suspend, refuse_too_large_files, restore_terminal_in_crash,
-        watch_for_continuing,
+        note_stop, refuse_to_suspend, restore_terminal_in_crash, watch_for_continuing,
     },
     terminal::{is_closed, is_terminal, restore_in_crash},
 };
@@ -23,9 +22,8 @@ use crate::{
 /// Turns `SIGINT`, `SIGTERM` and `SIGHUP` into [`Input::Stop`] instead of ending the
 /// process, and makes `SIGTSTP` do nothing, because a suspended recorder loses images.
 ///
-/// `SIGXFSZ` does nothing either. A write beyond the limit of the process for the size of a
-/// file then fails like one on a full disk, for recordings as well as for the output, and
-/// does not end the process.
+/// `SIGXFSZ` is not for a session but for the whole program, see
+/// [`refuse_too_large_files`](crate::refuse_too_large_files).
 ///
 /// Keep it until everything that was recorded is on disk. Once it is dropped, these
 /// signals end or suspend the process at once. A program that has told its outcome keeps it
@@ -53,7 +51,7 @@ pub(crate) struct Handling {
     pipe: &'static Pipe,
     /// Those of a crash are here and not in the keyboard, so that they are there until the
     /// end if the terminal could not be restored when the keyboard was closed.
-    _handlers: [Handlers; 5],
+    _handlers: [Handlers; 4],
     /// Last, because fields are dropped in this order. The next session would take the
     /// handlers of this one for those of a library.
     _claim: Claim,
@@ -90,7 +88,6 @@ impl StopSignals {
                 stop,
                 refuse_to_suspend()?,
                 watch_for_continuing()?,
-                refuse_too_large_files()?,
                 restore_terminal_in_crash()?,
             ],
             _claim: claim,

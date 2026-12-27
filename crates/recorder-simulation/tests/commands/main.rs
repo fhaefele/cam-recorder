@@ -145,6 +145,29 @@ fn lines(text: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+/// Runs a command in a shell with a limit for the size of files, in units of 512
+/// bytes. Its output can continue the file `$LOG`, which is returned.
+fn run_with_limit(
+    session: &Session,
+    blocks: u64,
+    written: &[u8],
+    redirection: &str,
+    arguments: &[&str],
+) -> (Output, Vec<u8>) {
+    let log = session.directory.path().join("service.log");
+    fs::write(&log, written).unwrap();
+    let script = format!("ulimit -f {blocks}; exec \"$@\" {redirection}");
+    let output = Command::new("sh")
+        .args(["-c", &script, "sh", PROGRAM])
+        .args(arguments)
+        .env("SIMULATION", "segments=3")
+        .env("LOG", &log)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (output, fs::read(&log).unwrap())
+}
+
 /// A pipe that holds one page and is full already.
 fn full_pipe() -> (PipeReader, PipeWriter) {
     let (reader, mut writer) = pipe().unwrap();

@@ -289,6 +289,30 @@ fn a_check_says_what_is_missing_and_prefers_the_hardware_as_the_outcome() {
     }
 }
 
+/// Without a handler for the signal, the first write would end the process.
+#[test]
+fn a_limit_for_the_size_of_files_is_a_reason_like_a_full_disk() {
+    let session = Session::new();
+    let check = ["check", "--json", "--config", &session.config];
+    let (output, _) = run_with_limit(&session, 0, &[], "", &check);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let problem = document["output_access"]["reasons"][0].as_str().unwrap();
+    assert!(problem.contains("File too large"), "{problem}");
+    assert_eq!(document["retained_probe_path"], Value::Null);
+    // Only the session file and the log of this test.
+    assert_eq!(fs::read_dir(session.directory.path()).unwrap().count(), 2);
+
+    let full = [b'z'; 512];
+    for arguments in [&["list"][..], &["--help"], &check] {
+        let (output, log) = run_with_limit(&session, 1, &full, r#">>"$LOG""#, arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}: {output:?}");
+        assert_eq!(log, full);
+        let errors = text(&output.stderr);
+        assert!(errors.contains("Cannot write the output: File too large"));
+    }
+}
+
 /// Uses the image of a program that the system has mounted read-only.
 #[test]
 fn a_check_on_a_read_only_disk_still_reports_everything() {

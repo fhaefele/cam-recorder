@@ -401,31 +401,32 @@ fn a_hang_up_that_is_ignored_from_the_start_stays_ignored() {
     assert_eq!(end_of(child).code(), Some(130));
 }
 
-/// Runs `record` in a shell with a limit for the size of files, in units of 512
-/// bytes. Its output continues a log that already has the largest size.
-fn record_with_limit(session: &Session, blocks: u64, redirection: &str) -> (Output, u64) {
-    let log = session.directory.path().join("service.log");
-    File::create(&log).unwrap().set_len(blocks * 512).unwrap();
-    let script = format!("ulimit -f {blocks}; exec \"$@\" {redirection}");
-    let output = Command::new("sh")
-        .args(["-c", &script, "sh", PROGRAM, "record", "--json", "--config"])
-        .arg(&session.config)
-        .env("SIMULATION", "segments=3")
-        .env("LOG", &log)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    (output, fs::metadata(&log).unwrap().len())
-}
-
 /// Without a handler for the signal, the first write would end the process.
 #[test]
 fn a_limit_for_the_size_of_a_log_ends_the_log_and_not_the_recording() {
-    for redirection in [r#">>"$LOG""#, r#"2>>"$LOG""#, r#">>"$LOG" 2>&1"#] {
+    const SIZE: usize = 1024 * 1024;
+    let (output, errors, both) = (r#">>"$LOG""#, r#"2>>"$LOG""#, r#">>"$LOG" 2>&1"#);
+    for (redirection, left) in [
+        (output, 0),
+        (output, 1),
+        (output, 2000),
+        (errors, 0),
+        (both, 0),
+    ] {
         let session = Session::new();
-        let (output, size) = record_with_limit(&session, 2048, redirection);
+        let arguments = ["record", "--json", "--config", &session.config];
+        let written = vec![b'\n'; SIZE - left];
+        let (output, log) = run_with_limit(&session, 2048, &written, redirection, &arguments);
         assert_eq!(output.status.code(), Some(0), "{redirection}: {output:?}");
-        assert_eq!(size, 1024 * 1024);
+        // The system takes a part of a line, and nothing comes after that.
+        assert_eq!(log.len(), SIZE);
+        let mut shown = log[SIZE - left..].split_inclusive(|&byte| byte == b'\n');
+        let cut = shown.next_back().unwrap_or_default();
+        assert_eq!(cut.is_empty(), left == 0);
+        assert!(!cut.ends_with(b"\n") && serde_json::from_slice::<Value>(cut).is_err());
+        for line in shown {
+            serde_json::from_slice::<Value>(line).unwrap();
+        }
         assert_eq!(session.recorded().0.len(), 3);
         if redirection.starts_with(">>") && !redirection.contains("2>") {
             let errors = text(&output.stderr);
@@ -441,7 +442,8 @@ fn a_limit_for_the_size_of_a_log_ends_the_log_and_not_the_recording() {
 #[test]
 fn a_limit_for_the_size_of_files_fails_a_session_like_a_full_disk() {
     let session = Session::new();
-    let (output, _) = record_with_limit(&session, 1, "");
+    let arguments = ["record", "--json", "--config", &session.config];
+    let (output, _) = run_with_limit(&session, 1, &[], "", &arguments);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let last = lines(&output.stdout).pop().unwrap();
     assert_eq!(last["event"], "error");
