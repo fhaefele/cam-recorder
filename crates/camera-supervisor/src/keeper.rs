@@ -56,10 +56,12 @@ pub(crate) struct Keeper {
     socket: UnixStream,
     child: process::Child,
     failed: AtomicBool,
+    device: Arc<File>,
+    path: PathBuf,
 }
 
 impl Keeper {
-    pub fn start(file: &File, limit: Duration) -> io::Result<Arc<Self>> {
+    pub fn start(device: Arc<File>, path: PathBuf, limit: Duration) -> io::Result<Arc<Self>> {
         let deadline = Instant::now() + limit;
         let (socket, theirs) = UnixStream::pair()?;
         let (send, receive) = mpsc::sync_channel(0);
@@ -93,8 +95,10 @@ impl Keeper {
             socket,
             child,
             failed: AtomicBool::new(false),
+            device,
+            path,
         });
-        keeper.register(DEVICE, file, deadline)?;
+        keeper.register(DEVICE, &keeper.device, deadline)?;
         Ok(keeper)
     }
 
@@ -139,10 +143,20 @@ impl Keeper {
         // Until this byte arrives even a confirmed registration requires
         // no orphan cleanup. A timed-out handshake never permits a greeting.
         if what == WATCH {
+            // Starting the keeper and the helper can both take time. A
+            // program ignoring our lock may have opened the board meanwhile.
+            self.check_access()?;
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             self.send(AUTHORIZE)?;
         }
         self.failed.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn check_access(&self) -> io::Result<()> {
+        check_access(&self.device, &self.path).map_err(io::Error::other)
     }
 
     fn send(&self, byte: u8) -> io::Result<()> {
@@ -399,6 +413,33 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_during_keeper_startup_prevents_camera_authorization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device");
+        let device = Arc::new(File::create(&path).unwrap());
+        device.try_lock().unwrap();
+        check_access(&device, &path).unwrap();
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let keeper = Keeper {
+            socket,
+            child: Command::new("true").spawn().unwrap(),
+            failed: AtomicBool::new(false),
+            device,
+            path: path.clone(),
+        };
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        File::create(&path).unwrap();
+        peer.write_all(&[WATCH]).unwrap();
+        let result = keeper.watch(
+            rustix::process::getpid(),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(result.is_err());
+        assert_eq!(receive(&peer).unwrap().0, WATCH);
+        assert!(!ready(&peer), "no authorization follows the registration");
+    }
+
+    #[test]
     fn a_missing_acknowledgement_prevents_the_greeting_and_a_late_one_cannot_be_reused() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let child = Command::new("true").spawn().unwrap();
@@ -406,6 +447,8 @@ mod tests {
             socket,
             child,
             failed: AtomicBool::new(false),
+            device: Arc::new(tempfile::tempfile().unwrap()),
+            path: PathBuf::new(),
         };
         let camera = CameraProgram {
             path: "/bin/sh".into(),

@@ -252,13 +252,16 @@ impl Supervisor {
                 TryLockError::Error(error) => DeviceProblem::Lock(error),
             })
         })?;
-        if let Some(program) = users::others(&file, device) {
+        let file = Arc::new(file);
+        if let Some(program) = users::initial(Arc::clone(&file), device.to_owned())
+            .map_err(|error| failed(DeviceProblem::Check(error)))?
+        {
             return Err(failed(DeviceProblem::Shared(program)));
         }
         // Only a regular file in a stand-alone simulator needs no keeper.
         let keeper = if guarded || !file.metadata().is_ok_and(|m| m.is_file()) {
             Some(
-                Keeper::start(&file, limits.hello)
+                Keeper::start(Arc::clone(&file), device.to_owned(), limits.hello)
                     .map_err(|error| failed(DeviceProblem::Keeper(error)))?,
             )
         } else {
@@ -268,7 +271,7 @@ impl Supervisor {
             program,
             limits,
             keeper,
-            device: Arc::new(file),
+            device: file,
             device_path: device.to_owned(),
             clean_up: None,
             last_clean_up: None,
