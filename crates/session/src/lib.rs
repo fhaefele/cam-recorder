@@ -81,6 +81,7 @@ mod run;
 mod writers;
 
 pub use core::{Disposition, Outcome, Pauses, Problem};
+pub use files::{PendingSnapshot, Snapshot};
 pub use plan::{Limits, Plan, PlanError, Revision};
 pub use run::{Ended, EventSink, Report, Session};
 

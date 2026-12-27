@@ -6,19 +6,66 @@
 use std::{
     io,
     num::NonZeroU64,
+    path::PathBuf,
     sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
+        Arc, Weak,
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use cam_recorder_config::AppliedSession;
 use cam_recorder_model::RunId;
-use cam_recorder_output::{RunDirectory, SegmentReservation};
+use cam_recorder_output::{RunDirectory, SavedSettings, SegmentReservation};
+
+/// Evidence for a possible change of settings. Only a successful camera start
+/// can make this revision current.
+#[derive(Debug)]
+pub struct Snapshot {
+    /// May exceed the requested number if another file already took that name.
+    pub revision: u32,
+    pub path: PathBuf,
+    /// Hash of the canonical applied configuration, as in the startup event.
+    pub configuration_sha256: String,
+}
+
+/// A single write to the run directory. Dropping this handle abandons its
+/// answer, even if the worker has yet to finish writing the file.
+pub struct PendingSnapshot {
+    applied: Option<Arc<AppliedSession>>,
+    answer: Receiver<Result<SavedSettings, String>>,
+    deadline: Instant,
+}
+
+impl PendingSnapshot {
+    /// Return the result once, without waiting. A success must be observed before
+    /// the deadline. A late file stays on disk and occupies its revision number.
+    pub fn poll(&mut self) -> Option<Result<Snapshot, String>> {
+        let result = match self.answer.try_recv() {
+            _ if Instant::now() >= self.deadline => {
+                Err("timed out saving the effective settings".into())
+            }
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("the run directory worker stopped".into()),
+        };
+        let applied = self.applied.take()?;
+        Some(result.map(|saved| Snapshot {
+            revision: saved.revision,
+            path: saved.path,
+            configuration_sha256: applied.sha256().into(),
+        }))
+    }
+}
 
 pub(crate) enum FilesOrder {
+    /// Reply only to this request, separate from recording reservations.
+    Snapshot {
+        revision: u32,
+        applied: Arc<AppliedSession>,
+        reply: Sender<Result<SavedSettings, String>>,
+    },
     /// Find a free name for a recording. The answer repeats the number.
     Reserve {
         request: u64,
@@ -43,6 +90,9 @@ pub(crate) enum FilesAnswer {
 
 pub(crate) struct Files {
     orders: Sender<FilesOrder>,
+    /// Both the worker and the pending answer hold the same settings. Neither
+    /// a stalled write nor an uncollected result may be overtaken.
+    snapshot: Weak<AppliedSession>,
     /// The thread gives the directory back at its end.
     returned: Receiver<RunDirectory>,
 }
@@ -64,7 +114,41 @@ impl Files {
             // Nobody may be waiting for it any more.
             let _ = give_back.send(run);
         })?;
-        Ok(Self { orders, returned })
+        Ok(Self {
+            orders,
+            snapshot: Weak::new(),
+            returned,
+        })
+    }
+
+    pub fn snapshot_pending(&self) -> bool {
+        self.snapshot.strong_count() != 0
+    }
+
+    pub fn save_snapshot(
+        &mut self,
+        revision: u32,
+        applied: AppliedSession,
+        deadline: Instant,
+    ) -> Result<PendingSnapshot, String> {
+        if self.snapshot_pending() {
+            return Err("a settings snapshot is still pending".into());
+        }
+        let applied = Arc::new(applied);
+        self.snapshot = Arc::downgrade(&applied);
+        let (reply, answer) = mpsc::channel();
+        self.orders
+            .send(FilesOrder::Snapshot {
+                revision,
+                applied: applied.clone(),
+                reply,
+            })
+            .map_err(|_| "the run directory worker stopped")?;
+        Ok(PendingSnapshot {
+            applied: Some(applied),
+            answer,
+            deadline,
+        })
     }
 
     /// Without its thread no answer comes, which the session notices by itself.
@@ -81,6 +165,17 @@ impl Files {
 
 pub(crate) fn follow(run: &mut RunDirectory, order: FilesOrder) -> Option<FilesAnswer> {
     match order {
+        FilesOrder::Snapshot {
+            revision,
+            applied,
+            reply,
+        } => {
+            let result = save_snapshot(run, revision, &applied);
+            // Once the answer is collected a retry can start immediately.
+            drop(applied);
+            let _ = reply.send(result);
+            None
+        }
         FilesOrder::Reserve {
             request,
             recording,
@@ -102,4 +197,17 @@ pub(crate) fn follow(run: &mut RunDirectory, order: FilesOrder) -> Option<FilesA
             Some(FilesAnswer::Location(result))
         }
     }
+}
+
+fn save_snapshot(
+    run: &mut RunDirectory,
+    revision: u32,
+    applied: &AppliedSession,
+) -> Result<SavedSettings, String> {
+    run.check_location().map_err(|error| error.to_string())?;
+    let saved = run
+        .save_settings(revision, applied.effective_toml())
+        .map_err(|error| error.to_string())?;
+    run.check_location().map_err(|error| error.to_string())?;
+    Ok(saved)
 }
