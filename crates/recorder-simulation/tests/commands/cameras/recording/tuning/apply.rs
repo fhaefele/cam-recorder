@@ -274,14 +274,21 @@ fn a_failed_restore_reports_the_storage_error_and_stops() {
     let directory = rig.session.directory.path().join("recordings");
     let moved = directory.with_file_name("offline");
     fs::rename(&directory, &moved).unwrap();
-    let last = rig.finish(child, 3);
+    let last = rig.finish(child, 1);
     fs::rename(&moved, &directory).unwrap();
+    // The final directory check takes precedence. The original failure
+    // must still have reached the operator before shutdown.
+    assert_eq!(last["code"], "publication_failed");
+    let shown = lines(rig.output("stdout").as_bytes());
     assert!(
-        last["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cannot measure free disk space"),
-        "{last}"
+        shown
+            .iter()
+            .take_while(|e| e["event"] != "shutdown-complete")
+            .any(|e| e["event"] == "notice"
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Cannot measure free disk space"))),
+        "{shown:?}"
     );
     let board = rig.board();
     assert_eq!(board.calls(Step::Open), 3);
