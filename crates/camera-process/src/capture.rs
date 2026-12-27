@@ -298,7 +298,8 @@ impl<C: Cameras> Capture<C> {
         let last = LastCounts {
             boundaries: QuietBoundaries {
                 earlier: quiet.earlier,
-                is_none_on_its_way: later.is_none_on_its_way(stopped),
+                // Once no image can come any more, that stays true.
+                is_none_on_its_way: quiet.is_none_on_its_way || later.is_none_on_its_way(stopped),
                 later: later.reading,
                 is_complete: later.has_all && !later.is_uncertain,
             },

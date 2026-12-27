@@ -343,6 +343,24 @@ fn equal_numbers_are_no_reason_to_stop_early_once_the_counter_can_have_wrapped()
     );
 }
 
+/// All images are there while that is still certain, and the last reading comes after it.
+#[test]
+fn a_complete_capture_settles_also_if_the_counter_can_have_wrapped_during_the_stop() {
+    let slow = Fault::Slow(Duration::from_millis(150));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::ReadCounters, slow)],
+        ..Script::default()
+    });
+    // The time for 65,000 pulses is 650 ms.
+    let mut fast = request(2);
+    fast.hardware.frame_rate_hz = 100_000.0;
+    let pool = recorder.default_capture(&fast);
+    while !matches!(recorder.next(), FromCameras::Started(Ok(_))) {}
+    std::thread::sleep(Duration::from_millis(400));
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled(), "{end:?}");
+}
+
 /// An image that comes while the counts are being read is not among them. The time for it is
 /// over only for a reading that began after that.
 #[test]
