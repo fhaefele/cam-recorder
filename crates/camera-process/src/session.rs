@@ -11,7 +11,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureStart, Deliveries, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
+    CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
     LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRequest, Opened, PulseReading, ReadError,
     ReleaseReport, StartCapture, StopCapture, ToCameras,
 };
@@ -488,8 +488,7 @@ impl<C: Cameras> Open<C> {
         // It must not go on without somebody who takes the images.
         capture.check()?;
         // The recorder would take an image from before the pulses for the first one.
-        let any_image = |camera: &Deliveries| camera.received != 0;
-        if !boundaries.settled() || boundaries.later.cameras.values().any(any_image) {
+        if !boundaries.settled() || capture.may_have_image()? {
             let arriving = "images or pulses arrive although the generator is stopped";
             let error = boundaries.failure().cloned();
             return Err(error.unwrap_or_else(|| CameraError::failed(arriving)));

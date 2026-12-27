@@ -90,6 +90,12 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
     };
     let step = Step::ReadLinkErrors { camera: Camera1 };
     let slow = PlannedFault::new(step, Fault::Slow(Duration::from_millis(250)));
+    // The third one belongs to the first reading of all counts, and the fourth to the last.
+    let slow_count = PlannedFault::new(
+        Step::ReadPulseCount,
+        Fault::Slow(Duration::from_millis(250)),
+    );
+    let slow_count = slow_count.after(3).times(1);
     for (incidents, faults, expected) in [
         (vec![stray(Camera2)], vec![], missing),
         // Together they look like the first group.
@@ -97,6 +103,12 @@ fn images_before_the_pulses_are_an_error_of_the_start() {
         (vec![Incident::ForeignPulses], vec![], not_quiet),
         // While the counters of the connections are read.
         (vec![later(Camera1), later(Camera2)], vec![slow], not_quiet),
+        // While the pulses are counted for the last time.
+        (
+            vec![later(Camera1), later(Camera2)],
+            vec![slow_count],
+            not_quiet,
+        ),
     ] {
         let bench = Bench::new();
         let mut recorder = Recorder::start(Script {
