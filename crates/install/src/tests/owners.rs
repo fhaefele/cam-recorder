@@ -564,3 +564,28 @@ fn another_link_to_the_active_version_costs_no_version() {
         scene.assert_runs(NEW);
     }
 }
+
+/// The name that the file has until it is complete can get another content.
+#[test]
+fn settings_that_somebody_exchanges_before_they_are_in_place_are_not_used() {
+    let scene = Scene::new();
+    let path = scene.root().join("settings.json");
+    let new = Disk::unfinished(&path);
+    let is_it = {
+        let path = path.clone();
+        move |step, found: &Path| step == Step::Rename && found == path
+    };
+    let gate = gate_when(is_it, {
+        let new = new.clone();
+        move || fs::write(&new, "precious")
+    });
+    let error = Scene::with_gate(scene.home.path(), gate)
+        .install(&scene.release(NEW), &Options::default())
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Unexpected(found) if *found == new),
+        "{error}"
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(&new).unwrap(), b"precious");
+}

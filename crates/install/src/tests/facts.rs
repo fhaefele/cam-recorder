@@ -360,6 +360,33 @@ fn a_directory_for_the_commands_that_cannot_be_read() {
     }
 }
 
+#[test]
+fn the_usual_directory_can_be_a_link_to_a_disk_that_is_not_mounted() {
+    let scene = Scene::new();
+    let disk = scene.path("disk");
+    fs::create_dir(&disk).unwrap();
+    symlink(&disk, scene.path("bin")).unwrap();
+    let installation = scene.installation();
+    installation
+        .install(&scene.release(OLD), &default())
+        .unwrap();
+    fs::rename(&disk, scene.path("away")).unwrap();
+    let before = state(&scene);
+    let error = installation
+        .install(&scene.release(NEW), &default())
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::MissingCommandDirectory(_)),
+        "{error}"
+    );
+    assert_eq!(state(&scene), before);
+    fs::rename(scene.path("away"), &disk).unwrap();
+    installation
+        .install(&scene.release(NEW), &default())
+        .unwrap();
+    scene.assert_runs(NEW);
+}
+
 /// Its names can be read, but not what they are.
 #[test]
 fn a_directory_whose_commands_cannot_be_examined() {

@@ -288,10 +288,11 @@ impl Installation {
             !exists(&self.root.join(SETTINGS))
         } else {
             let versions = self.versions();
-            // Another one than the usual one can be on a disk that is not mounted.
-            // It is created before a version is complete.
+            // Another one than the usual one can be on a disk that is not mounted,
+            // and the usual one can be a link to such a disk. It is created before a
+            // version is complete.
             settings.commands.is_dir()
-                || settings.commands == self.default_commands
+                || settings.commands == self.default_commands && !exists(&settings.commands)
                 || !exists(&versions.current_link()) && versions.complete()?.is_empty()
         };
         if is_usable {
