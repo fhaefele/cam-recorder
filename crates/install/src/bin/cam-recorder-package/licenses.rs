@@ -221,6 +221,19 @@ fn texts_of(package: &Package) -> Result<Vec<String>, Box<dyn Error>> {
             paths.insert(entry.path());
         }
     }
+    // These packages also contain code with a separate licence. Require its
+    // text even when the ordinary search found other licences in the same crate.
+    let bundled = match package.name.as_str() {
+        "libz-sys" => Some(directory.join("src/zlib/LICENSE")),
+        "libdeflate-sys" => Some(directory.join("libdeflate/COPYING")),
+        "jpeg-encoder" => Some(directory.join("LICENSE-IJG")),
+        _ => None,
+    };
+    if let Some(path) = &bundled {
+        // LICENSE-IJG is in the top-level directory too.
+        paths.remove(path);
+    }
+
     let mut texts = Vec::new();
     for path in paths {
         let content = String::from_utf8(read(&path)?)?;
@@ -244,19 +257,20 @@ fn texts_of(package: &Package) -> Result<Vec<String>, Box<dyn Error>> {
         )
         .into());
     }
-    // HDF5 declares its C licence in license_file. These two crates only
-    // declare the licence of their Rust bindings.
-    let bundled = match package.name.as_str() {
-        "libz-sys" => "src/zlib/LICENSE",
-        "libdeflate-sys" => "libdeflate/COPYING",
-        _ => return Ok(texts),
-    };
-    let path = directory.join(bundled);
-    let content = String::from_utf8(read(&path)?)?;
-    if content.trim().is_empty() {
-        return Err(format!("{} has no licence text", path.display()).into());
+    if let Some(path) = bundled {
+        let content = String::from_utf8(read(&path)?)?;
+        if content.trim().is_empty() {
+            return Err(format!("{} has no licence text", path.display()).into());
+        }
+        if package.name == "jpeg-encoder" {
+            // Condition 2 asks for this acknowledgement with executable copies.
+            let credit =
+                "This software is based in part on the work of the Independent JPEG Group.";
+            texts.push(format!("{credit}\n\n{content}"));
+        } else {
+            texts.push(content);
+        }
     }
-    texts.push(content);
     Ok(texts)
 }
 
@@ -313,6 +327,49 @@ mod tests {
             ]},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_program_with_the_jpeg_encoder_needs_the_ijg_notice() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut metadata = metadata(directory.path());
+        let encoder = metadata
+            .packages
+            .iter_mut()
+            .find(|p| p.id == "indirect")
+            .unwrap();
+        encoder.name = "jpeg-encoder".into();
+        encoder.version = "0.7.1".into();
+        encoder.license = Some("(MIT OR Apache-2.0) AND IJG".into());
+        let write = |file: &str, text: &str| fs::write(directory.path().join(file), text).unwrap();
+        write("direct/LICENSE", "other dependency");
+        write("indirect/LICENSE-MIT", "encoder licence");
+        write("indirect/LICENSE-APACHE", "second encoder licence");
+        let collect = || dependencies(&metadata, &["program"]);
+        let missing = || {
+            let error = collect().unwrap_err();
+            assert!(error.to_string().contains("LICENSE-IJG"), "{error}");
+        };
+        missing();
+        write("indirect/LICENSE-IJG", " \n");
+        missing();
+        write("indirect/LICENSE-IJG", "separate licence");
+        let text = collect().unwrap();
+        let credit = "This software is based in part on the work of the Independent JPEG Group.";
+        assert_eq!(text.matches(credit).count(), 1);
+        assert_eq!(text.matches("separate licence").count(), 1);
+        assert!(text.contains("second encoder licence"));
+
+        metadata
+            .resolve
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "direct")
+            .unwrap()
+            .deps
+            .clear();
+        let text = dependencies(&metadata, &["program"]).unwrap();
+        assert!(!text.contains(credit) && !text.contains("separate licence"));
     }
 
     #[test]
