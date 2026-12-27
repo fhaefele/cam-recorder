@@ -21,7 +21,7 @@ const warnings = new WarningsPanel({
 });
 const display = new DisplayPanel({
   form: $('display-settings'), camera: $('adjusted-camera'), histogram: $('histogram'),
-  problem: $('display-problem'), autoHdr: $('auto-hdr'), reset: $('reset-display'),
+  problem: $('display-problem'), progress: $('display-progress'), autoHdr: $('auto-hdr'), reset: $('reset-display'),
 }, sendDisplay);
 const connection = new Connection({
   wish() {
@@ -38,8 +38,9 @@ const connection = new Connection({
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
-  draw(images) {
-    stage.draw(images);
+  draw(images, displayVersion) {
+    if (!stage.draw(images)) return;
+    display.drawn(displayVersion);
     const histogram = images.find(({name}) => name === stage.selected)?.histogram;
     if (histogram) display.showHistogram(histogram);
   },
@@ -48,9 +49,16 @@ const connection = new Connection({
 async function sendDisplay(camera, settings) {
   const fields = new URLSearchParams({session: connection.session, camera, settings: JSON.stringify(settings)});
   const options = {method: 'POST', signal: AbortSignal.timeout(5000)};
-  const response = await fetch(`/api/display?${fields}`, options);
-  const answer = await response.json();
+  let response;
+  let answer;
+  try {
+    response = await fetch(`/api/display?${fields}`, options);
+    answer = await response.json();
+  } catch {
+    throw Error('the recorder does not answer');
+  }
   if (!response.ok) throw Error(answer.error);
+  if (!Number.isSafeInteger(answer.version)) throw Error('the answer is incomplete');
   return answer.version;
 }
 
@@ -59,8 +67,8 @@ async function sendDisplay(camera, settings) {
 /** What the page knows about its connection to the recorder. */
 function connectionState() {
   if (state?.is_over) return 'over';
-  if (connection.answered === null) return connection.problem ? 'lost' : 'connecting';
-  const silence = performance.now() - connection.answered;
+  if (connection.heard === null) return connection.problem ? 'lost' : 'connecting';
+  const silence = performance.now() - connection.heard;
   return silence > LOST_MS ? 'lost' : silence > LATE_MS ? 'late' : 'connected';
 }
 
@@ -71,7 +79,7 @@ function showState() {
   const reason = link === 'over' ? 'the session is over'
     : link === 'lost' ? 'disconnected'
     : state?.failure ? 'the preview has stopped' : null;
-  stage.showAges(state?.target_rate_hz, reason);
+  stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
 
   const {items, isProblem} = headline(link);
   $('status').toggleAttribute('data-problem', isProblem);

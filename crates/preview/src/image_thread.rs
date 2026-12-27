@@ -7,6 +7,7 @@ use crate::{
     picture::{Excerpt, Picture, Region, step},
 };
 use cam_recorder_config::{Preview as Limits, Settings};
+use cam_recorder_display::Settings as Display;
 use cam_recorder_images::Image;
 use cam_recorder_model::{CameraName, PixelFormat};
 use std::{
@@ -111,9 +112,11 @@ impl ImageThread {
             let since = group.since;
             excerpts.copy(&group, &self.cameras, &self.board.wanted_crops())?;
             drop(group);
-            match self.pictures(&excerpts) {
+            let (display_version, settings) = self.board.settings();
+            match self.pictures(&excerpts, &settings) {
                 Some((cameras, crops)) => self.board.publish(Frame {
                     since,
+                    display_version,
                     cameras,
                     crops,
                 }),
@@ -127,8 +130,11 @@ impl ImageThread {
     }
 
     /// Nothing if browsers hold too many pictures.
-    fn pictures(&self, excerpts: &Excerpts) -> Option<Pictures> {
-        let settings = self.board.settings();
+    fn pictures(
+        &self,
+        excerpts: &Excerpts,
+        settings: &BTreeMap<CameraName, Display>,
+    ) -> Option<Pictures> {
         let make = |camera: &CameraName, excerpt: &Excerpt| {
             let pixels = excerpt.pixels() as f64;
             let bytes = (pixels * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;

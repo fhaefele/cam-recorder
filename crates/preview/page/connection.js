@@ -1,9 +1,16 @@
 // The images and the state of the recorder, for as long as the page is open.
 
-import {decodeAll, unpack} from '/shared/packet.js';
+import {byName, decodeAll, unpack} from '/shared/packet.js';
 
 /** Longer than the recorder waits before it answers without new images. */
-const LONGEST_ANSWER_MS = 3000;
+const LONGEST_SILENCE_MS = 3000;
+/** Images that take longer to arrive are of no use. */
+const LONGEST_ANSWER_MS = 10_000;
+/** More than all images of one answer can have. */
+const LARGEST_ANSWER = 150 * 2 ** 20;
+const LONGEST_DRAWING_MS = 3000;
+/** How long new images wait for the ones before. Then they are left out. */
+const LONGEST_TURN_MS = 500;
 const PAUSE_MS = 200;
 /** A new session can start at the same address. */
 const PAUSE_AFTER_END_MS = 1000;
@@ -11,7 +18,9 @@ const PAUSE_AFTER_END_MS = 1000;
 export class Connection {
   /**
    * `wish()` returns the fields that say what to show. `changed(state)` is called
-   * when the state of the recorder changes, and `draw(images)` with new images.
+   * when the state of the recorder changes. `draw(images, displayVersion)` is
+   * called with new images, and with the version of the state whose display
+   * settings they have.
    */
   constructor({wish, changed, draw}) {
     Object.assign(this, {wish, changed, draw});
@@ -19,79 +28,153 @@ export class Connection {
     this.session = '';
     this.version = 0;
     this.seen = 0;
-    /** When the last answer came, or `null`. */
-    this.answered = null;
+    this.cameras = [];
+    /** When something of an answer came last, or `null` before the first one. */
+    this.heard = null;
     /** Why the recorder does not answer with images, if it said so. */
     this.problem = null;
+    /** Why the newest images are not shown, or `null`. */
+    this.imageProblem = null;
+    this.isDrawing = false;
     this.isOver = false;
-    this.dropped = 0;
+    // A tab in the background asks for nothing, and that is no silence.
+    document.addEventListener('visibilitychange', () => {
+      if (this.heard !== null) this.heard = performance.now();
+    });
   }
 
   async run() {
     let drawing = null;
     for (;;) {
-      if (document.hidden) await seen();
+      if (document.hidden) await change();
       try {
-        const update = await this.ask();
-        // The next images are on their way while these are drawn, but no more.
-        await drawing;
-        // Images that cannot be decoded are not drawn, and the page says how old
-        // the last ones are.
-        drawing = this.show(update).catch(error => console.warn(error));
+        const answer = await this.ask();
+        if (answer.header.state) this.take(answer.header.state);
+        if (answer.header.number !== null) {
+          // The next images are on their way while these are drawn, but no more.
+          // A drawing that is stuck holds up neither the state nor the requests.
+          await Promise.race([drawing, pause(LONGEST_TURN_MS)]);
+          if (!this.isDrawing) drawing = this.show(answer);
+        }
       } catch (error) {
         this.problem = error.fromRecorder ?? null;
         await pause(this.isOver ? PAUSE_AFTER_END_MS : PAUSE_MS);
         continue;
       }
       if (this.isOver) await pause(PAUSE_AFTER_END_MS);
+      else if (this.imageProblem !== null) await pause(PAUSE_MS);
     }
   }
 
   async ask() {
     const {client, session, seen, version} = this;
-    const fields = new URLSearchParams({client, session, seen, version, ...this.wish()});
+    const wish = this.wish();
+    const fields = new URLSearchParams({client, session, seen, version, ...wish});
     const asked = performance.now();
-    const response = await fetch(`/api/live?${fields}`, {signal: AbortSignal.timeout(LONGEST_ANSWER_MS)});
-    if (!response.ok) {
-      const {error} = await response.json();
-      throw Object.assign(Error(error), {fromRecorder: error});
-    }
-    const {header, parts} = unpack(await response.arrayBuffer());
+    const {header, parts} = unpack(await this.receive(`/api/live?${fields}`));
+    if (typeof header.session !== 'string' || !isTime(header.waited_ms)) throw Error('the answer is incomplete');
     if (session && header.session !== session) {
       // Nothing of the old session may stay, and the recorder can be a newer one.
       location.reload();
       await new Promise(() => {});
     }
-    this.answered = performance.now();
-    this.problem = null;
     this.session = header.session;
-    this.dropped = header.dropped;
+    this.heard = performance.now();
+    this.problem = null;
     // How long the answer was on its way is not known, only how long at most.
-    const onItsWay = this.answered - asked - header.waited_ms;
-    return {header, parts, made: this.answered - Math.max(0, onItsWay)};
+    const onItsWay = this.heard - asked - header.waited_ms;
+    return {header, parts, wish, made: this.heard - Math.max(0, onItsWay)};
   }
 
-  async show({header, parts, made}) {
-    if (header.state) {
-      this.version = header.state.version;
-      this.isOver = header.state.is_over;
-      this.changed(header.state);
-    }
-    if (header.number === null) return;
-    this.seen = header.number;
-    const files = header.cameras.map(({part, region, step}) => (
-      {part: parts[part], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
-    const bitmaps = await decodeAll(files, AbortSignal.timeout(LONGEST_ANSWER_MS));
+  /** The whole answer. Ends if nothing comes any more, or no end. */
+  async receive(url) {
+    const end = new AbortController();
+    const limit = setTimeout(() => end.abort(), LONGEST_ANSWER_MS);
+    let silence = null;
+    const hear = () => {
+      clearTimeout(silence);
+      silence = setTimeout(() => end.abort(), LONGEST_SILENCE_MS);
+    };
     try {
-      this.draw(header.cameras.map((camera, index) => (
-        {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]})));
+      hear();
+      const response = await fetch(url, {signal: end.signal});
+      if (!response.ok) {
+        const {error} = await response.json();
+        throw Object.assign(Error(error), {fromRecorder: error});
+      }
+      const chunks = [];
+      let length = 0;
+      const reader = response.body.getReader();
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) return await new Blob(chunks).arrayBuffer();
+        chunks.push(value);
+        length += value.length;
+        if (length > LARGEST_ANSWER) throw Error('the answer has no end');
+        hear();
+        // On a slow connection one answer can take a while.
+        if (this.heard !== null) this.heard = performance.now();
+      }
+    } finally {
+      end.abort();
+      clearTimeout(limit);
+      clearTimeout(silence);
+    }
+  }
+
+  take(state) {
+    if (!Number.isSafeInteger(state.version)) throw Error('the state has no version');
+    this.changed(state);
+    this.cameras = state.cameras;
+    this.isOver = state.is_over;
+    this.version = state.version;
+  }
+
+  /** Draws the images of an answer, all or none. */
+  async show({header, parts, wish, made}) {
+    this.isDrawing = true;
+    let bitmaps = [];
+    try {
+      const {number, cameras} = header;
+      this.check(header, wish);
+      this.seen = number;
+      const files = cameras.map(({image, region, step}) => (
+        {part: parts[image], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
+      bitmaps = await decodeAll(files, AbortSignal.timeout(LONGEST_DRAWING_MS));
+      const images = cameras.map((camera, index) => (
+        {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]}));
+      this.draw(images, header.display_version);
+      this.imageProblem = null;
+    } catch (error) {
+      this.imageProblem = error.name === 'TimeoutError' ? 'the browser does not decode the images' : error.message;
     } finally {
       for (const bitmap of bitmaps) bitmap.close();
+      this.isDrawing = false;
+    }
+  }
+
+  /** Fails unless the images are new, and exactly what was asked for. */
+  check({number, cameras}, {crop}) {
+    if (!Number.isSafeInteger(number) || number <= this.seen) throw Error('the answer has old images');
+    const answered = byName(cameras, this.cameras);
+    for (const {name, width, height} of this.cameras) {
+      const image = answered.get(name);
+      // Its last image gets old, and the page says so.
+      if (!image) continue;
+      if (!isTime(image.age_ms)) throw Error('the age of an image is unknown');
+      const {x, y, width: columns, height: rows} = image.region;
+      const isWhole = x === 0 && y === 0 && columns === width && rows === height;
+      const isWanted = crop?.startsWith(`${name}:`)
+        ? crop === `${name}:${[x, y, columns, rows]}` && image.step === 1
+        : isWhole && Number.isSafeInteger(image.step) && image.step > 0;
+      if (!isWanted) throw Error('the answer has another part of an image');
     }
   }
 }
 
+const isTime = value => Number.isFinite(value) && value >= 0;
+
 const pause = time => new Promise(resolve => setTimeout(resolve, time));
 
-const seen = () => new Promise(resolve =>
+const change = () => new Promise(resolve =>
   document.addEventListener('visibilitychange', resolve, {once: true}));

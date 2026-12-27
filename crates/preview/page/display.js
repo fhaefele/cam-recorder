@@ -10,8 +10,8 @@ const HISTOGRAM_COLOUR = '#9ccdf5';
 
 export class DisplayPanel {
   /** `send(camera, settings)` returns the version of the state that has them. */
-  constructor({form, camera, histogram, problem, autoHdr, reset}, send) {
-    Object.assign(this, {form, cameraName: camera, histogram, problem, send});
+  constructor({form, camera, histogram, problem, progress, autoHdr, reset}, send) {
+    Object.assign(this, {form, cameraName: camera, histogram, problem, progress, send});
     this.camera = null;
     /** By camera, as the recorder has them. */
     this.known = {};
@@ -19,6 +19,8 @@ export class DisplayPanel {
     /** By camera, what the recorder does not have yet. */
     this.wanted = new Map();
     this.isSending = false;
+    /** The state that has the last change, and the one that the images are of. */
+    this.accepted = this.shown = 0;
     this.counts = null;
     form.addEventListener('submit', event => event.preventDefault());
     form.addEventListener('input', event => {
@@ -61,6 +63,7 @@ export class DisplayPanel {
       const [camera, settings] = this.wanted.entries().next().value;
       try {
         const version = await this.send(camera, settings);
+        this.accepted = version;
         this.version = Math.max(this.version, version);
         this.known = {...this.known, [camera]: settings};
       } catch (error) {
@@ -70,6 +73,17 @@ export class DisplayPanel {
     }
     this.isSending = false;
     this.write();
+  }
+
+  /** Images with the settings of this version of the state are on the screen. */
+  drawn(version) {
+    this.shown = version;
+    this.showProgress();
+  }
+
+  /** Until then the images do not look as the settings say. */
+  showProgress() {
+    this.progress.textContent = this.wanted.size || this.accepted > this.shown ? 'Applying to the images…' : '';
   }
 
   read() {
@@ -87,6 +101,7 @@ export class DisplayPanel {
     }
     elements.shownLevel.value = settings.hdrLevel;
     elements.shownLimit.value = settings.clipLimit;
+    this.showProgress();
   }
 
   showHistogram(counts) {

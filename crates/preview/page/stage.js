@@ -6,6 +6,8 @@ import {Card, Stage} from '/shared/stage.js';
 const STALE_MS = 1000;
 /** Before that no rate is shown. */
 const LEAST_SPAN_MS = 250;
+/** After that, the page says that the pixels for 1:1 are not there yet. */
+const LONGEST_CHANGE_MS = 500;
 /** The recorder makes no larger parts. */
 const MAX_PART = [3840, 2160];
 /** Parts start and end on such a line, so that a small movement changes nothing. */
@@ -16,15 +18,25 @@ export class LiveStage extends Stage {
     super(element, LiveCard, () => {});
   }
 
+  /**
+   * Puts all images on the screen at once, or none if one cannot be drawn. Images
+   * for a view that was left since are not shown either, because the next ones
+   * are on their way. Returns whether they are on the screen.
+   */
   draw(images) {
     const cards = images.map(({name}) => this.cards.find(({camera}) => camera.name === name));
+    if (!cards.every((card, index) => card.isFor(images[index]))) return false;
     const ready = cards.map((card, index) => card.prepareImage(images[index]));
     for (const show of ready) show();
+    return true;
   }
 
-  /** `reason` says why no new images come, if that is known. */
-  showAges(target, reason) {
-    for (const card of this.cards) card.showAge(target, reason);
+  /**
+   * `reason` says why no images come any more, and `problem` why the newest ones
+   * are not shown, or they are `null`.
+   */
+  showAges(target, reason, problem) {
+    for (const card of this.cards) card.showAge(target, reason, problem);
   }
 
   /** The part of the selected camera that is visible at 1:1, or `null`. */
@@ -38,20 +50,38 @@ class LiveCard extends Card {
   constructor(camera, select) {
     super(camera, select);
     this.taken = null;
+    /** Of the image on the screen, every so many pixels. */
+    this.step = null;
+    this.nativeSince = null;
     this.say('Waiting for images');
   }
 
+  arrange(view) {
+    if (!view.isNative) this.nativeSince = null;
+    else this.nativeSince ??= performance.now();
+    super.arrange(view);
+  }
+
+  /** Whether an image is what this view needs by now. */
+  isFor(image) {
+    return this.isNative ? image.step === 1 : !this.isPart(image);
+  }
+
+  isPart({region}) {
+    return region.width !== this.camera.width || region.height !== this.camera.height;
+  }
+
   /** Returns what puts the image on the screen. */
-  prepareImage({taken, bitmap, region}) {
+  prepareImage(image) {
+    const {taken, bitmap, region, step} = image;
     const {width, height} = this.camera;
-    const isPart = region.width !== width || region.height !== height;
-    // An image of a part is always there with all its pixels.
-    const show = this.prepare(bitmap, isPart ? {x: region.x, y: region.y, width, height} : {});
+    const show = this.prepare(bitmap, this.isPart(image) ? {x: region.x, y: region.y, width, height} : {});
     return () => {
+      Object.assign(this, {taken, step});
+      // First, because the line takes room from the view.
+      this.showAge(this.target, null, null);
       show();
       this.count();
-      this.taken = taken;
-      this.showAge(this.target, null);
     };
   }
 
@@ -61,14 +91,19 @@ class LiveCard extends Card {
     return this.times.at(-1) - this.times[0] >= LEAST_SPAN_MS ? rate : 0;
   }
 
-  showAge(target, reason) {
+  showAge(target, reason, problem) {
     this.target = target;
-    const age = this.taken === null ? null : performance.now() - this.taken;
-    const isStale = age === null ? reason !== null : age > STALE_MS || reason !== null;
-    this.element.toggleAttribute('data-stale', isStale);
+    const now = performance.now();
+    const age = this.taken === null ? null : now - this.taken;
+    const isStale = age === null ? (reason ?? problem) !== null : age > STALE_MS || reason !== null;
+    // An enlarged image must not pass for the pixels of the camera.
+    const isEnlarged = this.nativeSince !== null && this.step > 1 && now - this.nativeSince > LONGEST_CHANGE_MS;
+    this.element.toggleAttribute('data-stale', isStale || isEnlarged);
     const seconds = age === null ? '' : ` · last image ${(age / 1000).toFixed(1)} s old`;
-    this.say(age === null ? reason ?? 'Waiting for images'
-      : isStale ? `Not live · ${reason ?? 'no new images'}${seconds}` : '');
+    const enlarged = isEnlarged ? ' · enlarged, not 1:1' : '';
+    this.say(age === null ? reason ?? problem ?? 'Waiting for images'
+      : isStale ? `Not live · ${reason ?? problem ?? 'no new images'}${seconds}${enlarged}`
+      : isEnlarged ? 'Enlarged, not 1:1 · waiting for the pixels' : '');
     const shownAge = age === null ? '—' : `${age.toFixed(0)} ms`;
     this.rate.textContent = `Target ${target ?? '—'} fps · Viewing ${this.measuredRate().toFixed(1)} fps · Age ${shownAge}`;
   }

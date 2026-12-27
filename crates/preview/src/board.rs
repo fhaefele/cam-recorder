@@ -31,6 +31,8 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) struct Frame {
     /// When the recorder offered them.
     pub(crate) since: Instant,
+    /// The version of the state whose display settings the pictures have.
+    pub(crate) display_version: u64,
     pub(crate) cameras: BTreeMap<CameraName, Sent>,
     pub(crate) crops: Vec<(Crop, Sent)>,
 }
@@ -191,8 +193,10 @@ impl Board {
         crops
     }
 
-    pub(crate) fn settings(&self) -> BTreeMap<CameraName, Settings> {
-        self.lock().page.settings.clone()
+    /// The display settings, and the version of the state that they are from.
+    pub(crate) fn settings(&self) -> (u64, BTreeMap<CameraName, Settings>) {
+        let state = self.lock();
+        (state.page.version, state.page.settings.clone())
     }
 
     pub(crate) fn publish(&self, frame: Frame) {
@@ -427,6 +431,7 @@ mod tests {
         let second = board.enter("second").unwrap();
         board.publish(Frame {
             since: Instant::now(),
+            display_version: 1,
             cameras: BTreeMap::new(),
             crops: vec![(
                 crop(1),

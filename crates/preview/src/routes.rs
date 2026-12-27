@@ -159,7 +159,7 @@ impl Routes {
                 files.push(Piece::Shared(file));
                 cameras.push(ImageDocument {
                     name: name.as_str(),
-                    part: files.len() - 1,
+                    image: files.len() - 1,
                     age_ms: age.as_secs_f64() * 1000.0,
                     region: sent.region,
                     step: sent.step,
@@ -173,6 +173,10 @@ impl Routes {
         let header = UpdateDocument {
             session: &self.session,
             number: update.frame.as_ref().map(|(number, _)| *number),
+            display_version: update
+                .frame
+                .as_ref()
+                .map(|(_, frame)| frame.display_version),
             waited_ms: update.waited.as_secs_f64() * 1000.0,
             dropped: self.handover.dropped(),
             cameras,
@@ -264,6 +268,8 @@ struct UpdateDocument<'a> {
     session: &'a str,
     /// Of these images. Nothing if there are no new ones.
     number: Option<u64>,
+    /// The version of the state whose display settings the images have.
+    display_version: Option<u64>,
     /// How long the request waited for them.
     waited_ms: f64,
     /// Images that the preview was too slow for.
@@ -277,7 +283,8 @@ struct UpdateDocument<'a> {
 #[derive(Serialize)]
 struct ImageDocument<'a> {
     name: &'static str,
-    part: usize,
+    /// The number of its part of the packet.
+    image: usize,
     /// When the answer was made.
     age_ms: f64,
     region: Region,
