@@ -192,6 +192,15 @@ impl Tuning {
         }
     }
 
+    /// The target of a pending full-sensor Configure, before its readback.
+    /// The same region can already be in use on several cameras.
+    pub fn preview_camera(&self) -> Option<CameraName> {
+        match self.state {
+            State::Changing(Change::Preview(camera), Step::Trying { .. }) => Some(camera),
+            _ => None,
+        }
+    }
+
     /// The ranges available to the operator for this camera group.
     pub fn limits(&self) -> &Limits {
         &self.limits
