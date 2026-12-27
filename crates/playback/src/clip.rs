@@ -127,7 +127,7 @@ impl Checked {
 
     /// Refuses a recording if its images must not be shown.
     fn of(recording: Recording) -> Result<Self, String> {
-        match recording.playback() {
+        match recording.playback_including_unfinished() {
             Playback::Unpublished(problem) => Err((*problem).into()),
             Playback::Refused(problem) => Err(format!("the images are not certain: {problem}")),
             Playback::Ready(_) | Playback::PositionsUnknown(_) => {
@@ -166,7 +166,7 @@ impl Clip {
         } = checked;
         let cameras = cameras(recording.contents())?;
         let sizes = sizes(&recording, &cameras);
-        let recorded = match recording.playback() {
+        let recorded = match recording.playback_including_unfinished() {
             Playback::Ready(timeline) => Ok(Arc::new(Positions::Recorded(timeline.clone()))),
             Playback::PositionsUnknown(problem) | Playback::Refused(problem) => {
                 Err(problem.clone())
@@ -218,8 +218,18 @@ impl Clip {
     /// What is damaged or contradicts itself in the file. This can concern single
     /// images, which are refused when they are read.
     pub fn problems(&self) -> Vec<String> {
+        let warning = self
+            .is_unfinished()
+            .then(|| "This recording is unfinished and has not been published.".to_owned());
         let errors = self.recording.findings().errors();
-        errors.map(ToString::to_string).collect()
+        warning
+            .into_iter()
+            .chain(errors.map(ToString::to_string))
+            .collect()
+    }
+
+    pub(crate) fn is_unfinished(&self) -> bool {
+        matches!(self.recording.playback(), Playback::Unpublished(_))
     }
 
     /// The positions in an order, or why it is not available.

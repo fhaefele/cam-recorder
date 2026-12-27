@@ -218,6 +218,7 @@ impl Player {
             label: self.collection.label(id),
             configured_rate_hz: contents.configuration.frame_rate(),
             valid: contents.valid(),
+            unfinished: clip.is_unfinished(),
             losses: contents.losses.as_deref(),
             problems: clip.problems(),
             cameras: cameras
@@ -269,6 +270,7 @@ struct RecordingDocument<'a> {
     label: Option<String>,
     configured_rate_hz: Option<f64>,
     valid: Option<bool>,
+    unfinished: bool,
     losses: Option<&'a [String]>,
     /// Contradictions in the file.
     problems: Vec<String>,

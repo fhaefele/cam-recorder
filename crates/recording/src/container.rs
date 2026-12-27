@@ -37,7 +37,7 @@ use std::{
 };
 use structure::{GroupBlocks, Link, Object, Origin, Reader};
 
-pub(crate) use chunks::{Chunk, Index, Listed};
+pub(crate) use chunks::{Chunk, DAMAGED as DAMAGED_INDEX, Index, Listed};
 
 /// Members of all groups together. The recorder writes about 40 per camera.
 const MAX_MEMBERS: usize = 4096;
@@ -359,13 +359,18 @@ pub(crate) struct Container {
     root_blocks: Vec<Range<u64>>,
     group_blocks: Option<GroupBlocks>,
     chunk_node_children: Option<u64>,
+    recover: bool,
     nodes: BTreeMap<String, Node>,
     /// Without the chunks and their indexes.
     extents: Extents,
 }
 
 impl Container {
-    pub(crate) fn open(file: &Arc<PinnedFile>, used: &mut MetadataUse) -> Result<Self> {
+    pub(crate) fn open(
+        file: &Arc<PinnedFile>,
+        used: &mut MetadataUse,
+        recover: bool,
+    ) -> Result<Self> {
         let mut reader = Reader::new(Allocated::whole(file), used);
         let root = reader
             .root()
@@ -379,6 +384,7 @@ impl Container {
             root_blocks: reader.blocks,
             group_blocks: reader.group_blocks,
             chunk_node_children: reader.chunk_node_children,
+            recover,
             file: reader.file,
             nodes: BTreeMap::new(),
             extents: Extents::default(),
@@ -606,7 +612,14 @@ impl Container {
             return Err("the values are not stored in chunks".into());
         };
         let children = self.chunk_node_children;
-        index.list(&self.file, children, &dataset.shape, shape, left)
+        index.list(
+            &self.file,
+            children,
+            &dataset.shape,
+            shape,
+            left,
+            self.recover,
+        )
     }
 
     pub(crate) fn read_chunk(&self, chunk: Chunk) -> Result<Vec<u8>> {
@@ -788,7 +801,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let file = Arc::new(PinnedFile::open(&path).unwrap());
         let mut used = MetadataUse::default();
-        let container = Container::open(&file, &mut used).and_then(|mut container| {
+        let container = Container::open(&file, &mut used, false).and_then(|mut container| {
             container.index(&mut used)?;
             Ok(container)
         });
@@ -871,7 +884,7 @@ mod tests {
                 let container = container(version, write, |_| {}).unwrap();
                 let dataset = container.dataset("/values").unwrap();
                 let mut left = 2 * u64::from(rows);
-                let Listed { chunks, index } = container.chunks(dataset, &mut left).unwrap();
+                let Listed { chunks, index, .. } = container.chunks(dataset, &mut left).unwrap();
                 assert_eq!((chunks.len(), left), (2 * usize::from(rows), 0));
                 for (row, pair) in chunks.as_chunks::<2>().0.iter().enumerate() {
                     // Four bytes of checksum follow the values.

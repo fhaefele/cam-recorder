@@ -501,6 +501,10 @@ impl Loader<'_> {
         };
         let images = Images::find(self.container, dataset, chunks_left);
         let images = self.note(Impact::Images, &path, images);
+        if images.as_ref().is_some_and(|images| images.damaged_index) {
+            self.findings
+                .add(Impact::Evidence, &path, crate::container::DAMAGED_INDEX);
+        }
         if let Some(problem) = images.as_ref().and_then(Images::missing) {
             // The others can still be shown.
             self.findings.add(Impact::Evidence, &path, problem);

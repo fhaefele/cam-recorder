@@ -456,3 +456,78 @@ fn an_image_needs_the_pixel_format_that_was_stored() {
         "Camera_3: image shape/pixel format contradict camera settings"
     );
 }
+
+#[test]
+fn a_damaged_tree_only_costs_the_unreachable_images_of_an_unfinished_file() {
+    let copy = Copy::named("valid.h5", "take.incomplete.h5").patch(|bytes| {
+        let entries = second_camera_entries(bytes);
+        bytes[entries[4] + 40..][..8].fill(0xff);
+    });
+    let recording = copy.open();
+    assert!(!recording.is_published());
+    let report = Report::new(&copy.path);
+    assert!(report.has_errors());
+    let text = report.text();
+    assert!(text.contains("not published"));
+    assert!(text.contains("Camera_3/images: the index of the chunks is damaged"));
+    assert!(text.contains("stored image 2, counted from 0"));
+    for row in 0..5 {
+        assert_eq!(
+            recording.read_image(0, row).unwrap(),
+            first_camera(row as usize)
+        );
+        let other = recording.read_image(1, row);
+        if row == 2 {
+            assert!(other.unwrap_err().to_string().contains("index"));
+        } else {
+            assert_eq!(other.unwrap(), second_camera(row as usize));
+        }
+    }
+    let final_name = copy.path.with_file_name("take.h5");
+    std::fs::copy(&copy.path, &final_name).unwrap();
+    let recording = cam_recorder_recording::Recording::open(&final_name).unwrap();
+    assert!(matches!(recording.playback(), Playback::Refused(_)));
+    assert!(recording.read_image(0, 0).is_err());
+}
+
+#[test]
+fn competing_keys_leave_a_hole_without_moving_the_next_image() {
+    let copy = Copy::named("valid.h5", "take.incomplete.h5").patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        bytes[entries[2] + 8] = 3;
+    });
+    let recording = copy.open();
+    assert!(matches!(
+        recording.playback_including_unfinished(),
+        Playback::Ready(_)
+    ));
+    for row in 0..5 {
+        let image = recording.read_image(0, row);
+        if matches!(row, 2 | 3) {
+            assert!(image.is_err());
+        } else {
+            assert_eq!(image.unwrap(), first_camera(row as usize));
+        }
+        assert_eq!(
+            recording.read_image(1, row).unwrap(),
+            second_camera(row as usize)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_alias_cannot_enable_index_recovery_on_a_final_file() {
+    let copy = Copy::of("valid.h5").patch(|bytes| {
+        let entries = second_camera_entries(bytes);
+        bytes[entries[4] + 40..][..8].fill(0xff);
+    });
+    let link = copy.path.with_file_name("take.incomplete.h5");
+    std::os::unix::fs::symlink(&copy.path, &link).unwrap();
+    let recording = cam_recorder_recording::Recording::open(&link).unwrap();
+    assert!(recording.read_image(0, 0).is_err());
+    assert!(matches!(
+        recording.playback_including_unfinished(),
+        Playback::Unpublished(_)
+    ));
+}

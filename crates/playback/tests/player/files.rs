@@ -119,7 +119,8 @@ fn nothing_to_show_is_an_error_with_all_reasons() {
     let mut unfinished = Recording::simple(0);
     unfinished.completion_state = "incomplete";
     unfinished.write(&path("unfinished.h5"));
-    Recording::simple(0).write(&path("a.incomplete.h5"));
+    unfinished.completion_state = "verification_failed";
+    unfinished.write(&path("a.incomplete.h5"));
     let sources = |files: &[&str]| Sources {
         files: files.iter().map(|name| path(name)).collect(),
         ..Sources::default()
@@ -128,7 +129,7 @@ fn nothing_to_show_is_an_error_with_all_reasons() {
     let error = error.err().unwrap();
     for part in [
         "publication is not complete",
-        "(.incomplete file)",
+        "a.incomplete.h5: recording publication is not complete",
         "missing.h5: cannot read",
     ] {
         assert!(error.contains(part), "{error}");
