@@ -242,9 +242,27 @@ fn further_signals_do_not_cut_the_end_short() {
 fn a_program_under_nohup_ignores_a_hang_up() {
     let mut terminal = open("nohup");
     terminal.signal(Signal::HUP);
-    terminal.signal(Signal::TERM);
+    request(&mut terminal);
+    terminal.press(CTRL_C);
     assert!(terminal.wait_for_end().success());
-    assert_eq!(terminal.reported, ["open", "stop by Sigterm", "closed"]);
+    assert_eq!(
+        terminal.reported,
+        ["open", "request from Keyboard", "stop by CtrlC", "closed"]
+    );
+}
+
+#[test]
+fn under_nohup_closing_the_terminal_ends_only_the_keyboard() {
+    for (signal, cause) in [(Signal::INT, "CtrlC"), (Signal::TERM, "Sigterm")] {
+        let mut terminal = open("nohup");
+        terminal.close_and_wait_for_keyboard();
+        terminal.signal(signal);
+        assert!(terminal.wait_for_end().success());
+        assert_eq!(
+            terminal.reported,
+            ["open", &format!("stop by {cause}"), "closed"]
+        );
+    }
 }
 
 #[test]
