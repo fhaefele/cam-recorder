@@ -18,14 +18,17 @@ pub(crate) fn frame_timing(
     // time is not known here, and a few milliseconds do not matter for that.
     let settings = CameraTiming::new(exposure_us, exposure_us)?;
     let mut cadence = CameraCadence::new(rate, capture_deadline(rate, &[settings]));
+    let mut is_interrupted = false;
     for frame in frames {
         let Some(id) = frame.id else {
-            // Like the Python recorder, count gaps only between known neighbours.
-            // Even a transfer time cannot tell how many periods passed on either
-            // side. Restart the clocks too, keeping the gaps already counted.
-            cadence.restart();
+            is_interrupted = true;
             continue;
         };
+        // Nothing tells how many periods passed since the last known number. Such
+        // a frame is usually the last one, and then the statistics before it stay.
+        if std::mem::take(&mut is_interrupted) {
+            cadence.restart();
+        }
         let transferred = frame.transferred_ns.map(DeviceNanos);
         let received = HostNanos(frame.received_ns.unwrap_or(0));
         cadence.observe(id, transferred, received);
@@ -126,8 +129,9 @@ mod tests {
 
         let end = frame_timing(&frames[..3], rate, 1500.0).unwrap();
         assert_eq!(end.frame_id_gaps, 1);
-        assert_eq!(end.drift_ns, 0);
-        assert_eq!(end.segment_rate_hz, None);
+        // 20 ms for the two periods from 7 to 9.
+        assert_eq!(end.drift_ns, 4_000_000);
+        assert_eq!(end.segment_rate_hz, Some(50.0));
     }
 
     /// The verifier uses these values too, so it cannot notice if two of them are
