@@ -7,10 +7,9 @@
 //! Groups of full-size images are offered at 200 Hz, without browsers, with four
 //! that read, and with four that stopped reading, each on an idle and on a busy
 //! computer. For comparison, the same thread also makes the reduced copies
-//! itself, which is the design that was not chosen, and only wakes a thread that
-//! does nothing. Waking the preview is the only system call in an offer, and a
-//! busy computer can suspend a thread there. The number of suspensions in the
-//! calls is shown. Run this with a normal priority: a program that has the lowest
+//! itself, and only wakes a thread that does nothing. Neither was chosen: a busy
+//! computer can suspend a thread that wakes another one. The number of suspensions
+//! in and around the calls is shown. Run this with a normal priority: a program that has the lowest
 //! one already leaves no lower one to the preview.
 
 use cam_recorder_images::ImageLease;

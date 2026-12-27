@@ -9,12 +9,7 @@ use crate::{
 use cam_recorder_config::Settings;
 use cam_recorder_events::{PreviewFailure, PreviewReady};
 use cam_recorder_web::{RunningServer, Server};
-use std::{
-    path::Path,
-    sync::Arc,
-    thread::{self, Thread},
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, thread, time::Duration};
 
 /// How long the pages have to fetch the outcome of the session.
 const TIME_TO_TELL: Duration = Duration::from_millis(350);
@@ -26,7 +21,6 @@ const TIME_FOR_LAST_PICTURE: Duration = Duration::from_millis(500);
 pub struct Preview {
     board: Arc<Board>,
     server: Option<RunningServer>,
-    image_thread: Thread,
     ready: PreviewReady,
 }
 
@@ -83,7 +77,7 @@ impl Preview {
         let images = ImageThread::new(settings, Arc::clone(&board), handover);
         let routes = Routes::new(settings, run_directory, &images);
         board.image_thread_runs(true);
-        let image_thread = thread::Builder::new()
+        thread::Builder::new()
             .name("preview images".into())
             .spawn(move || {
                 images.run();
@@ -93,7 +87,6 @@ impl Preview {
         let mut preview = Self {
             board,
             server: None,
-            image_thread: image_thread.thread().clone(),
             ready,
         };
         // If this fails, the drop of the preview ends the image thread.
@@ -129,7 +122,6 @@ impl Preview {
 
     fn end(&mut self, outcome: Option<Outcome>) -> bool {
         self.board.end(End::Session(outcome));
-        self.image_thread.unpark();
         let is_server_gone = self.server.take().is_none_or(|server| {
             self.board.wait_until_told(TIME_TO_TELL);
             server.stop(SERVER_GRACE)

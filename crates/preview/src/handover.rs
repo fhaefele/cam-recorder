@@ -13,17 +13,25 @@
 //! can be suspended anywhere, so the recorder must not wait for anything that
 //! it holds. For the same reason the preview never drops the last reference to a
 //! group, because that takes the lock of the image pool.
+//!
+//! The recorder does not wake the preview either. That would be a system call,
+//! and on a busy computer the recorder can be suspended there for longer than the
+//! time between two images. The preview looks for an offer by itself.
 
 use cam_recorder_events::PreviewFailure;
 use cam_recorder_images::ImageLease;
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    thread::{self, Thread},
+    thread,
     time::{Duration, Instant},
 };
+
+/// How often the preview looks for an offer while it waits for one. Short
+/// against the time between two images on the page.
+const LOOK_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Nobody looks at the images.
 const NOTHING: u8 = 0;
@@ -46,8 +54,6 @@ struct Exchange {
     offered: Option<Offered>,
     is_taken: bool,
     returned: Option<ImageLease>,
-    /// To be woken by an offer.
-    image_thread: Option<Thread>,
 }
 
 struct Offered {
@@ -66,15 +72,27 @@ impl Handover {
         })
     }
 
-    /// Only for the preview, because it waits.
-    fn lock(&self) -> MutexGuard<'_, Exchange> {
-        self.exchange.lock().unwrap_or_else(PoisonError::into_inner)
+    fn try_lock(&self) -> Option<MutexGuard<'_, Exchange>> {
+        match self.exchange.try_lock() {
+            Ok(exchange) => Some(exchange),
+            Err(TryLockError::Poisoned(exchange)) => Some(exchange.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
-    /// Waits for an image. Nothing if `is_stopped`, which is asked again whenever
-    /// the thread is unparked.
+    /// Only for the preview, because it waits. It does not sleep on the lock, or
+    /// the recorder would have to wake it.
+    fn lock(&self) -> MutexGuard<'_, Exchange> {
+        loop {
+            if let Some(exchange) = self.try_lock() {
+                return exchange;
+            }
+            thread::sleep(LOOK_INTERVAL);
+        }
+    }
+
+    /// Waits for an image. Nothing if `is_stopped`, which is asked again and again.
     pub(crate) fn take(&self, is_stopped: impl Fn() -> bool) -> Option<Borrowed<'_>> {
-        self.lock().image_thread = Some(thread::current());
         self.wish.store(WANTED, Ordering::Relaxed);
         loop {
             if is_stopped() {
@@ -92,7 +110,7 @@ impl Handover {
                 });
             }
             drop(exchange);
-            thread::park();
+            thread::sleep(LOOK_INTERVAL);
         }
     }
 
@@ -141,7 +159,7 @@ impl Drop for Borrowed<'_> {
 
 /// The recorder's end of the preview, for the thread that receives the images.
 ///
-/// No call waits, allocates memory or copies an image, whatever the preview and
+/// No call waits, wakes a thread, allocates memory or copies an image, whatever the preview and
 /// its browsers do.
 pub struct Feed {
     handover: Arc<Handover>,
@@ -187,7 +205,7 @@ impl Feed {
     }
 
     fn hand_over(&self, images: &ImageLease, now: Instant) -> bool {
-        let Some(mut exchange) = self.try_lock() else {
+        let Some(mut exchange) = self.handover.try_lock() else {
             return false;
         };
         // One group at most is lent.
@@ -199,19 +217,15 @@ impl Feed {
             since: now,
         };
         let older = exchange.offered.replace(offered);
-        let image_thread = exchange.image_thread.clone();
         drop(exchange);
         if older.is_some() {
             self.handover.count_dropped();
-        }
-        if let Some(thread) = image_thread {
-            thread.unpark();
         }
         true
     }
 
     fn drop_returned(&self) {
-        let returned = self.try_lock().and_then(|mut exchange| {
+        let returned = self.handover.try_lock().and_then(|mut exchange| {
             self.handover.has_returned.store(false, Ordering::Relaxed);
             exchange.returned.take()
         });
@@ -223,7 +237,7 @@ impl Feed {
     /// means that the preview is copying from them. That takes a few
     /// milliseconds, so ask again. Do not offer images of that pool any more.
     pub fn withdraw(&mut self) -> bool {
-        let Some(mut exchange) = self.try_lock() else {
+        let Some(mut exchange) = self.handover.try_lock() else {
             return false;
         };
         let images = (exchange.offered.take(), exchange.returned.take());
@@ -241,14 +255,6 @@ impl Feed {
         let message = self.handover.failure.get()?.clone();
         self.is_failure_told = true;
         Some(PreviewFailure { message })
-    }
-
-    fn try_lock(&self) -> Option<MutexGuard<'_, Exchange>> {
-        match self.handover.exchange.try_lock() {
-            Ok(exchange) => Some(exchange),
-            Err(TryLockError::Poisoned(exchange)) => Some(exchange.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
     }
 }
 
