@@ -990,7 +990,8 @@ fn no_usable_time() -> impl Strategy<Value = Incident> {
     any::<(bool, bool)>().prop_map(|(went_back, gap)| Incident::NoUsableTime { went_back, gap })
 }
 
-fn arrival() -> impl Strategy<Value = Arrival> {
+/// Boxed, because the values of the nested strategies would fill the stack of a test.
+fn arrival() -> BoxedStrategy<Arrival> {
     let incident = || {
         prop_oneof![
             300 => Just(Incident::Nothing),
@@ -1017,6 +1018,7 @@ fn arrival() -> impl Strategy<Value = Arrival> {
         30 => prop::array::uniform4(incident()),
         1 => prop::array::uniform4(busy),
     ]
+    .boxed()
 }
 
 fn after_fault() -> impl Strategy<Value = AfterFault> {
@@ -1079,7 +1081,7 @@ fn restart() -> impl Strategy<Value = Step> {
     )
 }
 
-fn last_data() -> impl Strategy<Value = LastData> {
+fn last_data() -> BoxedStrategy<LastData> {
     let late = prop_oneof![Just(LateGroup::Counted), Just(LateGroup::NotCounted)];
     (
         prop::collection::vec(arrival(), 0..3),
@@ -1091,6 +1093,7 @@ fn last_data() -> impl Strategy<Value = LastData> {
             reading,
             late,
         })
+        .boxed()
 }
 
 fn step() -> impl Strategy<Value = Step> {
