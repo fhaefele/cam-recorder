@@ -70,6 +70,7 @@ struct Pending {
     detected: HostNanos,
     committed: HostNanos,
     pulse: Duration,
+    captured: bool,
     progress: Progress,
 }
 
@@ -77,6 +78,7 @@ enum Progress {
     Accepted,
     Issued(HostNanos, HostNanos),
     Completed(HostNanos),
+    Writing(HostNanos),
     Published(HostNanos),
 }
 
@@ -116,7 +118,7 @@ impl Pending {
                     Some(counts.shortest_hold_ns.map_or(hold, |ns| ns.min(hold)));
                 counts.longest_to_high_ns =
                     counts.longest_to_high_ns.max(start.0 - self.detected.0);
-                Progress::Completed(done)
+                Progress::Completed(now)
             }
             _ => return Err("unexpected acknowledgement phase or high command times"),
         };
@@ -188,6 +190,18 @@ fn occupancy(capacity: Capacity, limit: u64, pending: usize) -> Result<(), &'sta
     Ok(())
 }
 
+// The recorder logs writer-start before dispatch and writer-complete after the
+// answer. Writing, any rewrites and the final sync fit inside those events.
+// Queueing and waiting for clearance can make the interval longer. Round its
+// upper bound through the same floating-point seconds as the event format.
+fn work_fits(start: HostNanos, end: HostNanos, work: Duration) -> bool {
+    let Some(elapsed) = end.0.checked_sub(start.0) else {
+        return false;
+    };
+    let seconds = Duration::from_nanos(elapsed).as_secs_f64();
+    work <= Duration::from_secs_f64(seconds)
+}
+
 // LogReader proves the session order, identity of each segment, single successful
 // ACK pair, capture, validity and shutdown. Also check the command timestamps and
 // slot releases, which are informational for the normal session verdict.
@@ -204,6 +218,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
     let mut revisions = HashMap::<u64, Settings>::new();
     let mut announced = None;
     let mut last_commit = HostNanos(0);
+    let mut last_event = HostNanos(0);
     // The acknowledgement output is shared even when several writers are busy.
     let mut low_since = Some(HostNanos(0));
     for entry in log.by_ref() {
@@ -213,6 +228,14 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             .and_then(Record::into_event)
             .ok_or("damaged, unsupported or oversized log")?;
         let now = event.monotonic_ns;
+        // The Rust session core emits all decisions and segment events from
+        // one nondecreasing clock, even while several writers are active.
+        if event.body.segment().is_some() || matches!(&event.body, EventBody::Request(_)) {
+            if now < last_event {
+                return Err("request or segment event time went backwards");
+            }
+            last_event = now;
+        }
         let revision = event.configuration_revision;
         let acquisition = event.acquisition_index;
         match event.body {
@@ -265,8 +288,10 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                         {
                             return Err("unconfirmed acknowledgement route");
                         }
-                        if request.decision_timestamp_ns > committed || committed > now {
-                            return Err("boundary commitment outside request interval");
+                        // Core::commit uses the same clock reading for the boundary and
+                        // acceptance, then queues the command that raises the output.
+                        if committed != now {
+                            return Err("acceptance time differs from the boundary commitment");
                         }
                         if low_since.take().is_none_or(|low| committed < low) {
                             return Err("overlapping acknowledgements");
@@ -280,6 +305,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                                 detected: request.detected_ns,
                                 committed,
                                 pulse: settings.pulse,
+                                captured: false,
                                 progress: Progress::Accepted,
                             },
                         );
@@ -308,17 +334,33 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                     low_since = Some(done);
                 }
             }
-            EventBody::WriterStart(writer)
-                if writer.outstanding_segments != pending.len() as u64 =>
-            {
-                return Err("writer slot count disagrees with accepted requests");
+            EventBody::CaptureComplete(capture) => {
+                let segment = pending
+                    .get_mut(&capture.segment.event_id)
+                    .ok_or("orphan capture")?;
+                segment.captured = true;
+            }
+            EventBody::WriterStart(writer) => {
+                if writer.outstanding_segments != pending.len() as u64 {
+                    return Err("writer slot count disagrees with accepted requests");
+                }
+                let segment = pending
+                    .get_mut(&writer.segment.event_id)
+                    .ok_or("orphan writer start")?;
+                if !segment.captured || !matches!(segment.progress, Progress::Completed(_)) {
+                    return Err("writing before completed capture and acknowledgement");
+                }
+                segment.progress = Progress::Writing(now);
             }
             EventBody::WriterComplete(writer) => {
                 let segment = pending
                     .get_mut(&writer.segment.event_id)
                     .ok_or("orphan publication")?;
-                if !matches!(segment.progress, Progress::Completed(done) if done <= now) {
-                    return Err("publication without completed acknowledgement");
+                let Progress::Writing(started) = segment.progress else {
+                    return Err("publication without writer start");
+                };
+                if !work_fits(started, now, writer.write_duration_seconds) {
+                    return Err("writer duration exceeds the publication interval");
                 }
                 let counts = totals.source(&segment.source)?;
                 counts.longest_to_publication_ns = counts
@@ -385,6 +427,16 @@ mod tests {
     use common::Recorder;
     use serde_json::json;
 
+    const COMMIT: u64 = 1_000_000_000;
+    const HIGH: u64 = COMMIT + 200;
+    const HIGH_DONE: u64 = HIGH + 100;
+    const LOW: u64 = HIGH_DONE + 1_250_000;
+    const LOW_DONE: u64 = LOW + 100;
+    // 150 post-trigger frames at 100 Hz, then 900 ms to publish.
+    const WRITE: u64 = COMMIT + 1_500_000_000;
+    const REFUSAL: u64 = WRITE + 10_000_000;
+    const STORED: u64 = WRITE + 900_000_000;
+
     fn trial(source: &str, valid: bool) -> Recorder {
         let (run, input) = match source {
             "keyboard" => (1, "Ctrl+R"),
@@ -393,13 +445,14 @@ mod tests {
         };
         let mut recorder = Recorder::of_run(run);
         recorder.open();
-        let request = recorder.events.len();
         recorder.accept();
         recorder.capture(valid);
         recorder.reject();
         recorder.finish(None);
         let mut recorder = recorder.stop();
-        for (index, event) in recorder.events.iter_mut().enumerate() {
+        recorder.move_before("acknowledgement", "capture-complete");
+        recorder.move_before("frame-loss", "writer-complete");
+        for event in &mut recorder.events {
             if event.get("recording_capacity").is_some() {
                 event["recording_capacity"] = json!(1);
             }
@@ -416,27 +469,41 @@ mod tests {
                 event["source"] = json!(source);
                 event["configured_input"] = json!(input);
                 if event["decision"] == "accepted" {
-                    event["detected_ns"] = json!(5000);
-                    event["decision_timestamp_ns"] = json!(5100);
-                    event["boundary_committed_ns"] = json!(5200);
+                    event["detected_ns"] = json!(COMMIT - 200);
+                    event["decision_timestamp_ns"] = json!(COMMIT - 100);
+                    event["boundary_committed_ns"] = json!(COMMIT);
                 } else {
-                    event["detected_ns"] = json!(1_300_000);
-                    event["decision_timestamp_ns"] = json!(1_300_100);
+                    event["detected_ns"] = json!(REFUSAL - 100);
+                    event["decision_timestamp_ns"] = json!(REFUSAL);
                     event["decision"] = json!("writer_busy");
                     event["rejection_reason"] = json!("writer_busy");
                 }
             }
             if event["event"] == "acknowledgement" {
-                event["high_started_ns"] = json!(5400);
-                event["high_completed_ns"] = json!(5500);
+                event["high_started_ns"] = json!(HIGH);
+                event["high_completed_ns"] = json!(HIGH_DONE);
                 if event["phase"] == "completed" {
-                    event["low_started_ns"] = json!(1_255_500);
-                    event["low_completed_ns"] = json!(1_255_600);
+                    event["low_started_ns"] = json!(LOW);
+                    event["low_completed_ns"] = json!(LOW_DONE);
                 }
             }
-            if index >= request {
-                event["monotonic_ns"] = json!(2_000_000 + index);
-            }
+            let time = match event["event"].as_str().unwrap() {
+                "lifecycle" if event["state"] == "armed" => COMMIT - 100_000_000,
+                "trigger-eligibility" => COMMIT - 100_000_000,
+                "request" if event["decision"] == "accepted" => COMMIT,
+                "request" => REFUSAL,
+                "acknowledgement" if event["phase"] == "command-issued" => HIGH_DONE,
+                "acknowledgement" => LOW_DONE,
+                "capture-complete" | "writer-start" => WRITE,
+                "frame-loss" | "writer-complete" | "capacity-released" => STORED,
+                "lifecycle" if event["state"] == "frame-triggers-stopped" => STORED + 1_000_000,
+                "shutdown-requested"
+                | "acquisition-stopped"
+                | "publication-monitor"
+                | "shutdown-complete" => STORED + 1_000_000,
+                _ => continue,
+            };
+            event["monotonic_ns"] = json!(time);
         }
         recorder
     }
@@ -454,13 +521,7 @@ mod tests {
             assert_eq!((counts.accepted, counts.full), (1, 1));
             assert_eq!(counts.longest_to_high_ns, 400);
             assert_eq!(counts.shortest_hold_ns, Some(1_250_000));
-            assert_eq!(
-                counts.longest_to_publication_ns,
-                session.last("writer-complete")["monotonic_ns"]
-                    .as_u64()
-                    .unwrap()
-                    - 5200
-            );
+            assert_eq!(counts.longest_to_publication_ns, STORED - COMMIT);
         }
         assert!(totals.keyboard.covered() && totals.gpio.covered());
     }
@@ -556,8 +617,54 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_and_boundary_are_the_same_instant() {
+        for when in [COMMIT - 1, COMMIT + 1, HIGH + 1] {
+            let mut session = trial("keyboard", true);
+            let accepted = session
+                .events
+                .iter_mut()
+                .find(|e| e["decision"] == "accepted")
+                .unwrap();
+            accepted["monotonic_ns"] = json!(when);
+            fails(&session);
+        }
+    }
+
+    #[test]
+    fn writer_work_must_fit_between_dispatch_and_publication() {
+        let mut session = trial("keyboard", true);
+        let publication = session.place("writer-complete");
+        session.events[publication]["write_duration_seconds"] = json!(0.9);
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        session.events[publication]["write_duration_seconds"] = json!(0.900_000_001);
+        fails(&session);
+
+        let mut session = trial("keyboard", true);
+        let start = session.place("writer-start");
+        session.events[start]["monotonic_ns"] = json!(LOW_DONE - 1);
+        fails(&session);
+        let mut session = trial("keyboard", true);
+        session.move_before("writer-start", "capture-complete");
+        fails(&session);
+    }
+
+    #[test]
+    fn duration_rounding_can_cross_the_integer_nanosecond_limit() {
+        // At this magnitude the nearest floating-point duration is longer.
+        let elapsed = Duration::new(1 << 24, 2);
+        let logged = Duration::from_secs_f64(elapsed.as_secs_f64());
+        assert!(logged > elapsed);
+        let end = HostNanos(elapsed.as_nanos() as u64);
+        assert!(work_fits(HostNanos(0), end, logged));
+        assert!(!work_fits(end, HostNanos(0), Duration::ZERO));
+    }
+
+    #[test]
     fn command_completion_cannot_follow_its_log_event() {
-        for (phase, early) in [("command-issued", 5499), ("completed", 1_255_599)] {
+        for (phase, early) in [
+            ("command-issued", HIGH_DONE - 1),
+            ("completed", LOW_DONE - 1),
+        ] {
             let mut session = trial("keyboard", true);
             let ack = session
                 .events
@@ -573,9 +680,9 @@ mod tests {
     fn the_decision_requires_a_full_slot_even_if_detection_was_earlier() {
         let mut session = trial("keyboard", true);
         let refused = session.place("request");
-        session.events[refused]["detected_ns"] = json!(5000);
+        session.events[refused]["detected_ns"] = json!(COMMIT - 200);
         audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
-        session.events[refused]["decision_timestamp_ns"] = json!(5199);
+        session.events[refused]["decision_timestamp_ns"] = json!(COMMIT - 1);
         fails(&session);
     }
 
@@ -601,12 +708,12 @@ mod tests {
     #[test]
     fn check_the_command_times_slot_counts_and_outputs() {
         for (name, field, wrong) in [
-            ("acknowledgement", "high_started_ns", json!(5401)),
-            ("acknowledgement", "low_started_ns", json!(1_255_499)),
+            ("acknowledgement", "high_started_ns", json!(HIGH + 1)),
+            ("acknowledgement", "low_started_ns", json!(LOW - 1)),
             ("acknowledgement", "low_completed_ns", json!(0)),
             ("request", "outstanding_segments", json!(0)),
-            ("request", "detected_ns", json!(1_300_101)),
-            ("request", "decision_timestamp_ns", json!(3_000_000)),
+            ("request", "detected_ns", json!(REFUSAL + 1)),
+            ("request", "decision_timestamp_ns", json!(REFUSAL + 1)),
             ("writer-start", "outstanding_segments", json!(0)),
             ("capacity-released", "outstanding_segments", json!(1)),
             (
@@ -624,7 +731,7 @@ mod tests {
         let mut session = trial("keyboard", true);
         for event in &mut session.events {
             if event["event"] == "acknowledgement" {
-                event["high_started_ns"] = json!(5199);
+                event["high_started_ns"] = json!(COMMIT - 1);
             }
         }
         fails(&session);
