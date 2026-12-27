@@ -458,6 +458,14 @@ impl Core {
     /// The camera process delivers no more groups.
     fn capture_fault(&mut self, fault: &CaptureFault) {
         if mem::replace(&mut self.capture.is_last_group_known, true) {
+            // Its fault is known already, but an open window waits for images that nobody
+            // sends any more.
+            if self.selector.as_ref().is_some_and(Selector::is_capturing)
+                && let Some(known) = self.faults.last().cloned()
+            {
+                let group = self.received_groups().saturating_sub(1);
+                self.found(vec![Found::from_group(known, group)]);
+            }
             return;
         }
         let images: BTreeMap<_, _> = fault.images().collect();

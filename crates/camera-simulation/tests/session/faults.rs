@@ -174,6 +174,32 @@ fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
     });
 }
 
+/// The camera process sends nothing more, so the window cannot become full.
+#[test]
+fn a_damaged_image_ends_an_open_window_at_once() {
+    both(|base| {
+        let done = fails(Setup {
+            post: 100,
+            ..with(
+                base,
+                vec![Incident::CorruptImage {
+                    camera: Camera1,
+                    pulse: 60,
+                }],
+            )
+        });
+        let summary = &done.outcome.summary;
+        assert_eq!((summary.accepted(), summary.saved_valid), (1, 0));
+        assert!(!done.log().contains("pulse counter"), "{}", done.log());
+        let time = |name| {
+            let at = done.position(name, |body| body.name() == name);
+            done.events[at].monotonic_ns.0
+        };
+        let waited = time("acquisition-stopped") - time("integrity-fault");
+        assert!(waited < 2_000_000_000, "{waited} ns");
+    });
+}
+
 #[test]
 fn an_image_that_is_lost_after_the_last_pulse_is_noticed() {
     both(|base| {
