@@ -1,5 +1,7 @@
 //! Camera tuning through Live while the record command owns the cameras.
 
+mod apply;
+
 use super::*;
 use live::page;
 use recovery::events;
@@ -36,8 +38,12 @@ impl Operator {
     }
 
     fn send(&self, command: &str) -> Value {
+        self.post(command, json!(command))
+    }
+
+    fn post(&self, command: &str, request: Value) -> Value {
         let body = json!({
-            "client": "operator", "id": command, "request": command,
+            "client": "operator", "id": command, "request": request,
             "version": self.status(command)["version"], "lease": self.lease
         })
         .to_string();

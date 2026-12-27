@@ -1,0 +1,212 @@
+//! A replacement uses a new process. Lock then starts the same cameras again.
+
+use super::*;
+
+fn candidate(gain_read_back: f64) -> Rig {
+    let mut rig = live::configured("port = 0");
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        different_settings: vec![DifferentSetting {
+            camera: CameraName::ALL[0],
+            setting: Setting::Gain,
+            value: gain_read_back,
+        }],
+        ..Script::default()
+    });
+    rig
+}
+
+fn apply(rig: &Rig) -> Operator {
+    let tab = Operator::claim(rig);
+    tab.send("unlock");
+    let status = tab.completed("unlock");
+    assert_eq!(status["phase"], "Unlocked");
+    let mut draft = status["draft"].clone();
+    draft["frame_rate_hz"] = json!(100);
+    draft["cameras"]["camera1"]["gain_db"] = json!(2);
+    tab.post("stage", json!({"stage": draft}));
+    let staged = tab.completed("stage");
+    assert_eq!(staged["has_unapplied_changes"], true);
+    assert_eq!(staged["applied"]["frame_rate_hz"], 125.0);
+    tab.send("apply");
+    tab
+}
+
+fn still_unlocked(rig: &Rig, status: &Value) {
+    assert_eq!(status["phase"], "Unlocked");
+    assert_eq!(status["cameras"]["state"], "Verified");
+    // Make sure the new cameras really deliver before trying to record.
+    let mut page = live::watch(rig);
+    let (header, images) = page.images();
+    assert_eq!(header["generation"], "2");
+    assert_eq!(images.len(), 2);
+}
+
+fn try_while_disabled(rig: &Rig, screen: &mut File, count: usize) {
+    press(screen);
+    wait_for_all(&rig.session, "request", count);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
+}
+
+#[test]
+fn lock_records_the_applied_readback_and_its_snapshot() {
+    // A small difference within tolerance must reach the recording.
+    let rig = candidate(2.0005);
+    let (mut screen, _terminal, mut child, _) = rig.armed_keyboard(None);
+    let original = fs::read(&rig.session.config).unwrap();
+    let tab = apply(&rig);
+    rig.wait_for_event(&mut child, "configuration-applied", 1);
+    let status = tab.completed("apply");
+    assert_eq!(status["revision"], 1);
+    assert_eq!(status["applied"]["frame_rate_hz"], 100.0);
+    assert_eq!(status["applied"]["cameras"]["camera1"]["gain_db"], 2.0005);
+    assert_eq!(status["has_unsaved_changes"], true);
+    assert_eq!(status["has_unapplied_changes"], false);
+    still_unlocked(&rig, &status);
+    try_while_disabled(&rig, &mut screen, 1);
+
+    tab.send("lock");
+    let locked = tab.wait("lock", |s| s["phase"] == "Locked");
+    assert_eq!(locked["revision"], 1);
+    press(&mut screen);
+    wait_for(&rig.session, "capacity-released");
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(last["summary"]["rejected"], 1);
+    assert_eq!(fs::read(&rig.session.config).unwrap(), original);
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Open), 2);
+    assert_eq!(board.calls(Step::StartTriggers), 3);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 1);
+
+    let log = rig.log();
+    let applied = one(&log, "configuration-applied");
+    assert_eq!(applied["acquisition_index"], 2);
+    assert_eq!(applied["configuration_revision"], 1);
+    assert_eq!(
+        applied["requested_configuration"]["camera1"]["gain_db"],
+        2.0
+    );
+    let path = rig
+        .session
+        .run_directory()
+        .join("effective-session-0001.toml");
+    assert_eq!(applied["snapshot"], path.to_str().unwrap());
+    let saved = cam_recorder_config::load(&path).unwrap().session;
+    let settings: Value = serde_json::from_str(saved.canonical_json()).unwrap();
+    assert_eq!(settings, applied["resolved_configuration"]);
+    assert_eq!(settings["camera1"]["gain_db"], 2.0005);
+    assert_eq!(settings["hardware"]["frame_rate_hz"], 100.0);
+    assert_eq!(
+        saved.sha256(),
+        applied["configuration_sha256"].as_str().unwrap()
+    );
+    let startups = events(&log, "startup");
+    assert_eq!(startups.len(), 3);
+    for startup in &startups[1..] {
+        assert_eq!(startup["configuration_revision"], 1);
+        assert_eq!(startup["effective_configuration_path"], applied["snapshot"]);
+        assert_eq!(startup["configuration_sha256"], saved.sha256());
+        assert_ne!(startup["requested_configuration_sha256"], saved.sha256());
+    }
+
+    let requests = events(&log, "request");
+    assert_eq!(requests[0]["decision"], "tuning");
+    assert_eq!(requests[1]["decision"], "accepted");
+    // The second open has its own mark in the pixels. Only Lock resets
+    // the frame IDs while keeping the pulses of that open.
+    let previous = events(&log, "acquisition-stopped")[1];
+    let pulses = previous["frame_ids"]["synthetic-1"].as_u64().unwrap();
+    assert_eq!(previous["frame_ids"]["synthetic-2"], pulses);
+    check_window_after(
+        requests[1]["event_id"].as_str().unwrap(),
+        (1 << 24) + pulses,
+        None,
+    );
+
+    let report = rig.inspect();
+    assert_eq!(report["outcome"], "complete", "{report}");
+    let request = &report["requests"][0];
+    assert_eq!(request["state"], "valid");
+    assert_eq!(request["event_id"], requests[1]["event_id"]);
+    assert_eq!(request["capture_acquisition_index"], 3);
+    assert_eq!(request["configuration_revision"], 1);
+    let stored = &report["artifacts"][0]["configuration"];
+    assert_eq!(stored, &report["runtime"]["configuration_revisions"][1]);
+    assert_eq!(stored["configuration_revision"], 1);
+    assert_eq!(stored["configuration_sha256"], saved.sha256());
+    assert_eq!(stored["fps"], 100.0);
+}
+
+#[test]
+fn a_refused_readback_restores_the_original_settings_without_arming() {
+    // This gain is too far from the request. Opening the candidate fails.
+    let mut rig = candidate(3.0);
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let (mut screen, _terminal, mut child, _) = rig.armed_keyboard(None);
+    let tab = apply(&rig);
+    // Each new open observes its own 12 s interval. A failed operation
+    // alone does not mean that restoration has completed.
+    rig.wait_for_event(&mut child, "tuning-operation-failed", 1);
+    try_while_disabled(&rig, &mut screen, 1);
+    rig.wait_for_event(&mut child, "startup", 2);
+    let status = tab.wait("apply", |s| s["phase"] == "Unlocked");
+    assert_eq!(status["outcome"]["state"], "failed", "{status}");
+    assert_eq!(status["revision"], 0);
+    assert_eq!(status["applied"]["frame_rate_hz"], 125.0);
+    assert_eq!(status["applied"]["cameras"]["camera1"]["gain_db"], 0.0);
+    assert_eq!(status["draft"]["cameras"]["camera1"]["gain_db"], 2.0);
+    still_unlocked(&rig, &status);
+    try_while_disabled(&rig, &mut screen, 2);
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["accepted"], 0);
+    assert_eq!(last["summary"]["rejected"], 2);
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Open), 3);
+    assert_eq!(board.calls(Step::StartTriggers), 2);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 0);
+
+    let log = rig.log();
+    let failure = one(&log, "tuning-operation-failed");
+    assert_eq!(failure["operation"], "apply");
+    assert_eq!(failure["action"], "apply");
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert!(events(&log, "tuning-locked").is_empty());
+    let mut after = log
+        .iter()
+        .skip_while(|e| e["event"] != "tuning-operation-failed");
+    for name in ["request", "startup", "request"] {
+        assert!(
+            after.any(|e| e["event"] == name),
+            "missing or out of order {name}"
+        );
+    }
+    for request in events(&log, "request") {
+        assert_eq!(request["decision"], "tuning");
+    }
+    let startups = events(&log, "startup");
+    assert_eq!(startups.len(), 2);
+    assert_eq!(startups[1]["configuration_revision"], 0);
+    for field in [
+        "resolved_configuration",
+        "configuration_sha256",
+        "effective_configuration_path",
+    ] {
+        assert_eq!(startups[0][field], startups[1][field], "{field}");
+    }
+    let report = rig.inspect();
+    assert_eq!(report["outcome"], "complete", "{report}");
+    assert_eq!(report["summary"]["artifact_count"], 0);
+    assert_eq!(
+        report["runtime"]["configuration_revisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
