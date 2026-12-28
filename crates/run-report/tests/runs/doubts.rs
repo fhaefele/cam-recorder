@@ -890,22 +890,57 @@ pub fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
     }
 }
 
+// The last timestamp in the second camera of valid.h5.
+const LAST_RECEIVED: u64 = 7_040_000_300;
+
+fn counter_run() -> Run {
+    let mut run = Run::start();
+    run.wait(time_of("one").max(time_of("two")));
+    run.accept("one");
+    run.wait(LAST_RECEIVED);
+    run
+}
+
+/// The standard fixture deliberately offsets the two host clocks. For
+/// coverage, make a private copy with matching host receipts as written
+/// by the recorder.
+fn matching_receipts(run: &Run) {
+    static FILE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        changed(&recording("valid.h5", "one", 0), |video| {
+            for camera in ["Camera_1", "Camera_3"] {
+                let observations = video.group(&format!("{camera}/observations")).unwrap();
+                let times = observations
+                    .dataset_writer("timestamp_ns")
+                    .unwrap()
+                    .read_raw::<i64>()
+                    .unwrap();
+                observations
+                    .dataset_writer("received_timestamp_ns")
+                    .unwrap()
+                    .write_raw(&times)
+                    .unwrap();
+            }
+        })
+    });
+    run.write("one.h5", &FILE);
+}
+
 /// Counter messages can reach the session after the window goes to its
 /// writer. A report that detects a fault always follows that fault in the log.
 #[test]
 fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
     for case in ["late fresh sample", "missing camera", "faulting sample"] {
-        let mut run = Run::start();
-        run.wait(time_of("one"));
-        run.accept("one");
+        let mut run = counter_run();
         run.finish("one", End::Valid);
+        matching_receipts(&run);
         let complete = run
             .events
             .iter_mut()
             .find(|e| e["event"] == "capture-complete")
             .unwrap();
         let logged = complete["monotonic_ns"].as_u64().unwrap();
-        complete["last_received_ns"] = json!(logged - 5);
+        complete["last_received_ns"] = json!(LAST_RECEIVED);
+        assert!(LAST_RECEIVED < logged - 1);
         if case == "faulting sample" {
             run.event("integrity-fault", transport(2));
         }
@@ -938,17 +973,16 @@ fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
 /// before the last image of the first. Only the stop reveals the rise.
 #[test]
 fn counter_coverage_does_not_redate_a_cached_value_before_an_unexplained_rise() {
-    let mut run = Run::start();
-    run.wait(time_of("one").max(time_of("two")));
-    run.record("one", End::Valid);
+    let mut run = counter_run();
+    run.finish("one", End::Valid);
+    matching_receipts(&run);
     let first = run
         .events
         .iter_mut()
         .find(|e| e["event"] == "capture-complete")
         .unwrap();
-    let received = first["monotonic_ns"].as_u64().unwrap() - 3;
-    first["last_received_ns"] = json!(received);
-    run.read_counters()["sampled_at_ns"] = json!(received - 1);
+    first["last_received_ns"] = json!(LAST_RECEIVED);
+    run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED - 1);
     run.record("two", End::Valid);
     run.about(
         "two",
@@ -982,18 +1016,23 @@ fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
         "reset",
         "early fault",
         "late stale sample",
+        "only first camera covered",
+        "conflicting file timestamps",
     ] {
-        let mut run = Run::start();
-        run.wait(time_of("one"));
-        run.accept("one");
+        let mut run = counter_run();
         let sample = run.read_counters();
         let logged = sample["monotonic_ns"].as_u64().unwrap();
-        let received = logged - 5;
+        let received = if case == "only first camera covered" {
+            LAST_RECEIVED - 300
+        } else {
+            LAST_RECEIVED
+        };
         if !matches!(case, "legacy" | "no sample") {
             sample["sampled_at_ns"] = json!(match case {
                 "equal" => received,
                 "stale" | "late stale sample" => received - 1,
                 "future" => logged + 1,
+                "only first camera covered" => LAST_RECEIVED - 1,
                 _ => logged - 1,
             });
         }
@@ -1004,6 +1043,9 @@ fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
             _ => {}
         }
         run.finish("one", End::Valid);
+        if case != "conflicting file timestamps" {
+            matching_receipts(&run);
+        }
         let completion = run
             .events
             .iter_mut()
