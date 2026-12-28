@@ -758,22 +758,16 @@ fn search_result(
     if failures.is_empty() {
         return found.map_err(DiscoverError::Cameras);
     }
-    let can_display = !timed_out
-        && matches!(
-            exit,
-            Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
-        );
     match found {
-        Ok(inventory) if can_display => {
-            return Err(DiscoverError::Incomplete {
-                inventory: Box::new(inventory),
-                reason: failures.join("; "),
-            });
+        Ok(inventory) => Err(DiscoverError::Incomplete {
+            inventory: Box::new(inventory),
+            reason: failures.join("; "),
+        }),
+        Err(error) => {
+            failures.push(error.to_string());
+            Err(DiscoverError::NoAnswer(failures.join("; ")))
         }
-        Ok(_) => {}
-        Err(error) => failures.push(error.to_string()),
     }
-    Err(DiscoverError::NoAnswer(failures.join("; ")))
 }
 
 /// Why [`Supervisor::discover`] cannot authorize using the cameras.
@@ -782,7 +776,8 @@ pub enum DiscoverError {
     Start(StartError),
     /// The board or the cameras could not be read.
     Cameras(CameraError),
-    /// The board was not safely released. The inventory is for display only.
+    /// The search reported an inventory but failed to release the board or
+    /// finish normally and on time. The inventory is for display only.
     Incomplete {
         inventory: Box<Inventory>,
         reason: String,

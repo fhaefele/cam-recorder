@@ -157,8 +157,8 @@ fn check<'a>(
     // A disk can take long, so it comes before anything that has to be told about the outputs.
     let (output, disk) = try_output(session.session.directory());
     let compared = Searched::wait_for(INTERRUPTED, || cameras.compare(session, camera_output));
-    let (hardware, outputs, not_found) = match compared {
-        Ok((hardware, outputs)) => (hardware, outputs, None),
+    let (hardware, outputs, search_failure) = match compared {
+        Ok(report) => (report.data, report.outputs, report.failure),
         Err(failure) if failure.outcome == Outcome::Interrupted => return Err(failure),
         // Everything else can still be checked.
         Err(failure) => (HardwareFindings::default(), None, Some(failure)),
@@ -176,7 +176,7 @@ fn check<'a>(
         ),
         broken_timing: broken_timing(session),
         comparisons: hardware.comparisons,
-        not_found,
+        search_failure,
         outputs,
         output,
     })
