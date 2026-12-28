@@ -55,8 +55,8 @@ pub(crate) struct RunningComparison {
     has_ended: bool,
     /// After a fault only contradictions are looked for.
     has_fault: bool,
-    /// The readings say nothing about later groups any more, neither for nor against them.
-    is_over: bool,
+    /// Once the counter is lost, the generator may have started again.
+    counter_lost: bool,
     /// The first one. Nothing that is shown after it can be trusted.
     contradiction: Option<Contradiction>,
 }
@@ -154,6 +154,11 @@ impl EarlierReadings {
         }
         self.0.front().copied().filter(misses)
     }
+
+    /// Whether the last reading counted at least the pulse this group needs.
+    fn counted(&self, group: u64) -> bool {
+        self.0.back().is_some_and(|&(pulses, _)| group < pulses)
+    }
 }
 
 /// The earliest time on the clock of the transfers at which the counter can have shown a
@@ -208,7 +213,7 @@ impl RunningComparison {
             shown: None,
             has_ended: false,
             has_fault: false,
-            is_over: false,
+            counter_lost: false,
             contradiction: None,
         }
     }
@@ -242,18 +247,14 @@ impl RunningComparison {
         self.has_fault = true;
     }
 
-    /// The counter is lost. The generator may have started again with it, and then the pulses do
-    /// not follow those that were counted.
+    /// No more readings can be used, but a delayed group can still contradict an earlier one.
     pub const fn end(&mut self) {
-        self.is_over = true;
+        self.counter_lost = true;
     }
 
     /// Adds the next group, also after a fault. Frames that say nothing about their pulse are
     /// left out.
     pub fn observe(&mut self, group: u64, deliveries: &[Option<Delivery>], received: HostNanos) {
-        if self.is_over {
-            return;
-        }
         let reading = self.readings.last_without(group);
         let cameras = self.cameras.iter_mut().zip(deliveries);
         let ended_ns: Vec<_> = cameras
@@ -272,6 +273,13 @@ impl RunningComparison {
             shown_ns: pulses.min().unwrap_or(i128::MAX),
             received,
         };
+        let fewer = reading.and_then(|(pulses, began)| times.contradicts(pulses, began));
+        // Even after a restart the old count had to include pulses already shown at the
+        // time of the reading. Only the pulses it actually counted still follow the old rate.
+        if self.counter_lost && !self.readings.counted(group) {
+            self.contradict(fewer);
+            return;
+        }
         self.groups.push_back(Transfers { times, ended_ns });
         if self.groups.len() > MOST_WAITING {
             let left_out = self.groups.pop_front().map(|left_out| left_out.times.group);
@@ -281,7 +289,6 @@ impl RunningComparison {
         }
         // If a frame came too early, that says more than the count.
         self.compare(self.groups.len() - 1);
-        let fewer = reading.and_then(|(pulses, began)| times.contradicts(pulses, began));
         self.contradict(fewer);
     }
 
@@ -375,7 +382,7 @@ impl RunningComparison {
                         early_ns: saturate(own_ns - latest_pulse_ns),
                     };
                     self.contradiction.get_or_insert(early);
-                } else if !self.has_fault && latest_pulse_ns < next_ns {
+                } else if !self.has_fault && !self.counter_lost && latest_pulse_ns < next_ns {
                     camera.shown = camera.shown.max(group + 1);
                 }
             }
