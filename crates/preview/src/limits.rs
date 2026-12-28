@@ -200,7 +200,8 @@ mod tests {
     fn a_virtual_memory_limit_must_also_cover_preview_threads() {
         let available = 16_u64 << 30;
         let headroom = with_preview_threads(available, 0);
-        let threads = cam_recorder_web::Server::MAX_THREADS as u64 + 3;
+        // Two startup threads, one image worker and three for tuning.
+        let threads = cam_recorder_web::Server::MAX_THREADS as u64 + 2 + 1 + 3;
         assert_eq!(headroom, available - threads * (136 << 20));
         assert_eq!(
             with_preview_threads(available, 32 << 20),
