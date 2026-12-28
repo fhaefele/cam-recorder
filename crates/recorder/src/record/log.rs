@@ -555,9 +555,9 @@ fn a_tuning_restart_changes_the_acquisition_before_the_revision() {
     assert_eq!(notice.configuration_revision, 3);
 }
 
-#[test]
-fn a_failed_open_keeps_even_a_run_without_requests() {
-    use cam_recorder_events::StatusStream;
+#[cfg(test)]
+fn assert_kept_without_requests(event: Event) {
+    use cam_recorder_events::{LogReader, StatusStream};
 
     let directory = tempfile::tempdir().unwrap();
     let mut run = RunDirectory::create(directory.path(), std::time::SystemTime::now()).unwrap();
@@ -565,9 +565,40 @@ fn a_failed_open_keeps_even_a_run_without_requests() {
     run.save_settings(0, "# synthetic settings").unwrap();
     let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
     let mut log = Log::start(run.create_log().unwrap(), &mut status).unwrap();
-    (&mut log).append(&example("recovery-retry"));
-    assert!(!log.close(Some(run), Outputs::Safe).unwrap());
-    assert!(path.join("runtime.jsonl").is_file());
+    (&mut log).append(&event);
+    assert!(
+        !log.close(Some(run), Outputs::Safe).unwrap(),
+        "{}",
+        event.body.name()
+    );
+    let bytes = std::fs::read(path.join("runtime.jsonl")).unwrap();
+    let first = LogReader::new(&bytes[..]).next().unwrap().content.unwrap();
+    assert_eq!(first.into_event(), Some(event));
+}
+
+#[test]
+fn a_failed_open_keeps_even_a_run_without_requests() {
+    assert_kept_without_requests(example("recovery-retry"));
+}
+
+#[test]
+fn a_tuning_overwrite_keeps_even_a_run_without_requests() {
+    // Saving the initial settings can change the operator's file without
+    // adding a revision file to the run directory.
+    let mut overwrite = example("tuning-overwrite");
+    overwrite.configuration_revision = 0;
+    assert_kept_without_requests(overwrite);
+}
+
+#[test]
+fn a_failed_tuning_operation_keeps_even_a_run_without_requests() {
+    assert_kept_without_requests(example("tuning-operation-failed"));
+}
+
+#[test]
+fn applied_settings_keep_even_a_run_without_requests() {
+    // The log must survive even if the revision file is no longer there.
+    assert_kept_without_requests(example("configuration-applied"));
 }
 
 #[test]
