@@ -1899,6 +1899,97 @@ fn a_repeated_count_can_refute_a_group_that_left_the_queue() {
     }
 }
 
+/// Reading two still leaves groups 2, 3 and 4 uncounted. A rise to three
+/// accounts for group 2 alone. Group 3's pulse was shown by 8140 us. Group
+/// 4's receipt places only the later reading of three after that time.
+#[test]
+fn a_rising_count_must_still_explain_the_next_uncounted_group() {
+    let mut camera = Camera::steady(5).delayed(2, [1_940_000, 1_940_000]);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    for us in [8130, 8170] {
+        let mut run = rig.begin();
+        // The delay already makes the pairing uncertain. Later counter readings
+        // must still reveal any contradiction with those frames.
+        for group in rig.groups() {
+            let _ = run.observe(&group);
+        }
+        assert_eq!(
+            run.fault().unwrap().cause,
+            PairingFaultCause::UnexplainedInterval
+        );
+        let first = Reading {
+            began: 1_000_000,
+            ..Reading::at(3_990_000)
+        };
+        let second = Reading {
+            began: 4_000_000,
+            ..Reading::at(6_120_000)
+        };
+        run.read(&first, 1);
+        run.read(&second, 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&Reading::at(us * 1000), 3);
+        if us == 8130 {
+            assert_eq!(run.contradiction(), None);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 3,
+                pulses: 3,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        }
+    }
+}
+
+/// The readings reach us in order after the last group, but only their
+/// lower time bounds constrain the pulses they missed. At 7 ms the count
+/// must include pulse 3 (shown by 6.2 ms), even with no pairing fault.
+#[test]
+fn a_rising_count_can_contradict_steady_groups() {
+    let mut camera = Camera::steady(5);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    check_three_counts(&rig, 8_110_000, 3_900_000, [6_100_000, 7_000_000]);
+}
+
+/// Group 1 arrived at 13.68 ms, placing the 15.5 ms reading after 15.27 ms.
+/// Group 2 would be stronger for a reading after its receipt at 18.68 ms,
+/// but here places the reading only after 15.10 ms. Group 3's pulse was
+/// shown by 15.2 ms.
+#[test]
+fn a_reading_can_begin_between_receipts_of_already_counted_groups() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(5)]));
+    check_three_counts(&rig, 28_690_000, 9_000_000, [15_400_000, 15_500_000]);
+}
+
+/// The counter is sampled after all five groups. The lower bounds may overlap.
+fn check_three_counts(rig: &Rig, first: i64, second_began: i64, third_begins: [i64; 2]) {
+    for began in third_begins {
+        let mut run = rig.begin();
+        for group in rig.groups() {
+            run.observe(&group).unwrap();
+        }
+        let reading = |began, ended| Reading {
+            began,
+            ..Reading::at(ended)
+        };
+        run.read(&reading(1_000_000, first), 1);
+        run.read(&reading(second_began, first + 10_000), 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&reading(began, first + 20_000), 3);
+        if began == third_begins[0] {
+            assert_eq!(run.contradiction(), None);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 3,
+                pulses: 3,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        }
+    }
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
@@ -1934,6 +2025,48 @@ fn a_later_count_keeps_the_time_bound_from_an_earlier_group() {
         };
         assert_eq!(run.contradictions(), [fewer]);
         assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+    }
+}
+
+/// Group 28 ended and arrived at 148.68 ms. Confirming count 33 retires
+/// that group, but the 180 ms reading is still at least 176.085 ms (less
+/// rounding) on the transfer clock. Group 35 was shown by 175.2 ms.
+#[test]
+fn a_retired_transfer_can_refute_a_later_count_after_counter_loss() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(36); 2]);
+    rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+    rig.host.latencies_ns = vec![0; 36];
+    rig.host.latencies_ns[29] = 10 * MS;
+    rig.host.latencies_ns[30..].fill(20 * MS);
+    let groups = rig.groups();
+    for ms in [178, 180] {
+        let mut run = rig.begin();
+        for group in &groups[..30] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(164 * MS), 33);
+        run.read(&Reading::at(169 * MS), 34);
+        run.read(&Reading::at(ms * MS), 35);
+        for at in [181, 182] {
+            run.try_to_read(&Reading::at(at * MS), 1000).unwrap_err();
+        }
+        assert!(run.is_counter_lost());
+        for group in &groups[30..35] {
+            run.observe(group).unwrap();
+        }
+        assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        run.observe(&groups[35]).unwrap();
+        if ms == 178 {
+            assert_eq!(run.contradiction(), None);
+            assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 35,
+                pulses: 35,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+            assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+        }
     }
 }
 
