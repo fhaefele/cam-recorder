@@ -153,16 +153,16 @@ fn refused(
                 status.camera_output(&output.recent(None, false), failed);
             }
         };
+    let close = end.release.as_ref().and_then(super::log::close_failure);
     report_output(
         status,
         &end.output,
         error.problem == RecordProblem::Discovery
+            || close.is_some()
             || end.failure.is_some()
             || end.exit != Exit::Reason(ExitReason::Finished),
     );
-    if let Some(EventBody::CleanupFailure(failure)) =
-        end.release.as_ref().and_then(super::log::close_failure)
-    {
+    if let Some(EventBody::CleanupFailure(failure)) = close {
         startup_hardware_failure(&mut error, &failure.message);
     }
     if let Some(failure) = end.failure {
@@ -190,6 +190,9 @@ fn refused(
         {
             startup_hardware_failure(&mut error, &failure.message);
         }
+    } else if end.outputs == Outputs::Untouched && error.problem == RecordProblem::Interrupted {
+        // Cancellation during the greeting can precede even a survey request.
+        status.warning(&unknown_outputs());
     } else if end.outputs != Outputs::Safe {
         startup_hardware_failure(&mut error, &unknown_outputs());
     }
