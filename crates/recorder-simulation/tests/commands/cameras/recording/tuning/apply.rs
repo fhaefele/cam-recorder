@@ -1,7 +1,6 @@
 //! A replacement uses a new process. Lock then starts the same cameras again.
 
 use super::*;
-use crate::chromium::Chromium;
 
 fn readback(gain: f64) -> Script {
     Script {
@@ -74,16 +73,6 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     assert_eq!(locked["revision"], 1);
     assert_eq!(live::empty_player(tab.port), player);
     record_and_verify(&rig, &mut screen, recorder, &original);
-}
-
-fn click(tab: &mut Chromium, selector: &str) {
-    tab.wait_for(&format!(
-        "document.querySelector('{selector}:enabled')?.getClientRects().length > 0"
-    ));
-    tab.run(&format!(
-        "document.querySelector('{selector}').scrollIntoView({{block: 'center'}})"
-    ));
-    tab.click(selector);
 }
 
 #[test]

@@ -832,7 +832,9 @@ impl Rig {
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         let events = lines(&output.stdout);
-        let error = events.last().unwrap();
+        let error = events
+            .last()
+            .unwrap_or_else(|| panic!("missing refusal event: {output:?}"));
         assert_eq!(error["event"], "error");
         assert_eq!(error["exit_code"], code);
         for &reason in reasons {

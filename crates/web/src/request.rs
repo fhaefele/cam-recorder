@@ -8,7 +8,8 @@ use std::{
 const MAX_HEAD_BYTES: usize = 16 << 10;
 const MAX_TARGET_BYTES: usize = 4096;
 const MAX_HEADERS: usize = 64;
-const MAX_FIELDS: usize = 8;
+// Live edits use up to five control fields and five view fields.
+const MAX_FIELDS: usize = 10;
 /// For the whole request, so that one byte at a time does not keep a connection.
 const READ_TIME: Duration = Duration::from_secs(5);
 
@@ -263,7 +264,8 @@ mod tests {
         assert_eq!(request.query.get("name"), Some("{\"x\":1} å"));
         assert_eq!(request.query.get("empty"), Some(""));
         assert_eq!(request.query.get("other"), None);
-        for query in ["a=%4", "a=%zz", "a=%ff", "a=1&a=2", "a&b&c&d&e&f&g&h&i"] {
+        assert!(get("/?a&b&c&d&e&f&g&h&i&j", "").unwrap().is_some());
+        for query in ["a=%4", "a=%zz", "a=%ff", "a=1&a=2", "a&b&c&d&e&f&g&h&i&j&k"] {
             assert_eq!(status(get(&format!("/?{query}"), "")), 400, "{query}");
         }
     }

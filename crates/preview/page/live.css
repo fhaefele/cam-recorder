@@ -19,6 +19,11 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 #status strong { color: var(--text); font-weight: 500; }
 #status[data-problem] strong { color: var(--problem); }
 
+#zoom { display: grid; text-align: center; font-size: 11px; }
+#zoom button { font-size: 18px; padding: 2px 0; }
+#stage[data-following] .view[data-native] { overflow: hidden; }
+#stage[data-following] .view[data-native] canvas { cursor: default; }
+
 .card[data-stale] { border-color: var(--stale); box-shadow: 0 0 0 1px var(--stale); }
 .card[data-stale] .gap { background: var(--warning-back); color: var(--warning); }
 
