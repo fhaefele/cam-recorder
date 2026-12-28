@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -74,6 +74,7 @@ pub(crate) struct Wish {
 
 pub(crate) struct Board {
     presentation: Option<Box<Presentation>>,
+    standalone: AtomicBool,
     generation: AtomicU64,
     state: Mutex<State>,
     changed: Condvar,
@@ -187,6 +188,7 @@ impl Board {
             .and_then(|_| Viewport::initial(&config, None));
         Self {
             presentation,
+            standalone: AtomicBool::new(false),
             generation: AtomicU64::new(Generation::INITIAL.0),
             state: Mutex::new(State {
                 number: 0,
@@ -227,21 +229,31 @@ impl Board {
         Generation(self.generation.fetch_add(1, Ordering::Release) + 1)
     }
 
+    /// Only the recorder knows that startup will never install a controller.
+    /// Leave the change to the next preview turn, as for a camera restart.
+    pub(crate) fn without_presentation(&self) {
+        self.standalone.store(true, Ordering::Release);
+    }
+
     /// Keep client reservations until the last byte of each answer has gone,
     /// even if it belongs to the old acquisition.
     fn sync_generation(&self, state: &mut State) -> bool {
         let generation = Generation(self.generation.load(Ordering::Acquire));
-        if state.page.generation == generation {
+        let shared = self.shared();
+        let remove_viewport = !shared && state.page.viewport.is_some();
+        if state.page.generation == generation && !remove_viewport {
             return false;
         }
         state.page.generation = generation;
         state.page.version += 1;
         state.frame = None;
         state.page.focus = Selection::default();
-        if self.shared() {
+        state.page.viewport = if shared {
             let selected = state.page.viewport.map(|view| view.camera);
-            state.page.viewport = Viewport::initial(&state.page.config, selected);
-        }
+            Viewport::initial(&state.page.config, selected)
+        } else {
+            None
+        };
         state.focus = Comparisons::default();
         for client in &mut state.clients {
             client.crop = None;
@@ -425,12 +437,18 @@ impl Board {
     }
 
     pub(crate) fn shared(&self) -> bool {
-        self.presentation.is_some()
+        self.presentation().is_some()
+    }
+
+    fn presentation(&self) -> Option<&Presentation> {
+        self.presentation
+            .as_deref()
+            .filter(|_| !self.standalone.load(Ordering::Acquire))
     }
 
     fn for_edit(&self, edit: Edit<'_>) -> Result<MutexGuard<'_, State>, &'static str> {
         let mut state = self.lock();
-        if let Some(check) = &self.presentation
+        if let Some(check) = self.presentation()
             && !edit
                 .credentials
                 .is_some_and(|credentials| credentials.accepted(check))
@@ -1035,6 +1053,33 @@ mod tests {
                 unclaimed_epoch: None,
             }),
         }
+    }
+
+    #[test]
+    fn standalone_startup_does_not_wait_for_a_suspended_browser() {
+        let settings = focus_settings();
+        let board = Board::with_presentation(
+            status::channel().1,
+            Configuration::new(&settings, &settings.preview),
+            Some(Box::new(|_, _, _, _| false)),
+        );
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        thread::scope(|scope| {
+            let browser = board.lock();
+            assert!(browser.page.viewport.is_some());
+            scope.spawn(|| {
+                board.without_presentation();
+                done.send(()).unwrap();
+            });
+            let result = completion.recv_timeout(Duration::from_secs(5));
+            drop(browser);
+            result.unwrap();
+        });
+        assert!(!board.shared());
+        let state = board.lock();
+        assert!(state.page.viewport.is_none());
+        assert_eq!(state.page.generation, Generation::INITIAL);
+        assert_eq!(state.page.version, 2);
     }
 
     #[test]
