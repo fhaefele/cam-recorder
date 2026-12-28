@@ -359,11 +359,12 @@ mod tests {
         let pool = ActivePool {
             locked_bytes: shared,
         };
-        assert_eq!(estimate(&machine, Some(file), pool).unwrap(), budget);
+        assert!(shared > file);
+        assert_eq!(estimate(&machine, Some(shared), pool).unwrap(), budget);
         assert!(
-            estimate(&machine, Some(file - 1), pool)
+            estimate(&machine, Some(shared - 1), pool)
                 .unwrap_err()
-                .contains("size of a file")
+                .contains("shared image pool exceeds the limit")
         );
         assert!(
             estimate(&machine, None, NO_CREDIT)
