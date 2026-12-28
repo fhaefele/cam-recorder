@@ -1,7 +1,7 @@
 //! What this program needs from the frame grabber. Tests put a fake in its place.
 
 use std::{
-    io,
+    io, thread,
     time::{Duration, Instant},
 };
 
@@ -17,6 +17,42 @@ use crate::gpio_bank::{self, GpioBank};
 /// The front inputs and outputs belong to the whole board. Every channel reaches
 /// them, also one without a camera.
 pub const FRONT_CONNECTOR: u32 = 0;
+
+/// Independent calls on an already connected board. Each DMA channel has
+/// its own camera and stream locks. Finish every call before returning the
+/// results in input order, even when one channel fails.
+pub fn on_channels<T: Copy + Send, R: Send>(
+    mut channels: impl Iterator<Item = T>,
+    call: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    let Some(first) = channels.next() else {
+        return Vec::new();
+    };
+    let call = &call;
+    thread::scope(|scope| {
+        // At most three helpers on the quad board. None run during capture.
+        let helpers: Vec<_> = channels
+            .map(|channel| {
+                thread::Builder::new()
+                    .name("camera channel".into())
+                    .spawn_scoped(scope, move || call(channel))
+                    .map_err(|_| channel)
+            })
+            .collect();
+        let mut results = Vec::with_capacity(1 + helpers.len());
+        results.push(call(first));
+        for helper in helpers {
+            results.push(match helper {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // Thread creation failed. Run the same call on the caller.
+                Err(channel) => call(channel),
+            });
+        }
+        results
+    })
+}
 
 /// The board in this computer, before it is opened.
 pub trait Installation: Send + 'static {

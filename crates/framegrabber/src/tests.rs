@@ -591,6 +591,35 @@ fn set_up_cameras(fake: &Fake, channels: &[u32]) {
 }
 
 #[test]
+fn a_search_overlaps_channel_reads_and_returns_cameras_in_port_order() {
+    let fake = Fake::new(&SERIALS);
+    set_up_cameras(&fake, &[0, 1]);
+    let reads = Mutex::new([0; 2]);
+    let changed = Condvar::new();
+    let now = |channel: u32| {
+        // The third clock check follows the first SDK read. Hold both
+        // readers there until each has read its own link status.
+        let mut calls = reads.lock().unwrap();
+        calls[channel as usize] += 1;
+        if calls[channel as usize] == 3 {
+            changed.notify_all();
+            let (calls, _) = changed
+                .wait_timeout_while(calls, Duration::from_secs(3), |calls| {
+                    calls.iter().any(|count| *count < 3)
+                })
+                .unwrap();
+            assert!(calls.iter().all(|count| *count >= 3));
+        }
+        Instant::now()
+    };
+    let found = crate::discovery::inventory_at(&fake, None, now);
+    let channels: Vec<_> = found.cameras.iter().map(|camera| camera.channel).collect();
+    assert_eq!(channels, [1, 0]);
+    assert_eq!(found.cameras[0].link.as_deref(), Ok("CXP12_X2"));
+    assert_eq!(found.cameras[1].link.as_deref(), Ok("CXP12_X1"));
+}
+
+#[test]
 fn a_search_leaves_time_for_the_other_three_cameras() {
     let fake = Fake::new(&["a", "b", "c", "d"]);
     set_up_cameras(&fake, &[0, 1, 2, 3]);
@@ -601,20 +630,26 @@ fn a_search_leaves_time_for_the_other_three_cameras() {
     let start = Instant::now();
     let search = |delay| {
         fake.state().calls.clear();
-        // Each read, including the description and limits, advances the clock.
-        let now = || {
-            let mut time = start;
-            for call in &fake.state().calls {
-                time += if call.split_whitespace().nth(1) == Some("3") {
-                    delay
-                } else {
-                    Duration::from_millis(5)
-                };
-            }
-            time
+        // A slow read advances only that camera's clock. Other channels
+        // must see the same budget regardless of how the workers interleave.
+        let now = |channel: u32| {
+            let number = channel.to_string();
+            let calls = fake
+                .state()
+                .calls
+                .iter()
+                .filter(|call| call.split_whitespace().nth(1) == Some(number.as_str()))
+                .count();
+            let cost = if channel == 3 {
+                delay
+            } else {
+                Duration::from_millis(5)
+            };
+            start + cost * calls as u32
         };
         let found = crate::discovery::inventory_at(&fake, None, now);
-        assert!(now() - start < SHORT_RUN_LIMIT / 2, "{:?}", now() - start);
+        let total: Duration = (0..4).map(|channel| now(channel) - start).sum();
+        assert!(total < SHORT_RUN_LIMIT / 2, "{total:?}");
         found.cameras
     };
     let healthy = search(Duration::from_millis(5));
@@ -773,7 +808,14 @@ fn a_search_rejects_an_impossible_maximum_without_losing_the_other_axis() {
 #[test]
 fn a_search_uses_the_minimum_region_when_the_current_size_is_missing() {
     // Fail just the reading, leaving the limits of Width available.
-    let baseline = installed();
+    // Inject the failure by call number on a single channel, independently
+    // of the order in which the other workers would have run.
+    let one_camera = || {
+        let fake = installed();
+        fake.state().cameras.retain(|camera| camera.dma == 2);
+        fake
+    };
+    let baseline = one_camera();
     Driver::new(baseline.clone()).discover().found.unwrap();
     let width_read = baseline
         .state()
@@ -782,7 +824,7 @@ fn a_search_uses_the_minimum_region_when_the_current_size_is_missing() {
         .position(|call| call == "read 2 Width")
         .unwrap();
     for (x, maximum, fits) in [(0, 4, false), (16, 20, false), (16, 24, true)] {
-        let fake = installed();
+        let fake = one_camera();
         fake.put(2, p::OFFSET_X, x);
         fake.put(2, p::WIDTH_MAX, maximum);
         fake.state().trouble = Some((width_read, Trouble::Error));

@@ -16,7 +16,7 @@ use roxmltree::{Document, Node};
 
 use crate::{
     driver, error,
-    grabber::{FrameGrabber, Readable},
+    grabber::{FrameGrabber, Readable, on_channels},
 };
 
 // Leave time in the ten-second search for the other three cameras and the board.
@@ -24,23 +24,26 @@ use crate::{
 const PER_CAMERA: Duration = Duration::from_secs(2);
 
 pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection>) -> Inventory {
-    inventory_at(grabber, connection, Instant::now)
+    inventory_at(grabber, connection, |_| Instant::now())
 }
 
 pub fn inventory_at(
     grabber: &impl FrameGrabber,
     connection: Option<BoardConnection>,
-    now: impl Fn() -> Instant,
+    now: impl Fn(u32) -> Instant + Sync,
 ) -> Inventory {
     let mut cameras = grabber.cameras();
     cameras.sort_by_key(|camera| camera.port);
-    let cameras = cameras
-        .into_iter()
-        .map(|camera| found(grabber, camera, &now));
+    let board = grabber.board();
+    // Read each camera in its own order, with a fresh budget when the
+    // worker starts. The board remains open until all readers have joined.
+    let cameras = on_channels(cameras.iter(), |camera| {
+        found(grabber, camera.clone(), &|| now(camera.dma))
+    });
     Inventory {
-        board: grabber.board(),
+        board,
         connection,
-        cameras: cameras.collect(),
+        cameras,
     }
 }
 
