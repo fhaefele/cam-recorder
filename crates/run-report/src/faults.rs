@@ -122,6 +122,8 @@ struct Acquisition {
     levels: BTreeMap<(Camera, Counter), Box<Level>>,
     /// The last successful reading of the counters.
     reading: Option<Reading>,
+    /// An undated reading can only be used with an entirely undated history.
+    has_sample_dates: bool,
     /// A line tells of a fault or a lost frame itself.
     has_fault: bool,
     /// The session was stopped for a fault.
@@ -136,13 +138,32 @@ struct Acquisition {
     totals: BTreeMap<Camera, Totals>,
 }
 
-/// The latest end so far in each ordering. Only a dated transport
-/// increase can use the earlier limit established by receipt of the images.
+/// The receipt of the last image or why it cannot be used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Receipt {
+    Legacy,
+    At(HostNanos),
+    Invalid,
+}
+
+impl Receipt {
+    /// A prefix must be covered by one kind of evidence. A mixture
+    /// cannot become provable by adding another recording.
+    fn together(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Legacy, Self::Legacy) => Self::Legacy,
+            (Self::At(one), Self::At(two)) => Self::At(one.max(two)),
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// The latest end and receipt up to and including this recording.
 #[derive(Debug)]
 struct Ended {
     recording: usize,
     logged: HostNanos,
-    counters: HostNanos,
+    receipt: Receipt,
 }
 
 /// Where a camera skipped Frame Triggers, up to a line of the log.
@@ -274,7 +295,7 @@ impl Faults {
         recording: usize,
         acquisition: NonZeroU64,
         time: HostNanos,
-        last_received: Option<HostNanos>,
+        receipt: Receipt,
     ) -> (Moment, Option<Doubt>) {
         let Some(acquisition) = self.acquisition(acquisition) else {
             return (Moment::default(), None);
@@ -288,15 +309,13 @@ impl Faults {
         if let Some(first) = acquisition.first {
             return (end, Some(Doubt::AfterRise(first)));
         }
-        // A sample must begin strictly after receipt, which precedes this line.
-        let needed = last_received.map_or(time, |received| HostNanos(received.0 + 1));
         let before = acquisition.ended.last();
         let logged = before.map_or(time, |end| time.max(end.logged));
-        let counters = before.map_or(needed, |end| needed.max(end.counters));
+        let receipt = before.map_or(receipt, |end| end.receipt.together(receipt));
         acquisition.ended.push(Ended {
             recording,
             logged,
-            counters,
+            receipt,
         });
         self.latest_end = self.latest_end.max(Some(logged));
         (end, None)
@@ -311,6 +330,11 @@ impl Faults {
         let valid = reading
             .sampled_at_ns
             .is_none_or(|sample| sample.0 != 0 && sample <= time);
+        if reading.sampled_at_ns.is_some()
+            && let Some(acquisition) = self.acquisition(record.acquisition_index)
+        {
+            acquisition.has_sample_dates = true;
+        }
         for (camera, counter, has_value) in counters::read(reading) {
             if let Some(camera) = self.camera(camera)
                 && let Some(acquisition) = self.acquisition(record.acquisition_index)
@@ -355,7 +379,8 @@ impl Faults {
         // The line can have been written after the cameras were started again.
         let mut affected = Vec::new();
         for acquisition in self.acquisitions.values_mut() {
-            affected.extend(acquisition.take_ended(time, Doubt::Earlier(at), None));
+            affected
+                .extend(acquisition.take_ended(Doubt::Earlier(at), |end| Some(end.logged) <= time));
         }
         self.latest_end = time;
         affected
@@ -690,19 +715,22 @@ impl Acquisition {
         covered: Option<HostNanos>,
     ) -> impl Iterator<Item = (usize, Doubt)> {
         self.first.get_or_insert(at);
-        self.take_ended(last, doubt, covered)
+        let dated = self.has_sample_dates;
+        self.take_ended(doubt, move |end| match end.receipt {
+            Receipt::Legacy => !dated && Some(end.logged) <= last,
+            Receipt::At(received) => covered.min(last).is_some_and(|sample| received < sample),
+            Receipt::Invalid => false,
+        })
     }
 
-    /// The recordings that ended after this time. They need no further doubt.
+    /// Remove the doubtful suffix. Each entry describes its entire prefix,
+    /// so even out-of-order lines cannot give a second run of true values.
     fn take_ended(
         &mut self,
-        time: Option<HostNanos>,
         doubt: Doubt,
-        covered: Option<HostNanos>,
+        covered: impl Fn(&Ended) -> bool,
     ) -> impl Iterator<Item = (usize, Doubt)> {
-        let from = self.ended.partition_point(|end| {
-            Some(end.logged) <= time || Some(end.counters) <= covered.min(time)
-        });
+        let from = self.ended.partition_point(covered);
         self.ended
             .drain(from..)
             .map(move |end| (end.recording, doubt))
@@ -785,15 +813,25 @@ mod tests {
         };
         let captures = |faults: &mut Faults, count| {
             for number in 1..=count {
-                faults.ended(0, NonZeroU64::new(number).unwrap(), HostNanos(7), None);
+                faults.ended(
+                    0,
+                    NonZeroU64::new(number).unwrap(),
+                    HostNanos(7),
+                    Receipt::Legacy,
+                );
             }
         };
         let mut faults = Faults::default();
         cameras(&mut faults);
         captures(&mut faults, 1500);
-        faults.ended(1, NonZeroU64::MIN, HostNanos(8), None);
+        faults.ended(1, NonZeroU64::MIN, HostNanos(8), Receipt::Legacy);
         assert_eq!(faults.doubt(NonZeroU64::MIN), None);
-        faults.ended(2, NonZeroU64::new(1501).unwrap(), HostNanos(9), None);
+        faults.ended(
+            2,
+            NonZeroU64::new(1501).unwrap(),
+            HostNanos(9),
+            Receipt::Legacy,
+        );
         assert!(faults.doubt(NonZeroU64::MIN).is_some());
         assert_eq!(faults.acquisitions.len(), 1500);
 

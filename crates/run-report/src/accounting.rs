@@ -3,6 +3,7 @@
 use crate::{
     Condition, Excerpt, Facts,
     acknowledgement::StoredAcknowledgement,
+    faults::Receipt,
     history::{History, LoggedConflict, LoggedRequest},
     logged_settings::SettingsRevision,
     problems::{Problems, Severity, shortened},
@@ -576,11 +577,14 @@ impl Judge<'_> {
             .map(str::to_owned)
             .or_else(|| self.request.doubt.map(|doubt| doubt.to_string()))
             .or_else(other_settings)
-            .or_else(|| {
-                let received = self.request.last_received_ns?;
-                (facts.last_received_ns != Some(received.0)).then(|| {
+            .or_else(|| match self.request.receipt {
+                Receipt::Legacy => None,
+                Receipt::Invalid => Some(
+                    "the logged receipt time of the last image is invalid for this capture".into(),
+                ),
+                Receipt::At(received) => (facts.last_received_ns != Some(received.0)).then(|| {
                     "the file does not confirm the logged receipt time of the last image".into()
-                })
+                }),
             });
         match doubt {
             Some(doubt) => (RequestState::Doubtful, Some(doubt)),

@@ -7,7 +7,7 @@ use crate::{
     conflicts::{is_about_counts, is_about_one_recording, only_lacks_line},
     counters::{self, Moment, Named},
     excerpt::LoggedText,
-    faults::{self, Doubt, Faults, Place},
+    faults::{self, Doubt, Faults, Place, Receipt},
     harmless::Meaning,
     incidents::Described,
     logged_settings::LoggedSettings,
@@ -86,7 +86,7 @@ pub(crate) struct LoggedRequest {
     /// When the capture ended.
     ended: Option<Moment>,
     /// Receipt used for counter coverage, pending comparison with the file.
-    pub(crate) last_received_ns: Option<HostNanos>,
+    pub(crate) receipt: Receipt,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -592,27 +592,30 @@ impl History {
         {
             // The one that it was accepted in, so that there is only one.
             let acquisition = request.segment.capture_acquisition_index;
-            let received = match body {
-                EventBody::CaptureComplete(complete)
-                    if complete.segment == request.segment
-                        && acquisition == record.acquisition_index
-                        && segment.configuration_revision == record.configuration_revision =>
+            let receipt = if let EventBody::CaptureComplete(complete) = body
+                && let Some(received) = complete.last_received_ns
+            {
+                if complete.segment == request.segment
+                    && acquisition == record.acquisition_index
+                    && segment.configuration_revision == record.configuration_revision
+                    && request
+                        .acceptance
+                        .as_ref()
+                        .is_some_and(|accepted| accepted.committed_ns < received)
+                    && received < record.monotonic_ns
                 {
-                    complete.last_received_ns.filter(|&received| {
-                        request
-                            .acceptance
-                            .as_ref()
-                            .is_some_and(|accepted| accepted.committed_ns < received)
-                            && received < record.monotonic_ns
-                    })
+                    Receipt::At(received)
+                } else {
+                    Receipt::Invalid
                 }
-                _ => None,
+            } else {
+                Receipt::Legacy
             };
             let (end, doubt) = self
                 .faults
-                .ended(index, acquisition, record.monotonic_ns, received);
+                .ended(index, acquisition, record.monotonic_ns, receipt);
             request.ended = Some(end);
-            request.last_received_ns = received;
+            request.receipt = receipt;
             request.doubt = request.doubt.or(doubt);
         }
     }
@@ -639,7 +642,7 @@ impl History {
             uncompressed_bytes: None,
             pulse: LoggedPulse::default(),
             ended: None,
-            last_received_ns: None,
+            receipt: Receipt::Legacy,
             doubt: None,
             conflict: None,
         };
