@@ -1738,6 +1738,49 @@ fn a_group_passed_on_late_still_contradicts_a_reading() {
     assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
 }
 
+/// Group 29 arrived before the last good reading, but the program only passes it on after
+/// two impossible readings. Its pulse may be missing, too late or on time.
+#[test]
+fn a_group_passed_on_after_counter_loss_can_refute_earlier_proofs() {
+    for (count, early_ns) in [(29, 0), (31, 1_000_000), (31, 0)] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(32); 2]);
+        rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+        rig.early_ns = vec![0; 32];
+        rig.early_ns[29] = early_ns;
+        let groups = rig.groups();
+        let mut run = rig.begin();
+        for group in &groups[..29] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(155 * MS), count);
+        for ms in [156, 157] {
+            run.try_to_read(&Reading::at(ms * MS), 1000).unwrap_err();
+        }
+        assert!(run.is_counter_lost());
+        assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        run.observe(&groups[29]).unwrap();
+        assert_eq!(run.compared_groups(), 29);
+        if count == 29 {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 29,
+                pulses: 29,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        } else if early_ns > 0 {
+            assert!(matches!(
+                run.contradictions(),
+                [Contradiction::FrameBeforePulse { group: 29, .. }]
+            ));
+        } else {
+            assert_eq!(run.contradiction(), None);
+            assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+            assert_eq!(judge(29..30, &run), SegmentProof::Open);
+            continue;
+        }
+        assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+    }
+}
+
 /// The reading before pulse 29 did not count it, and its frames ended too soon for that pulse.
 /// The second fact says more.
 #[test]
