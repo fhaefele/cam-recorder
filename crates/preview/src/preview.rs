@@ -151,6 +151,14 @@ impl Preview {
         ))
     }
 
+    /// Use standalone Live controls for the rest of this run. Call only at
+    /// startup, before announcing Live, if the controller could not be installed.
+    /// A failed authority check or a disconnected browser must never trigger this.
+    /// Does not wait for a browser or change the camera generation.
+    pub fn without_presentation(&mut self) {
+        self.board.without_presentation();
+    }
+
     /// Installs the verified cameras between acquisitions. The server and its
     /// preview limits stay the same. Withdraw the old pool with [`Feed::withdraw`]
     /// before releasing it. Use [`Feed::offer_for`] with the returned generation

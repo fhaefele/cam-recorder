@@ -262,6 +262,60 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_controller_does_not_authorize_standalone_edits() {
+        let services = Services::default();
+        let (mut started, live) = live_with(Some(Box::new(|_, _, _, _| false)));
+        let first = state(&services, &live);
+        assert!(first["viewport"].is_object());
+        let fields = [
+            ("session", first["session"].as_str().unwrap()),
+            ("generation", "1"),
+            ("camera", "camera1"),
+            ("settings", r#"{"edges":true}"#),
+        ];
+        let display = |proof: &[(&str, &str)]| {
+            let request = Request {
+                method: Method::Post,
+                query: fields.iter().chain(proof).copied().collect(),
+                ..get("/api/display")
+            };
+            services.answer(&live, &request).status()
+        };
+        let stale = [
+            ("client", "visitor"),
+            ("run", "run"),
+            ("unclaimed_epoch", "7"),
+        ];
+        assert_eq!(display(&stale), 422);
+        assert_eq!(display(&[]), 422);
+        assert_eq!(state(&services, &live), first);
+
+        // A tab can already have seen the pending viewport. Its next poll
+        // must release the follower controls even without any camera images.
+        started.preview.without_presentation();
+        let request = Request {
+            query: [
+                ("session", first["session"].as_str().unwrap()),
+                ("client", "visitor"),
+                ("generation", "1"),
+                ("version", "1"),
+            ]
+            .into_iter()
+            .collect(),
+            ..get("/api/live")
+        };
+        let packet = header(&services.answer(&live, &request));
+        assert_eq!(packet["state"]["version"], 2);
+        assert!(packet["state"].get("viewport").is_none());
+        assert!(packet["viewport"].is_null());
+        assert_eq!(services.answer(&live, &get("/api/viewport")).status(), 404);
+        assert_eq!(display(&[]), 200);
+        started.preview.restart();
+        assert!(state(&services, &live).get("viewport").is_none());
+        assert_eq!(display(&[]), 422);
+    }
+
+    #[test]
     fn presentation_requires_current_authority_for_all_four_edits() {
         let (services, _started, live) = controlled();
         let initial = state(&services, &live);
