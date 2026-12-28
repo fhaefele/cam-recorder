@@ -16,6 +16,22 @@ impl Rig {
         self.script.later_opens.push(script.into_argument());
     }
 
+    pub(super) fn check_greeting_diagnostics(&self) {
+        let status = self.output("stdout");
+        let errors = self.output("stderr");
+        let log = fs::read_to_string(self.session.run_directory().join("runtime.jsonl")).unwrap();
+        assert!(log.contains("camera program did not answer"), "{log}");
+        for source in ["stdout", "stderr"] {
+            let text = format!("synthetic {source} before greeting");
+            assert!(!log.contains(&text), "{log}");
+            assert!(!status.contains(&text), "{status}");
+            assert!(
+                errors.contains(&format!("Camera program: {text}")),
+                "{errors}"
+            );
+        }
+    }
+
     fn missing_camera(&mut self) {
         self.reopen(Script {
             absent: vec!["synthetic-1".into()],
@@ -312,19 +328,7 @@ fn a_failed_greeting_keeps_camera_output_off_the_status_and_log() {
         command.env("SIMULATED_NO_HELLO_AFTER_OPENS", previous_opens.to_string());
         rig.finish(rig.spawn(command), 3);
         assert_eq!(rig.board().calls(Step::Open), previous_opens);
-        let status = rig.output("stdout");
-        let errors = rig.output("stderr");
-        let log = fs::read_to_string(rig.session.run_directory().join("runtime.jsonl")).unwrap();
-        assert!(log.contains("camera program did not answer"), "{log}");
-        for source in ["stdout", "stderr"] {
-            let text = format!("synthetic {source} before greeting");
-            assert!(!log.contains(&text), "{log}");
-            assert!(!status.contains(&text), "{status}");
-            assert!(
-                errors.contains(&format!("Camera program: {text}")),
-                "{errors}"
-            );
-        }
+        rig.check_greeting_diagnostics();
     }
 }
 
