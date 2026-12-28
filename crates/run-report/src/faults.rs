@@ -169,12 +169,20 @@ struct Located {
     losses: Option<u64>,
 }
 
-/// A failed observation can have both an integrity fault and an observed
-/// loss line. Count the larger tally in each category, never their sum.
+/// An integrity fault and an observed loss can name the same image. A gap
+/// before that image and a failure of the image itself are separate losses.
 #[derive(Debug, Default)]
 struct LossReports {
-    observed: ImageLosses,
-    faults: ImageLosses,
+    numbered: BTreeMap<u64, NumberedLoss>,
+    unnumbered_observations: u64,
+    unnumbered_faults: u64,
+    uncertain: bool,
+}
+
+#[derive(Debug, Default)]
+struct NumberedLoss {
+    gap_before: u64,
+    failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,25 +192,68 @@ struct ImageLosses {
     numbered: u64,
 }
 
-impl ImageLosses {
-    fn add(&mut self, status: &FrameStatus, number: Option<u64>) {
-        if *status == FrameStatus::Dropped {
-            self.gaps += 1;
-        } else if number.is_none() {
-            self.unnumbered += 1;
-        } else {
-            self.numbered += 1;
+impl LossReports {
+    fn numbered(&mut self, number: u64) -> Option<&mut NumberedLoss> {
+        // This is supplementary evidence in a bounded report. If keeping
+        // more IDs would be necessary, do not clear a recording by a skip.
+        const LIMIT: usize = 32;
+        if self.numbered.len() >= LIMIT && !self.numbered.contains_key(&number) {
+            self.uncertain = true;
+            return None;
+        }
+        Some(self.numbered.entry(number).or_default())
+    }
+
+    fn observed(&mut self, status: &FrameStatus, number: Option<u64>) {
+        let Some(number) = number else {
+            self.unnumbered_observations += 1;
+            return;
+        };
+        if let Some(loss) = self.numbered(number) {
+            if *status == FrameStatus::Dropped {
+                loss.gap_before = loss.gap_before.max(1);
+            } else {
+                loss.failed = true;
+            }
         }
     }
-}
 
-impl LossReports {
-    fn counts(&self) -> ImageLosses {
-        ImageLosses {
-            gaps: self.observed.gaps.max(self.faults.gaps),
-            numbered: self.observed.numbered.max(self.faults.numbered),
-            unnumbered: self.observed.unnumbered.max(self.faults.unnumbered),
+    fn failed(&mut self, number: Option<u64>) {
+        if let Some(number) = number {
+            if let Some(loss) = self.numbered(number) {
+                loss.failed = true;
+            }
+        } else {
+            self.unnumbered_faults += 1;
         }
+    }
+
+    fn discontinuity(&mut self, previous: Option<u64>, number: Option<u64>) {
+        let Some((before, after)) = previous.zip(number) else {
+            self.uncertain = true;
+            return;
+        };
+        let gap = after.saturating_sub(before).saturating_sub(1);
+        if gap == 0 {
+            self.uncertain = true;
+        } else if let Some(loss) = self.numbered(after) {
+            loss.gap_before = loss.gap_before.max(gap);
+        }
+    }
+
+    fn counts(&self) -> Option<ImageLosses> {
+        if self.uncertain {
+            return None;
+        }
+        let mut counts = ImageLosses {
+            unnumbered: self.unnumbered_observations.max(self.unnumbered_faults),
+            ..ImageLosses::default()
+        };
+        for loss in self.numbered.values() {
+            counts.gaps = counts.gaps.checked_add(loss.gap_before)?;
+            counts.numbered += u64::from(loss.failed);
+        }
+        Some(counts)
     }
 }
 
@@ -239,12 +290,12 @@ impl Located {
                 // A later final number itself needs at least one observation.
                 most = most.min(n.checked_sub(u64::from(span > 0))?);
             }
-            let named = acquisition
-                .observed_losses
-                .get(camera)
-                .map(LossReports::counts)
-                .unwrap_or_default();
-            losses += u128::from(named.gaps + named.numbered + named.unnumbered);
+            let named = match acquisition.observed_losses.get(camera) {
+                Some(reports) => reports.counts()?,
+                None => ImageLosses::default(),
+            };
+            losses +=
+                u128::from(named.gaps) + u128::from(named.numbered) + u128::from(named.unnumbered);
             if let (Some(n), Some(_)) = (image.observed, image.last) {
                 // A failed image with a number contributes to both sides.
                 // Only an unnumbered failure can add an observation without
@@ -534,8 +585,7 @@ impl Faults {
                     .observed_losses
                     .entry(camera)
                     .or_default()
-                    .observed
-                    .add(&loss.status, loss.frame_id);
+                    .observed(&loss.status, loss.frame_id);
             }
             if stops_for_fault(body) {
                 acquisition.stopped.get_or_insert(at);
@@ -793,18 +843,18 @@ impl Faults {
         }
         match &fault.evidence {
             // They are found in the frames that they are about.
-            FaultEvidence::FailedObservation(fault)
-            | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
-                self.lost_frame(index, [&fault.camera_id]);
-                if let Some(camera) = self.camera(&fault.camera_id)
+            FaultEvidence::FailedObservation(frame)
+            | FaultEvidence::DeliveryIdDiscontinuity(frame) => {
+                self.lost_frame(index, [&frame.camera_id]);
+                if let Some(camera) = self.camera(&frame.camera_id)
                     && let Some(acquisition) = self.acquisition(index)
                 {
-                    acquisition
-                        .observed_losses
-                        .entry(camera)
-                        .or_default()
-                        .faults
-                        .add(&fault.status, fault.frame_id);
+                    let losses = acquisition.observed_losses.entry(camera).or_default();
+                    if matches!(fault.evidence, FaultEvidence::DeliveryIdDiscontinuity(_)) {
+                        losses.discontinuity(frame.previous_frame_id, frame.frame_id);
+                    } else {
+                        losses.failed(frame.frame_id);
+                    }
                 }
             }
             FaultEvidence::MissingGroupMember { expected, observed } => {
@@ -1098,6 +1148,20 @@ mod tests {
         assert_eq!(one(41, Some(42), Some(15)), None);
         let extreme = [(41, Some(u64::MAX), Some(16)); 4];
         assert_eq!(minimum(&extreme), Some(4 * u128::from(u64::MAX - 42)));
+    }
+
+    #[test]
+    fn a_gap_and_a_failure_can_belong_to_the_same_number() {
+        let mut losses = LossReports::default();
+        losses.observed(&FrameStatus::Dropped, Some(99));
+        losses.failed(Some(99));
+        losses.discontinuity(Some(96), Some(99));
+        let counts = losses.counts().unwrap();
+        assert_eq!((counts.gaps, counts.numbered), (2, 1));
+        for n in 100..200 {
+            losses.failed(Some(n));
+        }
+        assert!(losses.counts().is_none());
     }
 
     /// The settings of the session are missing if there are so many.
