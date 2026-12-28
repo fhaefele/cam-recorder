@@ -180,6 +180,33 @@ fn the_known_kinds_of_faults_are_typed() {
 }
 
 #[test]
+fn correspondence_keeps_the_raw_evidence_with_or_without_corroboration() {
+    let mut event = events(SESSION)
+        .into_iter()
+        .find(|event| {
+            matches!(&event.body, EventBody::IntegrityFault(fault)
+            if matches!(fault.fault.evidence, FaultEvidence::FrameTriggerCorrespondence(_)))
+        })
+        .unwrap();
+    let mut line: Value = serde_json::from_str(&event.to_json()).unwrap();
+    assert!(line.get("corroborated_skips").is_none());
+    let EventBody::IntegrityFault(fault) = &mut event.body else {
+        unreachable!()
+    };
+    let FaultEvidence::FrameTriggerCorrespondence(facts) = &mut fault.fault.evidence else {
+        unreachable!()
+    };
+    assert!(facts.corroborated_skips.is_empty());
+    facts.corroborated_skips.push("SYN-RIGHT".into());
+    line["corroborated_skips"] = json!(["SYN-RIGHT"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.to_json()).unwrap(),
+        line
+    );
+    assert_eq!(events(&format!("{line}\n")), [event]);
+}
+
+#[test]
 fn a_skipped_frame_trigger_names_the_camera_by_its_serial_number() {
     let mut event = event("integrity-fault");
     let EventBody::IntegrityFault(fault) = &mut event.body else {

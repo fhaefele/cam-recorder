@@ -291,7 +291,7 @@ impl<H> Selector<H> {
     ///   that is not published yet.
     /// - The counter is lost, because two counts in a row cannot be true, because it was
     ///   not read for so long that it may have wrapped unnoticed, or because more than 1024
-    ///   readings wait for groups that were not passed on. An open capture ends as
+    ///   readings wait for groups or reliable receipt times. An open capture ends as
     ///   incomplete, also in a session that is stopping. A finished segment stays valid if
     ///   it was proven before, otherwise it can only end as invalid. Every later reading of
     ///   this acquisition is an error, and the next [`restart`](Self::restart) takes a new
@@ -638,6 +638,16 @@ impl<H> Selector<H> {
     ) -> Result<Option<Fault>, EndRefused> {
         let pairing = &mut self.acquisition.evidence.pairing;
         let fault = pairing.end(end, read, &self.camera_ids)?;
+        if fault.is_some() && pairing.frames_missing() {
+            // A late group can replace this finding with a stronger one.
+            // Keep it for each affected writer, even before its next clearance.
+            let evidence = &self.acquisition.evidence;
+            for pending in &mut self.handed_over {
+                if let Standing::Current(claim) = &mut pending.standing {
+                    claim.objections = evidence.objections_after_handoff(claim, &self.camera_ids);
+                }
+            }
+        }
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);

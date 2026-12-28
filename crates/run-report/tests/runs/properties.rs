@@ -1,7 +1,7 @@
 //! Random runs with random damage, compared with a model that knows what was
 //! done to them. The model never looks at the log or at the files.
 
-use crate::{doubts::correspondence, run::*};
+use crate::{doubts::corroborated, run::*};
 use cam_recorder_run_report::{FileRole, Outcome, RequestState, RunReport};
 use proptest::{prelude::*, sample::select};
 use serde_json::json;
@@ -238,15 +238,17 @@ proptest! {
             });
             harm(&run, &name, step);
             let mut located = 0;
+            let mut counted = false;
             for (number, fault) in (0..).zip(&step.faults) {
                 match fault {
                     Fault::Counted(missing) => {
-                        if *missing > located {
+                        if counted || *missing > located {
                             let line = run.events.len();
                             unexplained.entry(run.acquisition).or_default().push(line);
                         }
-                        // The same count twice is one fault.
-                        let generated = 90 + number;
+                        // Distinct totals in the same acquisition conflict.
+                        counted = true;
+                        let generated = 901 + number;
                         run.event("integrity-fault", json!({"kind": "skipped-frame-triggers",
                             "reason": "fewer frames than Frame Triggers", "camera_id": "SYN-C",
                             "generated_frame_triggers": generated,
@@ -254,7 +256,11 @@ proptest! {
                     }
                     Fault::Located => {
                         located += 1;
-                        run.event("integrity-fault", correspondence(10 + number));
+                        // Only the first group can be corroborated before the restart.
+                        if located > 1 {
+                            unexplained.entry(run.acquisition).or_default().push(run.events.len());
+                        }
+                        run.event("integrity-fault", corroborated(41 + number));
                     }
                 }
             }

@@ -26,8 +26,8 @@ pub enum PulseCountError {
     AmbiguousGap { elapsed: Duration },
     /// More pulses than the generator can produce in this time.
     TooManyPulses { pulses: u64, possible: u64 },
-    /// So many readings with different counts waited for groups that were not passed on, and
-    /// there was no room for another one.
+    /// Readings with different counts filled the queue while waiting for groups or
+    /// reliable receipt times.
     GroupsTooFarBehind { readings: usize },
 }
 
@@ -48,7 +48,7 @@ impl fmt::Display for PulseCountError {
             ),
             Self::GroupsTooFarBehind { readings } => write!(
                 f,
-                "the groups are more than {readings} readings behind the pulse count"
+                "{readings} readings still await frame groups or reliable receipt times"
             ),
         }
     }
