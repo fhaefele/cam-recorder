@@ -51,6 +51,10 @@
     }
     if (!String(target).startsWith('/api/tuning')) return original(target, options);
     if (options.method !== 'POST') {
+      if (window.starting) {
+        window.probed = true;
+        return Response.json({error: 'camera tuning is starting'}, {status: 503});
+      }
       if (window.offline) throw Error('Disconnected');
       const answer = Response.json(state);
       if (window.delayRead) await new Promise(resolve => window.resumeRead = resolve);

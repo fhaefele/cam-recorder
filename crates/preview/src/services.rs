@@ -98,7 +98,7 @@ impl Services {
                     path if self.player.is_none() && path.starts_with("/player/") => {
                         "Player is unavailable for this run"
                     }
-                    // A mounted handler can still be waiting for tuning startup.
+                    // Tuning can fail to start even after Live is serving.
                     "/api/tuning" | "/api/tuning/tuned-session.toml" => {
                         "Settings are unavailable for this run"
                     }

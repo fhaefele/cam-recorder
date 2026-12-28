@@ -492,7 +492,7 @@ fn capture(
     session.enable_recovery();
     // A failed or timed-out server must never own tuning workers or gate
     // recording. Publish the routes only after startup, before announcing Live.
-    let routes = Arc::new(OnceLock::<Routes>::new());
+    let routes = Arc::new(OnceLock::<Option<Routes>>::new());
     let handler = routes.clone();
     let presentation = routes.clone();
     let live = session.sink_mut().live.start(
@@ -502,10 +502,11 @@ fn capture(
         player_enabled,
         &mut events,
         Services::default()
-            .settings(move |request| handler.get()?.answer(request))
+            .settings(move |request| Routes::answer_during_startup(&handler, request))
             .presentation(move |client, run, lease, epoch| {
                 presentation
                     .get()
+                    .and_then(Option::as_ref)
                     .is_some_and(|routes| routes.may_edit(client, run, lease, epoch))
             }),
     );
@@ -519,9 +520,13 @@ fn capture(
             pool,
             &mut events,
         ) {
-        let _ = routes.set(connected);
+        let _ = routes.set(Some(connected));
         controller
     } else {
+        // The controller will never be installed. An unavailable or stale
+        // lease during a running session must never take this path.
+        session.sink_mut().live.without_controller();
+        let _ = routes.set(None);
         Controller::default()
     };
     for event in events {
