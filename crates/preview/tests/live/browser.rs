@@ -419,12 +419,13 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
         .unwrap(),
     );
     let (opened, ready) = std::sync::mpsc::sync_channel(1);
-    let services = Services::default().player(page, move |request| {
-        if request.path == "/api/recording" {
-            let _ = opened.try_send(());
-        }
-        player.answer(request)
-    });
+    let services =
+        Services::default().player(player.collection_id().to_owned(), page, move |request| {
+            if request.path == "/api/recording" {
+                let _ = opened.try_send(());
+            }
+            player.answer(request)
+        });
     let started = Preview::start_with(&settings, "/run".as_ref(), services)
         .ok()
         .unwrap();
@@ -441,4 +442,44 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
     ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
     assert_eq!(browser.run("location.pathname === '/' && window.original.isConnected &&
         !document.querySelector('#adjustments').hidden && document.querySelector('#native').ariaPressed === 'true'"), true);
+}
+
+/// A tab that only watches playback still needs to know when recording takes
+/// priority, even if it is waiting for its first file.
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_embedded_player_shows_recorder_state_and_a_lost_connection() {
+    use crate::simulation::settings;
+    use cam_recorder_playback::{Player, page};
+    use cam_recorder_preview::{Preview, Services};
+
+    let cameras = [(1, 16, 8, 0), (2, 16, 8, 0)];
+    let settings = settings(&cameras, PixelFormat::Mono8, 200, "port = 0");
+    let (player, publications) = Player::embedded();
+    let services =
+        Services::default().player(player.collection_id().to_owned(), page, move |request| {
+            player.answer(request)
+        });
+    let mut started = Preview::start_with(&settings, "/run".as_ref(), services)
+        .ok()
+        .unwrap();
+    let mut armed = status("armed");
+    armed.capacity.outstanding_segments = 0;
+    armed.publishing = 0;
+    started.reporter.report(armed);
+    let mut browser = Chromium::start();
+    browser.open(&format!("{}player", started.preview.url()));
+    browser
+        .wait_for("document.querySelector('#recorder-status').textContent === 'Recorder · armed'");
+    assert_eq!(text(&mut browser, "a[href='/']"), "Live");
+    publications.pause(true);
+    started.reporter.report(status("recording"));
+    browser.wait_for(
+        "document.querySelector('#recorder-status').textContent.includes('Playback paused')",
+    );
+    started.reporter.fail();
+    browser.wait_for(
+        "document.querySelector('#recorder-status').textContent === 'Recorder status unavailable'",
+    );
+    assert!(started.preview.stop(None));
 }
