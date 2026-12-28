@@ -171,7 +171,7 @@ fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
 fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
     let ms = Duration::from_millis;
     let camera = Camera1;
-    // The fourth reading is the last one before the pulses.
+    // The fourth reading ends the pair of quiet readings.
     let slow_count = PlannedFault::new(Step::ReadPulseCount, Fault::Slow(ms(500)));
     let slow_count = slow_count.after(3).times(1);
     // Each of these calls takes 5 ms.

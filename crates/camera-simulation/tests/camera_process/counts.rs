@@ -609,7 +609,8 @@ fn a_start_before_the_answer_to_a_stop_is_refused() {
 fn no_image_waits_for_a_reading_of_the_pulses() {
     let slow = Duration::from_millis(400);
     let mut recorder = Recorder::start(Script {
-        faults: vec![PlannedFault::new(Step::ReadPulseCount, Fault::Slow(slow))],
+        // Delay the periodic readings during capture, after the startup checks.
+        incidents: vec![Incident::SlowPulseCount { by: slow }],
         ..Script::default()
     });
     let pool = recorder.capture(&request(2), 6, START);
