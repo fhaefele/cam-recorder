@@ -337,6 +337,23 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
     close(recorder);
 }
 
+/// A new process can take over as soon as Close has succeeded. It has
+/// no access to the transfer deadline of the failed capture.
+#[test]
+fn close_after_a_failed_start_protects_the_next_process() {
+    let bench = Bench::new();
+    let started = fail(Step::StartTriggers, "no readback").after_effect();
+    let mut recorder = with_faults(&bench, [started]);
+    let before_start = Instant::now();
+    let _pool = recorder.default_capture(&request(2));
+    assert_eq!(start_error(&mut recorder), "no readback");
+    let board = bench.board();
+    assert!(board.log.contains(&"pulses on".to_owned()));
+    assert!(!board.pulses_running);
+    close(recorder);
+    assert!(before_start.elapsed() >= QuietBoundaries::LATEST_IMAGE);
+}
+
 /// The first image fails before the call that starts the pulses has returned.
 #[test]
 fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {
