@@ -253,6 +253,7 @@ fn a_different_board_with_an_unusable_rate_cannot_trigger_a_restore() {
         lanes: 1,
     };
     rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Print(50))],
         inventory: Some(changed),
         ..Script::default()
     });
@@ -283,6 +284,8 @@ fn a_different_board_with_an_unusable_rate_cannot_trigger_a_restore() {
     let end = one(&log, "shutdown-complete");
     assert_eq!(end["acknowledgement_output"], "low");
     assert_eq!(end["frame_triggers_stopped"], true);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]
