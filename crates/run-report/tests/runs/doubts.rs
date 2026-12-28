@@ -1097,6 +1097,26 @@ fn an_observation_loss_cannot_increase_the_final_delivery_count() {
     }
 }
 
+#[test]
+fn the_only_observation_loss_cannot_account_for_another_cameras_missing_number() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.event(
+        "frame-loss",
+        json!({"phase": "observed", "camera_id": "SYN-A", "frame_id": 650,
+        "timestamp_ns": null, "status": "dropped", "source": "framegrabber_sdk",
+        "error_code": null, "error_description": null}),
+    );
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    stopped["observation_losses"] = json!(1);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
