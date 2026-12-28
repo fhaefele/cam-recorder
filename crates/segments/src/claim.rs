@@ -16,8 +16,8 @@ pub(crate) struct Claim {
     pub losses: Vec<Loss>,
     /// Why the window is not full.
     pub ended: Option<String>,
-    /// What spoke against the pairing at the handoff. It stays, because a recording
-    /// that was called invalid must not become valid.
+    /// What spoke against the pairing at handoff, plus any missing frames found
+    /// at the stop. A later comparison cannot take back this evidence.
     pub objections: Vec<String>,
 }
 
@@ -39,14 +39,28 @@ impl Evidence {
         }
     }
 
-    /// Judges a segment as it stands now. A proof can only be refuted, so what is
-    /// open here was never proven.
-    pub fn judge(&self, claim: &Claim, camera_ids: &[String]) -> SegmentOutcome {
+    /// A proof can only be refuted, so what is open here was never proven.
+    pub fn objections_after_handoff(&self, claim: &Claim, camera_ids: &[String]) -> Vec<String> {
         let mut objections = claim.objections.clone();
         if objections.is_empty() {
             let now = self.objections(&claim.whole_groups, camera_ids);
             objections = now.unwrap_or_else(|| vec![self.pairing.never_proven()]);
+        } else if let Some(reason) = self.pairing.contradiction(camera_ids)
+            && !objections.contains(&reason)
+            && self
+                .objections(&claim.whole_groups, camera_ids)
+                .is_some_and(|now| now.contains(&reason))
+        {
+            // Keep the original reasons. Missing frames at the stop only
+            // contradict segments that were not already compared.
+            objections.push(reason);
         }
+        objections
+    }
+
+    /// Judges a segment as it stands now.
+    pub fn judge(&self, claim: &Claim, camera_ids: &[String]) -> SegmentOutcome {
+        let objections = self.objections_after_handoff(claim, camera_ids);
         let mut losses = claim.losses.clone();
         // A frame that was kept is listed with its position.
         let unlisted = self.frame_faults.iter().filter(|fault| {

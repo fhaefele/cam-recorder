@@ -238,22 +238,7 @@ fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
 fn own_program() -> Result<CameraProgram, String> {
     let installed = InstalledVersion::of_this_program().map_err(|error| error_text(&error))?;
     let path = match installed {
-        Some(version) => match version.camera_program() {
-            Ok(Some((path, _))) => path,
-            Ok(None) => {
-                return Err(
-                    "this version was installed without the camera program. Run \
-                            `cam-recorder self update --cameras` to build it"
-                        .into(),
-                );
-            }
-            Err(error) => {
-                return Err(format!(
-                    "{}. Run `cam-recorder self update --cameras` to build it again",
-                    error_text(&error)
-                ));
-            }
-        },
+        Some(version) => installed_camera_program(&version)?,
         None => env::var_os(DEVELOPMENT_PROGRAM)
             .map(PathBuf::from)
             .ok_or_else(|| {
@@ -268,6 +253,18 @@ fn own_program() -> Result<CameraProgram, String> {
         path,
         ..CameraProgram::default()
     })
+}
+
+fn installed_camera_program(version: &InstalledVersion) -> Result<PathBuf, String> {
+    let problem = match version.camera_program() {
+        Ok(Some((path, _))) => return Ok(path),
+        Ok(None) => "this version was installed without the camera program".to_owned(),
+        Err(error) => error_text(&error),
+    };
+    let recorder = version.recorder_command();
+    Err(format!(
+        "{problem}. Run `{recorder} self update --cameras` to build the camera program"
+    ))
 }
 
 /// Which outputs a cleanup could not make safe.

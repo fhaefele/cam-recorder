@@ -250,10 +250,9 @@ fn greet(mut socket: &UnixStream) -> io::Result<Hello> {
         exit(ExitReason::RecorderGone);
     }
     socket.set_read_timeout(None)?;
-    Hello::from_bytes(&bytes).map_err(|error| {
-        let _ = writeln!(io::stderr(), "camera process: {error}");
-        exit(ExitReason::OtherVersion)
-    })
+    // The recorder explains a mismatch from our greeting. Writing to stderr
+    // here could block before the watch thread exists.
+    Ok(Hello::from_bytes(&bytes).unwrap_or_else(|_| exit(ExitReason::OtherVersion)))
 }
 
 fn spawn<T: Send + 'static>(

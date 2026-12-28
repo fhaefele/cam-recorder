@@ -355,6 +355,14 @@ impl Pairing {
         self.counts_failed.is_some() || self.run().audit().is_some()
     }
 
+    /// Only this contradiction can be replaced when a late group arrives.
+    pub fn frames_missing(&self) -> bool {
+        matches!(
+            self.run().contradiction(),
+            Some(Contradiction::FramesMissing { .. })
+        )
+    }
+
     /// How pulses and frames contradict each other, if that is known.
     pub fn contradiction(&self, camera_ids: &[String]) -> Option<String> {
         let contradiction = self.run().contradiction();

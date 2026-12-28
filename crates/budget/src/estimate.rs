@@ -315,10 +315,19 @@ impl Budget {
     }
 
     /// `limit_bytes` is that of [`file_size_limit`](crate::file_size_limit).
+    /// The limit applies per file. The shared image pool is one memory
+    /// file sized with ftruncate, including the padding of every slot.
     pub fn file_size_shortage(&self, limit_bytes: u64) -> Option<Shortage> {
-        let shortage = Shortage::FileSize {
-            required_bytes: self.recording_file_bytes,
-            available_bytes: limit_bytes,
+        let shortage = if self.shared_memory_bytes > self.recording_file_bytes {
+            Shortage::PoolFileSize {
+                required_bytes: self.shared_memory_bytes,
+                available_bytes: limit_bytes,
+            }
+        } else {
+            Shortage::FileSize {
+                required_bytes: self.recording_file_bytes,
+                available_bytes: limit_bytes,
+            }
         };
         Some(shortage).filter(Shortage::is_real)
     }
@@ -373,8 +382,13 @@ pub enum Shortage {
         required_bytes: u128,
         available_bytes: u64,
     },
-    /// The system lets this process write only smaller files.
+    /// A recording exceeds the per-file limit.
     FileSize {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
+    /// The file backing the shared image pool exceeds the per-file limit.
+    PoolFileSize {
         required_bytes: u128,
         available_bytes: u64,
     },
@@ -382,45 +396,54 @@ pub enum Shortage {
 
 impl Shortage {
     fn is_real(&self) -> bool {
-        let (Self::Memory {
-            required_bytes,
-            available_bytes,
-        }
-        | Self::Disk {
-            required_bytes,
-            available_bytes,
-        }
-        | Self::FileSize {
-            required_bytes,
-            available_bytes,
-        }) = *self;
+        let (_, required_bytes, available_bytes) = self.details();
         required_bytes > u128::from(available_bytes)
+    }
+
+    fn details(&self) -> (&'static str, u128, u64) {
+        match *self {
+            Self::Memory {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds available memory",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::Disk {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds free disk space",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::FileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::PoolFileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "shared image pool exceeds the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
+        }
     }
 }
 
 impl fmt::Display for Shortage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (what, required, available) = match self {
-            Self::Memory {
-                required_bytes,
-                available_bytes,
-            } => ("available memory", required_bytes, available_bytes),
-            Self::Disk {
-                required_bytes,
-                available_bytes,
-            } => ("free disk space", required_bytes, available_bytes),
-            Self::FileSize {
-                required_bytes,
-                available_bytes,
-            } => (
-                "the limit for the size of a file",
-                required_bytes,
-                available_bytes,
-            ),
-        };
+        let (reason, required, available) = self.details();
         write!(
             f,
-            "record estimate exceeds {what} ({required} B required, {available} B available)"
+            "{reason} ({required} B required, {available} B available)"
         )
     }
 }
