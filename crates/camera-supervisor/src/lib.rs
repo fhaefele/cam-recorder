@@ -394,9 +394,8 @@ impl Supervisor {
         let deadline = Instant::now() + self.limits.hello;
         let started = Child::start_until(&self.program, role, &self.device, None, deadline);
         let (mut child, socket) = started.map_err(|(error, stuck)| {
-            if stuck.is_some() {
-                self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
-                self.stuck = stuck;
+            if let Some(stuck) = stuck {
+                self.remember_stuck(stuck);
             }
             StartError::Program(error)
         })?;
@@ -450,18 +449,16 @@ impl Supervisor {
         self.wait_for_clean_up();
         if let Some(mut stuck) = self.stuck.take() {
             if !stuck.ended() {
-                // What a cleanup could not do says more than that it still runs.
-                let end = self.last_clean_up.take();
-                let end = end.filter(|end| !end.outputs_are_safe());
-                self.last_clean_up =
-                    Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
-                self.stuck = Some(stuck);
-            } else if matches!(stuck, Stuck::Running(_)) {
+                self.remember_stuck(stuck);
+            } else if let Stuck::Running(child) = stuck {
                 // Only now is the stuck process known to have exited.
                 self.keep_device();
                 if let Err(error) = check_access(&self.device, &self.device_path) {
-                    self.retired(false);
-                    self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                    // The keeper must still check access for itself at recorder
+                    // exit. Preserve the cleaner's original failure and launch.
+                    if !child.is_cleanup() || self.last_clean_up.is_none() {
+                        self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                    }
                 } else {
                     self.begin_clean_up(None);
                     self.wait_for_clean_up();
@@ -469,6 +466,18 @@ impl Supervisor {
             }
         }
         self.last_clean_up.as_ref()
+    }
+
+    fn remember_stuck(&mut self, stuck: Stuck) {
+        // An ungreeted process cannot supersede a failed cleanup. A live
+        // process, on the other hand, can invalidate even a safe output report.
+        if self.last_clean_up.as_ref().is_none_or(|end| match &stuck {
+            Stuck::Starting(_) => end.is_complete(),
+            Stuck::Running(_) => end.outputs_are_safe(),
+        }) {
+            self.last_clean_up = Some(CleanUpEnd::failed(stuck.error().to_string()));
+        }
+        self.stuck = Some(stuck);
     }
 
     fn wait_for_clean_up(&mut self) {
@@ -534,13 +543,7 @@ impl Drop for Supervisor {
                 // Only now can another process touch the board. Try once, even
                 // if the process that was stuck was itself a cleanup.
                 if check_access(&device, &path).is_ok() {
-                    let (_, stuck) =
-                        clean_up::run(&program, &limits, &device, &path, keeper.as_deref());
-                    if let Some(Stuck::Running(cleaner)) = stuck {
-                        cleaner.reap();
-                    }
-                } else if let Some(keeper) = keeper.as_ref() {
-                    keeper.retired(false);
+                    clean_up::run_to_end(&program, &limits, &device, &path, keeper.as_deref());
                 }
                 thread::sleep(BOARD_SETTLES);
                 drop(device);
@@ -913,6 +916,97 @@ mod tests {
             result.unwrap();
             assert!(matches!(locked, Err(TryLockError::WouldBlock)));
             wait_for_unlock(device.as_file());
+        }
+    }
+
+    #[test]
+    fn only_a_stalled_cleanup_spawn_gets_one_late_greeting() {
+        use cam_recorder_camera_protocol::{Hello, ReleaseReport, encode};
+
+        // Even a successful late attempt must not turn a timeout into permission
+        // to restart. The worker's original child receives no greeting at all.
+        let mut reply = Hello::of_this_process().into_bytes().to_vec();
+        reply.extend(
+            encode(FromCameras::CleanedUp(ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }))
+            .unwrap(),
+        );
+        let answer = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(answer.path(), reply).unwrap();
+        for (cleanup, detached) in [(false, false), (true, false), (true, true)] {
+            let device = tempfile::NamedTempFile::new().unwrap();
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let gate = Arc::new(Mutex::new(()));
+            let blocked = gate.lock().unwrap();
+            let script = r#"
+                dd bs=1 count="$BYTES" >> "$TRACE" 2>/dev/null
+                if [ "$0" = clean-up ]; then exec cat "$ANSWER" >&0; fi
+            "#;
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", script].map(Into::into).into(),
+                environment: vec![
+                    ("BYTES".into(), Hello::BYTES.to_string().into()),
+                    ("TRACE".into(), trace.path().into()),
+                    ("ANSWER".into(), answer.path().into()),
+                ],
+                before_spawn: Some(Arc::clone(&gate)),
+                stalled_spawns: None,
+            };
+            let limits = Limits {
+                hello: Duration::from_millis(100),
+                clean_up: Duration::from_millis(250),
+                ..Limits::default()
+            };
+            let mut supervisor = Supervisor::new(program, device.path(), limits).unwrap();
+            let launch = LaunchId::default();
+            if cleanup {
+                supervisor.begin_clean_up(Some(launch.clone()));
+            } else {
+                assert!(supervisor.start().is_err());
+            }
+            let failure = supervisor.settle().unwrap().clone();
+            assert!(failure.report.is_err());
+            assert_eq!(failure.launch, cleanup.then_some(launch));
+            assert!(supervisor.start().is_err());
+            assert_eq!(trace.as_file().metadata().unwrap().len(), 0);
+            if detached {
+                drop(supervisor);
+                assert!(matches!(
+                    device.as_file().try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                drop(blocked);
+            } else {
+                drop(blocked);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while supervisor.stuck.is_some() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                }
+                assert_eq!(supervisor.settle(), Some(&failure));
+                assert!(supervisor.recheck().is_err());
+                if cleanup {
+                    // A subsequent manual launch which never reached its
+                    // greeting cannot replace evidence about the last user.
+                    let blocked = gate.lock().unwrap();
+                    assert!(supervisor.start().is_err());
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                    drop(blocked);
+                }
+                drop(supervisor);
+            }
+            wait_for_unlock(device.as_file());
+            let expected = if cleanup {
+                Hello::of_this_process().into_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(std::fs::read(trace.path()).unwrap(), expected);
         }
     }
 
