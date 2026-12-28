@@ -1950,7 +1950,22 @@ fn a_rising_count_can_contradict_steady_groups() {
     let mut camera = Camera::steady(5);
     (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
     let rig = without_readings(Rig::at(500.0, vec![camera]));
-    for began in [6_100_000, 7_000_000] {
+    check_three_counts(&rig, 8_110_000, 3_900_000, [6_100_000, 7_000_000]);
+}
+
+/// Group 1 arrived at 13.68 ms, placing the 15.5 ms reading after 15.27 ms.
+/// Group 2 would be stronger for a reading after its receipt at 18.68 ms,
+/// but here places the reading only after 15.10 ms. Group 3's pulse was
+/// shown by 15.2 ms.
+#[test]
+fn a_reading_can_begin_between_receipts_of_already_counted_groups() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(5)]));
+    check_three_counts(&rig, 28_690_000, 9_000_000, [15_400_000, 15_500_000]);
+}
+
+/// The counter is sampled after all five groups. The lower bounds may overlap.
+fn check_three_counts(rig: &Rig, first: i64, second_began: i64, third_begins: [i64; 2]) {
+    for began in third_begins {
         let mut run = rig.begin();
         for group in rig.groups() {
             run.observe(&group).unwrap();
@@ -1959,11 +1974,11 @@ fn a_rising_count_can_contradict_steady_groups() {
             began,
             ..Reading::at(ended)
         };
-        run.read(&reading(1_000_000, 8_110_000), 1);
-        run.read(&reading(3_900_000, 8_120_000), 2);
+        run.read(&reading(1_000_000, first), 1);
+        run.read(&reading(second_began, first + 10_000), 2);
         assert_eq!(run.contradiction(), None);
-        run.read(&reading(began, 8_130_000), 3);
-        if began == 6_100_000 {
+        run.read(&reading(began, first + 20_000), 3);
+        if began == third_begins[0] {
             assert_eq!(run.contradiction(), None);
         } else {
             let fewer = Contradiction::FewerPulsesThanGroups {
