@@ -1,8 +1,11 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, Inventory, MonotonicNanos,
-    OpenRequest, Opened, RejectedSettings, ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, Frame, FrameFacts, Inventory,
+    MonotonicNanos, OpenRequest, Opened, RejectedSettings, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -74,6 +77,19 @@ pub struct OpenFailure {
     pub released: Option<Box<ReleaseReport>>,
 }
 
+/// Measurements from one successful group in a simulated capture.
+/// All times use the same monotonic clock as the delivered frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeliveryTiming {
+    pub requested: u64,
+    pub retries: u64,
+    pub last_retry: u64,
+    pub started: u64,
+    pub ended: u64,
+    pub finishing: u64,
+    pub finished: u64,
+}
+
 /// Open cameras that share one trigger generator.
 ///
 /// Several threads use them at once. A call may block for as long as the
@@ -108,6 +124,22 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     type Image<'a>: CapturedImage
     where
         Self: 'a;
+
+    /// The hardware build compiles out the simulator's extra clock reads.
+    const SUPPORTS_COPY_TIMING: bool = false;
+
+    fn measure_copies(&self) -> bool {
+        false
+    }
+
+    /// The delivery thread must never allocate or wait for I/O here.
+    fn copied_group(
+        &self,
+        _capture: u64,
+        _timing: DeliveryTiming,
+        _frames: &BTreeMap<CameraName, Frame>,
+    ) {
+    }
 
     /// Starts acquisition on all cameras. Image numbers start again at 1. After an
     /// error [`Self::stop_acquisition`] is called.

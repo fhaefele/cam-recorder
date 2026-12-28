@@ -79,6 +79,7 @@ impl Slots {
         &self,
         pool: &'a CameraPool,
         stopped: impl Fn() -> bool,
+        mut waited: impl FnMut(),
     ) -> Result<Option<SlotWriter<'a>>, BeginError> {
         // Grants are added under the same lock, so none can come between the
         // attempt and the wait.
@@ -87,8 +88,9 @@ impl Slots {
             match pool.begin() {
                 Ok(slot) => return Ok(Some(slot)),
                 Err(BeginError::NoGrantedSlot) => {
-                    let waited = self.granted.wait_timeout(current, CHECK_INTERVAL);
-                    current = waited.unwrap_or_else(PoisonError::into_inner).0;
+                    let result = self.granted.wait_timeout(current, CHECK_INTERVAL);
+                    current = result.unwrap_or_else(PoisonError::into_inner).0;
+                    waited();
                 }
                 Err(error) => return Err(error),
             }

@@ -80,6 +80,61 @@ fn close(mut recorder: Recorder) {
 }
 
 #[test]
+fn copy_timings_match_the_received_groups_and_wait_for_close() {
+    for pace in [Pace::RealTime, Pace::Measured, Pace::Measured150] {
+        let bench = Bench::new();
+        let script = Script {
+            pace,
+            ..bench.script()
+        };
+        let path = bench.path("timings.csv");
+        let mut recorder = Recorder::start(script);
+        let pool = recorder.default_capture(&request(2));
+        let first = recorder.group(&pool).0;
+        let (more, _) = stop(&mut recorder, &pool);
+        assert!(!path.exists());
+        close(recorder);
+        if pace == Pace::RealTime {
+            assert!(!path.exists());
+            continue;
+        }
+        let csv = std::fs::read_to_string(path).unwrap();
+        let mut lines = csv.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("capture,slot_request_ns,copy_start_ns,copy_end_ns,")
+        );
+        let row: Vec<_> = lines.next().unwrap().split(',').collect();
+        assert_eq!(row[0], "1");
+        let request = row[1].parse::<u64>().unwrap();
+        let start = row[2].parse::<u64>().unwrap();
+        let end = row[3].parse::<u64>().unwrap();
+        assert!(request <= start && start <= end);
+        for (camera, offset) in [(Camera1, 4), (Camera2, 7)] {
+            let frame = facts(&first.frames[&camera]);
+            assert_eq!(row[offset], frame.number.to_string());
+            assert_eq!(row[offset + 1], frame.transferred_ns.to_string());
+            assert_eq!(row[offset + 2], frame.received.0.to_string());
+            assert!(frame.transferred_ns <= frame.received.0 && frame.received.0 <= request);
+        }
+        assert_eq!(&row[10..16], &[""; 6]);
+        let finishing = row[18].parse::<u64>().unwrap();
+        let finished = row[19].parse::<u64>().unwrap();
+        assert!(end <= finishing && finishing <= finished);
+        assert_eq!(&row[22..24], &["0", "0"]);
+        assert_eq!(&row[26..28], &["0", "0"]);
+        let footer = lines.next_back().unwrap();
+        assert_eq!(lines.count() as u64, more);
+        assert_eq!(
+            footer,
+            format!("# rows={} omitted=0 invalid=0 complete=1", more + 1)
+        );
+    }
+}
+
+#[test]
 fn real_time_foreign_pulses_prevent_starting_the_generator() {
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {

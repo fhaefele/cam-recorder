@@ -875,9 +875,22 @@ impl<C: Cameras> Context<C> {
         // short delay of the recorder loses nothing. A failure must not wait for
         // long, and without a slot its images stay in the count of the queued ones.
         let give_up = failures.any().then(|| Instant::now() + limit);
-        let slot = self.shared.slots.begin(pool, || {
-            self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up)
+        let mut timing = (C::SUPPORTS_COPY_TIMING && self.cameras.measure_copies()).then(|| {
+            crate::DeliveryTiming {
+                requested: MonotonicNanos::now().0,
+                ..crate::DeliveryTiming::default()
+            }
         });
+        let slot = self.shared.slots.begin(
+            pool,
+            || self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up),
+            || {
+                if let Some(timing) = &mut timing {
+                    timing.retries += 1;
+                    timing.last_retry = MonotonicNanos::now().0;
+                }
+            },
+        );
         let slot = match slot {
             Ok(Some(slot)) => slot,
             Ok(None) => return failures.into_result().map(|()| false),
@@ -886,11 +899,17 @@ impl<C: Cameras> Context<C> {
                 return failures.into_result().map(|()| false);
             }
         };
+        if let Some(timing) = &mut timing {
+            timing.started = MonotonicNanos::now().0;
+        }
         let Copied {
             slot,
             images,
             failed,
         } = copying.copy(slot, images);
+        if let Some(timing) = &mut timing {
+            timing.ended = MonotonicNanos::now().0;
+        }
         for (camera, image) in failed {
             failures.images.insert(camera, image.clone());
             frames.insert(camera, Frame::Failed(image));
@@ -911,14 +930,19 @@ impl<C: Cameras> Context<C> {
             // was not finished, so the next capture can fill it.
             return failures.into_result().map(|()| false);
         }
-        self.shared.out.send(FromCameras::Group(
-            self.id,
-            CompletedGroup {
-                slot: slot.finish(),
-                frames,
-                finished: MonotonicNanos::now(),
-            },
-        ));
+        if let Some(timing) = &mut timing {
+            timing.finishing = MonotonicNanos::now().0;
+        }
+        let group = CompletedGroup {
+            slot: slot.finish(),
+            frames,
+            finished: MonotonicNanos::now(),
+        };
+        if let Some(mut timing) = timing {
+            timing.finished = group.finished.0;
+            self.cameras.copied_group(self.id, timing, &group.frames);
+        }
+        self.shared.out.send(FromCameras::Group(self.id, group));
         // Those that failed stay in hand until the fault is sent.
         for camera in delivered {
             let images = sent.images.entry(camera).or_default();
