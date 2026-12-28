@@ -5,6 +5,23 @@ use std::ops::Range;
 use cam_recorder_images::Image;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 
+/// Keep the initialized workspace when returning it to the pool. Only the
+/// compressed prefix and its checksum belong in the file.
+pub(super) struct Encoded {
+    buffer: Vec<u8>,
+    used: usize,
+}
+
+impl Encoded {
+    pub fn bytes(&self) -> &[u8] {
+        &self.buffer[..self.used]
+    }
+
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.buffer
+    }
+}
+
 /// Applies the filters of the images: shuffle, deflate and Fletcher32.
 ///
 /// It keeps its buffers, so memory is only allocated for the first chunk.
@@ -35,19 +52,26 @@ impl Encoder {
         &mut self.samples
     }
 
-    /// Filters the loaded rows and replaces the contents of `stored`.
-    pub fn encode(&mut self, wide: bool, stored: &mut Vec<u8>) -> Result<(), CompressionError> {
+    /// Filters the loaded rows into a buffer from the pool.
+    pub fn encode(&mut self, wide: bool, mut buffer: Vec<u8>) -> Result<Encoded, CompressionError> {
         let samples = if wide {
             shuffle(&self.samples, &mut self.shuffled);
             &self.shuffled
         } else {
             &self.samples
         };
-        stored.resize(self.compressor.zlib_compress_bound(samples.len()), 0);
-        let bytes = self.compressor.zlib_compress(samples, stored)?;
-        stored.truncate(bytes);
-        stored.extend(checksum(stored).to_le_bytes());
-        Ok(())
+        let bound = self.compressor.zlib_compress_bound(samples.len());
+        let needed = bound + size_of::<u32>();
+        if buffer.len() < needed {
+            buffer.resize(needed, 0);
+        }
+        let bytes = self
+            .compressor
+            .zlib_compress(samples, &mut buffer[..bound])?;
+        let sum = checksum(&buffer[..bytes]).to_le_bytes();
+        let used = bytes + sum.len();
+        buffer[bytes..used].copy_from_slice(&sum);
+        Ok(Encoded { buffer, used })
     }
 }
 
@@ -97,6 +121,26 @@ fn checksum(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_current_stream_and_checksum_leave_the_pool() {
+        let mut encoder = Encoder::new(4);
+        encoder.samples = (0..4096).map(|i| i as u8).collect();
+        let first = encoder.encode(false, Vec::new()).unwrap();
+        let first_bytes = first.bytes().len();
+        let mut buffer = first.into_buffer();
+        let initialized = buffer.len();
+        buffer.fill(0xa5);
+
+        encoder.samples = vec![0; 128];
+        let second = encoder.encode(false, buffer).unwrap();
+        assert!(second.bytes().len() < first_bytes);
+        let expected = encoder.encode(false, Vec::new()).unwrap();
+        assert_eq!(second.bytes(), expected.bytes());
+        let buffer = second.into_buffer();
+        assert_eq!(buffer.len(), initialized);
+        assert_eq!(buffer.last(), Some(&0xa5));
+    }
 
     #[test]
     fn checksums_are_those_of_the_library() {

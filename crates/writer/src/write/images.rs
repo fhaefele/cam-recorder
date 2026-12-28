@@ -93,7 +93,7 @@ pub(super) fn write_images(
         let mut encoder = Encoder::new(level);
         loop {
             let buffer = lock(&empty).recv();
-            let Ok(mut buffer) = buffer else { break };
+            let Ok(buffer) = buffer else { break };
             // A panic that stayed here would leave the writer waiting for the
             // chunk whose turn it was.
             let encoded = catch_unwind(AssertUnwindSafe(|| {
@@ -105,8 +105,8 @@ pub(super) fn write_images(
                 let samples = encoder.load(&image, rows, chunk.chunk_rows);
                 probe.samples(chunk.place, samples);
                 let has_two_bytes = image.shape().format().bytes_per_sample() == 2;
-                let encoded = encoder.encode(has_two_bytes, &mut buffer);
-                Some(encoded.map(|()| (number, chunk.place, buffer)))
+                let encoded = encoder.encode(has_two_bytes, buffer);
+                Some(encoded.map(|stored| (number, chunk.place, stored)))
             }));
             let Some(encoded) = encoded.transpose() else {
                 break;
@@ -146,14 +146,18 @@ pub(super) fn write_images(
             while let Some((place, stored)) = waiting.remove(&next) {
                 next += 1;
                 if let Some(place) = probe.place(place) {
-                    datasets[place.camera].write_chunk(place.image, place.row as u64, &stored)?;
+                    datasets[place.camera].write_chunk(
+                        place.image,
+                        place.row as u64,
+                        stored.bytes(),
+                    )?;
                 }
                 if next % CHUNKS_PER_FLUSH == 0 {
                     file.flush()?;
                 }
                 probe.reached(Step::ChunkWritten)?;
                 // Fails if all threads have found that nothing is left to do.
-                let _ = return_buffer.send(stored);
+                let _ = return_buffer.send(stored.into_buffer());
             }
         }
         Ok(())
