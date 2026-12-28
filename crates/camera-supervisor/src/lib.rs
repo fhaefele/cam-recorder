@@ -818,6 +818,26 @@ mod tests {
     }
 
     #[test]
+    fn a_keeper_timeout_explains_how_to_check_before_recording() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let device = DeviceError {
+                path: "board".into(),
+                problem: DeviceProblem::Keeper(kind.into()),
+            };
+            let launch = StartError::Program(kind.into());
+            for message in [device.to_string(), launch.to_string()] {
+                assert!(message.contains("system load"), "{message}");
+                assert!(message.contains("cam-recorder list"), "{message}");
+            }
+        }
+        let other = DeviceError {
+            path: "board".into(),
+            problem: DeviceProblem::Keeper(io::Error::other("wrong reply")),
+        };
+        assert!(!other.to_string().contains("system load"));
+    }
+
+    #[test]
     fn a_crash_after_a_complete_search_answer_is_reported() {
         let inventory = Inventory {
             board: cam_recorder_camera_protocol::BoardFacts {
