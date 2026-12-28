@@ -166,6 +166,9 @@ impl<T> Searched<T> {
     }
 }
 
+pub(crate) const ENDING_SEARCH: &str =
+    "Ending the hardware search. Waiting for the frame grabber to be released.";
+
 /// The search must finish even when the operator interrupts it. Forward the
 /// input before writing anything so a stalled stderr cannot delay the exit timer.
 fn announce_stop(inputs: Receiver<Input>, stop: mpsc::Sender<Input>) {
@@ -174,8 +177,8 @@ fn announce_stop(inputs: Receiver<Input>, stop: mpsc::Sender<Input>) {
     };
     let interrupted = matches!(input, Input::Stop(_));
     if stop.send(input).is_ok() && interrupted {
-        let line = b"Ending the hardware search. Waiting for the frame grabber to be released.\n";
-        let _ = write_text(&mut io::stderr(), line);
+        let line = format!("{ENDING_SEARCH}\n");
+        let _ = write_text(&mut io::stderr(), line.as_bytes());
     }
 }
 
