@@ -88,7 +88,13 @@ impl Rig {
             self.output("stderr"),
             self.output("stdout")
         );
-        assert!(self.board().is_safe(), "{:?}", self.board());
+        let board = self.board();
+        assert!(
+            board.is_safe(),
+            "{board:?}\n{}\n{}",
+            self.output("stderr"),
+            self.output("stdout")
+        );
         let shown = lines(self.output("stdout").as_bytes());
         let last = shown.last().unwrap();
         assert_eq!(last["exit_code"], code);
