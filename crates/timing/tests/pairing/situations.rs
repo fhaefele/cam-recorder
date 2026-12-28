@@ -1953,6 +1953,18 @@ fn a_rising_count_can_contradict_steady_groups() {
     check_three_counts(&rig, 8_110_000, 3_900_000, [6_100_000, 7_000_000]);
 }
 
+/// Group 3 arrived at 6.1 ms, before the second reading began. Counting
+/// group 2 still leaves group 3's pulse, shown by 6.2 ms, unaccounted for.
+/// The delayed receipt of group 4 cannot establish the contradiction alone.
+#[test]
+fn a_rising_count_can_miss_a_group_received_before_the_previous_reading() {
+    let mut camera = Camera::steady(5).deviating(2, 1_940_000);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let mut rig = without_readings(Rig::at(500.0, vec![camera]));
+    rig.host.latencies_ns = vec![0, 0, 0, 0, 2 * MS];
+    check_three_counts(&rig, 10_110_000, 6_120_000, [6_180_000, 6_300_000]);
+}
+
 /// Group 1 arrived at 13.68 ms, placing the 15.5 ms reading after 15.27 ms.
 /// Group 2 would be stronger for a reading after its receipt at 18.68 ms,
 /// but here places the reading only after 15.10 ms. Group 3's pulse was
