@@ -100,8 +100,8 @@ pub struct PairingFault {
     pub cause: PairingFaultCause,
     pub period_ns: i64,
     /// The first doubtful group and all later ones up to the group that revealed
-    /// the fault, oldest first. The first entry is the one to report: it is where
-    /// a skip happened, even if later groups were needed to recognise it.
+    /// the fault, oldest first. Report the first entry even when later groups
+    /// revealed the fault. A long transfer delay can look like a skipped pulse.
     pub groups: Vec<GroupEvidence>,
 }
 
@@ -152,10 +152,9 @@ impl PairingFault {
                 "a frame arrived before its Frame Trigger",
                 self.earliest_camera().as_slice(),
             ),
-            PairingFaultCause::DifferentFrameTriggers { cameras } => format!(
-                "imaWorx deliveries span different Frame Triggers: frames of {} came too late for their group",
-                list(cameras)
-            ),
+            PairingFaultCause::DifferentFrameTriggers { cameras } => {
+                unverifiable("frame times exceeded the tolerance", cameras)
+            }
             PairingFaultCause::UnexplainedInterval => format!(
                 "imaWorx deliveries contain an unexplained Frame Trigger interval. \
                  Late transfers for {} do not show which cameras, if any, skipped a pulse",

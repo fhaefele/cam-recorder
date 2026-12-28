@@ -140,12 +140,13 @@ impl Simulated {
 fn searched<T>(found: Result<T, DiscoveryError>) -> Searched<T> {
     Searched {
         found,
+        display_only: None,
         outputs: None,
     }
 }
 
 impl Cameras for Simulated {
-    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory> {
+    fn inventory(&mut self, camera_output: &mut String, _: bool) -> Searched<Inventory> {
         searched(Self::inventory(self, camera_output))
     }
 
@@ -153,6 +154,7 @@ impl Cameras for Simulated {
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
+        _: bool,
     ) -> Searched<HardwareFindings> {
         searched(Self::compare(self, session, camera_output))
     }

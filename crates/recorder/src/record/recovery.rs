@@ -138,8 +138,7 @@ impl Recovery {
             if let Some(end) = cleanup {
                 session
                     .sink_mut()
-                    .status
-                    .camera_output(&end.output.text, !end.is_complete());
+                    .cleanup_output(&end.output, !end.is_complete());
             }
             let retired = session.retire(&mut ended, cleanup);
             if let Disposition::Replacing(purpose) = session.disposition() {
@@ -207,6 +206,7 @@ impl Recovery {
             let mut process = match supervisor.start() {
                 Ok(process) => process,
                 Err(error) => {
+                    session.sink_mut().launch_failed(&error);
                     fail(session, ErrorType::Hardware, error);
                     break;
                 }
@@ -229,6 +229,7 @@ impl Recovery {
             }
             if let Err(error) = process.open(request) {
                 opening = Opening::Failed;
+                session.sink_mut().opening_failed();
                 fail(session, ErrorType::Hardware, error);
                 ended = Ended {
                     process: process.finish(),
@@ -260,6 +261,9 @@ impl Recovery {
                 Ok(opened) => self.prepare(session, controls, &mut process, opened, images),
             };
             if !matches!(opening, Opening::Ready) {
+                if !matches!(opening, Opening::Cancelled) {
+                    session.sink_mut().opening_failed();
+                }
                 ended = Ended {
                     process: process.finish(),
                 };

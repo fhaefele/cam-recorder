@@ -1118,13 +1118,21 @@ fn a_program_that_is_no_camera_program_is_refused() {
     let error = start(r"printf 'no \033[31mlibrary\007\n' >&2; exit 5");
     assert_eq!(
         error.to_string(),
-        "the camera program did not answer: the camera process ended with code 5\n\
-         no \u{fffd}[31mlibrary\u{fffd}"
+        "the camera program did not answer: the camera process ended with code 5"
     );
+    let StartError::NoAnswer { output, .. } = error else {
+        panic!("it answered")
+    };
+    assert_eq!(output.text, "no \u{fffd}[31mlibrary\u{fffd}\n");
     // What the system does if the SDK of the vendor is not installed.
-    let error = start("echo 'libsynthetic.so: cannot open' >&2; exit 127").to_string();
+    let error = start("echo 'libsynthetic.so: cannot open' >&2; exit 127");
     let advice = "a library is missing: install the version of the Framegrabber SDK";
-    assert!(error.contains(advice) && error.ends_with("\nlibsynthetic.so: cannot open"));
+    assert!(error.to_string().contains(advice));
+    assert!(!error.to_string().contains("libsynthetic.so"));
+    let StartError::NoAnswer { output, .. } = error else {
+        panic!("it answered")
+    };
+    assert_eq!(output.text, "libsynthetic.so: cannot open\n");
 
     let error = start("printf CRCAM >&0; sleep 1000");
     assert!(matches!(
