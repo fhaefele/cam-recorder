@@ -257,6 +257,7 @@ mod tests {
                 .into(),
             environment: vec![("TRACE".into(), trace.clone().into())],
             before_spawn: Some(Arc::clone(&gate)),
+            stalled_spawns: None,
         };
         thread::scope(|scope| {
             let worker = scope.spawn(|| run(&program, &Limits::default(), &device, &path, None));

@@ -643,6 +643,64 @@ mod tests {
     }
 
     #[test]
+    fn ungreeted_cleanup_attempts_leave_the_keeper_responsible() {
+        for missing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("device");
+            let moved = root.path().join("moved");
+            File::create(&path).unwrap();
+            let stalls = Arc::new(std::sync::Mutex::new(0));
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", "read line"].map(Into::into).into(),
+                stalled_spawns: Some(Arc::clone(&stalls)),
+                ..CameraProgram::default()
+            };
+            let limits = Limits {
+                clean_up: Duration::from_millis(50),
+                ..Limits::default()
+            };
+            let mut supervisor = Supervisor::new(program, &path, limits).unwrap();
+            // The keeper is still watching the last process to use the board.
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let (reader, writer) = io::pipe().unwrap();
+            supervisor.keeper = Some(Arc::new(Keeper {
+                socket,
+                child: Command::new("true").spawn().unwrap(),
+                failed: AtomicBool::new(false),
+                retired: AtomicBool::new(false),
+                barrier: Some(Arc::new(writer)),
+                device: Arc::clone(&supervisor.device),
+                path: path.clone(),
+            }));
+            if missing {
+                // A failed access check must prevent even the second spawn.
+                fs::rename(&path, &moved).unwrap();
+            }
+            let launch = crate::LaunchId::default();
+            supervisor.begin_clean_up(Some(launch.clone()));
+            let failure = supervisor.settle().unwrap().clone();
+            assert!(failure.report.is_err());
+            assert_eq!(failure.launch, Some(launch));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while supervisor.stuck.is_some() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+                assert_eq!(supervisor.settle(), Some(&failure));
+            }
+            assert_eq!(*stalls.lock().unwrap(), if missing { 1 } else { 2 });
+            if missing {
+                fs::rename(&moved, &path).unwrap();
+            }
+            check_access(&supervisor.device, &path).unwrap();
+            assert!(supervisor.recheck().is_err());
+            assert!(!ready(&peer), "no cleaner or retirement was announced");
+            drop(supervisor);
+            assert!(needs_cleanup(&OwnedFd::from(reader)));
+        }
+    }
+
+    #[test]
     fn a_cleanup_inherits_the_barrier_until_its_actual_exit() {
         let (reader, writer) = io::pipe().unwrap();
         let barrier = OwnedFd::from(reader);

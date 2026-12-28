@@ -953,6 +953,7 @@ mod tests {
                     ("ANSWER".into(), answer.path().into()),
                 ],
                 before_spawn: Some(Arc::clone(&gate)),
+                stalled_spawns: None,
             };
             let limits = Limits {
                 hello: Duration::from_millis(100),
