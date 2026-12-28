@@ -131,6 +131,32 @@ impl Recorder {
 }
 
 #[test]
+fn early_settings_requests_can_retry_until_tuning_starts_or_fails() {
+    let recorder = Recorder::new();
+    for connected in [Some(recorder.routes.clone()), None] {
+        let routes = OnceLock::new();
+        let status = |method, path| {
+            Routes::answer_during_startup(&routes, &request(method, path, vec![]))
+                .map(|response| response.status())
+        };
+        // A missing handler is a permanent 404 in Live. Only startup is temporary.
+        let paths = ["/api/tuning", "/api/tuning/tuned-session.toml"];
+        for path in paths {
+            assert_eq!(status(Method::Get, path), Some(503));
+        }
+        assert_eq!(status(Method::Post, "/api/tuning"), Some(503));
+        assert_eq!(status(Method::Get, "/api/tuning/other"), None);
+
+        let expected = connected.as_ref().map(|_| 200);
+        assert!(routes.set(connected).is_ok());
+        for path in paths {
+            assert_eq!(status(Method::Get, path), expected);
+        }
+        assert_eq!(status(Method::Get, "/api/tuning/other"), None);
+    }
+}
+
+#[test]
 fn a_retry_after_takeover_finds_both_the_receipt_and_the_result() {
     let mut r = Recorder::new();
     let mut draft = r.status("")["draft"].take();
