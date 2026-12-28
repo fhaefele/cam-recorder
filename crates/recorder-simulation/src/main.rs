@@ -140,6 +140,7 @@ impl Simulated {
 fn searched<T>(found: Result<T, DiscoveryError>) -> Searched<T> {
     Searched {
         found,
+        display_only: None,
         outputs: None,
     }
 }
