@@ -92,6 +92,7 @@ impl Controls<'_> {
 
 struct Preflight {
     space: Space,
+    pool: cam_recorder_images::ImagePool,
     inventory: Inventory,
 }
 
@@ -111,6 +112,10 @@ fn search(
     process
         .survey(OpenRequest::from(loaded.session.settings()))
         .map_err(discovery)?;
+    // Only the requested settings determine the image layout and count.
+    // Complete the survey even on a resource error, to ground the outputs.
+    let requested = loaded.clone();
+    let allocation = Step::start("image-pool", move || Space::reserve_early(&requested));
     let mut stopping = false;
     let inventory = loop {
         if controls.signals.is_stopping() && !stopping {
@@ -132,9 +137,17 @@ fn search(
     let findings = compare_for_record(loaded.session.settings(), &inventory, |note| {
         status.warning(note);
     });
-    let loaded = loaded.clone();
-    let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
-    Ok(Preflight { space, inventory })
+    let budget = Space::check_inventory(loaded, findings)?;
+    let early = controls.wait(allocation.map_err(resources)?)?;
+    let requested = loaded.clone();
+    let (space, pool) = controls.step("check-output", move || {
+        Space::check(&requested, budget, early)
+    })?;
+    Ok(Preflight {
+        space,
+        inventory,
+        pool,
+    })
 }
 
 fn report_output(
@@ -519,12 +532,11 @@ fn capture<'a, 'b>(
     process.open(request).map_err(hardware)?;
     let Preflight {
         mut space,
+        pool,
         inventory,
     } = preflight;
     let player_enabled = space.player_enabled();
     let preview_warning = space.preview_warning.take();
-    let requested = loaded.clone();
-    let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
     let verified = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
         Ok(verified) => verified,
         Err(mut error) => {
@@ -728,11 +740,10 @@ fn prepare(
     loaded: LoadedSession,
     run: RunDirectory,
     opened: Opened,
-    pool: Step<Result<cam_recorder_images::ImagePool>>,
+    pool: cam_recorder_images::ImagePool,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
 ) -> Result<Ready> {
-    let pool = controls.wait(pool)?;
     let applied = startup::read_back(&loaded, &opened, &pool)?;
     let settings = applied.settings().clone();
     let recording = &settings.recording;
