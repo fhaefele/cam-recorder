@@ -316,8 +316,9 @@ impl Supervisor {
         check_access(&self.device, &self.device_path)
     }
 
-    /// Starts a process and checks its version. No camera is used before
-    /// [`CameraProcess::open`].
+    /// Starts a process and checks its version. Both [`CameraProcess::survey`]
+    /// and [`CameraProcess::open`] can open the board and ground its outputs.
+    /// Even after a survey alone, finish the process and call [`Self::settle`].
     ///
     /// Waits for the cleanup after the previous process first.
     pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {
