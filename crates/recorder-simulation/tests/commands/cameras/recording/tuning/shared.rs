@@ -86,6 +86,20 @@ fn live_pages_share_the_view_and_transfer_control_on_takeover() {
         "!document.querySelector('#take-over').hidden && document.querySelector('#fit').disabled
          && document.querySelector('[name=edges]').disabled",
     );
+    assert_eq!(
+        second.run("document.querySelector('#settings-camera').disabled"),
+        true
+    );
+    // A native selection event may arrive after the page loses control.
+    assert_eq!(
+        second.run(
+            "const chooser = document.querySelector('#settings-camera');
+             chooser.value = 'camera1';
+             chooser.dispatchEvent(new Event('change'));
+             chooser.value",
+        ),
+        "camera2"
+    );
     second.run("document.querySelector('.card:first-child .view').focus()");
     second.press("Enter");
     view(&mut second, "camera2", "native");
@@ -109,6 +123,11 @@ fn live_pages_share_the_view_and_transfer_control_on_takeover() {
         "document.querySelector('#native').disabled && document.querySelector('[name=edges]').disabled
          && document.querySelector('[name=edges]').checked",
     );
+    assert_eq!(second.run("chooser.disabled"), false);
+    assert_eq!(
+        first.run("document.querySelector('#settings-camera').disabled"),
+        true
+    );
     click(&mut second, "#display");
     click(&mut second, "[name=clipping]");
     first.wait_for("document.querySelector('[name=clipping]').checked");
@@ -122,6 +141,7 @@ fn live_pages_share_the_view_and_transfer_control_on_takeover() {
 
     second.click(".card:first-child .view");
     view(&mut first, "camera1", "fit");
+    first.wait_for("document.querySelector('#settings-camera').value === 'camera1'");
     click(&mut second, "#native");
     view(&mut first, "camera1", "native");
     assert_eq!(
