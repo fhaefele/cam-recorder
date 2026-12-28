@@ -190,7 +190,7 @@ pub(crate) fn record(
         Err(mut error) => {
             let mut warning = None;
             if let Some(end) = supervisor.settle() {
-                log.status.camera_output(&end.output.text, true);
+                log.cleanup_output(&end.output, true);
                 warning = problem(end);
                 if let Some(reason) = &end.exit_error {
                     startup_hardware_failure(&mut error, reason);
@@ -437,6 +437,7 @@ fn capture(
                 interrupted_end(&mut error, &end, true);
                 end
             } else {
+                log.opening_failed();
                 process.finish()
             };
             *outputs = end.outputs;
@@ -468,6 +469,9 @@ fn capture(
     } = match ready {
         Ok(ready) => ready,
         Err(mut error) => {
+            if error.problem != RecordProblem::Interrupted {
+                log.opening_failed();
+            }
             let end = process.finish();
             *outputs = end.outputs;
             interrupted_end(&mut error, &end, false);

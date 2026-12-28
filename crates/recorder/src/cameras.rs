@@ -100,15 +100,27 @@ pub struct FinishedSession {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Searched<T> {
     pub found: Result<T, DiscoveryError>,
+    /// A complete answer received before the failure in `found`. Only `list`
+    /// and `check` can show this, and only alongside the failure.
+    pub display_only: Option<T>,
     /// Why outputs of the frame grabber may still be on, and what to do. Nothing if they
     /// are known to be off.
     pub outputs: Option<String>,
 }
 
+/// What list and check can show after the search has ended.
+#[derive(Debug)]
+pub(crate) struct SearchReport<T> {
+    pub data: T,
+    pub outputs: Option<String>,
+    pub failure: Option<Failure>,
+}
+
 impl<T> Searched<T> {
-    pub(crate) fn map<U>(self, change: impl FnOnce(T) -> U) -> Searched<U> {
+    pub(crate) fn map<U>(self, mut change: impl FnMut(T) -> U) -> Searched<U> {
         Searched {
-            found: self.found.map(change),
+            found: self.found.map(&mut change),
+            display_only: self.display_only.map(change),
             outputs: self.outputs,
         }
     }
@@ -117,11 +129,11 @@ impl<T> Searched<T> {
     /// result as an interruption that the search itself noticed. `interrupted` says what the
     /// operator interrupted.
     ///
-    /// A failure names the outputs as well. What was found comes with their problem.
+    /// A report can contain a failure if we have data to show alongside it.
     pub(crate) fn wait_for(
         interrupted: &str,
         search: impl FnOnce() -> Self,
-    ) -> Result<(T, Option<String>), Failure> {
+    ) -> Result<SearchReport<T>, Failure> {
         let (signals, inputs) = StopSignals::install().map_err(|error| no_signals(&error))?;
         let (sender, stop) = mpsc::channel();
         let notice = thread::Builder::new()
@@ -129,7 +141,11 @@ impl<T> Searched<T> {
             .spawn(move || announce_stop(inputs, sender))
             .map_err(|error| no_signals(&error))?;
 
-        let Self { found, outputs } = search();
+        let Self {
+            found,
+            outputs,
+            display_only,
+        } = search();
         let stopping = signals.is_stopping();
         let (error, search_error) = if stopping {
             let stop = match stop.recv() {
@@ -143,7 +159,13 @@ impl<T> Searched<T> {
             (stop, reason)
         } else {
             match found {
-                Ok(found) => return Ok((found, outputs)),
+                Ok(data) => {
+                    return Ok(SearchReport {
+                        data,
+                        outputs,
+                        failure: None,
+                    });
+                }
                 Err(error) => (error, None),
             }
         };
@@ -161,6 +183,15 @@ impl<T> Searched<T> {
         }
         if stopping {
             let _ = notice.join();
+        } else if failure.outcome != Outcome::Interrupted
+            && let Some(data) = display_only
+        {
+            // The failure already includes any warning about the outputs.
+            return Ok(SearchReport {
+                data,
+                outputs: None,
+                failure: Some(failure),
+            });
         }
         Err(failure)
     }
@@ -330,6 +361,7 @@ mod tests {
                 io::stdin().read_exact(&mut [0]).unwrap();
                 Searched {
                     found: Err(DiscoveryError::Failed("camera did not answer".into())),
+                    display_only: Some(()),
                     outputs: Some("pulses may still be on".into()),
                 }
             })

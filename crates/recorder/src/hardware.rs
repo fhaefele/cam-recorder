@@ -114,6 +114,7 @@ impl ConnectedCameras {
             Err(reason) => {
                 return Searched {
                     found: Err(DiscoveryError::Failed(reason)),
+                    display_only: None,
                     outputs: Some(unknown_outputs()),
                 };
             }
@@ -142,15 +143,19 @@ fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<prot
         None => (!search.board_was_opened).then(unknown_outputs),
     };
     let mut failures = Vec::new();
-    let inventory = match search.found {
-        Ok(inventory) => Some(inventory),
-        Err(DiscoverError::Incomplete { inventory, reason }) => {
+    let (inventory, release_failure_only) = match search.found {
+        Ok(inventory) => (Some(inventory), false),
+        Err(DiscoverError::Incomplete {
+            inventory,
+            reason,
+            release_failure_only,
+        }) => {
             failures.push(reason);
-            Some(*inventory)
+            (Some(*inventory), release_failure_only)
         }
         Err(error) => {
             failures.push(error.to_string());
-            None
+            (None, false)
         }
     };
     if let Some(end) = cleanup
@@ -165,17 +170,21 @@ fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<prot
         }
         failures.extend(end.exit_error.iter().cloned());
     }
-    let found = match (inventory, &mut outputs) {
-        (Some(inventory), _) if failures.is_empty() => Ok(inventory),
-        // List and check still show cameras alongside an unsafe-output
-        // warning. The same warning prevents record from opening them.
-        (Some(inventory), Some(warning)) => {
+    let (found, display_only) = match (inventory, &mut outputs) {
+        (Some(inventory), _) if failures.is_empty() => (Ok(inventory), None),
+        // A timely search can report a problem with the outputs. A crash
+        // or timeout must remain a failed search even with this warning.
+        (Some(inventory), Some(warning)) if release_failure_only => {
             warning.push_str(&format!("; {}", failures.join("; ")));
-            Ok(inventory)
+            (Ok(inventory), None)
         }
-        _ => Err(DiscoveryError::Failed(failures.join("; "))),
+        (inventory, _) => (Err(DiscoveryError::Failed(failures.join("; "))), inventory),
     };
-    Searched { found, outputs }
+    Searched {
+        found,
+        display_only,
+        outputs,
+    }
 }
 
 #[test]
@@ -223,11 +232,13 @@ fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
     // A later successful cleanup cannot cure an earlier failed search.
     end.report.as_mut().unwrap().released = Ok(());
     let partial = DiscoverError::Incomplete {
-        inventory: Box::new(inventory),
+        inventory: Box::new(inventory.clone()),
         reason: "release failed".into(),
+        release_failure_only: true,
     };
     let result = checked_search(search(Err(partial)), Some(&end));
     assert!(result.outputs.is_none());
+    assert_eq!(result.display_only, Some(inventory));
     assert_eq!(
         result.found,
         Err(DiscoveryError::Failed("release failed".into()))
@@ -295,13 +306,14 @@ pub(crate) fn problem(end: &CleanUpEnd) -> Option<String> {
 
 impl Cameras for ConnectedCameras {
     fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory> {
-        let searched = self.search(camera_output);
-        for camera in searched.found.iter().flat_map(|found| &found.cameras) {
-            if let Err(error) = &camera.state {
-                camera_output.push_str(&format!("\n{}: {error}", camera.serial));
+        self.search(camera_output).map(|inventory| {
+            for camera in &inventory.cameras {
+                if let Err(error) = &camera.state {
+                    camera_output.push_str(&format!("\n{}: {error}", camera.serial));
+                }
             }
-        }
-        searched.map(Inventory::from)
+            Inventory::from(inventory)
+        })
     }
 
     fn compare(
