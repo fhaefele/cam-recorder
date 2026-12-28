@@ -724,18 +724,21 @@ fn an_unexplained_interval_does_not_locate_a_later_skip_count() {
     assert!(!first.description.contains("came 1 Frame Trigger late"));
 }
 
-/// One skip at 200 Hz, followed by 4 ms of extra transfer delay.
+/// One skip with 4 ms extra delay at 200 Hz gives 14 ms between transfers.
+/// Scale both times to the 100 Hz of this session.
 #[test]
 fn a_late_transfer_does_not_locate_a_second_skip() {
-    let mut run = Run::start();
-    run.record("one", End::Valid);
-    let mut fault = correspondence(41);
-    fault["frame_period_ns"] = json!(5_000_000);
-    fault["frame_intervals_ns"] = json!({"SYN-A": 5_000_000, "SYN-C": 14_000_000});
-    run.event("integrity-fault", fault);
-    skipped(&mut run, "SYN-C", 2);
-    run.stop();
-    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+    for (count, state) in [(1, Valid), (2, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = correspondence(41);
+        fault["frame_intervals_ns"]["SYN-C"] = json!(28_000_000);
+        fault["frame_timestamps_ns"]["SYN-C"] = json!(428_000_001);
+        run.event("integrity-fault", fault);
+        skipped(&mut run, "SYN-C", count);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{count}");
+    }
 }
 
 /// The transfer times show which recording has the gap.
