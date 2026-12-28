@@ -193,7 +193,7 @@ impl Core {
         self.gate == Gate::Unlocked && self.drained_for_tuning()
     }
 
-    /// The selector and counters have proved readiness. No other owner turn
+    /// The selector is ready, with fresh counters after any restart. No other owner turn
     /// (and in particular no request) runs between this check and admission.
     pub(super) fn locked(&mut self) {
         if let Some(tuning) = &mut self.tuning

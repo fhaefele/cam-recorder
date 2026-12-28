@@ -298,6 +298,28 @@ impl Core {
         }
     }
 
+    fn can_arm(&self) -> bool {
+        self.filling()
+            && !self.reservations_pending()
+            && self.capture.watches_input()
+            && self.pulse.is_idle()
+    }
+
+    /// The initial selector starts open. Allow reservation as soon as the
+    /// history and input are ready, even with more camera messages waiting.
+    /// Commitment still waits for the queue, and publication for counters.
+    pub(super) fn arm_initial(&mut self) {
+        if self.gate == Gate::Arming
+            && self.disposition == Disposition::Recording
+            && self.can_arm()
+            && self.capture.history.is_some()
+            && self.selector.as_ref().is_some_and(Selector::is_eligible)
+        {
+            self.capture.history = None;
+            self.locked();
+        }
+    }
+
     /// Only when the camera queue is empty. Later groups keep refreshing the
     /// history, but each counter only has to pass its first full boundary.
     /// They can do so in different reports. Each has its own timeout.
@@ -305,33 +327,17 @@ impl Core {
         let Some(history) = &self.capture.history else {
             return;
         };
-        if !self.filling()
-            || self.reservations_pending()
-            || !self.capture.watches_input()
-            || !self.pulse.is_idle()
+        let recovering = self.disposition == Disposition::Recovering;
+        if !(recovering || self.gate == Gate::Locking)
+            || !self.can_arm()
+            || history.awaits_pulses(self.capture.last_pulses)
+            || self.capture.counters.counted_until() <= Some(history.received)
         {
             return;
         }
         let Some(selector) = &mut self.selector else {
             return;
         };
-        // The initial selector starts open. Preview must not delay the
-        // first eligible trigger until the next periodic counter report.
-        // Publication still needs evidence covering the last image.
-        let recovering = self.disposition == Disposition::Recovering;
-        if !recovering && self.gate == Gate::Arming {
-            if selector.is_eligible() {
-                self.capture.history = None;
-                self.locked();
-            }
-            return;
-        }
-        // Lock and recovery need fresh evidence from the new acquisition.
-        if history.awaits_pulses(self.capture.last_pulses)
-            || self.capture.counters.counted_until() <= Some(history.received)
-        {
-            return;
-        }
         match selector.reopen(self.now) {
             Ok(()) => {
                 if self.gate.tuning() && self.gate != Gate::Locking {
