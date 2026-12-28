@@ -294,10 +294,14 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 EventBody::SessionStart(_)
                     | EventBody::ShutdownRequested(_)
                     | EventBody::AcquisitionStopped(_)
-                    | EventBody::RecoveryAcquisitionStopped(_)
                     | EventBody::PublicationMonitor(_)
                     | EventBody::ShutdownComplete(_)
+                    | EventBody::RecoveryStarted(_)
+                    | EventBody::RecoveryAcquisitionStopped(_)
                     | EventBody::RecoveryRestarting(_)
+                    | EventBody::RecoveryRetry(_)
+                    | EventBody::RecoveryHistoryReady(_)
+                    | EventBody::RecoveryComplete(_)
                     | EventBody::TuningRestarting(_)
                     | EventBody::FrontGpioStartup(_)
                     | EventBody::Startup(_)
@@ -321,6 +325,8 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
         let revision = event.configuration_revision;
         match event.body {
             EventBody::SessionStart(_) => start = Some(now),
+            // Failed opens can report GPIO and retry under the same index.
+            EventBody::RecoveryRetry(_) => acquisition = Acquisition::default(),
             // Capture closure reports the last low before acquisition-stopped.
             // Writers may still have outstanding segments at this point.
             EventBody::AcquisitionStopped(_) if low_since.is_none() => {
