@@ -6,6 +6,10 @@
 //! Stop 20 or 600 seconds after Armed. Check `DIR/board` for `begin StartTriggers`,
 //! `pulses off`, `acknowledgement low` and `closed`. Verify one or six accepted
 //! requests respectively and a complete, valid HDF5 recording for each.
+//! Require a successful close and a final `complete=1` line in `DIR/timings.csv`.
+//! Each row uses the same monotonic clock. For each camera subtract transfer
+//! from receipt for the fetch delay, or from copy end for the total delay.
+//! Copy start minus slot request measures the wait for image pool space.
 //! `--preview` only enables the service. Images use a compressible pattern
 //! and there is no physical DMA.
 
@@ -106,7 +110,7 @@ port = 0
     let directory = absolute(directory)?;
     let board = directory.join("board");
     let script = Script {
-        pace: Pace::RealTime,
+        pace: Pace::Measured,
         inventory: Some(found),
         board: Some(board.to_str().ok_or("expected a UTF-8 path")?.to_owned()),
         front_input: requests
@@ -138,7 +142,7 @@ mod tests {
             let dir = root.path().join(count.to_string());
             let argument = prepare(&dir, count, seconds, preview).unwrap();
             let script = Script::from_argument(&argument).unwrap();
-            assert_eq!(script.pace, Pace::RealTime);
+            assert_eq!(script.pace, Pace::Measured);
             assert_eq!(script.front_input.len(), requests * 2);
             for (index, pair) in script.front_input.chunks_exact(2).enumerate() {
                 let expected = if seconds == 20 {
