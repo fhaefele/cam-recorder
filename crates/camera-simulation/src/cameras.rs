@@ -333,12 +333,20 @@ struct State {
 
 #[derive(Debug, Default)]
 struct Generator {
+    /// What the recorder asked the board to do, independent of foreign pulses.
     running: bool,
     /// The last pulse before the latest start, and the time of that start.
     base: u64,
     started_ns: u64,
     /// The last pulse.
     sent: u64,
+}
+
+impl Generator {
+    fn start_clock(&mut self) {
+        self.base = self.sent;
+        self.started_ns = MonotonicNanos::now().0;
+    }
 }
 
 /// The driver's side of one camera.
@@ -475,8 +483,8 @@ impl SimulatedCameras {
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = MonotonicNanos::now().0;
-        let generator = &mut state.generator;
-        if generator.running && self.hardware.script.pace == Pace::RealTime {
+        if self.hardware.script.pace == Pace::RealTime && self.pulses_running(&state) {
+            let generator = &mut state.generator;
             let passed = now.saturating_sub(generator.started_ns) as f64;
             generator.sent = generator.base + (passed / self.period_ns) as u64;
         }
@@ -501,6 +509,14 @@ impl SimulatedCameras {
 
     fn has(&self, incident: &Incident) -> bool {
         self.hardware.script.incidents.contains(incident)
+    }
+
+    fn foreign_clock(&self) -> bool {
+        self.hardware.script.pace == Pace::RealTime && self.has(&Incident::ForeignPulses)
+    }
+
+    fn pulses_running(&self, state: &State) -> bool {
+        state.generator.running || (state.acquiring && self.foreign_clock())
     }
 
     /// Moves the images that have arrived into the buffers of the driver.
@@ -659,6 +675,9 @@ impl Cameras for SimulatedCameras {
             }
             state.acquiring = true;
             state.capture_began = Some(Instant::now());
+            if self.foreign_clock() {
+                state.generator.start_clock();
+            }
             let sent = state.generator.sent;
             for (&camera, stream) in &mut state.streams {
                 *stream = Stream {
@@ -699,12 +718,11 @@ impl Cameras for SimulatedCameras {
                 return Err(CameraError::failed("pulses start without acquisition"));
             }
             state.stopped_at = None;
-            state.generator = Generator {
-                running: true,
-                base: state.generator.sent,
-                started_ns: MonotonicNanos::now().0,
-                sent: state.generator.sent,
-            };
+            // Foreign pulses keep their own schedule, including any image in flight.
+            if !self.foreign_clock() {
+                state.generator.start_clock();
+            }
+            state.generator.running = true;
             self.hardware.board.note(PULSES_ON);
             Ok(())
         })
@@ -813,10 +831,11 @@ impl Cameras for SimulatedCameras {
     fn pulse_count(&self) -> Result<u64, CameraError> {
         self.hardware.call(Step::ReadPulseCount, || {
             let state = self.state();
-            if state.generator.running && self.has(&Incident::NoPulseCount) {
+            let is_running = self.pulses_running(&state);
+            if is_running && self.has(&Incident::NoPulseCount) {
                 return Err(CameraError::failed("the counter cannot be read now"));
             }
-            let (is_running, sent) = (state.generator.running, state.generator.sent);
+            let sent = state.generator.sent;
             drop(state);
             for incident in &self.hardware.script.incidents {
                 if let Incident::SlowPulseCount { by } = *incident
@@ -867,7 +886,7 @@ impl Cameras for SimulatedCameras {
             let state = self.state();
             // An image that waits in the driver has crossed the connection.
             let is_busy = |stream: &Stream| stream.pulse < state.generator.sent;
-            if state.generator.running || state.streams.values().any(is_busy) {
+            if self.pulses_running(&state) || state.streams.values().any(is_busy) {
                 let text = "the counters of a camera are read while triggers or images come";
                 return Err(CameraError::failed(text));
             }
