@@ -660,6 +660,128 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_helper_that_never_used_the_board_preserves_the_keeper_obligation() {
+        use crate::{CleanUpEnd, DiscoverError, LaunchId, Outputs, StartError};
+        use cam_recorder_camera_protocol::{CameraError, Discovery, FromCameras, Hello, encode};
+
+        enum Reply {
+            WrongVersion,
+            Eof,
+            Untouched,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("device");
+        let answer = root.path().join("answer");
+        let trace = root.path().join("greeting");
+        File::create(&path).unwrap();
+        let program = CameraProgram {
+            path: "/bin/sh".into(),
+            arguments: [
+                "-c",
+                r#"
+                dd bs=1 count="$BYTES" of="$TRACE" 2>/dev/null
+                exec cat "$ANSWER" >&0
+            "#,
+            ]
+            .map(Into::into)
+            .into(),
+            environment: vec![
+                ("BYTES".into(), Hello::BYTES.to_string().into()),
+                ("TRACE".into(), trace.clone().into()),
+                ("ANSWER".into(), answer.clone().into()),
+            ],
+            ..CameraProgram::default()
+        };
+        let hello = Hello::of_this_process();
+        for pending in [true, false] {
+            let mut supervisor =
+                Supervisor::new(program.clone(), &path, Limits::default()).unwrap();
+            let (mut peer, barrier) = watch_device(&mut supervisor);
+            // An earlier cleanup failed. Only a greeted cleanup could have
+            // told the keeper that its own fallback was no longer necessary.
+            let mut failure = CleanUpEnd::failed("earlier cleanup failed".into());
+            failure.launch = Some(LaunchId::default());
+            supervisor.cleaned_up(failure.clone(), None);
+            if !pending {
+                supervisor.retired(false);
+                assert_eq!(receive(&peer).unwrap().0, SETTLE);
+            }
+            for (role, registration) in [(Role::Serve, WATCH), (Role::Discover, DISCOVER)] {
+                for reply in [Reply::WrongVersion, Reply::Eof, Reply::Untouched] {
+                    let bytes = match reply {
+                        Reply::WrongVersion => Hello {
+                            version: 0,
+                            ..hello
+                        }
+                        .into_bytes()
+                        .to_vec(),
+                        Reply::Eof => Vec::new(),
+                        Reply::Untouched => {
+                            let mut bytes = hello.into_bytes().to_vec();
+                            if role == Role::Discover {
+                                bytes.extend(
+                                    encode(FromCameras::Found(Discovery {
+                                        found: Err(CameraError::failed("no board")),
+                                        released: None,
+                                    }))
+                                    .unwrap(),
+                                );
+                            }
+                            bytes
+                        }
+                    };
+                    fs::write(&answer, bytes).unwrap();
+                    peer.write_all(&[registration]).unwrap();
+                    if role == Role::Serve {
+                        match reply {
+                            Reply::WrongVersion => {
+                                assert!(matches!(supervisor.start(), Err(StartError::Version(_))))
+                            }
+                            Reply::Eof => assert!(matches!(
+                                supervisor.start(),
+                                Err(StartError::NoAnswer { .. })
+                            )),
+                            Reply::Untouched => assert_eq!(
+                                supervisor.start().unwrap().abort().outputs,
+                                Outputs::Untouched
+                            ),
+                        }
+                    } else {
+                        let found = supervisor.discover().found;
+                        match reply {
+                            Reply::WrongVersion => assert!(matches!(
+                                found,
+                                Err(DiscoverError::Start(StartError::Version(_)))
+                            )),
+                            Reply::Eof => assert!(matches!(
+                                found,
+                                Err(DiscoverError::Start(StartError::NoAnswer { .. }))
+                            )),
+                            Reply::Untouched => {
+                                assert!(matches!(found, Err(DiscoverError::Cameras(_))))
+                            }
+                        }
+                    }
+                    let (message, child) = receive(&peer).unwrap();
+                    assert_eq!(message, registration);
+                    assert!(child.is_some());
+                    assert_eq!(receive(&peer).unwrap().0, AUTHORIZE);
+                    assert_eq!(fs::read(&trace).unwrap(), hello.into_bytes());
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                    assert!(supervisor.recheck().is_err());
+                    if !pending {
+                        assert_eq!(receive(&peer).unwrap().0, RELEASED);
+                    }
+                    assert!(!ready(&peer), "no earlier obligation was retired");
+                }
+            }
+            drop(supervisor);
+            assert_eq!(needs_cleanup(&barrier), pending);
+        }
+    }
+
+    #[test]
     fn ungreeted_cleanup_attempts_leave_the_keeper_responsible() {
         for missing in [false, true] {
             let root = tempfile::tempdir().unwrap();
