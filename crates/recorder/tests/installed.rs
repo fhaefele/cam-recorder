@@ -72,13 +72,14 @@ fn an_installed_recorder_looks_after_itself() {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
-    let home = directory.path().join("home");
+    let home = directory.path().join("operator's home");
     fs::create_dir(&home).unwrap();
     let recording = home.join("recording.h5");
     fs::write(&recording, "precious").unwrap();
+    let release = release(directory.path());
     let done = in_home(env::current_exe().unwrap(), &home)
         .args(["--exact", "an_installed_recorder_looks_after_itself"])
-        .env(RELEASE, release(directory.path()))
+        .env(RELEASE, &release)
         .output()
         .unwrap();
     assert!(done.status.success(), "{done:?}");
@@ -107,17 +108,34 @@ fn an_installed_recorder_looks_after_itself() {
     assert!(!state.contains("running: "), "{state}");
 
     // It says how to get cameras, and uses no program that is not its own.
-    let mut list = in_home(&command, &home);
-    let list = list
-        .arg("list")
-        .env("CAM_RECORDER_CAMERA_PROGRAM", "/usr/bin/true");
-    let output = list.output().unwrap();
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
-    let error = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        error.contains("`cam-recorder self update --cameras`"),
-        "{error}"
-    );
+    // The unpacked release can shadow the installed recorder.
+    let bin = command.parent().unwrap();
+    // Quote each piece separately, including any apostrophes from TMPDIR.
+    let absolute = command
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .split('\'')
+        .map(|piece| format!("'{piece}'"))
+        .collect::<Vec<_>>()
+        .join(r"\'");
+    for (search, hint) in [
+        ([bin, release.as_path()], "cam-recorder"),
+        ([release.as_path(), bin], absolute.as_str()),
+    ] {
+        let output = in_home(&command, &home)
+            .arg("list")
+            .env("PATH", env::join_paths(search).unwrap())
+            .env("CAM_RECORDER_CAMERA_PROGRAM", release.join("cam-recorder"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(&format!("`{hint} self update --cameras`")),
+            "{error}"
+        );
+    }
 
     // The shells find it and know its own commands.
     for (shell, question) in [

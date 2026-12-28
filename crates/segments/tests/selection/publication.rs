@@ -812,7 +812,7 @@ fn a_counter_whose_readings_wait_too_long_for_groups_is_lost() {
         faults.extend(rig.try_reading(rig.pulses()).ok().flatten());
     }
     assert_eq!(faults.len(), 1);
-    let lost = "can no longer be counted: the groups are more than 1024 readings behind";
+    let lost = "can no longer be counted: 1024 readings still await frame groups";
     assert!(faults[0].reason.contains(lost), "{faults:?}");
     assert_eq!(rig.selector.state(), State::Recovering);
     assert!(rig.selector.clear_for_publication(slot, &valid).is_ok());

@@ -9,7 +9,8 @@ use super::{
 };
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
-    check::compare,
+    cameras::ENDING_SEARCH,
+    check::compare_for_record,
     hardware::{problem, unknown_outputs},
 };
 use cam_recorder_camera_protocol::{ExitReason, Inventory, OpenRequest, Opened};
@@ -111,10 +112,13 @@ fn search(
     .map_err(resources)?;
     let result: Result<_> = match search.unless_stopped(controls.signals) {
         Ok(result) => result,
-        // Give a search that has the board time to release it.
-        Err(search) => search
-            .within(Duration::from_secs(2))
-            .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?,
+        Err(search) => {
+            status.warning(ENDING_SEARCH);
+            // Give a search that has the board time to release it.
+            search
+                .within(Duration::from_secs(2))
+                .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?
+        }
     };
     let (supervisor, searched, output) = result?;
     status.camera_output(
@@ -135,7 +139,9 @@ fn search(
     }
     let inventory = found?;
     controls.check()?;
-    let findings = compare(loaded.session.settings(), &inventory);
+    let findings = compare_for_record(loaded.session.settings(), &inventory, |note| {
+        status.warning(note);
+    });
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
     Ok((supervisor, Preflight { space, inventory }))

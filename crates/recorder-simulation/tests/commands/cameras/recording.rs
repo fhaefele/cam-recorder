@@ -1122,7 +1122,14 @@ fn ctrl_c_during_a_failed_search_keeps_the_failure_after_cleanup() {
     let child = rig.start();
     rig.wait_on_board(|board| board.has_begun(Step::Discover));
     signal(&child, Signal::INT);
+    // The operator should see progress while the search is still running.
+    rig.wait_on_board(|board| {
+        board.has_begun(Step::CleanUp)
+            || rig.output("stderr").contains("Ending the hardware search")
+    });
+    let before_cleanup = !rig.board().has_begun(Step::CleanUp);
     let last = rig.finish(child, 3);
+    assert!(before_cleanup, "{}", rig.output("stderr"));
     assert_eq!(last["code"], "discovery_failed", "{last}");
     assert!(
         last["message"].as_str().unwrap().contains("signal 6"),
@@ -1288,14 +1295,25 @@ impl Rig {
 #[test]
 fn the_file_size_limit_refuses_the_recording_before_opening() {
     let rig = Rig::recording();
-    let last = rig.finish(rig.limited("--fsize=65536"), 1);
-    assert!(
-        last["message"]
-            .as_str()
-            .unwrap()
-            .contains("limit for the size of a file"),
-        "{last}"
+    refused_before_opening(&rig, "--fsize=65536", "record estimate exceeds the limit");
+}
+
+#[test]
+fn the_file_size_limit_refuses_the_image_pool_before_opening() {
+    let rig = Rig::recording();
+    rig.session
+        .change("recording_capacity = 1", "recording_capacity = 4");
+    // One recording and even the unpadded images fit in 1.5 MiB.
+    refused_before_opening(
+        &rig,
+        "--fsize=1572864",
+        "shared image pool exceeds the limit",
     );
+}
+
+fn refused_before_opening(rig: &Rig, limit: &str, reason: &str) {
+    let last = rig.finish(rig.limited(limit), 1);
+    assert!(last["message"].as_str().unwrap().contains(reason), "{last}");
     assert!(!rig.board().has_begun(Step::Open));
     assert!(!rig.session.directory.path().join("recordings").exists());
 }

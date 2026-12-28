@@ -12,6 +12,7 @@ use std::{
 use crate::{
     Error,
     disk::Disk,
+    error::quoted,
     manifest::{CAMERA_PROGRAM, is_program},
 };
 
@@ -247,15 +248,24 @@ impl Commands<'_> {
     }
 }
 
+/// Recommend the short command only if the shell would run this executable.
+pub(crate) fn invocation(name: &str, executable: &Path) -> String {
+    if first_program(name).is_some_and(|first| is_same(&first, executable)) {
+        name.to_owned()
+    } else {
+        quoted(executable)
+    }
+}
+
 /// The first executable the shell can find, without starting it.
-pub(crate) fn first_program(name: &str) -> Option<PathBuf> {
+fn first_program(name: &str) -> Option<PathBuf> {
     use rustix::fs::{Access, access};
     env::split_paths(&env::var_os("PATH")?)
         .map(|directory| directory.join(name))
         .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
 }
 
-/// Whether two paths lead to the same directory.
+/// Whether two paths lead to the same file or directory.
 pub(crate) fn is_same(one: &Path, other: &Path) -> bool {
     one == other
         || one
