@@ -1863,6 +1863,40 @@ fn a_queued_receipt_before_one_reading_can_refute_an_older_count() {
     assert_eq!(run.contradictions(), [fewer]);
 }
 
+/// Group 2's pulse was shown by 6140 us and group 3's by 6200 us. Once the counter
+/// reaches two the comparison of regular pulses has finished with group 2. A second
+/// reading of two can still contradict that group, even if no more frames arrive.
+#[test]
+fn a_repeated_count_can_refute_a_group_that_left_the_queue() {
+    let mut camera = Camera::steady(4).deviating(2, 1_940_000);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    for began in [6_120_000, 6_000_000] {
+        let mut run = rig.begin();
+        for group in rig.groups() {
+            run.observe(&group).unwrap();
+        }
+        let first = Reading {
+            began: 1_000_000,
+            ..Reading::at(6_110_000)
+        };
+        run.read(&first, 1);
+        // The reading began either after group 2 was received or while it was on its way.
+        let second = Reading {
+            began,
+            ..Reading::at(6_120_000)
+        };
+        run.read(&second, 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&Reading::at(6_170_000), 2);
+        let fewer = Contradiction::FewerPulsesThanGroups {
+            group: 2,
+            pulses: 2,
+        };
+        assert_eq!(run.contradictions(), [fewer]);
+    }
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
