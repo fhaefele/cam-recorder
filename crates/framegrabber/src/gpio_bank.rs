@@ -18,7 +18,7 @@ use crate::sdk_version::sdk_version;
 use cam_recorder_camera_process::tool;
 use cam_recorder_camera_protocol::CameraError;
 use rustix::{
-    fs::{MemfdFlags, memfd_create},
+    fs::{Access, MemfdFlags, access, memfd_create},
     process::{Pid, Signal, kill_process_group},
 };
 
@@ -101,21 +101,13 @@ pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError
 }
 
 fn find(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Result<PathBuf, CameraError> {
-    if let Some(directory) = configured {
-        let directory = Path::new(directory);
-        if !directory.is_absolute() || !directory.join(TOOL).is_file() {
-            return Err(CameraError::failed(
-                "set BASLER_FG_SDK_DIR to the absolute path of a Framegrabber SDK 5.11.10 or later with gpioTool",
-            ));
-        }
-    }
-    let candidates = candidates(configured, vendor, path);
-    let path = candidates
+    let executable = |tool: &Path| tool.is_file() && access(tool, Access::EXEC_OK).is_ok();
+    let path = candidates(configured, vendor, path)
         .into_iter()
-        .find(|tool| tool.is_file())
+        .find(|tool| tool.is_absolute() && executable(tool))
         .ok_or_else(|| {
             CameraError::failed(
-                "cannot read the front GPIO settings: install Framegrabber SDK 5.11.10 or later with gpioTool",
+                "cannot read the front GPIO settings: set BASLER_FG_SDK_DIR to the absolute path of a Framegrabber SDK 5.11.10 or later with executable gpioTool",
             )
         })?;
     // Only the immediate child gets the parent-death signal. Follow a link in
@@ -128,7 +120,7 @@ fn find(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Result<PathB
     }
     if let Some(bin) = resolved.parent().filter(|dir| dir.ends_with("bin")) {
         let implementation = bin.join("impl/gpioTool");
-        if is_elf(&implementation) {
+        if executable(&implementation) && is_elf(&implementation) {
             if let Ok(target) = implementation.canonicalize() {
                 check_tool_version(&target)?;
             }
@@ -178,18 +170,16 @@ fn is_elf(path: &Path) -> bool {
         && &header == b"\x7fELF"
 }
 
-/// Where the tool can be, the best place first.
+/// Use an explicit SDK exclusively. Otherwise prefer the newest installed SDK.
 ///
 /// `PATH` is the last one. An SDK has a script there that starts the tool and hides its
 /// crashes, so they would not be repeated often enough.
 fn candidates(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Vec<PathBuf> {
-    let configured = configured.map(|sdk| Path::new(sdk).join(TOOL));
+    if let Some(sdk) = configured {
+        return vec![Path::new(sdk).join(TOOL)];
+    }
     let in_path = env::split_paths(path).map(|directory| directory.join("gpioTool"));
-    configured
-        .into_iter()
-        .chain(installed(vendor))
-        .chain(in_path)
-        .collect()
+    installed(vendor).into_iter().chain(in_path).collect()
 }
 
 /// The tools of supported installed SDKs, the newest version first.
@@ -845,6 +835,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         fs::write(path.join("gpioTool"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path.join("gpioTool"), fs::Permissions::from_mode(0o755)).unwrap();
         let error = find(None, path, path.as_os_str()).unwrap_err().to_string();
         assert!(
             error.contains("gpioTool") && error.contains("BASLER_FG_SDK_DIR"),
@@ -858,18 +849,24 @@ mod tests {
         let root = vendor.path();
         let old = root.join("FramegrabberSDK5.11.9");
         let new = root.join("FramegrabberSDK5.11.10");
+        let broken = root.join("FramegrabberSDK5.12.0");
+        fs::create_dir_all(broken.join("bin/impl")).unwrap();
+        fs::write(broken.join(TOOL), b"\x7fELF").unwrap();
+        fs::set_permissions(broken.join(TOOL), fs::Permissions::from_mode(0o644)).unwrap();
         for sdk in [&old, &new] {
             fs::create_dir_all(sdk.join("bin/impl")).unwrap();
             fs::write(sdk.join(TOOL), b"\x7fELF").unwrap();
+            fs::set_permissions(sdk.join(TOOL), fs::Permissions::from_mode(0o755)).unwrap();
         }
         let bundled = root.join("pylonCXP");
         fs::create_dir_all(bundled.join("bin/impl")).unwrap();
         fs::write(bundled.join(TOOL), b"\x7fELF").unwrap();
+        fs::set_permissions(bundled.join(TOOL), fs::Permissions::from_mode(0o755)).unwrap();
         let error = find(Some(bundled.as_os_str()), root, OsStr::new("")).unwrap_err();
         assert!(error.to_string().contains("standalone"));
         let alias = root.join("current");
         symlink(&old, &alias).unwrap();
-        for sdk in [&old, &alias] {
+        for sdk in [&old, &alias, &broken] {
             let error = find(Some(sdk.as_os_str()), root, OsStr::new("")).unwrap_err();
             assert!(error.to_string().contains("5.11.10"));
         }
@@ -907,9 +904,10 @@ mod tests {
         let own = Path::new("/synthetic/sdk");
         let path = vendor.path().join("FramegrabberSDK5.11.10.100/bin");
         let all = candidates(Some(own.as_os_str()), vendor.path(), path.as_os_str());
-        assert_eq!(all[0], own.join(TOOL));
-        assert_eq!(all[1..3], tools);
-        assert_eq!(all[3..], [path.join("gpioTool")]);
+        assert_eq!(all, [own.join(TOOL)]);
+        let automatic = candidates(None, vendor.path(), path.as_os_str());
+        assert_eq!(automatic[..2], tools);
+        assert_eq!(automatic[2..], [path.join("gpioTool")]);
 
         let libraries = library_path(&tools[0]).unwrap();
         let sdk = vendor.path().join("FramegrabberSDK5.11.10.100");
