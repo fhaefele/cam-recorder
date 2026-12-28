@@ -1,0 +1,97 @@
+# Record a session
+
+Use the [installation with camera support](../README.md) and a
+[session file](configuration.md) for this setup. The examples call it
+`session.toml`. Check the recording directory and the number of frames to keep
+before and after each trigger.
+
+## Identify the cameras and check the session
+
+Let other recordings and searches finish. Close any vendor tool using the
+frame grabber. Even `list` and `check` open the board, stop pulses and reset
+output routes. This can change a very short exposure. Make sure connected
+equipment can tolerate these changes before you start.
+
+```sh
+cam-recorder list --verbose
+```
+
+Match the board and camera IDs to the session. Camera numbers in the list
+refer to CXP connectors. If the command fails, treat any inventory it prints
+as diagnostic information only.
+
+```sh
+cam-recorder check --config session.toml
+```
+
+Look for **READY**. If the check refuses the session, correct the reported
+settings, hardware mismatch, memory shortage, disk space or directory access,
+then repeat the check. Add `--verbose` to see individual comparisons.
+The maximum frame rate may be an estimate. Startup also checks the applied
+settings, front GPIO and, when enabled, the keyboard.
+
+**Physical behavior remains unverified by these checks.** Confirm wiring,
+pulse timing and output levels on your setup. The recorder requires a high
+reference on Front GPI1 for acknowledgement, even for keyboard requests.
+
+## Start and request a recording
+
+```sh
+cam-recorder record --config session.toml
+```
+
+Note the **Run directory** and check the displayed trigger inputs. Wait for
+**Ready for a Recording Trigger** before starting the experiment.
+
+An internal **Frame Trigger** requests an exposure. The board can also send
+it to Front GPO0. A **Recording Trigger** requests the configured window of
+frames from all cameras.
+
+- By default, press **Ctrl+R** in the recorder's foreground terminal.
+  It must support the Kitty keyboard protocol.
+- With `recording.front_gpio_enabled`, use the configured edge on Front GPI0.
+  Start at the inactive level and allow for the configured debounce interval.
+  An already active input at startup makes no request.
+- With both inputs disabled, no recording can be requested.
+
+Look for **Recording Trigger accepted**. That is when the recorder requests
+an acknowledgement pulse on Front GPO1. Check the final result separately.
+A declined trigger saves nothing. Read the reason and wait for readiness or
+correct the fault. A new request selects a different window of frames.
+
+## Watch Live
+
+When preview is enabled, open the **Preview** URL printed by `record`.
+For remote viewing, run the displayed SSH forwarding command on your viewing
+computer first and keep it open. Use **Grid** to see all cameras and **Focus**
+to check detail. Live can skip updates or stop while recording continues.
+Check the recording result for evidence of frame loss.
+
+## Recover or stop
+
+With `recording.auto_recovery` enabled, a recoverable acquisition fault pauses
+new requests. Pending writes can continue. The recorder checks for safe
+outputs before restarting acquisition and collecting a fresh pre-trigger
+window. Wait for readiness again. Recovery cannot restore missing frames.
+
+Press **Ctrl+C** once to cancel recovery or finish the session. Let the recorder
+finish accepted recordings and wait for the summary. During the final save,
+another Ctrl+C asks for confirmation. Confirming abandons unfinished recordings
+and fails the command.
+
+**If outputs may still be on**, treat the Frame Trigger on Front GPO0 and the
+acknowledgement on Front GPO1 as potentially active. Switch off what they
+control. Let any active recorder or search finish, resolve the fault and run
+`cam-recorder list` until it succeeds without the warning. Check the session
+again before recording.
+
+## Find and verify the data
+
+Look under `recording.directory`. A relative path starts at the session file's
+directory. The run directory holds `runtime.jsonl`, `effective-session.toml`
+and the recording files. A routine stop can remove an unused run directory.
+
+Compare the **accepted** and **saved valid** counts in the summary. Keep
+`.incomplete.h5` files. Run `cam-recorder inspect` with the run directory or
+a recording path. A complete file can still contain an invalid recording.
+See [recordings](recordings.md) for how to interpret the report.
