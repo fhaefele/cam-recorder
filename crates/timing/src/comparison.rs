@@ -118,37 +118,55 @@ impl GroupTimes {
 
     /// Whether a reading that found that many pulses had to count the pulse of this group. Every
     /// group before needed a pulse of its own too.
-    fn contradicts(&self, pulses: u64, began: HostNanos) -> Option<Contradiction> {
+    fn contradicts(&self, reading: EarlierReading) -> Option<Contradiction> {
         let group = self.group;
+        let pulses = reading.pulses;
         // The counter shows the first pulse late, maybe only after its frames have ended.
-        let is_missing = group > 0 && pulses <= group && self.shown_ns <= self.at_least_ns(began);
-        is_missing.then_some(Contradiction::FewerPulsesThanGroups { group, pulses })
+        if group == 0 || pulses > group {
+            return None;
+        }
+        let here = self.at_least_ns(reading.began);
+        let earliest = reading.not_before_ns.map_or(here, |ns| here.max(ns));
+        (self.shown_ns <= earliest)
+            .then_some(Contradiction::FewerPulsesThanGroups { group, pulses })
     }
 }
 
-/// Readings that groups which are passed on later may contradict. Each has the number of pulses
-/// and a time before it.
+/// A reading that groups passed on later may contradict.
+#[derive(Clone, Copy, Debug)]
+struct EarlierReading {
+    pulses: u64,
+    began: HostNanos,
+    /// Earliest time on the shared transfer clock, if any group has placed the reading on it.
+    not_before_ns: Option<i128>,
+}
+
 #[derive(Debug, Default)]
-struct EarlierReadings(VecDeque<(u64, HostNanos)>);
+struct EarlierReadings(VecDeque<EarlierReading>);
 
 impl EarlierReadings {
     /// Fails if there is no room. Without this reading a contradiction could be missed.
-    fn add(&mut self, pulses: u64, began: HostNanos) -> Result<(), PulseCountError> {
-        // The later one of two with the same count says more.
-        self.0.pop_back_if(|(before, _)| *before == pulses);
+    fn add(&mut self, mut reading: EarlierReading) -> Result<EarlierReading, PulseCountError> {
+        // The counter was sampled in order. Even if the latest group arrived late, neither
+        // lower bound can weaken when a reading replaces one with the same or a lower count.
+        if let Some(last) = self.0.back() {
+            reading.began = reading.began.max(last.began);
+            reading.not_before_ns = reading.not_before_ns.max(last.not_before_ns);
+        }
+        self.0.pop_back_if(|before| before.pulses == reading.pulses);
         if self.0.len() == MOST_WAITING {
             return Err(PulseCountError::GroupsTooFarBehind {
                 readings: MOST_WAITING,
             });
         }
-        self.0.push_back((pulses, began));
-        Ok(())
+        self.0.push_back(reading);
+        Ok(reading)
     }
 
     /// The last reading that did not count the pulse of this group. Those before it are not
     /// needed for later groups either.
-    fn last_without(&mut self, group: u64) -> Option<(u64, HostNanos)> {
-        let misses = |&(pulses, _): &(u64, HostNanos)| pulses <= group;
+    fn last_without(&mut self, group: u64) -> Option<EarlierReading> {
+        let misses = |reading: &EarlierReading| reading.pulses <= group;
         while self.0.get(1).is_some_and(misses) {
             self.0.pop_front();
         }
@@ -157,7 +175,7 @@ impl EarlierReadings {
 
     /// Whether the last reading counted at least the pulse this group needs.
     fn counted(&self, group: u64) -> bool {
-        self.0.back().is_some_and(|&(pulses, _)| group < pulses)
+        self.0.back().is_some_and(|reading| group < reading.pulses)
     }
 }
 
@@ -273,7 +291,7 @@ impl RunningComparison {
             shown_ns: pulses.min().unwrap_or(i128::MAX),
             received,
         };
-        let fewer = reading.and_then(|(pulses, began)| times.contradicts(pulses, began));
+        let fewer = reading.and_then(|reading| times.contradicts(reading));
         // Even after a restart the old count had to include pulses already shown at the
         // time of the reading. Only the pulses it actually counted still follow the old rate.
         if self.counter_lost && !self.readings.counted(group) {
@@ -301,9 +319,19 @@ impl RunningComparison {
         began: HostNanos,
         ended: HostNanos,
     ) -> Result<(), PulseCountError> {
-        self.readings.add(pulses, began)?;
+        // A slow delivery weakens the bound from that group alone. Keep what earlier
+        // transfers say about this reading too, without assuming that pulses continued.
+        let times = self
+            .groups
+            .iter()
+            .map(|group| group.times.at_least_ns(began));
+        let reading = self.readings.add(EarlierReading {
+            pulses,
+            began,
+            not_before_ns: times.max(),
+        })?;
         let mut groups = self.groups.iter().rev();
-        let fewer = groups.find_map(|group| group.times.contradicts(pulses, began));
+        let fewer = groups.find_map(|group| group.times.contradicts(reading));
         self.contradict(fewer);
         self.has_ended |= self
             .shown
