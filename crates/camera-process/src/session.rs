@@ -27,7 +27,7 @@ use crate::{
     link_errors::{self, AllCounts, LinkErrorCounts},
     outbox::Outbox,
     outputs::{NotOn, Output, Outputs},
-    slots::Slots,
+    slots::{Handover, Slots},
 };
 
 /// How long the last messages may take to reach the system after an alarm.
@@ -72,12 +72,12 @@ fn release_result<const N: usize>(
 #[derive(Debug)]
 pub enum Work {
     Open(OpenRequest),
-    Start(u64, StartCapture),
+    Start(u64, StartCapture, Option<Handover>),
     /// A start that arrived while a stop was pending must still be refused
     /// when the main thread gets to it.
     StartDuringStop(u64),
     Stop(u64, StopCapture),
-    ReturnPool,
+    ReturnPool(Option<Handover>),
     Close,
     /// The alarm was raised.
     End,
@@ -186,11 +186,11 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 if is_stopping {
                     Work::StartDuringStop(id)
                 } else {
-                    Work::Start(id, request)
+                    Work::Start(id, request, shared.slots.handover())
                 }
             }
             Ok(Some(ToCameras::Stop(request))) => Work::Stop(latest, request),
-            Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
+            Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool(shared.slots.handover()),
             Ok(Some(ToCameras::Close)) => {
                 let _ = shared.acknowledgement.send(Command::End);
                 Work::Close
@@ -211,7 +211,7 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
                 continue;
             }
             Ok(Some(ToCameras::TakePool { handover })) => {
-                if shared.slots.current().is_some() {
+                if shared.slots.handover().is_some() {
                     return wrong(&"image slots arrived before the previous ones were returned");
                 }
                 match CameraPool::receive_from(socket) {
@@ -365,11 +365,13 @@ impl<D: CameraDriver> Session<D> {
         {
             let answer = match work {
                 Work::Open(request) => FromCameras::Opened(self.open(&request)),
-                Work::Start(id, request) => match self.start(id, request) {
-                    // The capture has sent the answer.
-                    Ok(()) => continue,
-                    Err(error) => FromCameras::Started(id, Err(error)),
-                },
+                Work::Start(id, request, handover) => {
+                    match self.start(id, request, handover.as_ref()) {
+                        // The capture has sent the answer.
+                        Ok(()) => continue,
+                        Err(error) => FromCameras::Started(id, Err(error)),
+                    }
+                }
                 Work::StartDuringStop(id) => FromCameras::Started(
                     id,
                     Err(not_now(
@@ -397,9 +399,9 @@ impl<D: CameraDriver> Session<D> {
                         _ => continue,
                     }
                 }
-                Work::ReturnPool => FromCameras::PoolReturned {
-                    handover: self.shared.slots.handover(),
-                    result: self.return_pool(),
+                Work::ReturnPool(handover) => FromCameras::PoolReturned {
+                    result: self.return_pool(handover.as_ref()),
+                    handover: handover.map(|pool| pool.number),
                 },
                 Work::Close | Work::End => break,
             };
@@ -472,7 +474,12 @@ impl<D: CameraDriver> Session<D> {
         }
     }
 
-    fn start(&mut self, id: u64, request: StartCapture) -> Result<(), CameraError> {
+    fn start(
+        &mut self,
+        id: u64,
+        request: StartCapture,
+        handover: Option<&Handover>,
+    ) -> Result<(), CameraError> {
         let shared = Arc::clone(&self.shared);
         let open = self.opened()?;
         match open.acquisition {
@@ -484,9 +491,8 @@ impl<D: CameraDriver> Session<D> {
                 ));
             }
         }
-        let pool = shared
-            .slots
-            .current()
+        let pool = handover
+            .and_then(|pool| shared.slots.current(pool))
             .ok_or_else(|| not_now("the recorder sent no image slots"))?;
         if open.layout.as_ref() != Some(pool.layout()) {
             return Err(CameraError::failed(
@@ -568,7 +574,7 @@ impl<D: CameraDriver> Session<D> {
         ))
     }
 
-    fn return_pool(&mut self) -> Result<(), CameraError> {
+    fn return_pool(&self, handover: Option<&Handover>) -> Result<(), CameraError> {
         if let State::Open(Open {
             acquisition: Acquisition::Captured(_),
             ..
@@ -576,7 +582,13 @@ impl<D: CameraDriver> Session<D> {
         {
             return Err(not_now("a capture is running"));
         }
-        self.shared.slots.give_back();
+        if let Some(pool) = handover
+            && !self.shared.slots.give_back(pool)
+        {
+            return Err(not_now(
+                "the image slots changed before they could be returned",
+            ));
+        }
         Ok(())
     }
 
