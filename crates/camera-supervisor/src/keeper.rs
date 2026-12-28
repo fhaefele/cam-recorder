@@ -44,7 +44,7 @@ use rustix::{
 
 use crate::{
     BOARD_SETTLES, CameraProgram, Limits, check_access,
-    child::{ReadUntil, Stuck, separate},
+    child::{ReadUntil, separate},
     clean_up,
 };
 
@@ -364,10 +364,7 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
         if orphan && needs_cleanup(&barrier) && check_access(&device, &path).is_ok() {
             // Never recurse into another keeper. No acquisition is possible
             // in cleanup. A stuck cleanup still owns the locked device.
-            let (end, stuck) = clean_up::run(&program, &Limits::default(), &device, &path, None);
-            if let Some(Stuck::Running(child)) = stuck {
-                child.reap();
-            }
+            let end = clean_up::run_to_end(&program, &Limits::default(), &device, &path, None);
             if !end.is_complete() {
                 settles = Instant::now() + BOARD_SETTLES;
             }

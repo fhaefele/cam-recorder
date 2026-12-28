@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -9,7 +9,7 @@ use std::{
 use cam_recorder_camera_protocol::{FromCameras, ReleaseReport, Role};
 
 use crate::{
-    CameraProgram, Exit, Keeper, LaunchId, Limits, Output, StartError,
+    BOARD_SETTLES, CameraProgram, Exit, Keeper, LaunchId, Limits, Output, StartError, check_access,
     child::{Child, Stuck},
 };
 
@@ -55,7 +55,17 @@ impl CleanUpEnd {
 
 /// A cleanup process and the thread that waits for it.
 #[derive(Debug)]
-pub struct CleanUp(JoinHandle<(CleanUpEnd, Option<Stuck>)>);
+pub struct CleanUp {
+    worker: JoinHandle<()>,
+    // Keep Supervisor shareable. Only wait consumes this receiver.
+    result: Mutex<mpsc::Receiver<Progress>>,
+}
+
+#[derive(Debug)]
+enum Progress {
+    Finished(CleanUpEnd, Option<Stuck>),
+    WaitingForSpawn(CleanUpEnd),
+}
 
 impl CleanUp {
     /// Returns at once.
@@ -69,26 +79,97 @@ impl CleanUp {
     ) -> Result<Self, Box<CleanUpEnd>> {
         let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let path = path.to_owned();
-        let thread = thread::Builder::new().name("camera cleanup".to_owned());
-        thread
+        let (send, receive) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("camera cleanup".to_owned())
             .spawn(move || {
                 let (mut end, stuck) = run(&program, &limits, &device, &path, keeper.as_deref());
                 end.launch = launch;
-                (end, stuck)
+                if let Some(Stuck::Starting(spawn)) = stuck {
+                    // Report the failure immediately. Even a successful late attempt
+                    // cannot authorize recovery or replace this launch's error.
+                    let _ = send.send(Progress::WaitingForSpawn(end));
+                    retry_after_spawn(spawn, &program, &limits, &device, &path, keeper.as_deref());
+                    thread::sleep(BOARD_SETTLES);
+                } else {
+                    let _ = send.send(Progress::Finished(end, stuck));
+                }
             })
-            .map(Self)
             .map_err(|error| {
                 Box::new(CleanUpEnd::failed(format!(
                     "cannot start a thread: {error}"
                 )))
-            })
+            })?;
+        Ok(Self {
+            worker,
+            result: Mutex::new(receive),
+        })
     }
 
-    /// Waits for the end. A process that could not be ended is returned as well.
+    /// The recorder never joins a worker waiting for a stalled launch.
     pub fn wait(self) -> (CleanUpEnd, Option<Stuck>) {
-        self.0
+        let result = self.result.into_inner().unwrap().recv();
+        if let Ok(Progress::WaitingForSpawn(end)) = result {
+            return (end, Some(Stuck::Starting(self.worker)));
+        }
+        // A normal cleanup relinquishes its copies of the keeper and device
+        // before the supervisor proceeds. Propagate a worker panic as before.
+        self.worker
             .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let Ok(Progress::Finished(end, stuck)) = result else {
+            unreachable!("cleanup ended without reporting its result")
+        };
+        (end, stuck)
+    }
+}
+
+/// For a detached waiter or the orphan keeper only. Either owns the locked
+/// device until the last cleanup helper has really exited.
+pub(super) fn run_to_end(
+    program: &CameraProgram,
+    limits: &Limits,
+    device: &Arc<File>,
+    path: &Path,
+    keeper: Option<&Keeper>,
+) -> CleanUpEnd {
+    let (end, stuck) = run(program, limits, device, path, keeper);
+    match stuck {
+        Some(Stuck::Running(child)) => child.reap(),
+        Some(Stuck::Starting(spawn)) => {
+            retry_after_spawn(spawn, program, limits, device, path, keeper)
+        }
+        None => (),
+    }
+    end
+}
+
+fn retry_after_spawn(
+    spawn: JoinHandle<()>,
+    program: &CameraProgram,
+    limits: &Limits,
+    device: &Arc<File>,
+    path: &Path,
+    keeper: Option<&Keeper>,
+) {
+    // The spawn worker kills and reaps any late, ungreeted helper. Only
+    // afterwards can another helper open the same board. Try exactly once.
+    if spawn.join().is_err() || check_access(device, path).is_err() {
+        if let Some(keeper) = keeper {
+            keeper.retired(false);
+        }
+        return;
+    }
+    let (_, stuck) = run(program, limits, device, path, keeper);
+    match stuck {
+        Some(Stuck::Starting(worker)) => {
+            let _ = worker.join();
+        }
+        Some(Stuck::Running(child)) => child.reap(),
+        None => return,
+    }
+    if let Some(keeper) = keeper {
+        keeper.retired(false);
     }
 }
 
@@ -118,7 +199,7 @@ pub(super) fn run(
     // Even the keeper itself must repeat this check after a slow exec.
     // The path can now point at another file, or another user may have
     // opened the board independently of our lock.
-    if let Err(error) = crate::check_access(device, path) {
+    if let Err(error) = check_access(device, path) {
         let exit = child.kill(limits.kill);
         return (
             CleanUpEnd::failed(error.to_string()),
