@@ -1241,25 +1241,45 @@ fn a_forward_number_gap_accounts_for_the_missing_image() {
 }
 
 #[test]
-fn a_numbered_drop_consumes_a_delivery_without_an_observation() {
-    for (observed, state) in [(900, Doubtful), (899, Valid)] {
+fn a_drop_consumes_a_delivery_without_an_observation() {
+    for (number, observed, last, fault, state) in [
+        (Some(650), 900, 899, false, Doubtful),
+        (Some(650), 899, 899, false, Valid),
+        (None, 900, 898, false, Doubtful),
+        (None, 899, 898, false, Valid),
+        (None, 900, 898, true, Doubtful),
+        (None, 899, 898, true, Valid),
+    ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
         run.event("integrity-fault", corroborated(41));
+        if fault {
+            run.event(
+                "integrity-fault",
+                json!({"kind":"failed-observation","reason":"unseen loss",
+                "camera_id":"SYN-C","previous_frame_id":last,"frame_id":null,
+                "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"dropped",
+                "error_code":null,"error_description":null}),
+            );
+        }
         run.event(
             "frame-loss",
-            json!({"phase":"observed","camera_id":"SYN-C","frame_id":650,
+            json!({"phase":"observed","camera_id":"SYN-C","frame_id":number,
             "timestamp_ns":null,"status":"dropped","source":"framegrabber_sdk",
             "error_code":null,"error_description":null}),
         );
         skipped(&mut run, "SYN-C", 1);
         let stopped = run.stop_acquisition();
-        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 899});
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": last});
         stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
         stopped["observed_counts"]["SYN-C"] = json!(observed);
         stopped["observation_losses"] = json!(1);
         run.shut_down();
-        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{number:?} {observed} {fault}"
+        );
     }
 }
 
