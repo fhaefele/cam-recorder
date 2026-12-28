@@ -40,10 +40,14 @@ flags=(
 suffix=
 if [[ $target == x86_64-unknown-linux-musl ]]; then
     # HDF5 also puts its source paths in error messages and debug information.
-    export CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-musl-gcc}
     flags=("--remap-path-prefix=$HOME=/build" "${flags[@]}")
+    # cc splits CFLAGS and cmake-rs joins them again. Keep the maps separate
+    # until both have finished preparing the compiler's arguments.
     cflags=("${flags[@]/--remap-path-prefix=/-ffile-prefix-map=}")
-    export CFLAGS_x86_64_unknown_linux_musl="${CFLAGS_x86_64_unknown_linux_musl:-} ${cflags[*]}"
+    CAM_RECORDER_PREFIX_MAPS=$(IFS=$'\x1f' && printf %s "${cflags[*]}")
+    export CAM_RECORDER_PREFIX_MAPS
+    export CAM_RECORDER_CC=${CC_x86_64_unknown_linux_musl:-musl-gcc}
+    export CC_x86_64_unknown_linux_musl="$PWD/scripts/archive-cc.sh"
     export CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_musl="$PWD/scripts/archive.cmake"
 fi
 if [[ $target == *-windows-* ]]; then
