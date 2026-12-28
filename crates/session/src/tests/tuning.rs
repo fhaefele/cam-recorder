@@ -244,32 +244,35 @@ fn a_tuning_drain_waits_for_a_writer_from_before_recovery() {
 
 #[test]
 fn initial_arming_is_the_same_with_and_without_the_settings_controller() {
-    for tuning in [vec![], vec![(900, Unlock)]] {
-        let done = play(&Story {
-            front: true,
-            report_every_us: 650_000,
-            requests_ms: vec![55, 400],
-            tuning,
-            ..Story::default()
-        });
-        assert_eq!(done.outcome.problem, None, "{}", done.log());
-        assert_eq!(rejected(&done), [RejectionReason::NotArmed]);
-        assert_eq!(done.outcome.summary.saved_valid, 1);
-        order(
-            &done,
-            &[
-                "request",
-                "request",
-                "integrity-counters",
-                "writer-complete",
-            ],
-        );
-        assert_eq!(
-            done.report.outcome(),
-            Outcome::Complete,
-            "{}",
-            done.report.text()
-        );
+    for busy_ms in [0, 500] {
+        for tuning in [vec![], vec![(900, Unlock)]] {
+            let done = play(&Story {
+                front: true,
+                busy_ms,
+                report_every_us: 650_000,
+                requests_ms: vec![55, 400],
+                tuning,
+                ..Story::default()
+            });
+            assert_eq!(done.outcome.problem, None, "{}", done.log());
+            assert_eq!(rejected(&done), [RejectionReason::NotArmed]);
+            assert_eq!(done.outcome.summary.saved_valid, 1);
+            order(
+                &done,
+                &[
+                    "request",
+                    "request",
+                    "integrity-counters",
+                    "writer-complete",
+                ],
+            );
+            assert_eq!(
+                done.report.outcome(),
+                Outcome::Complete,
+                "{}",
+                done.report.text()
+            );
+        }
     }
 }
 
