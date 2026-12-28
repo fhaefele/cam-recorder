@@ -285,6 +285,12 @@ const STALLED_SYSTEM: &str = r#"
             if (!strcmp(name, "/memory.max") || !strcmp(name, "/memory.high"))
                 return openat(AT_FDCWD, getenv("UNLIMITED"), flags, 0666);
         }
+        if (is_stalled("memory after survey") && !strcmp(path, "/proc/meminfo")) {
+            char thread[16] = "";
+            prctl(PR_GET_NAME, thread);
+            if (!strcmp(thread, "check-output"))
+                return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
+        }
         if (is_stalled("small memory") && !strcmp(path, "/proc/meminfo"))
             return openat(AT_FDCWD, getenv("WAITING"), flags, 0666);
         if (is_stalled("session file") && name && !strcmp(name, "/session.toml")) stall();

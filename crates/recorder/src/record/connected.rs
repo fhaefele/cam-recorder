@@ -757,6 +757,7 @@ fn prepare(
         log.notice(warning);
     }
     let active_pool = ActivePool::from(&pool);
+    controls.check()?;
     process.hand_over(pool).map_err(hardware)?;
     let startup::Saved {
         run,

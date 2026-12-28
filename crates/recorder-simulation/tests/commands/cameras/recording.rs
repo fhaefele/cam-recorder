@@ -1451,6 +1451,23 @@ fn the_exact_rate_after_opening_can_refuse_a_different_region() {
 }
 
 #[test]
+fn memory_lost_during_the_survey_prevents_camera_configuration() {
+    let rig = Rig::recording();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "MemAvailable: 8192 kB
+",
+    )
+    .unwrap();
+    let child = rig.with_stall(start("", &rig.session), "memory after survey");
+    let last = rig.finish(child, 1);
+    let reason = last["message"].as_str().unwrap();
+    assert!(reason.contains("exceeds available memory"), "{reason}");
+    assert!(rig.board().closed && !rig.board().has_begun(Step::Open));
+    assert!(!rig.session.directory.path().join("recordings").exists());
+}
+
+#[test]
 fn memory_and_disk_shortages_both_refuse_the_session_before_opening() {
     let rig = Rig::new();
     rig.session

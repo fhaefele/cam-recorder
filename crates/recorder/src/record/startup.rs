@@ -28,6 +28,12 @@ impl Space {
     /// No filesystem probe or change to camera settings happens here.
     pub fn reserve_early(loaded: &LoadedSession) -> Result<Option<ImagePool>> {
         let settings = loaded.session.settings();
+        // Preview accounts for the process address limit separately from
+        // physical memory. Under a limit, keep that check before mapping a
+        // pool so the same address range is never charged twice.
+        if !matches!(cam_recorder_budget::address_space(), Ok(None)) {
+            return Ok(None);
+        }
         let counts = crate::check::requested_buffers(settings);
         let budget = Budget::new(settings, &counts).map_err(resources)?;
         let memory = Available::measure_memory(&ThisMachine).map_err(resources)?;
