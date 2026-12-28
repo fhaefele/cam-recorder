@@ -1049,7 +1049,12 @@ fn a_missing_settings_module_tells_the_viewer_to_reload() {
     use crate::simulation::settings;
     use cam_recorder_preview::{Preview, Services};
 
-    let settings = settings(&[(1, 64, 64, 0)], PixelFormat::Mono8, 200, "port = 0");
+    let settings = settings(
+        &[(1, 64, 64, 0), (2, 64, 64, 0)],
+        PixelFormat::Mono8,
+        200,
+        "port = 0",
+    );
     let services = Services::default().presentation(|_, _, _, _| false);
     let started = Preview::start_with(&settings, "/run".as_ref(), services)
         .ok()
