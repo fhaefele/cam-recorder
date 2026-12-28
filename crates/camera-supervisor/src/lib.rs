@@ -916,6 +916,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_stalled_cleanup_spawn_gets_one_late_greeting() {
+        use cam_recorder_camera_protocol::{Hello, ReleaseReport, encode};
+
+        // Even a successful late attempt must not turn a timeout into permission
+        // to restart. The worker's original child receives no greeting at all.
+        let mut reply = Hello::of_this_process().into_bytes().to_vec();
+        reply.extend(
+            encode(FromCameras::CleanedUp(ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }))
+            .unwrap(),
+        );
+        let answer = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(answer.path(), reply).unwrap();
+        for (cleanup, detached) in [(false, false), (true, false), (true, true)] {
+            let device = tempfile::NamedTempFile::new().unwrap();
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let gate = Arc::new(Mutex::new(()));
+            let blocked = gate.lock().unwrap();
+            let script = r#"
+                dd bs=1 count="$BYTES" >> "$TRACE" 2>/dev/null
+                if [ "$0" = clean-up ]; then exec cat "$ANSWER" >&0; fi
+            "#;
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", script].map(Into::into).into(),
+                environment: vec![
+                    ("BYTES".into(), Hello::BYTES.to_string().into()),
+                    ("TRACE".into(), trace.path().into()),
+                    ("ANSWER".into(), answer.path().into()),
+                ],
+                before_spawn: Some(Arc::clone(&gate)),
+            };
+            let limits = Limits {
+                hello: Duration::from_millis(100),
+                clean_up: Duration::from_millis(250),
+                ..Limits::default()
+            };
+            let mut supervisor = Supervisor::new(program, device.path(), limits).unwrap();
+            let launch = LaunchId::default();
+            if cleanup {
+                supervisor.begin_clean_up(Some(launch.clone()));
+            } else {
+                assert!(supervisor.start().is_err());
+            }
+            let failure = supervisor.settle().unwrap().clone();
+            assert!(failure.report.is_err());
+            assert_eq!(failure.launch, cleanup.then_some(launch));
+            assert!(supervisor.start().is_err());
+            assert_eq!(trace.as_file().metadata().unwrap().len(), 0);
+            if detached {
+                drop(supervisor);
+                assert!(matches!(
+                    device.as_file().try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                drop(blocked);
+            } else {
+                drop(blocked);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while supervisor.stuck.is_some() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                }
+                assert_eq!(supervisor.settle(), Some(&failure));
+                assert!(supervisor.recheck().is_err());
+                drop(supervisor);
+            }
+            wait_for_unlock(device.as_file());
+            let expected = if cleanup {
+                Hello::of_this_process().into_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(std::fs::read(trace.path()).unwrap(), expected);
+        }
+    }
+
     const MOCK_CLEAN_UP: Duration = Duration::from_secs(1);
 
     fn stuck_process(device: &Path, trace: &Path) -> (Supervisor, UnixStream) {
