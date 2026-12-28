@@ -16,6 +16,16 @@ use std::collections::BTreeMap;
 /// Makes all [required comparisons](super::required_comparisons) that this hardware allows.
 /// Unreadable settings fail. An unknown PCIe connection only warns, as at startup.
 pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFindings {
+    compare_for_record(settings, found, |_| {})
+}
+
+/// When the board is wrong, recording stops before the camera program can warn
+/// about slow links at startup. Show those warnings separately from the refusal.
+pub(crate) fn compare_for_record(
+    settings: &Settings,
+    found: &Inventory,
+    mut warn: impl FnMut(&str),
+) -> HardwareFindings {
     let rate_hz = settings.hardware.frame_rate_hz;
     let shape =
         |camera: &Camera| ImageShape::new(camera.settings.readout_region, settings.pixel_format);
@@ -37,7 +47,8 @@ pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFinding
             .map(|camera| camera.serial.as_str())
             .collect();
         let id = format!("{name}.hardware_id");
-        let is_found = Comparison::new(id, camera.hardware_id.as_str(), serials, second.is_none());
+        let mut is_found =
+            Comparison::new(id, camera.hardware_id.as_str(), serials, second.is_none());
         let Some(first) = first else {
             let connected = found.cameras.iter().map(|camera| camera.serial.as_str());
             let connected: Vec<_> = connected.collect();
@@ -49,12 +60,20 @@ pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFinding
             comparisons.push(is_found.refused(note));
             continue;
         };
-        comparisons.push(is_found);
         let one = OneCamera {
             name,
             camera,
             settings,
         };
+        if is_found.passed
+            && let Some(note) = one.link_warning(first)
+        {
+            if !is_board {
+                warn(&note);
+            }
+            is_found.note = Some(note);
+        }
+        comparisons.push(is_found);
         comparisons.extend(one.compare(first, found, is_board));
     }
     if is_board {
@@ -163,15 +182,12 @@ impl OneCamera<'_> {
                 Ok(()) => model,
                 Err(error) => model.refused(error),
             },
-            Comparison {
-                note: self.link_warning(found),
-                ..Comparison::new(
-                    name("board"),
-                    expected_board,
-                    interface_id(&board.model, &board.serial),
-                    is_board,
-                )
-            },
+            Comparison::new(
+                name("board"),
+                expected_board,
+                interface_id(&board.model, &board.serial),
+                is_board,
+            ),
             Comparison::new(
                 name("internal_generator"),
                 true,

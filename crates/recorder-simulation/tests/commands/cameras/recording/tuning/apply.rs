@@ -268,6 +268,32 @@ fn check_applied_recording(rig: &Rig, log: &[Value], opens: usize, outcome: &str
 }
 
 #[test]
+fn a_failed_greeting_during_apply_stops_safely_and_explains_itself_on_stderr() {
+    let rig = candidate(2.0);
+    let mut command = start("", &rig.session);
+    rig.configure(&mut command);
+    command.env("SIMULATED_NO_HELLO_AFTER_OPENS", "1");
+    let child = rig.spawn(command);
+    wait_for(&rig.session, "trigger-eligibility");
+    let _tab = apply(&rig);
+    let last = rig.finish(child, 3);
+    assert_eq!(last["code"], "hardware_unavailable", "{last}");
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Open), 1);
+    assert_eq!(board.calls(Step::StartTriggers), 1);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 0);
+    assert!(board.is_safe() && board.closed);
+    let log = rig.log();
+    assert_eq!(events(&log, "tuning-restarting").len(), 1);
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert_eq!(events(&log, "startup").len(), 1);
+    let end = one(&log, "shutdown-complete");
+    assert_eq!(end["acknowledgement_output"], "low");
+    assert_eq!(end["frame_triggers_stopped"], true);
+    rig.check_greeting_diagnostics();
+}
+
+#[test]
 fn a_different_board_with_an_unusable_rate_cannot_trigger_a_restore() {
     let mut rig = live::configured("port = 0");
     let mut changed = inventory();
@@ -279,6 +305,7 @@ fn a_different_board_with_an_unusable_rate_cannot_trigger_a_restore() {
         lanes: 1,
     };
     rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Print(50))],
         inventory: Some(changed),
         ..Script::default()
     });
@@ -309,6 +336,8 @@ fn a_different_board_with_an_unusable_rate_cannot_trigger_a_restore() {
     let end = one(&log, "shutdown-complete");
     assert_eq!(end["acknowledgement_output"], "low");
     assert_eq!(end["frame_triggers_stopped"], true);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]

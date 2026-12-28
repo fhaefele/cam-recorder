@@ -3,6 +3,7 @@
 use cam_recorder_events::{
     CameraTimings, Capacity, ConfigurationApplied, Decision, EventBody, FaultEvidence, Startup,
 };
+use cam_recorder_timing::{FrameRate, PulseRun};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,6 +28,13 @@ const BY_CAMERA: [&str; 15] = [
     "transport_counters_before",
     "unavailable",
 ];
+
+/// What a checked correspondence fault tells us about each named camera.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Corroboration<'a> {
+    pub cameras: &'a [String],
+    pub minimum_frames: u64,
+}
 
 /// What a log says about the settings of its session and the cameras in them.
 ///
@@ -248,6 +256,71 @@ impl LoggedSettings {
         self.implicit_restarts
     }
 
+    /// A long interval alone can be a delayed transfer. Require the recorder's
+    /// judgement and the corresponding observations for the known cameras and
+    /// period. Older logs have the observations only.
+    pub(crate) fn corroborated_skips<'a>(
+        &self,
+        revision: u64,
+        evidence: &'a FaultEvidence,
+        prior_frames: u64,
+    ) -> Corroboration<'a> {
+        let FaultEvidence::FrameTriggerCorrespondence(fault) = evidence else {
+            return Corroboration::default();
+        };
+        let Some(rate) = self
+            .rate(revision)
+            .and_then(|hz| FrameRate::from_hz(hz).ok())
+        else {
+            return Corroboration::default();
+        };
+        let skips = &fault.corroborated_skips;
+        let intervals = &fault.frame_intervals_ns;
+        let period = i128::from(fault.frame_period_ns);
+        if skips.is_empty()
+            || skips.len() >= intervals.len()
+            || intervals.len() > 4
+            || period == 0
+            || !self.has_the_period(revision, fault.frame_period_ns)
+            || self
+                .cameras()
+                .is_none_or(|names| !names.iter().eq(intervals.keys()))
+            || fault.frame_ids.len() != intervals.len()
+            || fault.frame_timestamps_ns.len() != intervals.len()
+        {
+            return Corroboration::default();
+        }
+        // The first delivery can be numbered zero. The excluded settling
+        // groups, earlier window and first doubtful group must all fit.
+        let Some(minimum_frames) = PulseRun::settling_groups(rate)
+            .checked_add(prior_frames)
+            .and_then(|before| before.checked_add(1))
+        else {
+            return Corroboration::default();
+        };
+        let complete = intervals.iter().all(|(name, &interval)| {
+            interval > 0
+                && matches!(fault.frame_ids.get(name), Some(Some(id)) if *id >= minimum_frames - 1)
+                && fault
+                    .frame_timestamps_ns
+                    .get(name)
+                    .is_some_and(|time| time.0 > interval as u64)
+        });
+        let long = |ns: i64| 2 * i128::from(ns) >= 3 * period;
+        let reference = intervals.values().any(|&ns| !long(ns));
+        let consistent = skips.iter().enumerate().all(|(i, camera)| {
+            !skips[..i].contains(camera) && intervals.get(camera).is_some_and(|&ns| long(ns))
+        });
+        if complete && reference && consistent {
+            Corroboration {
+                cameras: skips,
+                minimum_frames,
+            }
+        } else {
+            Corroboration::default()
+        }
+    }
+
     /// The first camera of a line that is not one of the session.
     pub(crate) fn stranger<'a>(&self, fields: &'a Map<String, Value>) -> Option<&'a str> {
         let known = self.cameras.as_ref()?;
@@ -345,7 +418,7 @@ fn cameras_of<'a>(fields: &'a Map<String, Value>, names: &mut Vec<&'a str>) {
         match (&**key, value) {
             ("resolved_configuration" | "requested_configuration", _) => {}
             ("camera_id", Value::String(name)) => names.push(name),
-            ("expected" | "observed", Value::Array(all)) => {
+            ("expected" | "observed" | "corroborated_skips", Value::Array(all)) => {
                 names.extend(all.iter().filter_map(Value::as_str));
             }
             (key, Value::Object(cameras)) if BY_CAMERA.contains(&key) => {

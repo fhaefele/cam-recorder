@@ -63,7 +63,7 @@ pub struct FrameTriggerCapabilities {
 pub struct Capabilities {
     pub pixel_formats: Vec<String>,
     /// By name, such as `exposure_us`. The maxima of `width` and `height` are
-    /// the size of the sensor.
+    /// the available image dimensions with the current binning.
     pub numeric: BTreeMap<String, NumericRange>,
     /// The switches that the camera has, such as `reverse_x`.
     pub boolean: Vec<String>,

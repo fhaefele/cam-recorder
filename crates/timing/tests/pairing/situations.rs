@@ -655,8 +655,8 @@ fn the_reason_of_a_fault_names_the_cameras() {
     let reason = |cameras| fault(&Rig::at(200.0, cameras)).reason(&names);
     assert_eq!(
         reason(vec![steady(), skipping()]),
-        "imaWorx deliveries span different Frame Triggers: \
-         frames of right came too late for their group"
+        "imaWorx cannot verify Frame Trigger correspondence: \
+         frame times exceeded the tolerance for right"
     );
     assert_eq!(
         reason(vec![skipping(), skipping()]),
@@ -2785,6 +2785,26 @@ fn a_long_delay_does_not_blame_the_camera_that_skipped_nothing() {
     );
     assert_eq!(fault.groups[0].frames[1].interval_ns, Some(10 * MS));
     assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
+}
+
+/// A camera can deliver every image one period later than expected. Before
+/// the final counts this looks just like skipping the first late pulse.
+#[test]
+fn a_sustained_transfer_delay_does_not_prove_a_skipped_pulse() {
+    let delayed = Camera::steady(30).delayed(20, [5 * MS; 10]);
+    let rig = Rig::at(200.0, vec![Camera::steady(30), delayed]);
+    let late = fault(&rig);
+    let skip = Camera::steady(30).skipping(&[20]);
+    let missed = fault(&Rig::at(200.0, vec![Camera::steady(30), skip]));
+    assert!((0..30).all(|group| !rig.is_torn(group)));
+    assert_eq!(late.groups, missed.groups);
+    assert_eq!(late.cause, different(&[1]));
+    let reason = late.reason(&["left", "right"]);
+    assert!(
+        reason.contains("cannot verify Frame Trigger correspondence"),
+        "{reason}"
+    );
+    assert!(reason.contains("right"), "{reason}");
 }
 
 /// The same relative timestamps are possible when the right camera skipped

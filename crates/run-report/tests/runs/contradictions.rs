@@ -1,7 +1,9 @@
 //! Facts that a session tells in more than one place, and not the same.
 
 use crate::{
-    doubts::{correspondence, handed_over, read_counters, skipped, timing, transport},
+    doubts::{
+        correspondence, corroborated, handed_over, read_counters, skipped, timing, transport,
+    },
     run::*,
 };
 use cam_recorder_run_report::{Outcome, RequestState, RequestState::*, RunReport};
@@ -478,31 +480,35 @@ fn a_fault_tells_every_counter_that_rose() {
     }
 }
 
-/// Only one skip is located, whatever the words are.
+/// The pairing monitor stops at its first fault. Later reports can
+/// repeat its evidence but cannot establish a second location.
 #[test]
 fn a_fault_in_other_words_is_the_same_fault() {
-    let with = |change: &dyn Fn(&mut Value)| {
+    let with = |missing, change: &dyn Fn(&mut Value)| {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        run.event("integrity-fault", correspondence(41));
-        let mut again = correspondence(41);
+        run.event("integrity-fault", corroborated(41));
+        let mut again = corroborated(41);
         change(&mut again);
         run.event("integrity-fault", again);
-        skipped(&mut run, "SYN-C", 2);
+        skipped(&mut run, "SYN-C", missing);
         run.stop();
         states(&run.report())[0].1
     };
-    assert_eq!(with(&|again| *again = correspondence(42)), Valid);
-    assert_eq!(with(&|_| {}), Doubtful);
+    assert_eq!(with(1, &|_| {}), Valid);
+    assert_eq!(with(2, &|_| {}), Doubtful);
+    for missing in [1, 2] {
+        assert_eq!(with(missing, &|again| *again = corroborated(42)), Doubtful);
+    }
     assert_eq!(
-        with(&|again| again["reason"] = json!("SYN-C was late")),
-        Doubtful
+        with(1, &|again| again["reason"] = json!("SYN-C was late")),
+        Valid
     );
     for (key, value) in [
         ("frame_ids", json!(42)),
         ("frame_timestamps_ns", json!(999_000_000)),
     ] {
-        let state = with(&|again| again[key]["SYN-C"] = value.clone());
+        let state = with(1, &|again| again[key]["SYN-C"] = value.clone());
         assert_eq!(state, Doubtful, "{key}");
     }
 }
@@ -512,7 +518,7 @@ fn a_fault_in_other_words_is_the_same_fault() {
 fn a_repeated_fault_can_have_other_words() {
     let mut run = Run::start();
     run.record("one", End::Valid);
-    run.event("integrity-fault", correspondence(41));
+    run.event("integrity-fault", corroborated(41));
     skipped(&mut run, "SYN-C", 1);
     run.stop();
     assert_eq!(states(&run.report()), [("one", Valid)]);
@@ -766,7 +772,7 @@ fn the_period_of_a_fault_is_that_of_the_applied_rate() {
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        let mut fault = correspondence(41);
+        let mut fault = corroborated(41);
         fault["frame_period_ns"] = json!(period);
         run.event("integrity-fault", fault);
         skipped(&mut run, if is_same { "SYN-C" } else { "SYN-A" }, 1);

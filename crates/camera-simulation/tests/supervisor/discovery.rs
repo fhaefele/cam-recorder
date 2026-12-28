@@ -153,6 +153,9 @@ fn a_search_that_contradicts_itself_is_no_answer() {
         let mut supervisor = bench.supervisor(shell(&script, &answer), long_limits());
         let result = supervisor.discover().found;
         assert_eq!(result.is_ok(), is_answer, "{result:?}");
+        if !is_answer {
+            assert!(matches!(result, Err(DiscoverError::NoAnswer(_))));
+        }
         assert_eq!(supervisor.settle().is_some(), !is_answer);
     }
 }
@@ -181,7 +184,47 @@ fn a_search_killed_during_the_greeting_is_followed_by_a_cleanup() {
     let mut supervisor = bench.supervisor(program, limits);
     let error = supervisor.discover().found.unwrap_err();
     assert!(matches!(error, DiscoverError::Start(_)), "{error}");
+    assert!(error.to_string().contains("cam-recorder list"), "{error}");
     assert_cleaned_up(&bench, &mut supervisor);
+}
+
+#[test]
+fn a_search_killed_after_its_answer_keeps_the_inventory_and_the_output_warning() {
+    let bench = Bench::new();
+    let answer = bench.path("answer");
+    let discovery = Discovery {
+        found: Ok(inventory()),
+        released: Some(ReleaseReport {
+            triggers_stopped: Ok(()),
+            acknowledgement_low: Err(CameraError::failed("still high")),
+            released: Ok(()),
+        }),
+    };
+    let mut bytes = Hello::of_this_process().into_bytes().to_vec();
+    bytes.extend(encode(FromCameras::Found(discovery)).unwrap());
+    std::fs::write(&answer, bytes).unwrap();
+    let script = "[ $1 = discover ] || exit 1; cat \"$0\" >&0; exec sleep 1000";
+    let limits = Limits {
+        discover: Duration::from_millis(700),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(shell(script, &answer), limits);
+    let error = supervisor.discover().found.unwrap_err();
+    let DiscoverError::Incomplete {
+        inventory: shown,
+        reason,
+        release_failure_only: false,
+    } = error
+    else {
+        panic!("expected display-only inventory: {error}");
+    };
+    assert_eq!(*shown, inventory());
+    assert!(
+        reason.contains("still high") && reason.contains("did not end in time"),
+        "{reason}"
+    );
+    assert!(!supervisor.settle().unwrap().outputs_are_safe());
+    assert!(supervisor.recheck().is_err());
 }
 
 /// The errors of the vendor's library often say less than the lines that it prints.
@@ -278,6 +321,7 @@ fn a_search_that_fails_to_release_the_board_keeps_inventory_for_display_only() {
         let DiscoverError::Incomplete {
             inventory: shown,
             reason: diagnostic,
+            release_failure_only: true,
         } = error
         else {
             panic!("expected display-only inventory");

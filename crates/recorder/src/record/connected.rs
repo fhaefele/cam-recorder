@@ -12,7 +12,7 @@ use super::{
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
     cameras::ENDING_SEARCH,
-    check::compare,
+    check::compare_for_record,
     hardware::{problem, unknown_outputs},
 };
 use cam_recorder_camera_protocol::{ExitReason, Inventory, OpenRequest, Opened};
@@ -100,6 +100,7 @@ fn search(
     controls: &Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<(Supervisor, Preflight)> {
+    let verbose = status.is_verbose();
     let search = Step::start("camera-search", move || {
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
@@ -108,7 +109,7 @@ fn search(
             )
         })?;
         let mut output = String::new();
-        let searched = ConnectedCameras::discover(&mut supervisor, &mut output);
+        let searched = ConnectedCameras::discover(&mut supervisor, &mut output, verbose);
         Ok((supervisor, searched, output))
     })
     .map_err(resources)?;
@@ -141,7 +142,9 @@ fn search(
     }
     let inventory = found?;
     controls.check()?;
-    let findings = compare(loaded.session.settings(), &inventory);
+    let findings = compare_for_record(loaded.session.settings(), &inventory, |note| {
+        status.warning(note);
+    });
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
     Ok((supervisor, Preflight { space, inventory }))
@@ -188,7 +191,7 @@ pub(crate) fn record(
         Err(mut error) => {
             let mut warning = None;
             if let Some(end) = supervisor.settle() {
-                log.status.camera_output(&end.output.text, true);
+                log.cleanup_output(&end.output, true);
                 warning = problem(end);
                 if let Some(reason) = &end.exit_error {
                     startup_hardware_failure(&mut error, reason);
@@ -412,7 +415,10 @@ fn capture(
     outputs: &mut Outputs,
 ) -> Result<Report> {
     controls.check()?;
-    let mut process = supervisor.start().map_err(hardware)?;
+    let mut process = supervisor
+        .start()
+        .inspect_err(|error| log.launch_failed(error))
+        .map_err(hardware)?;
     controls.check()?;
     let request = OpenRequest::from(loaded.session.settings());
     let budget = RecoveryBudget::new(MonotonicNanos::now().0);
@@ -435,6 +441,7 @@ fn capture(
                 interrupted_end(&mut error, &end, true);
                 end
             } else {
+                log.opening_failed();
                 process.finish()
             };
             *outputs = end.outputs;
@@ -466,6 +473,9 @@ fn capture(
     } = match ready {
         Ok(ready) => ready,
         Err(mut error) => {
+            if error.problem != RecordProblem::Interrupted {
+                log.opening_failed();
+            }
             let end = process.finish();
             *outputs = end.outputs;
             interrupted_end(&mut error, &end, false);

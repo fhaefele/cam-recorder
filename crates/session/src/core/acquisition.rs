@@ -677,6 +677,13 @@ impl Core {
         }
         found.extend(observed.faults.into_iter().map(Found::applied));
         self.found_with_losses(found, losses);
+        if let Some(growth) = self.capture.deliveries.new_receipt_lag() {
+            self.acquisition_notice(format!(
+                "The recorder is falling behind image transfers. The delay grew by at least \
+                 {growth:?}. If this continues, driver buffers may fill and images may be lost. \
+                 Check system load and the frame rate."
+            ));
+        }
     }
 
     fn pulses(&mut self, reading: &RawPulses) {
