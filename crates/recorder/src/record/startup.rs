@@ -518,11 +518,14 @@ fn opening_events(
     Ok((route, events))
 }
 
-/// For each recording that is written. All together leave half of the processors to the
-/// threads that receive images, and more than eight hardly make a disk faster.
+/// A single writer uses at most six compression or verification helpers to
+/// limit competition with image delivery. Concurrent writers keep their
+/// shared budget of eight. In either case reserve half the processors for
+/// other work, subject to the minimum of one helper per writer.
 fn writer_threads(processors: usize, writers: u64) -> NonZeroUsize {
     let writers = usize::try_from(writers).unwrap_or(usize::MAX).max(1);
-    NonZeroUsize::new((processors / 2).min(8) / writers).unwrap_or(NonZeroUsize::MIN)
+    let budget = if writers == 1 { 6 } else { 8 };
+    NonZeroUsize::new((processors / 2).min(budget) / writers).unwrap_or(NonZeroUsize::MIN)
 }
 
 fn configuration(applied: &AppliedSession, opened: &Opened) -> Result<HardwareConfiguration> {
@@ -847,7 +850,10 @@ mod tests {
     #[test]
     fn writers_share_at_most_half_of_the_processors() {
         for (processors, writers, expected) in [
-            (28, 1, 8),
+            (28, 1, 6),
+            (16, 1, 6),
+            (12, 1, 6),
+            (11, 1, 5),
             (28, 2, 4),
             (28, 3, 2),
             (8, 1, 4),
