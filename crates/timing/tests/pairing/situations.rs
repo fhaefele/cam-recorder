@@ -1747,13 +1747,16 @@ fn a_group_passed_on_late_still_contradicts_a_reading() {
     assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
 }
 
-/// Group 29 arrived before the last good reading, but the program only passes it on after
-/// two impossible readings. Its pulse may be missing, too late or on time.
+/// Group 29 finished transferring before the last good reading. It may reach the program
+/// much later. Group 28 already placed the reading after 154 ms on the transfer clock.
 #[test]
 fn a_group_passed_on_after_counter_loss_can_refute_earlier_proofs() {
-    for (count, early_ns) in [(29, 0), (31, 1_000_000), (31, 0)] {
+    let cases = [(29, 0, 0), (29, 0, 20 * MS), (31, 1_000_000, 0), (31, 0, 0)];
+    for (count, early_ns, latency_ns) in cases {
         let mut rig = Rig::at(200.0, vec![Camera::steady(32); 2]);
         rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+        rig.host.latencies_ns = vec![0; 32];
+        rig.host.latencies_ns[29] = latency_ns;
         rig.early_ns = vec![0; 32];
         rig.early_ns[29] = early_ns;
         let groups = rig.groups();
@@ -1786,6 +1789,44 @@ fn a_group_passed_on_after_counter_loss_can_refute_earlier_proofs() {
             assert_eq!(judge(29..30, &run), SegmentProof::Open);
             continue;
         }
+        assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+    }
+}
+
+/// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
+/// reached the program after a delayed group. Even if it counted one more pulse, it
+/// still had to count the pulse of group 31, shown by 155.2 ms.
+#[test]
+fn a_later_count_keeps_the_time_bound_from_an_earlier_group() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(32); 2]);
+    rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+    rig.host.latencies_ns = vec![0; 32];
+    rig.host.latencies_ns[29] = 20 * MS;
+    let mut groups = rig.groups();
+    // Nothing about the time of this pulse is known until the group after it.
+    for frame in groups[30].iter_mut().flatten() {
+        frame.timestamp_ns = None;
+    }
+    for count in [30, 31] {
+        let mut run = rig.begin();
+        for group in &groups[..29] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(164 * MS), 30);
+        run.observe(&groups[29]).unwrap();
+        run.read(&Reading::at(165 * MS), count);
+        for ms in [166, 167] {
+            run.try_to_read(&Reading::at(ms * MS), 1000).unwrap_err();
+        }
+        assert!(run.is_counter_lost());
+        run.observe(&groups[30]).unwrap_err();
+        assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        run.observe(&groups[31]).unwrap_err();
+        let fewer = Contradiction::FewerPulsesThanGroups {
+            group: 31,
+            pulses: count as u64,
+        };
+        assert_eq!(run.contradictions(), [fewer]);
         assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
     }
 }
