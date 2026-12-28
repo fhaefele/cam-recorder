@@ -91,7 +91,7 @@ pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError
         all: longest,
         ..LIMITS
     };
-    read_with(command, limits).map_err(|error| {
+    read_for_board(board_index, command, limits).map_err(|error| {
         let path = path.display();
         CameraError::failed(format_args!(
             "cannot read the front GPIO settings with {path}: {error}"
@@ -207,13 +207,18 @@ impl fmt::Display for Failure {
 }
 
 /// Settings that the tool has shown are final, whatever they are.
-fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
+fn read_for_board(
+    board_index: u64,
+    command: impl Fn() -> Command,
+    limits: Limits,
+) -> Result<GpioBank, String> {
     let give_up = Instant::now() + limits.all;
     let mut failures = Vec::new();
     let mut others = 0;
     loop {
         let left = give_up.saturating_duration_since(Instant::now());
-        let (failure, last_words) = match attempt(&mut command(), limits.run.min(left)) {
+        let (failure, last_words) = match attempt(board_index, &mut command(), limits.run.min(left))
+        {
             Ok(bank) => return Ok(bank),
             Err(failed) => failed,
         };
@@ -241,12 +246,16 @@ fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, 
 }
 
 /// An error has the last words of the tool with it.
-fn attempt(command: &mut Command, limit: Duration) -> Result<GpioBank, (Failure, String)> {
+fn attempt(
+    board_index: u64,
+    command: &mut Command,
+    limit: Duration,
+) -> Result<GpioBank, (Failure, String)> {
     let run = run(command, limit).map_err(|error| {
         let failure = Failure::Other(format!("cannot run it: {error}"));
         (failure, String::new())
     })?;
-    let failure = match (run.end, parse(&run.output)) {
+    let failure = match (run.end, parse_bank(board_index, &run.output)) {
         // It also crashes when it ends, after its work is done. So the output counts.
         (Some(status), Some(bank)) => {
             if !status.success() {
@@ -323,7 +332,8 @@ fn run(command: &mut Command, limit: Duration) -> io::Result<Run> {
     errors.seek(SeekFrom::Start(written.saturating_sub(LAST_BYTES)))?;
     Ok(Run {
         end,
-        output: read_text(output, LONGEST_OUTPUT)?,
+        // Include one extra byte so a truncated prefix cannot pass as a complete reply.
+        output: read_text(output, LONGEST_OUTPUT + 1)?,
         last_words: last_lines(&read_text(errors, LAST_BYTES)?),
     })
 }
@@ -349,11 +359,22 @@ fn last_lines(text: &str) -> String {
 ///
 /// Only what follows the name of this bank counts, because the tool also prints examples and
 /// the settings of other banks.
-fn parse(output: &str) -> Option<GpioBank> {
+fn parse_bank(board_index: u64, output: &str) -> Option<GpioBank> {
+    // All settings must come from the requested board. The short form
+    // names just the bank, while long output can have a separate heading.
+    if output.len() as u64 > LONGEST_OUTPUT {
+        return None;
+    }
     let mut is_front = false;
     let (mut inputs, mut bias, mut outputs) = (Once::Unseen, Once::Unseen, Once::Unseen);
     for line in output.lines() {
         let line = line.trim().to_ascii_lowercase();
+        if let Some(board) = line.strip_prefix("board ") {
+            let number = board.split([',', ':', ' ']).next()?;
+            if number.parse::<u64>().ok()? != board_index {
+                return None;
+            }
+        }
         if let Some((bank, rest)) = named_bank(&line) {
             is_front = bank == "0";
             let short: Vec<_> = rest.split(',').map(str::trim).collect();
@@ -461,6 +482,14 @@ mod tests {
         pause: Duration::ZERO,
     };
 
+    fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
+        read_for_board(0, command, limits)
+    }
+
+    fn parse(output: &str) -> Option<GpioBank> {
+        parse_bank(0, output)
+    }
+
     fn bank(inputs: &'static str, bias: &'static str, outputs: &'static str) -> Option<GpioBank> {
         Some(GpioBank {
             inputs,
@@ -482,7 +511,10 @@ mod tests {
     #[test]
     fn both_forms_of_the_settings_are_understood() {
         assert_eq!(parse("0: se,pu,ni\n"), Some(GpioBank::REQUIRED));
-        assert_eq!(parse("Board 3, bank 0: DS, pd, in"), bank("ds", "pd", "in"));
+        assert_eq!(
+            parse_bank(3, "Board 3, bank 0: DS, pd, in"),
+            bank("ds", "pd", "in")
+        );
         // The tool of SDK 5.11.5 shows them like this. What they were set to does not count.
         let long = "Board 0 is a imaWorx CXP-12 Quad\nBank 0 \"Front GPIO\":\n\
                     \tOutputs are not-inverted; set to inverted\n\
@@ -491,6 +523,29 @@ mod tests {
         assert_eq!(parse(long), Some(GpioBank::REQUIRED));
         let long = "Bank 0:\nInputs are differential\nInputs have pull-downs\nOutputs are inverted";
         assert_eq!(parse(long), bank("ds", "pd", "in"));
+    }
+
+    #[test]
+    fn explicit_board_numbers_must_match_the_request() {
+        for text in [
+            "Board 3, bank 0: se,pu,ni",
+            "Board 3 is a frame grabber\nBank 0: se,pu,ni",
+            "Board 0, bank 0: se,pu,ni\nBoard 3: something else",
+            "Board 0x3\n0: se,pu,ni",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        let other = script("echo 'Board 2, bank 0: se,pu,ni'", Path::new(""));
+        assert_eq!(read_for_board(2, other, QUICK), Ok(GpioBank::REQUIRED));
+    }
+
+    #[test]
+    fn oversized_output_cannot_hide_a_contradictory_reading() {
+        let noisy = script(
+            "echo '0: se,pu,ni'; yes extra | head -c 70000; echo; echo '0: se,pu,in'",
+            Path::new(""),
+        );
+        assert!(read_with(noisy, QUICK).is_err());
     }
 
     #[test]
