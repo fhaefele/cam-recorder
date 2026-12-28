@@ -951,11 +951,6 @@ impl Session {
             Err(NotCleared::Changed { slot, outcome }) => {
                 // It only gets worse.
                 assert!(!outcome.is_valid());
-                let incidents = &self.incidents[expected.acquisition as usize - 1];
-                if incidents.impossible && written.is_valid() {
-                    let reason = incidents.contradictions.last().unwrap();
-                    assert!(loss_texts(&outcome).contains(reason));
-                }
                 self.published.changed += 1;
                 written = outcome;
                 clear(slot, &written).unwrap()
@@ -978,6 +973,16 @@ impl Session {
         expected: &Expected,
     ) {
         let incidents = &self.incidents[expected.acquisition as usize - 1];
+        if incidents.impossible {
+            let reason = incidents.contradictions.last().unwrap();
+            assert_eq!(
+                loss_texts(outcome)
+                    .iter()
+                    .filter(|loss| *loss == reason)
+                    .count(),
+                1
+            );
+        }
         let total = expected.window.total_frames() as usize;
         let end = expected.first_group + total as u64;
         let mut sizes = segment.cameras().iter().map(|camera| camera.frames.len());

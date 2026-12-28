@@ -1,7 +1,6 @@
 //! What went wrong during a session, as far as its log tells.
 
 use crate::{
-    faults::late_cameras,
     harmless::Meaning,
     history::MAX_ID_BYTES,
     problems::{plural, shortened},
@@ -433,7 +432,7 @@ pub(crate) struct Described {
 }
 
 impl Described {
-    pub(crate) fn of(evidence: &FaultEvidence) -> Self {
+    pub(crate) fn of(evidence: &FaultEvidence, corroborated: &[String]) -> Self {
         let described = |kind: &str, cameras, facts: String| Described {
             kind: kind.into(),
             cameras,
@@ -460,18 +459,11 @@ impl Described {
                 );
                 described(kind, vec![fault.camera_id.clone()], facts)
             }
-            FaultEvidence::FrameTriggerCorrespondence(fault) => {
-                let late = late_cameras(&fault.frame_intervals_ns, fault.frame_period_ns);
-                let facts = late.iter().map(|(camera, more)| {
-                    format!(
-                        "{camera} came {} late",
-                        plural(*more, "Frame Trigger", "Frame Triggers")
-                    )
-                });
-                let facts = facts.collect::<Vec<_>>().join(", ");
-                let cameras = late.into_iter().map(|(camera, _)| camera).collect();
-                described("frame-trigger-correspondence", cameras, facts)
-            }
+            FaultEvidence::FrameTriggerCorrespondence(_) => described(
+                "frame-trigger-correspondence",
+                corroborated.to_vec(),
+                String::new(),
+            ),
             FaultEvidence::SkippedFrameTriggers(counts) => {
                 let facts = format!(
                     "camera {} delivered {} for {}",
