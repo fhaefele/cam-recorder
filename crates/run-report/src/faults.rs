@@ -276,7 +276,18 @@ impl Located {
         for image in &self.group {
             let camera = &image.camera;
             let number = image.number;
-            let span = match image.last {
+            let reports = acquisition.observed_losses.get(camera);
+            let named = match reports {
+                Some(reports) => reports.counts()?,
+                None => ImageLosses::default(),
+            };
+            let newest = reports.and_then(|reports| reports.numbered.keys().next_back().copied());
+            if let (Some(last), Some(known)) = (image.last, newest)
+                && last < known
+            {
+                return None;
+            }
+            let span = match image.last.or(newest) {
                 Some(last) => last.checked_sub(number)?,
                 None => 0,
             };
@@ -285,26 +296,24 @@ impl Located {
             most = most.min(number.saturating_add(1));
             if let Some(total) = acquisition.delivery_limit(camera) {
                 most = most.min(total.checked_sub(span)?);
+                if let Some(observed) = image.observed
+                    && observed.checked_add(named.gaps)? > total
+                {
+                    return None;
+                }
             }
             if let Some(n) = image.observed {
                 // A later final number itself needs at least one observation.
                 most = most.min(n.checked_sub(u64::from(span > 0))?);
             }
-            let named = match acquisition.observed_losses.get(camera) {
-                Some(reports) => reports.counts()?,
-                None => ImageLosses::default(),
-            };
             losses +=
                 u128::from(named.gaps) + u128::from(named.numbered) + u128::from(named.unnumbered);
             if let (Some(n), Some(_)) = (image.observed, image.last) {
                 // A failed image with a number contributes to both sides.
                 // Only an unnumbered failure can add an observation without
                 // advancing the number. A gap has the opposite effect.
-                let position = i128::from(n) - i128::from(span);
-                bounds.push([
-                    position - i128::from(named.unnumbered),
-                    position + i128::from(named.gaps),
-                ]);
+                let position = i128::from(n) + i128::from(named.gaps) - i128::from(span);
+                bounds.push([position - i128::from(named.unnumbered), position]);
             }
         }
         if most < self.minimum_frames {
