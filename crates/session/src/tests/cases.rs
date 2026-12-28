@@ -353,6 +353,129 @@ fn a_request_is_refused_if_nobody_knows_its_boundary() {
     assert_eq!(done.outcome.problem, None);
 }
 
+/// The camera process found the boundary and received the next group
+/// while the session was still waiting for the boundary message.
+#[test]
+fn counter_coverage_includes_a_single_post_frame_received_before_commitment() {
+    let story = Story {
+        requests_ms: vec![410],
+        post: 1,
+        report_every_us: 240_000,
+        troubles: vec![
+            Trouble::SlowMessages { ms: 6 },
+            Trouble::BoardLoss { camera: 1, ms: 600 },
+        ],
+        auto_recovery: false,
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    let (decided, committed) = done
+        .events
+        .iter()
+        .find_map(|event| {
+            let EventBody::Request(request) = &event.body else {
+                return None;
+            };
+            let Decision::Accepted {
+                boundary_committed_ns,
+                ..
+            } = &request.decision
+            else {
+                return None;
+            };
+            Some((request.decision_timestamp_ns, *boundary_committed_ns))
+        })
+        .unwrap();
+    let received = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::CaptureComplete(capture) => capture.last_received_ns,
+            _ => None,
+        })
+        .unwrap();
+    assert!(decided < received && received < committed, "{}", done.log());
+    assert_eq!(
+        done.report.count(RequestState::Valid),
+        1,
+        "{}",
+        done.report.text()
+    );
+    check(&story, &done);
+}
+
+/// A report at 480 ms covers the last image. The acknowledgement or the
+/// comparison with the pulse counter delays handover past that report.
+#[test]
+fn counter_coverage_survives_delayed_acknowledgement_and_pairing() {
+    for delayed_ack in [true, false] {
+        let mut troubles = vec![Trouble::BoardLoss { camera: 1, ms: 600 }];
+        if !delayed_ack {
+            // The camera process keeps sending transport counters, but skips
+            // pulse readings until the recorder catches up.
+            troubles.push(Trouble::Away {
+                ms: 425,
+                until_ms: 515,
+            });
+        }
+        let story = Story {
+            requests_ms: vec![410],
+            acknowledgement_ms: if delayed_ack { 125 } else { 8 },
+            report_every_us: 240_000,
+            troubles,
+            auto_recovery: false,
+            ..Story::default()
+        };
+        let done = play(&story);
+        assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+        let complete = time_of(&done, "capture-complete");
+        let fault = time_of(&done, "integrity-fault");
+        let received =
+            done.first_pulse.unwrap() + Done::received(done.accepted[0].boundary + story.post);
+        let capture = done
+            .events
+            .iter()
+            .position(|event| event.body.name() == "capture-complete")
+            .unwrap();
+        let EventBody::CaptureComplete(captured) = &done.events[capture].body else {
+            unreachable!()
+        };
+        let receipt = captured.last_received_ns.unwrap().0;
+        assert!(receipt <= received && received - receipt < MS);
+        let mut reports = done.events.iter().enumerate().filter_map(|(line, event)| {
+            let EventBody::IntegrityCounters(report) = &event.body else {
+                return None;
+            };
+            let sampled = report.sampled_at_ns.unwrap().0;
+            let logged = event.monotonic_ns.0;
+            (receipt < sampled && logged < fault).then_some((line, sampled, logged))
+        });
+        let (line, sampled, logged) = reports.next().unwrap();
+        assert!(
+            received < sampled && sampled < complete && sampled <= logged,
+            "{}",
+            done.log()
+        );
+        // When the pulse readings resume, the recorder processes the last
+        // group and the queued report on the same turn, in that order.
+        if delayed_ack {
+            assert!(line < capture && logged < complete, "{}", done.log());
+        } else {
+            assert!(line > capture && logged == complete, "{}", done.log());
+        }
+        assert_eq!(reports.next(), None);
+        assert!(complete < fault);
+        assert_eq!(
+            done.report.count(RequestState::Valid),
+            1,
+            "{}",
+            done.report.text()
+        );
+        assert_eq!(done.report.outcome(), RunOutcome::Explained);
+    }
+}
+
 /// Nobody knows of a loss that the board counts before it is asked again.
 #[test]
 fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {

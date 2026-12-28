@@ -2,7 +2,7 @@
 
 use super::{CameraTimings, Capacity, DrainReason, FrameIdSource, FrameStatus, PerCamera};
 use super::{FrameSource, LifecycleState, TransportCounters};
-use crate::{DeviceNanos, clock::seconds};
+use crate::{DeviceNanos, HostNanos, clock::seconds};
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64, time::Duration};
 
@@ -72,6 +72,10 @@ pub struct SegmentRef {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaptureComplete {
+    /// Host time of the last image in the window, before any wait for
+    /// acknowledgement or pairing. Older logs have only the event time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_received_ns: Option<HostNanos>,
     #[serde(flatten)]
     pub segment: SegmentRef,
     pub frame_counts: PerCamera<u64>,
