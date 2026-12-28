@@ -957,15 +957,15 @@ fn an_error_of_the_library_says_what_to_do() {
         fake.state().open_error = Some((error, OutputState::Untouched));
         Driver::new(fake).discover().found.unwrap_err().to_string()
     };
-    let newer = search(Error::UnsupportedSdk {
-        version: "5.12".into(),
+    let older = search(Error::UnsupportedSdk {
+        version: "5.11.5".into(),
     });
     for step in [
-        "remove any newer SDK",
-        "set BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory",
+        "install Framegrabber SDK 5.11.10 or later",
+        "set BASLER_FG_SDK_DIR to its absolute path",
         "installed cam-recorder by its full path with `self update --cameras`",
     ] {
-        assert!(newer.contains(step), "{newer}");
+        assert!(older.contains(step), "{older}");
     }
     let boards = |found: &str| {
         search(Error::BoardCount {
