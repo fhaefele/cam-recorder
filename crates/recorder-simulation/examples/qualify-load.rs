@@ -6,10 +6,14 @@
 //! Stop 20 or 600 seconds after Armed. Check `DIR/board` for `begin StartTriggers`,
 //! `pulses off`, `acknowledgement low` and `closed`. Verify one or six accepted
 //! requests respectively and a complete, valid HDF5 recording for each.
-//! Require a successful close and a final `complete=1` line in `DIR/timings.csv`.
+//! Close includes the time to export `DIR/timings.csv`. Require a successful
+//! close and `complete=1` on the final line. This covers only the copied samples.
+//! Cross-check the row count against deliveries and pulses before claiming
+//! that every image was captured.
 //! Each row uses the same monotonic clock. For each camera subtract transfer
 //! from receipt for the fetch delay, or from copy end for the total delay.
-//! Copy start minus slot request measures the wait for image pool space.
+//! Copy start minus slot request measures slot acquisition latency, including
+//! locking and scheduling. A delay alone cannot prove that all slots were busy.
 //! `--preview` only enables the service. Images use a compressible pattern
 //! and there is no physical DMA.
 
