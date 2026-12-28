@@ -96,6 +96,7 @@ impl Recovery {
         let mut process = match supervisor.start() {
             Ok(process) => process,
             Err(error) => {
+                attempt.session.sink_mut().launch_failed(&error);
                 fail(attempt.session, error);
                 return None;
             }
