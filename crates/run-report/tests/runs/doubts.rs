@@ -1014,6 +1014,35 @@ fn a_skip_after_settling_must_leave_room_for_the_prior_recording() {
 }
 
 #[test]
+fn a_located_skip_needs_a_missing_image_in_the_shared_pulse_total() {
+    for (observed, consistent) in [(900, true), (901, false)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        // Only A has a count. Its 901 pulses were sent to C too.
+        skipped(&mut run, "SYN-A", 1);
+        run.stop_acquisition()["observed_counts"] = json!({"SYN-A": 900, "SYN-C": observed});
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)]);
+        let text = report.text();
+        assert!(
+            text.contains("camera SYN-A delivered 900 frames for 901 Frame Triggers"),
+            "{text}"
+        );
+        if consistent {
+            assert!(
+                text.contains("cameras SYN-A, SYN-C skipped Frame Triggers"),
+                "{text}"
+            );
+        } else {
+            assert!(!text.contains("skipped Frame Triggers"), "{text}");
+            assert!(!reason(&report, 0).contains("skipped 1"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn cameras_cannot_count_different_pulse_totals_in_one_acquisition() {
     for generated in [[901, 902], [902, 901]] {
         let mut run = Run::start();
