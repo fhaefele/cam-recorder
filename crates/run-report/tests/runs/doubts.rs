@@ -925,11 +925,30 @@ fn matching_receipts(run: &Run) {
     run.write("one.h5", &FILE);
 }
 
+fn overflow_reset() -> Value {
+    let mut fault = transport(2);
+    fault["before"]["overflow_count"] = json!(42);
+    fault["increments"] = json!({});
+    fault["unknown_increments"] = json!(["overflow_count"]);
+    fault
+}
+
 /// Counter messages can reach the session after the window goes to its
 /// writer. A report that detects a fault always follows that fault in the log.
 #[test]
 fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
-    for case in ["late fresh sample", "missing camera", "faulting sample"] {
+    for case in [
+        "late fresh sample",
+        "after completion",
+        "missing camera",
+        "faulting sample",
+        "undated",
+        "no receipt",
+        "earlier than request",
+        "later than completion",
+        "after completion without second camera",
+        "after completion before reset",
+    ] {
         let mut run = counter_run();
         run.finish("one", End::Valid);
         matching_receipts(&run);
@@ -939,23 +958,42 @@ fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
             .find(|e| e["event"] == "capture-complete")
             .unwrap();
         let logged = complete["monotonic_ns"].as_u64().unwrap();
-        complete["last_received_ns"] = json!(LAST_RECEIVED);
+        if case != "no receipt" {
+            complete["last_received_ns"] = json!(match case {
+                "earlier than request" => time_of("one"),
+                "later than completion" => logged + 1,
+                _ => LAST_RECEIVED,
+            });
+        }
         assert!(LAST_RECEIVED < logged - 1);
         if case == "faulting sample" {
             run.event("integrity-fault", transport(2));
         }
         let sample = run.read_counters();
-        sample["sampled_at_ns"] = json!(logged - 1);
-        assert!(sample["monotonic_ns"].as_u64().unwrap() > logged);
-        if case == "missing camera" {
+        if case != "undated" {
+            sample["sampled_at_ns"] = json!(match case {
+                "late fresh sample" | "missing camera" | "faulting sample" => logged - 1,
+                _ => logged + 1,
+            });
+        }
+        assert!(sample["monotonic_ns"].as_u64().unwrap() > logged + 1);
+        if matches!(
+            case,
+            "missing camera" | "after completion without second camera"
+        ) {
             sample["unavailable"] = json!({"SYN-A": []});
         }
         if case != "faulting sample" {
-            run.event("integrity-fault", transport(2));
+            let fault = if case == "after completion before reset" {
+                overflow_reset()
+            } else {
+                transport(2)
+            };
+            run.event("integrity-fault", fault);
         }
         run.stop();
         let report = run.report();
-        let expected = if case == "late fresh sample" {
+        let expected = if matches!(case, "late fresh sample" | "after completion") {
             Valid
         } else {
             Doubtful
@@ -964,6 +1002,71 @@ fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
             states(&report),
             [("one", expected)],
             "{case}: {}",
+            report.text()
+        );
+    }
+}
+
+#[test]
+fn counter_coverage_rejects_an_invalid_receipt_even_without_a_later_fault() {
+    for received in [0, time_of("one") + 2, u64::MAX] {
+        let mut run = counter_run();
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let complete = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        complete["last_received_ns"] = json!(received);
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("one", Doubtful)],
+            "{received}: {}",
+            report.text()
+        );
+    }
+}
+
+/// A later recording with different evidence cannot let a search for the
+/// last covered recording skip over the first doubtful one.
+#[test]
+fn counter_coverage_stops_at_the_first_mixed_receipt() {
+    for dated_first in [true, false] {
+        let mut run = Run::start();
+        run.wait(LAST_RECEIVED);
+        let names = if dated_first {
+            ["one", "two"]
+        } else {
+            ["two", "one"]
+        };
+        for name in names {
+            run.record(name, End::Valid);
+            if name == "one" {
+                matching_receipts(&run);
+                let complete = run
+                    .events
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e["event"] == "capture-complete")
+                    .unwrap();
+                complete["last_received_ns"] = json!(LAST_RECEIVED);
+            }
+        }
+        run.record("three", End::Valid);
+        let sample = run.read_counters();
+        if dated_first {
+            sample["sampled_at_ns"] = sample["monotonic_ns"].clone();
+        }
+        run.event("integrity-fault", transport(2));
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [(names[0], Valid), (names[1], Doubtful), ("three", Doubtful)],
+            "dated first {dated_first}: {}",
             report.text()
         );
     }
@@ -1057,12 +1160,11 @@ fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
         if case == "late stale sample" {
             run.read_counters()["sampled_at_ns"] = json!(received);
         }
-        let mut fault = transport(2);
-        if case == "reset" {
-            fault["before"]["overflow_count"] = json!(42);
-            fault["increments"] = json!({});
-            fault["unknown_increments"] = json!(["overflow_count"]);
-        }
+        let fault = if case == "reset" {
+            overflow_reset()
+        } else {
+            transport(2)
+        };
         let line = run.event("integrity-fault", fault);
         if case == "early fault" {
             line["monotonic_ns"] = json!(received - 1);
