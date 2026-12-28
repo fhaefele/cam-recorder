@@ -137,6 +137,18 @@ fn search(
     Ok(Preflight { space, inventory })
 }
 
+fn report_output(
+    status: &mut RecordStatus,
+    output: &cam_recorder_camera_supervisor::Output,
+    failed: bool,
+) {
+    if status.is_verbose() {
+        status.camera_output(&output.text, failed);
+    } else {
+        status.camera_output(&output.recent(None, false), failed);
+    }
+}
+
 /// If setup stops before a log exists, report the helper's final evidence and
 /// any cleanup failure directly. Safe cleanup does not erase the first error.
 fn refused(
@@ -145,14 +157,6 @@ fn refused(
     supervisor: &mut Supervisor,
     status: &mut RecordStatus,
 ) -> RecordError {
-    let report_output =
-        |status: &mut RecordStatus, output: &cam_recorder_camera_supervisor::Output, failed| {
-            if status.is_verbose() {
-                status.camera_output(&output.text, failed);
-            } else {
-                status.camera_output(&output.recent(None, false), failed);
-            }
-        };
     let close = end.release.as_ref().and_then(super::log::close_failure);
     report_output(
         status,
@@ -213,7 +217,7 @@ pub(crate) fn record(
     })?;
     let mut process = supervisor.start().map_err(|error| {
         if let cam_recorder_camera_supervisor::StartError::NoAnswer { output, .. } = &error {
-            status.camera_output(&output.text, true);
+            report_output(status, output, true);
         }
         discovery(format!("{error}; {}", unknown_outputs()))
     })?;
@@ -260,7 +264,7 @@ pub(crate) fn record(
     // The initial process borrowed the supervisor. Only after capture has
     // consumed that process can recovery launch a replacement.
     let result = first.and_then(|first| {
-        super::contained(|| first.finish(&mut supervisor, &controls, &mut outputs))
+        super::contained(|| Ok(first.finish(&mut supervisor, &controls, &mut outputs)))
     });
     let (run, mut finished) = match result {
         Err(mut error) => {
@@ -650,7 +654,7 @@ impl FirstCapture<'_, '_> {
         supervisor: &mut Supervisor,
         controls: &Controls<'_>,
         outputs: &mut Outputs,
-    ) -> Result<(Report, Option<Keyboard>)> {
+    ) -> (Report, Option<Keyboard>) {
         let Self {
             mut session,
             mut recovery,
@@ -661,9 +665,10 @@ impl FirstCapture<'_, '_> {
         recovery.tuning.stop(&mut session);
         let mut wait = Saving::default();
         let report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
-        Ok((report, keyboard))
+        (report, keyboard)
     }
 }
+
 /// Only a deliberate confirmation while saving can abandon an accepted recording.
 #[derive(Default)]
 struct Saving {
