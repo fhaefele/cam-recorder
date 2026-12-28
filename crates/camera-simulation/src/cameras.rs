@@ -591,7 +591,7 @@ impl SimulatedCameras {
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = MonotonicNanos::now().0;
-        if self.hardware.script.pace == Pace::RealTime && state.pulses_running() {
+        if self.hardware.script.pace.follows_clock() && state.pulses_running() {
             let generator = &mut state.generator;
             let passed = now.saturating_sub(generator.started_ns) as f64;
             generator.sent = generator.base + (passed / self.period_ns) as u64;
@@ -621,7 +621,7 @@ impl SimulatedCameras {
 
     fn foreign_clock_delay(&self) -> Option<Duration> {
         let script = &self.hardware.script;
-        if script.pace != Pace::RealTime {
+        if !script.pace.follows_clock() {
             return None;
         }
         script.incidents.iter().find_map(|incident| match incident {
@@ -691,7 +691,7 @@ impl SimulatedCameras {
                 + camera.transfer_ns
                 + jitter_ns(name, pulse)
                 + late.as_nanos() as u64;
-            let on_its_way = self.hardware.script.pace == Pace::RealTime && transferred_ns > now;
+            let on_its_way = self.hardware.script.pace.follows_clock() && transferred_ns > now;
             if !skipped && on_its_way {
                 return;
             }
