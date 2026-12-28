@@ -565,6 +565,24 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_poll_cannot_undo_a_confirmed_return() {
+        let cameras = cameras(1);
+        let (mut feed, handover) = channel(Duration::ZERO);
+        handover.wish.store(WANTED, Ordering::Relaxed);
+        feed.offer(&cameras.group(|_, _, _| 7).unwrap());
+        let borrowed = handover.take(|| false).unwrap();
+        assert!(!feed.withdraw());
+        drop(borrowed);
+        assert!(feed.withdraw());
+        assert_eq!(cameras.pool.usage().retained, 0);
+
+        // The worker still polls for offers while the next camera open waits.
+        let exchange = handover.exchange.upgrade().unwrap();
+        let _poll = lock(&exchange);
+        assert!(feed.withdraw());
+    }
+
+    #[test]
     fn a_dropped_feed_leaves_no_images_with_the_preview() {
         let cameras = cameras(1);
         let retained = || cameras.pool.usage().retained;
