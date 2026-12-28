@@ -45,15 +45,15 @@ impl SettingRange {
     }
 }
 
-/// What one camera can be set to, whatever its current settings are.
+/// What one camera can be set to with its current binning.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraRanges {
     pub pixel_formats: Vec<PixelFormat>,
     pub offset_x: SettingRange,
     pub offset_y: SettingRange,
-    /// Its highest value is the width of the sensor.
+    /// The maximum image width with zero horizontal offset.
     pub width: SettingRange,
-    /// Its highest value is the height of the sensor.
+    /// The maximum image height with zero vertical offset.
     pub height: SettingRange,
     pub exposure_time_us: SettingRange,
     pub gain_db: SettingRange,
@@ -96,7 +96,7 @@ pub enum Problem {
         value: f64,
         range: SettingRange,
     },
-    /// The region ends outside of the sensor.
+    /// The region ends outside the available image.
     BeyondSensor {
         end: f64,
         sensor: f64,
@@ -158,7 +158,7 @@ impl fmt::Display for FieldError {
             ),
             Problem::BeyondSensor { end, sensor } => write!(
                 f,
-                "{field} makes the region end at {end}, but the sensor has {sensor} pixels there"
+                "{field} makes the region end at {end}, but only {sensor} pixels are available"
             ),
             Problem::UnsupportedFormat(format) => {
                 write!(f, "{field} cannot be {format} on every camera")
