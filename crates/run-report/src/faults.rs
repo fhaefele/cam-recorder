@@ -166,6 +166,27 @@ struct Located {
     minimum_frames: u64,
 }
 
+impl Located {
+    /// Fewest losses that can reconcile this camera's final number and count.
+    /// Missing measurements impose no additional bound.
+    fn minimum_losses(&self, number: u64, last: Option<u64>, observed: Option<u64>) -> Option<u64> {
+        if last.is_some_and(|id| id < number) || observed.is_some_and(|n| n < self.minimum_frames) {
+            return None;
+        }
+        let (Some(last), Some(observed)) = (last, observed) else {
+            return Some(0);
+        };
+        let span = last - number;
+        let after = observed - self.minimum_frames;
+        // At best numbering started at zero. Extra observations require failed
+        // images without a number. Conversely, an excess of numbers after the
+        // first doubtful group requires images missing from the observations.
+        let unnumbered = observed.saturating_sub(1).saturating_sub(last);
+        let gaps = span.saturating_sub(after);
+        Some(unnumbered.max(gaps))
+    }
+}
+
 /// The receipt of the last image or why it cannot be used.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Receipt {
@@ -580,23 +601,25 @@ impl Faults {
         let Some(located) = &acquisition.located else {
             return;
         };
-        acquisition.conflicting_counts |= located.group.iter().any(|&(camera, number)| {
+        // Losses cover all cameras together. A lost image cannot explain
+        // a gap or a missing number on more than one camera.
+        let mut remaining = stopped.observation_losses;
+        for &(camera, number) in &located.group {
             let name = &self.cameras[camera];
-            let too_few = stopped
-                .observed_counts
-                .get(name)
-                .is_some_and(|&n| n < located.minimum_frames);
-            let same_counter = matches!(
-                stopped.frame_id_sources.get(name),
-                Some(FrameIdSource::SdkDmaNumber)
-            );
-            too_few
-                || same_counter
-                    && stopped
-                        .frame_ids
-                        .get(name)
-                        .is_some_and(|&last| last < number)
-        });
+            let last = stopped.frame_ids.get(name).copied().filter(|_| {
+                matches!(
+                    stopped.frame_id_sources.get(name),
+                    Some(FrameIdSource::SdkDmaNumber)
+                )
+            });
+            let observed = stopped.observed_counts.get(name).copied();
+            let needed = located.minimum_losses(number, last, observed);
+            let Some(left) = needed.and_then(|n| remaining.checked_sub(n)) else {
+                acquisition.conflicting_counts = true;
+                break;
+            };
+            remaining = left;
+        }
     }
 
     /// Takes what was counted of a camera since its start. Returns whether nothing
@@ -926,6 +949,27 @@ fn hidden(at: Position) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_numbers_allow_for_unnumbered_failures_and_missing_images() {
+        let located = Located {
+            minimum_frames: 15,
+            ..Located::default()
+        };
+        let required = |last| located.minimum_losses(41, Some(last), Some(900));
+        assert_eq!(required(40), None);
+        assert_eq!(required(898), Some(1));
+        assert_eq!(required(899), Some(0));
+        assert_eq!(required(926), Some(0));
+        assert_eq!(required(928), Some(2));
+        assert_eq!(located.minimum_losses(41, None, Some(14)), None);
+        assert_eq!(located.minimum_losses(41, Some(40), None), None);
+        assert_eq!(located.minimum_losses(41, None, None), Some(0));
+        assert_eq!(
+            located.minimum_losses(u64::MAX, Some(u64::MAX), Some(15)),
+            Some(0)
+        );
+    }
 
     /// The settings of the session are missing if there are so many.
     #[test]

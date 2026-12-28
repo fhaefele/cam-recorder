@@ -230,11 +230,10 @@ pub struct CorrespondenceFault {
     pub frame_period_ns: u64,
     pub frame_ids: PerCamera<Option<u64>>,
     pub frame_timestamps_ns: PerCamera<DeviceNanos>,
-    /// Cameras for which the pulse comparison clears the prefix before this
-    /// fault and the pairing monitor locates a skip within its doubtful groups.
-    /// The intervals describe the first group and may include transfer delay.
-    /// Each named camera accounts for only one missing pulse.
-    /// Absent in older logs and whenever the cause is uncertain.
+    /// Cameras whose timing can locate at most one independently counted skip
+    /// after a prefix cleared by the pulse comparison. A sustained transfer
+    /// delay can produce the same intervals without any skipped pulse.
+    /// Absent in older logs or without evidence for the location.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corroborated_skips: Vec<String>,
 }
