@@ -92,17 +92,26 @@ impl<G: FrameGrabber> Reader<'_, G> {
             reverse_vertical: self.read(p::REVERSE_Y),
         };
         let limits = driver::limits(&settings.exposure_time_us, |parameter| self.read(parameter));
-        let max_width = self.image_extent(p::WIDTH_MAX, &settings.offset_x, &settings.width);
-        let max_height = self.image_extent(p::HEIGHT_MAX, &settings.offset_y, &settings.height);
+        let pixel_formats = self.pixel_formats();
+        let (offset_x, width) = self.pixel_ranges(
+            p::WIDTH_MAX,
+            (p::OFFSET_X, &settings.offset_x),
+            (p::WIDTH, &settings.width),
+        );
+        let (offset_y, height) = self.pixel_ranges(
+            p::HEIGHT_MAX,
+            (p::OFFSET_Y, &settings.offset_y),
+            (p::HEIGHT, &settings.height),
+        );
         CameraState {
             settings,
-            pixel_formats: self.pixel_formats(),
+            pixel_formats,
             limits,
             ranges: SettingRanges {
-                offset_x: self.pixel_range(p::OFFSET_X, &max_width, 1),
-                offset_y: self.pixel_range(p::OFFSET_Y, &max_height, 1),
-                width: self.pixel_range(p::WIDTH, &max_width, 0),
-                height: self.pixel_range(p::HEIGHT, &max_height, 0),
+                offset_x,
+                offset_y,
+                width,
+                height,
                 exposure_time_us: self.range(p::EXPOSURE_TIME),
                 gain_db: self.range(p::GAIN),
                 black_level: self.range(p::BLACK_LEVEL),
@@ -173,39 +182,45 @@ impl<G: FrameGrabber> Reader<'_, G> {
 
     /// WidthMax and HeightMax account for binning and include the current offsets.
     /// The limits of Width and Height alone exclude those offsets.
-    fn image_extent(
+    fn pixel_ranges(
         &self,
-        parameter: Parameter<i64, p::ReadOnly>,
-        offset: &Fact<u64>,
-        size: &Fact<u64>,
-    ) -> Fact<u64> {
-        let extent = self.pixels(parameter)?;
-        // Use only what is known of the current region. It needs at least one pixel.
-        let start = offset.as_ref().copied().unwrap_or(0);
-        let minimum = start.saturating_add(size.as_ref().copied().unwrap_or(1).max(1));
+        maximum: Parameter<i64, p::ReadOnly>,
+        (offset, start): (Parameter<i64>, &Fact<u64>),
+        (size, length): (Parameter<i64>, &Fact<u64>),
+    ) -> (Fact<SettingRange>, Fact<SettingRange>) {
+        let reject = |error: CameraError| (Err(error.clone()), Err(error));
+        let extent = match self.pixels(maximum) {
+            Ok(extent) => extent,
+            Err(error) => return reject(error),
+        };
+        let offset = self.limits(offset, |pixels| pixels as f64);
+        let size = self.limits(size, |pixels| pixels as f64);
+        // Even when a current value is missing, its minimum must fit.
+        let required = |value: &Fact<u64>, range: &Fact<SettingRange>| {
+            let lowest = range.as_ref().map_or(0, |range| range.lowest as u64);
+            value.as_ref().copied().unwrap_or(0).max(lowest)
+        };
+        let minimum = required(start, &offset).saturating_add(required(length, &size).max(1));
         let reason = if extent < minimum {
             format!("the current region needs at least {minimum} pixels")
-        } else if extent > 1 << f64::MANTISSA_DIGITS {
-            // SettingRange must distinguish every pixel, including the last offset.
-            "too large to express the offset range exactly".to_owned()
+        } else if extent >= 1 << f64::MANTISSA_DIGITS {
+            // Comparing the end of a region must distinguish even one pixel beyond it.
+            "too large to check the end of a region exactly".to_owned()
         } else {
-            return Ok(extent);
+            let offset = offset.map(|range| SettingRange {
+                highest: (extent - 1) as f64,
+                ..range
+            });
+            let size = size.map(|range| SettingRange {
+                highest: extent as f64,
+                ..range
+            });
+            return (offset, size);
         };
-        let (name, serial) = (parameter.name(), &self.camera.serial);
-        Err(CameraError::failed(format_args!(
+        let (name, serial) = (maximum.name(), &self.camera.serial);
+        reject(CameraError::failed(format_args!(
             "camera {serial} reports {name} {extent}, {reason}"
         )))
-    }
-
-    fn pixel_range(
-        &self,
-        parameter: Parameter<i64>,
-        extent: &Fact<u64>,
-        less: u64,
-    ) -> Fact<SettingRange> {
-        let highest = (extent.clone()? - less) as f64;
-        let range = self.limits(parameter, |pixels| pixels as f64)?;
-        Ok(SettingRange { highest, ..range })
     }
 
     fn limits<T: Number + 'static>(
