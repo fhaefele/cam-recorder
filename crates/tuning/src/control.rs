@@ -58,7 +58,11 @@ enum Step {
         action: CameraActionId,
         revision: Box<Revision>,
     },
-    Restoring(CameraActionId),
+    Restoring {
+        action: CameraActionId,
+        /// Only EndRegionEdit starts from a running, verified preview.
+        active_preview: Option<CameraName>,
+    },
     Resuming(CameraActionId),
 }
 
@@ -415,7 +419,6 @@ impl Tuning {
                 let CameraState::Previewing(camera) = self.cameras else {
                     return Err(no(RefusalReason::NoPreview));
                 };
-                self.cameras = CameraState::Changing;
                 self.restore(Change::Preview(camera)).map(Action::Cameras)
             }
             Request::Lock => {
@@ -562,10 +565,13 @@ impl Tuning {
                     self.check_candidate(change, RequestedSession::clone(candidate), &trial)
                 }
             },
-            Step::Restoring(action) if *action == id => {
-                let result = match trial {
-                    Ok(trial) => self.check_current(&trial),
-                    Err(NotStarted(reason)) => Err(reason),
+            Step::Restoring {
+                action,
+                active_preview,
+            } if *action == id => {
+                let (result, unchanged_preview) = match trial {
+                    Ok(trial) => (self.check_current(&trial), None),
+                    Err(NotStarted(reason)) => (Err(reason), *active_preview),
                 };
                 match result {
                     Ok(()) if self.stopping => {
@@ -579,7 +585,14 @@ impl Tuning {
                     }
                     Err(reason) => {
                         self.finish_operation(OperationState::Failed(reason.clone()));
-                        self.cannot_verify(reason);
+                        if let Some(camera) = unchanged_preview
+                            && !self.stopping
+                        {
+                            self.cameras = CameraState::Previewing(camera);
+                            self.state = State::Unlocked;
+                        } else {
+                            self.cannot_verify(reason);
+                        }
                         None
                     }
                 }
@@ -717,7 +730,17 @@ impl Tuning {
         let action = self.with_cameras(CameraTask::Configure(Box::new(
             self.current.requested.clone(),
         )));
-        self.state = State::Changing(change, Step::Restoring(action.id));
+        let active_preview = match std::mem::replace(&mut self.cameras, CameraState::Changing) {
+            CameraState::Previewing(camera) => Some(camera),
+            _ => None,
+        };
+        self.state = State::Changing(
+            change,
+            Step::Restoring {
+                action: action.id,
+                active_preview,
+            },
+        );
         Some(action)
     }
 
