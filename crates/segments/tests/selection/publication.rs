@@ -931,21 +931,44 @@ fn a_group_after_the_stop_command_can_show_a_contradiction() {
     assert_eq!(loss_texts(&outcome), [faults[0].reason.as_str()]);
 }
 
-/// A reading does not have to count the pulse of a frame that came after it, and the
-/// other cameras do not matter.
+/// The previous transfer shows that a reading near the end of the 20 ms
+/// period must include this pulse, even if this group arrived late. For a
+/// reading 1.5 ms into the period, only a prompt receipt establishes that.
 #[test]
 fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
-    for is_late in [false, true] {
+    for (is_late, early_read, contradicted) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
         let mut rig = Rig::new(2, 1, 1, 1);
         rig.reads = false;
         let count = rig.next_group;
+        // host_now is one microsecond before the pulse.
+        let early = later(rig.host_now(), Duration::from_micros(1501));
         let mut group = rig.next();
         if is_late {
             let frame = good(&mut group, 1);
             frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
         }
         assert_eq!(rig.observe_group(group).faults, []);
-        assert_eq!(rig.read_pulses(count).is_none(), is_late);
+        let time = if early_read { early } else { rig.host_now() };
+        let reading = PulseReading {
+            capture: rig.capture(),
+            pulse_count: count,
+            began: time,
+            ended: time,
+        };
+        let fault = rig.selector.read_pulses(reading).unwrap();
+        assert_eq!(
+            fault.is_some(),
+            contradicted,
+            "late={is_late} early={early_read}"
+        );
+        if let Some(fault) = fault {
+            assert!(fault.reason.starts_with(CONTRADICTION));
+        }
     }
 }
 
