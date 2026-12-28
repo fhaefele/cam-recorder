@@ -14,9 +14,9 @@ use cam_recorder_model::CameraName;
 
 use crate::CapturedImage;
 
-/// Threads that copy besides the one that receives the images. The memory of the
-/// computer limits the copies, and more threads made them no faster.
-const HELPERS: usize = 3;
+/// Measure whether three copying threads, including the receiver, can
+/// keep up with the cameras while leaving more CPU time for the writer.
+const HELPERS: usize = 2;
 
 /// Threads that copy images during a whole capture.
 ///
