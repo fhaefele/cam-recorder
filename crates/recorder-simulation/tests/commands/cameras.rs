@@ -516,7 +516,12 @@ fn a_search_that_exits_abnormally_after_its_answer_is_for_display_only() {
         record["reasons"].to_string().contains("code 9"),
         "{document}"
     );
-    rig.refused(3, "code 9");
+    // A recording needs a verified long-lived helper. The shell wrapper
+    // fails that check before it can exchange greetings or survey the board.
+    rig.refused_before_survey(
+        rig.record(),
+        "cannot verify the identity of the camera process",
+    );
 }
 
 #[test]
@@ -555,8 +560,11 @@ fn a_search_that_exits_abnormally_keeps_both_the_failure_and_the_output_warning(
             );
         }
     }
-    rig.refused(3, failure);
-    rig.refused(3, warning);
+    assert!(!rig.board().is_safe());
+    rig.refused_before_survey(
+        rig.record(),
+        "cannot verify the identity of the camera process",
+    );
 }
 
 /// What was found is shown nevertheless.
@@ -753,18 +761,33 @@ impl Rig {
     }
 
     fn refused(&self, code: i32, reason: &str) {
-        let output = self.record().output().unwrap();
+        self.refused_command(self.record(), code, &[reason]);
+    }
+
+    fn refused_before_survey(&self, command: Command, reason: &str) -> Output {
+        let before = self.board();
+        let output = self.refused_command(command, 3, &[reason, UNCHECKED]);
+        assert_eq!(self.board(), before);
+        output
+    }
+
+    fn refused_command(&self, mut command: Command, code: i32, reasons: &[&str]) -> Output {
+        let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         let events = lines(&output.stdout);
         let error = events.last().unwrap();
         assert_eq!(error["event"], "error");
-        assert!(
-            error["message"].as_str().unwrap().contains(reason),
-            "{error}"
-        );
-        assert!(text(&output.stderr).contains(reason), "{output:?}");
+        assert_eq!(error["exit_code"], code);
+        for &reason in reasons {
+            assert!(
+                error["message"].as_str().unwrap().contains(reason),
+                "{error}"
+            );
+            assert!(text(&output.stderr).contains(reason), "{output:?}");
+        }
         assert!(!self.session.directory.path().join("recordings").exists());
         assert!(!self.board().has_begun(Step::Open));
+        output
     }
 }
 

@@ -1,4 +1,4 @@
-//! Looking for cameras without a session.
+//! Finding cameras for a session or as a separate operation.
 
 use std::time::{Duration, Instant};
 
@@ -6,13 +6,130 @@ use cam_recorder_camera_protocol::{
     CameraError, Discovery, ExitReason, FromCameras, Hello, Inventory, ReleaseReport, encode,
 };
 use cam_recorder_camera_simulation::{Fault, PlannedFault, Script, Step, inventory};
-use cam_recorder_camera_supervisor::{CameraProgram, DiscoverError, Limits, Outputs, StartError};
+use cam_recorder_camera_supervisor::{
+    CameraProgram, DiscoverError, Failure, Limits, Operation, Outputs, RequestError, StartError,
+};
 
 use crate::{
     assert_cleaned_up,
     session::{long_limits, open, shell, simulated},
-    support::{Bench, PROGRAM, request},
+    support::{Bench, PATIENCE, PROGRAM, request},
 };
+
+#[test]
+fn only_the_surveyed_settings_can_open_the_held_connection() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
+    let mut process = supervisor.start().unwrap();
+    process.survey(request(2)).unwrap();
+    let waiting = Err(RequestError::NotAnsweredYet(Operation::Survey));
+    assert_eq!(process.open(request(2)), waiting);
+    assert!(process.next(Instant::now() + PATIENCE).unwrap().is_none());
+    assert_eq!(process.open(request(2)), waiting);
+    assert_eq!(process.take_survey(), Some(Ok(inventory())));
+    assert!(process.take_survey().is_none());
+    assert_eq!(process.survey(request(2)), Err(RequestError::AskedBefore));
+    let mut other = request(2);
+    other.front_gpio_board_index += 1;
+    assert_eq!(process.open(other), Err(RequestError::DifferentRequest));
+    assert!(process.open_request().is_none());
+    assert!(!bench.board().has_begun(Step::Open));
+    open(&mut process, &request(2)).unwrap();
+    assert_eq!(process.open_request(), Some(&request(2)));
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    let board = bench.board();
+    assert_eq!(board.calls(Step::Discover), 1);
+    assert_eq!(board.calls(Step::Open), 1);
+    assert_eq!(board.calls(Step::Close), 1);
+    assert!(supervisor.settle().is_none());
+}
+
+#[test]
+fn a_survey_can_be_declined_or_fail_without_configuring_the_cameras() {
+    for fail in [false, true] {
+        let bench = Bench::new();
+        bench.leave_outputs_on();
+        let mut script = bench.script();
+        if fail {
+            script.faults.push(PlannedFault::new(
+                Step::Discover,
+                Fault::Fail("survey failed".into()),
+            ));
+        }
+        let mut supervisor = bench.supervisor(simulated(script), long_limits());
+        let mut process = supervisor.start().unwrap();
+        process.survey(request(2)).unwrap();
+        assert!(process.next(Instant::now() + PATIENCE).unwrap().is_none());
+        assert_eq!(process.take_survey().unwrap().is_err(), fail);
+        if fail {
+            assert_eq!(process.open(request(2)), Err(RequestError::AskedBefore));
+        }
+        let end = process.finish();
+        assert_eq!(end.failure, None);
+        assert_eq!(end.outputs, Outputs::Safe);
+        assert!(end.release.unwrap().outputs_are_safe());
+        let board = bench.board();
+        assert!(board.is_safe());
+        assert!(!board.has_begun(Step::Open));
+        assert_eq!(board.calls(Step::Close), 1);
+        assert!(supervisor.settle().is_none());
+    }
+}
+
+#[test]
+fn a_survey_has_the_opening_budget_even_with_a_short_standalone_search_limit() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(
+            Step::Discover,
+            Fault::Slow(Duration::from_secs(1)),
+        )],
+        ..bench.script()
+    };
+    let limits = Limits {
+        discover: Duration::from_millis(50),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    process.survey(request(2)).unwrap();
+    assert!(process.next(Instant::now() + PATIENCE).unwrap().is_none());
+    assert_eq!(process.take_survey(), Some(Ok(inventory())));
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    assert!(supervisor.settle().is_none());
+
+    let error = supervisor.discover().found.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the search for cameras did not end in time"
+    );
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+#[test]
+fn losing_a_survey_requires_cleanup_even_without_an_open_request() {
+    for (fault, hangs) in [(Fault::Crash, false), (Fault::Hang, true)] {
+        let bench = Bench::new();
+        let script = Script {
+            faults: vec![PlannedFault::new(Step::Discover, fault)],
+            ..bench.script()
+        };
+        let limits = Limits {
+            open: Duration::from_millis(700),
+            ..long_limits()
+        };
+        let mut supervisor = bench.supervisor(simulated(script), limits);
+        let mut process = supervisor.start().unwrap();
+        process.survey(request(2)).unwrap();
+        let failure = process.next(Instant::now() + PATIENCE).unwrap_err();
+        if hangs {
+            assert_eq!(failure, Failure::TimedOut(Operation::Survey));
+        }
+        assert!(process.take_survey().is_none());
+        assert_eq!(process.finish().outputs, Outputs::Unknown);
+        assert_cleaned_up(&bench, &mut supervisor);
+    }
+}
 
 #[test]
 fn a_search_reports_what_is_there_and_leaves_the_board_to_the_next_process() {

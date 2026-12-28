@@ -358,6 +358,32 @@ fn a_different_setting_is_reported_or_refused_with_both_values() {
     assert!(!bench.board().log.contains(&"pulses on".to_owned()));
 }
 
+#[test]
+fn a_survey_grounds_the_outputs_even_when_the_requested_image_is_too_large() {
+    let bench = Bench::new();
+    bench.leave_outputs_on();
+    let mut recorder = Recorder::start(bench.script());
+    let mut wrong = request(2);
+    let camera = wrong.cameras.get_mut(&Camera2).unwrap();
+    camera.settings.readout_region = ReadoutRegion::new(0, 0, 8192, 8192).unwrap();
+
+    recorder.send(ToCameras::Survey(wrong.clone()));
+    assert!(matches!(recorder.next(), FromCameras::Surveyed(Ok(_))));
+    assert!(bench.board().is_safe());
+
+    recorder.send(ToCameras::Open(wrong));
+    let FromCameras::Opened(Err(error)) = recorder.next() else {
+        panic!("the oversized image was accepted");
+    };
+    assert!(error.to_string().contains("larger than 32 MiB"));
+    close(recorder);
+    let board = bench.board();
+    assert!(board.is_safe());
+    assert_eq!(board.calls(Step::Discover), 1);
+    assert_eq!(board.calls(Step::Open), 0);
+    assert_eq!(board.calls(Step::Close), 1);
+}
+
 /// The driver would fail on its memory in a way that leaves the outputs unknown.
 #[test]
 fn a_region_that_no_camera_has_is_refused_before_the_board_is_used() {

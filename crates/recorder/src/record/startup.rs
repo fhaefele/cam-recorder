@@ -18,13 +18,35 @@ use std::{fs, io::Read, num::NonZeroUsize, path::Path, thread};
 
 pub(super) struct Space {
     budget: Budget,
-    available: Available,
     pub preview_warning: Option<String>,
     pub player_warning: Option<String>,
 }
 
 impl Space {
-    pub fn check(loaded: &LoadedSession, found: HardwareFindings) -> Result<Self> {
+    /// Only spend spare memory during the search. If the full request does
+    /// not fit comfortably, leave allocation until after normal preflight.
+    /// No filesystem probe or change to camera settings happens here.
+    pub fn reserve_early(loaded: &LoadedSession) -> Result<Option<ImagePool>> {
+        let settings = loaded.session.settings();
+        // Preview accounts for the process address limit separately from
+        // physical memory. Under a limit, keep that check before mapping a
+        // pool so the same address range is never charged twice.
+        if !matches!(cam_recorder_budget::address_space(), Ok(None)) {
+            return Ok(None);
+        }
+        let counts = crate::check::requested_buffers(settings);
+        let budget = Budget::new(settings, &counts).map_err(resources)?;
+        let memory = Available::measure_memory(&ThisMachine).map_err(resources)?;
+        if !budget.unknown_buffer_counts.is_empty()
+            || budget.memory_shortage(memory / 2).is_some()
+            || file_size_limit().is_some_and(|limit| budget.file_size_shortage(limit).is_some())
+        {
+            return Ok(None);
+        }
+        allocate(loaded, &budget, memory).map(Some)
+    }
+
+    pub fn check_inventory(loaded: &LoadedSession, found: HardwareFindings) -> Result<Budget> {
         let settings = loaded.session.settings();
         let mut reasons = Vec::new();
         for item in &found.comparisons {
@@ -47,35 +69,48 @@ impl Space {
         if !reasons.is_empty() {
             return Err(hardware(reasons.join("; ")));
         }
+        Budget::new(settings, &found.buffer_counts).map_err(resources)
+    }
+
+    pub fn check(
+        loaded: &LoadedSession,
+        mut budget: Budget,
+        pool: Option<ImagePool>,
+    ) -> Result<(Self, ImagePool)> {
         let directory = loaded.session.directory();
-        let mut budget = Budget::new(settings, &found.buffer_counts).map_err(resources)?;
         if let Some(shortage) = file_size_limit().and_then(|limit| budget.file_size_shortage(limit))
         {
             return Err(resources(shortage));
         }
         let access = check_output(directory).map_err(resources)?;
-        let available = Available::measure(&ThisMachine, &access.probed).map_err(resources)?;
+        // Measure again after the survey. Only credit pages that the
+        // recorder has actually reserved and kept resident.
+        let available = match &pool {
+            Some(pool) => Available::measure_as_if_freed(&ThisMachine, &access.probed, pool),
+            None => Available::measure(&ThisMachine, &access.probed),
+        }
+        .map_err(resources)?;
         let (preview_warning, player_warning) = budget.fit_web(
             available.memory_bytes,
             cam_recorder_preview::memory_headroom,
         );
         budget.require(&available, directory).map_err(resources)?;
-        Ok(Self {
-            budget,
-            available,
-            preview_warning,
-            player_warning,
-        })
+        let pool = match pool {
+            Some(pool) => pool,
+            None => allocate(loaded, &budget, available.memory_bytes)?,
+        };
+        Ok((
+            Self {
+                budget,
+                preview_warning,
+                player_warning,
+            },
+            pool,
+        ))
     }
 
     pub fn player_enabled(&self) -> bool {
         self.budget.player_bytes != 0
-    }
-
-    pub fn allocate(self, loaded: &LoadedSession) -> Result<ImagePool> {
-        let layout = slot_layout(loaded.session.settings()).map_err(resources)?;
-        let slots = self.budget.pool_slots().map_err(resources)?;
-        ImagePool::allocate(layout, slots, self.available.memory_bytes).map_err(resources)
     }
 
     pub fn event(&self) -> EventBody {
@@ -96,6 +131,12 @@ impl Space {
             disk_total_bytes: budget.disk_total_bytes as u64,
         })
     }
+}
+
+fn allocate(loaded: &LoadedSession, budget: &Budget, memory: u64) -> Result<ImagePool> {
+    let layout = slot_layout(loaded.session.settings()).map_err(resources)?;
+    let slots = budget.pool_slots().map_err(resources)?;
+    ImagePool::allocate(layout, slots, memory).map_err(resources)
 }
 
 fn camera_facts(opened: &Opened, name: CameraName) -> Result<&CameraFacts> {

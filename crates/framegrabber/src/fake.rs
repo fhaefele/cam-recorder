@@ -62,6 +62,8 @@ pub struct State {
     pub images: BTreeMap<u32, VecDeque<Frame>>,
     /// For the next image, once.
     pub image_error: Option<Error>,
+    /// Runs when starting or stopping a channel, outside the board lock.
+    pub on_acquisition: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     /// The channels that were started, with their buffers.
     pub acquiring: BTreeMap<u32, u32>,
     pub counts: BTreeMap<(u32, &'static str), Count>,
@@ -186,6 +188,7 @@ impl Fake {
             ranges: BTreeMap::new(),
             images: BTreeMap::new(),
             image_error: None,
+            on_acquisition: None,
             acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
             link_errors: BTreeMap::new(),
@@ -283,6 +286,14 @@ impl Fake {
         let number = state.calls.len() - 1;
         let trouble = state.trouble.filter(|&(at, _)| at == number);
         trouble.map(|(_, trouble)| trouble)
+    }
+
+    fn acquisition_call(&self, channel: u32, call: &str) -> Result<()> {
+        let hook = self.state().on_acquisition.clone();
+        if let Some(hook) = hook {
+            hook(channel);
+        }
+        self.try_call(channel, call)
     }
 
     /// For calls that either work or do not.
@@ -559,11 +570,11 @@ impl FrameGrabber for Fake {
             });
         }
         self.state().acquiring.insert(channel, buffers);
-        self.try_call(channel, "start")
+        self.acquisition_call(channel, "start")
     }
 
     fn stop(&self, channel: u32) -> Result<()> {
-        self.try_call(channel, "stop")?;
+        self.acquisition_call(channel, "stop")?;
         self.state().acquiring.remove(&channel);
         Ok(())
     }

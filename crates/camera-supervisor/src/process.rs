@@ -13,9 +13,9 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     CameraError, CaptureEnd, CaptureFault, CaptureStart, CompletedGroup, CounterReport, ExitReason,
-    Frame, FromCameras, InputSample, LinkErrorRise, MessageReader, MessageTooLong, MonotonicNanos,
-    OpenRefusal, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport, StartCapture,
-    StopCapture, SwitchError, Switched, ToCameras, encode, send_all,
+    Frame, FromCameras, InputSample, Inventory, LinkErrorRise, MessageReader, MessageTooLong,
+    MonotonicNanos, OpenRefusal, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport,
+    StartCapture, StopCapture, SwitchError, Switched, ToCameras, encode, send_all,
 };
 use cam_recorder_images::{ImageLease, ImagePool, SendError};
 use cam_recorder_model::CameraName;
@@ -93,6 +93,7 @@ pub struct Group {
 /// A request that the camera process has to answer in time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Operation {
+    Survey,
     Open,
     TakePool,
     Start,
@@ -108,6 +109,7 @@ pub enum Operation {
 impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Survey => "surveying the cameras",
             Self::Open => "opening the cameras",
             Self::TakePool => "taking the image slots",
             Self::Start => "starting the capture",
@@ -160,6 +162,8 @@ pub enum RequestError {
     NotAnsweredYet(Operation),
     /// This process was asked for its cameras before.
     AskedBefore,
+    /// Opening a surveyed connection requires the same camera and board settings.
+    DifferentRequest,
     /// The process has no image slots.
     NoPool,
     TooLong(MessageTooLong),
@@ -172,6 +176,7 @@ impl fmt::Display for RequestError {
                 write!(f, "the camera process is still {operation}")
             }
             Self::AskedBefore => f.write_str("the camera process opens its cameras only once"),
+            Self::DifferentRequest => f.write_str("the camera request differs from the survey"),
             Self::NoPool => f.write_str("the camera process has no image slots"),
             Self::TooLong(error) => error.fmt(f),
         }
@@ -235,9 +240,18 @@ pub struct End {
     pub events: Vec<Event>,
     /// The pool that the process had, ready for the next one. `None` as well if
     /// the process [still runs](Exit::StillRunning) and can write to it. Leases
-    /// stay valid in any case.
+    /// stay valid in any case. [`CameraProcess::finish_retiring_pool`] can
+    /// already have disposed of an unused pool.
     pub pool: Option<ImagePool>,
     pub output: Output,
+}
+
+#[derive(Debug)]
+struct Survey {
+    request: OpenRequest,
+    answer: Option<Result<Inventory, CameraError>>,
+    /// The caller has taken the successful inventory before deciding to open.
+    accepted: bool,
 }
 
 /// A running camera process.
@@ -265,9 +279,12 @@ pub struct CameraProcess<'a> {
     failure: Option<Failure>,
     /// The actual request, including output settings absent from the readback.
     open_request: Option<OpenRequest>,
+    survey: Option<Survey>,
     opening: Option<Result<Opened, OpenRefusal>>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
+    /// Only a confirmed stop of this capture permits an early pool return.
+    stopped_cleanly: bool,
     /// The times of the capture that was started last.
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
@@ -327,8 +344,10 @@ impl<'a> CameraProcess<'a> {
             expected: Expectations::default(),
             failure: None,
             open_request: None,
+            survey: None,
             opening: None,
             is_capturing: false,
+            stopped_cleanly: false,
             running: CaptureTimes::default(),
             requested: None,
             stopping: Duration::ZERO,
@@ -347,11 +366,61 @@ impl<'a> CameraProcess<'a> {
         self.child.as_ref().map_or(0, Child::id)
     }
 
+    /// Asks for the inventory while retaining the connection for an optional
+    /// matching [`Self::open`]. Drive [`Self::next`] until [`Self::take_survey`]
+    /// returns an answer. Close the process even if the survey fails.
+    pub fn survey(&mut self, request: OpenRequest) -> Result<(), RequestError> {
+        if self.open_request.is_some() || self.survey.is_some() {
+            return Err(RequestError::AskedBefore);
+        }
+        // As with a direct open, the driver checks the output bank before
+        // connecting. A standalone inventory has no such step.
+        let limit = self.supervisor.limits.open;
+        self.request(Operation::Survey, limit, ToCameras::Survey(request.clone()))?;
+        self.survey = Some(Survey {
+            request,
+            answer: None,
+            accepted: false,
+        });
+        Ok(())
+    }
+
+    /// Takes the inventory once. A failed survey cannot be followed by an open.
+    pub fn take_survey(&mut self) -> Option<Result<Inventory, CameraError>> {
+        let survey = self.survey.as_mut()?;
+        let answer = survey.answer.take()?;
+        survey.accepted = answer.is_ok();
+        Some(answer)
+    }
+
+    /// Starts a fresh diagnostic history before opening the surveyed cameras.
+    pub fn finish_survey_output(&mut self) -> Output {
+        if self.failure.is_none()
+            && self.open_request.is_none()
+            && self.survey.as_ref().is_some_and(|survey| survey.accepted)
+            && let Some(child) = &self.child
+        {
+            return child.take_output();
+        }
+        Output::default()
+    }
+
     /// Asks for the cameras with these settings. A process does this once, and
     /// [`Event::Opened`] is the answer.
     pub fn open(&mut self, request: OpenRequest) -> Result<(), RequestError> {
         if self.open_request.is_some() {
             return Err(RequestError::AskedBefore);
+        }
+        if let Some(survey) = &self.survey {
+            if self.expected.has(Operation::Survey) || survey.answer.is_some() {
+                return Err(RequestError::NotAnsweredYet(Operation::Survey));
+            }
+            if !survey.accepted || self.failure.is_some() {
+                return Err(RequestError::AskedBefore);
+            }
+            if request != survey.request {
+                return Err(RequestError::DifferentRequest);
+            }
         }
         let limit = self.supervisor.limits.open;
         self.request(Operation::Open, limit, ToCameras::Open(request.clone()))?;
@@ -397,6 +466,7 @@ impl<'a> CameraProcess<'a> {
             send_all(socket, &take)?;
             pool.send_to(socket)
         });
+        self.stopped_cleanly = false;
         self.pool = Some(pool);
         Ok(())
     }
@@ -438,6 +508,7 @@ impl<'a> CameraProcess<'a> {
         // Before the first message of the capture can arrive.
         let id = self.arrivals.starting();
         self.request(Operation::Start, limit, ToCameras::Start(id, capture))?;
+        self.stopped_cleanly = false;
         self.requested = Some(requested);
         Ok(())
     }
@@ -513,7 +584,8 @@ impl<'a> CameraProcess<'a> {
         self.child.as_ref().map(Child::output).unwrap_or_default()
     }
 
-    /// The next event, or `None` if there is none until then.
+    /// The next event, or `None` when a survey answer is ready for
+    /// [`Self::take_survey`] or there is no event until then.
     ///
     /// The recorder has to call this all the time. It also grants the free slots, and it
     /// notices requests that are not answered in time. Whatever has arrived by then counts,
@@ -524,8 +596,12 @@ impl<'a> CameraProcess<'a> {
     /// After a failure this returns the same one again.
     pub fn next(&mut self, until: Instant) -> Result<Option<Event>, Failure> {
         while let Some(arrival) = self.receive(until)? {
+            let surveyed = matches!(&arrival.message, Ok(FromCameras::Surveyed(_)));
             if let Some(event) = self.handle(arrival) {
                 return Ok(Some(event));
+            }
+            if surveyed && self.failure.is_none() {
+                return Ok(None);
             }
         }
         Ok(None)
@@ -541,7 +617,31 @@ impl<'a> CameraProcess<'a> {
     /// the board show them, because no [`CaptureEnd`] comes. Whoever needs all images or
     /// their counts calls [`Self::next`] until [`Event::Stopped`] first.
     pub fn finish(mut self) -> End {
-        self.end(true)
+        self.end(true, None)
+    }
+
+    /// Like [`Self::finish`] when no replacement will need the pool. After
+    /// a clean stop, let the kernel reclaim the unused image pages while the
+    /// camera process closes the board. Wait for both before returning.
+    pub fn finish_retiring_pool(mut self) -> End {
+        if !self.stopped_cleanly
+            || self.failure.is_some()
+            || !self.expected.is_idle()
+            || self.pool().is_none_or(|pool| pool.usage().retained != 0)
+        {
+            return self.finish();
+        }
+        thread::scope(|scope| {
+            let (release, returned) = mpsc::channel::<ImagePool>();
+            let worker = thread::Builder::new().name("release images".into());
+            if worker
+                .spawn_scoped(scope, move || drop(returned.recv()))
+                .is_err()
+            {
+                return self.finish();
+            }
+            self.end(true, Some(release))
+        })
     }
 
     /// Interrupt an unanswered open without waiting for its deadline. This ends
@@ -550,7 +650,7 @@ impl<'a> CameraProcess<'a> {
     ///
     /// Call [`Supervisor::settle`] afterwards, even when stopping the recorder.
     pub fn abort(mut self) -> End {
-        self.end(false)
+        self.end(false, None)
     }
 
     fn request(
@@ -731,20 +831,20 @@ impl<'a> CameraProcess<'a> {
             return Err("something followed the last message".to_owned());
         }
         Ok(Some(match message {
+            FromCameras::Surveyed(result) => {
+                self.answered(Operation::Survey, arrived)?;
+                self.has_used_board |= result.as_ref().map_or_else(implies_board_use, |_| true);
+                let Some(survey) = self.survey.as_mut() else {
+                    return Err("a survey was reported that nobody asked for".to_owned());
+                };
+                survey.answer = Some(result);
+                return Ok(None);
+            }
             FromCameras::Opened(result) => {
                 self.answered(Operation::Open, arrived)?;
                 self.has_used_board |= match &result {
                     Ok(_) => true,
-                    // Both a scan for missing cameras and a setting read
-                    // require the board, even without a complete readback.
-                    Err(refusal) => {
-                        refusal.readback.is_some()
-                            || matches!(
-                                refusal.error,
-                                CameraError::SettingDiffers { .. }
-                                    | CameraError::CamerasMissing { .. }
-                            )
-                    }
+                    Err(refusal) => refusal.readback.is_some() || implies_board_use(&refusal.error),
                 };
                 self.opening = Some(result.clone());
                 Event::Opened(result.map_err(|refusal| refusal.error))
@@ -783,6 +883,13 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Stopped(_, result) => {
                 self.answered(Operation::Stop, arrived)?;
+                self.stopped_cleanly = self.is_capturing
+                    && result.as_ref().is_ok_and(|end| {
+                        end.triggers_stopped.is_ok()
+                            && end.acquisition_stopped.is_ok()
+                            && end.boundaries.settled()
+                            && end.has_last_counters
+                    });
                 self.is_capturing = false;
                 Event::Stopped(result.map(Box::new))
             }
@@ -826,7 +933,8 @@ impl<'a> CameraProcess<'a> {
                     self.failure.get_or_insert(Failure::Ended);
                 }
                 self.expected.end(Operation::Close, arrived);
-                let denies_use = report.is_none() && self.has_used_board;
+                let denies_use = report.is_none()
+                    && (self.has_used_board || self.expected.has(Operation::Survey));
                 self.closed = Some(report);
                 if denies_use {
                     return Err("it has not used the board that it had opened".to_owned());
@@ -903,19 +1011,38 @@ impl<'a> CameraProcess<'a> {
         })
     }
 
-    fn end(&mut self, ask: bool) -> End {
+    fn end(&mut self, ask: bool, release: Option<mpsc::Sender<ImagePool>>) -> End {
         let limits = self.supervisor.limits.clone();
         let mut events = Vec::new();
         self.is_ending = true;
         if ask && self.failure.is_none() {
             self.expected.end(Operation::DeliverGroup, Instant::now());
-            // Nothing of this kind is outstanding, and the message is short.
-            let _ = self.request(Operation::Close, limits.close, ToCameras::Close);
+            if release.is_some() {
+                self.expected
+                    .expect_return_and_close(limits.close, Instant::now());
+                self.write(|socket| {
+                    let mut bytes = encode(ToCameras::ReturnPool).map_err(io::Error::other)?;
+                    bytes.extend(encode(ToCameras::Close).map_err(io::Error::other)?);
+                    Ok(send_all(socket, &bytes)?)
+                });
+            } else {
+                // Nothing of this kind is outstanding, and the message is short.
+                let _ = self.request(Operation::Close, limits.close, ToCameras::Close);
+            }
             // The requests limit the time.
             while self.closed.is_none()
                 && let Ok(Some(arrival)) = self.receive(after(Duration::MAX))
             {
-                events.extend(self.handle(arrival));
+                // Only a trusted answer for the current handover can return
+                // the pool. A failed return leaves it here until process exit.
+                match (self.handle(arrival), &release) {
+                    (Some(Event::PoolReturned(Ok(pool))), Some(worker))
+                        if pool.usage().retained == 0 =>
+                    {
+                        let _ = worker.send(pool);
+                    }
+                    (event, _) => events.extend(event),
+                }
             }
         }
         let Some(mut child) = self.child.take() else {
@@ -953,7 +1080,9 @@ impl<'a> CameraProcess<'a> {
             _ if exit == Exit::Reason(ExitReason::OutputsUnknown) => Outputs::Unknown,
             Some(None) => Outputs::Untouched,
             Some(Some(report)) if report.outputs_are_safe() => Outputs::Safe,
-            None if self.open_request.is_none() && is_trusted => Outputs::Untouched,
+            None if self.open_request.is_none() && self.survey.is_none() && is_trusted => {
+                Outputs::Untouched
+            }
             Some(Some(_)) | None => Outputs::Unknown,
         };
         let given_back = match &release {
@@ -998,7 +1127,7 @@ impl<'a> CameraProcess<'a> {
 impl Drop for CameraProcess<'_> {
     fn drop(&mut self) {
         if self.child.is_some() {
-            mem::drop(self.end(false));
+            mem::drop(self.end(false, None));
         }
     }
 }
@@ -1022,9 +1151,19 @@ fn sending_failed(error: &SendError) -> Failure {
     }
 }
 
+// A scan for missing cameras or a setting read requires the board even
+// without a complete readback.
+const fn implies_board_use(error: &CameraError) -> bool {
+    matches!(
+        error,
+        CameraError::SettingDiffers { .. } | CameraError::CamerasMissing { .. }
+    )
+}
+
 /// Whether an operation is over with this message.
 const fn ends(message: &FromCameras, operation: Operation) -> bool {
     match message {
+        FromCameras::Surveyed(_) => matches!(operation, Operation::Survey),
         FromCameras::Opened(_) => matches!(operation, Operation::Open),
         FromCameras::PoolTaken { .. } => matches!(operation, Operation::TakePool),
         FromCameras::Started(..) => matches!(operation, Operation::Start),

@@ -47,22 +47,24 @@ fn to_cameras() -> Vec<ToCameras> {
         hardware_id: hardware_id.to_owned(),
         settings: settings(height),
     };
+    let request = OpenRequest {
+        hardware: Hardware {
+            board_serial: "board-ü".to_owned(),
+            frame_rate_hz: 199.5,
+            pulse_width_us: 40.0,
+            frame_trigger_output_enabled: true,
+        },
+        pixel_format: PixelFormat::Mono12,
+        cameras: [
+            (CameraName::Camera2, camera("left", 480)),
+            (CameraName::Camera4, camera("right", 320)),
+        ]
+        .into(),
+        front_gpio_board_index: 3,
+    };
     vec![
-        ToCameras::Open(OpenRequest {
-            hardware: Hardware {
-                board_serial: "board-ü".to_owned(),
-                frame_rate_hz: 199.5,
-                pulse_width_us: 40.0,
-                frame_trigger_output_enabled: true,
-            },
-            pixel_format: PixelFormat::Mono12,
-            cameras: [
-                (CameraName::Camera2, camera("left", 480)),
-                (CameraName::Camera4, camera("right", 320)),
-            ]
-            .into(),
-            front_gpio_board_index: 3,
-        }),
+        ToCameras::Survey(request.clone()),
+        ToCameras::Open(request),
         ToCameras::TakePool { handover: 31 },
         ToCameras::Grants(vec![grant(1), grant(2)]),
         ToCameras::Start(
@@ -134,6 +136,8 @@ fn from_cameras() -> Vec<FromCameras> {
         lost: 9,
     };
     vec![
+        FromCameras::Surveyed(Ok(inventory())),
+        FromCameras::Surveyed(Err(error())),
         FromCameras::Opened(Ok(Opened {
             board: board(),
             board_hz: Some(713.25),
@@ -483,7 +487,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (16, 17_192_110_990_293_340_258, 10_550_201_795_170_826_840),
+        (18, 9_817_801_859_473_502_268, 4_589_229_108_045_276_473),
         "{structure}"
     );
 }

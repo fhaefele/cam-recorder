@@ -131,6 +131,52 @@ fn a_rate_refusal_preserves_the_measurements_and_requires_release() {
 }
 
 #[test]
+fn retiring_the_image_pool_requires_a_confirmed_stop_and_no_leases() {
+    for (stop, keep, fail_close) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, true),
+    ] {
+        let bench = Bench::new();
+        let mut script = Script {
+            pace: Pace::RealTime,
+            ..bench.script()
+        };
+        if fail_close {
+            script.faults.push(PlannedFault::new(
+                Step::Close,
+                Fault::Fail("release failed".into()),
+            ));
+        }
+        let mut supervisor = bench.supervisor(simulated(script), long_limits());
+        let mut process = supervisor.start().unwrap();
+        capture(&mut process, &request(2), 128, START).unwrap();
+        let first = keep.then_some(group(&mut process).unwrap());
+        if stop {
+            process.stop_capture(STOP).unwrap();
+            loop {
+                match next(&mut process).unwrap() {
+                    Event::Started(Ok(_)) | Event::Group(_) => {}
+                    Event::Stopped(Ok(_)) => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        let end = process.finish_retiring_pool();
+        assert_eq!(end.failure, None);
+        assert_eq!(end.outputs, Outputs::Safe);
+        assert_eq!(end.release.unwrap().released.is_err(), fail_close);
+        assert_eq!(end.pool.is_none(), stop && !keep);
+        if let Some(first) = first {
+            assert_group(&first, 1);
+            assert_eq!(end.pool.as_ref().unwrap().usage().retained, 1);
+        }
+        assert!(supervisor.settle().is_none());
+    }
+}
+
+#[test]
 fn a_session_with_two_pools_ends_as_asked() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());

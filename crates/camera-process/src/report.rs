@@ -1,9 +1,10 @@
-//! The single answer of a search or a cleanup.
+//! Reports from a search, a survey or a cleanup.
 
 use std::{io, os::unix::net::UnixStream};
 
 use cam_recorder_camera_protocol::{
-    CameraError, Discovery, FromCameras, MAX_MESSAGE_BYTES, MessageTooLong, encode, send_all,
+    CameraError, Discovery, FromCameras, Inventory, MAX_MESSAGE_BYTES, MessageTooLong, encode,
+    send_all,
 };
 
 pub fn send(socket: &UnixStream, message: FromCameras) -> io::Result<()> {
@@ -19,18 +20,7 @@ fn bytes(message: FromCameras) -> Result<Vec<u8>, MessageTooLong> {
         return Ok(bytes);
     }
 
-    // Keep at least half the message for the readings and their names.
-    let errors = errors(&mut discovery);
-    let share = MAX_MESSAGE_BYTES / 2 / errors.len().max(1);
-    for error in errors {
-        let mut text = error.to_string();
-        if text.len() > share {
-            let end = text.floor_char_boundary(share.saturating_sub("…".len()));
-            text.truncate(end);
-            text.push('…');
-        }
-        *error = CameraError::Failed(text);
-    }
+    shorten(&mut discovery);
     let released = discovery.released.clone();
     encode(FromCameras::Found(discovery)).or_else(|error| {
         // Even the successful readings can be too large. Keep the release report.
@@ -41,6 +31,38 @@ fn bytes(message: FromCameras) -> Result<Vec<u8>, MessageTooLong> {
             released,
         }))
     })
+}
+
+/// A survey has the same readings as a search. Refuse an inventory that
+/// cannot be sent even after shortening long vendor errors.
+pub fn survey(inventory: Inventory) -> Result<Inventory, CameraError> {
+    if encode(FromCameras::Surveyed(Ok(inventory.clone()))).is_ok() {
+        return Ok(inventory);
+    }
+    let mut discovery = Discovery {
+        found: Ok(inventory),
+        released: None,
+    };
+    shorten(&mut discovery);
+    encode(FromCameras::Surveyed(discovery.found.clone())).map_err(|error| {
+        CameraError::failed(format_args!("cannot send the camera inventory: {error}"))
+    })?;
+    discovery.found
+}
+
+fn shorten(discovery: &mut Discovery) {
+    // Keep at least half the message for the readings and their names.
+    let errors = errors(discovery);
+    let share = MAX_MESSAGE_BYTES / 2 / errors.len().max(1);
+    for error in errors {
+        let mut text = error.to_string();
+        if text.len() > share {
+            let end = text.floor_char_boundary(share.saturating_sub("…".len()));
+            text.truncate(end);
+            text.push('…');
+        }
+        *error = CameraError::Failed(text);
+    }
 }
 
 fn errors(discovery: &mut Discovery) -> Vec<&mut CameraError> {
@@ -186,6 +208,19 @@ mod tests {
         }
         let release = answer.released.unwrap();
         assert!(release.triggers_stopped.is_err() && release.released.is_ok());
+    }
+
+    #[test]
+    fn a_survey_shortens_errors_but_refuses_oversized_readings() {
+        let inventory = survey(search("link".into()).found.unwrap()).unwrap();
+        assert_eq!(inventory.cameras.len(), 4);
+        assert!(encode(FromCameras::Surveyed(Ok(inventory))).is_ok());
+        let inventory = search("x".repeat(MAX_MESSAGE_BYTES)).found.unwrap();
+        let error = survey(inventory).unwrap_err().to_string();
+        assert!(
+            error.contains("cannot send the camera inventory"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -134,8 +134,9 @@ const LIBRARY_MISSING: i32 = 127;
 pub struct Limits {
     /// From the start of the program to its version.
     pub hello: Duration,
+    /// For each survey or open, including the front output bank check.
     pub open: Duration,
-    /// Taking or returning the image pool.
+    /// Taking or returning the image pool separately from closing the cameras.
     pub pool: Duration,
     pub start: Duration,
     /// For each camera of the pool, in addition to `start`.
@@ -147,7 +148,8 @@ pub struct Limits {
     pub stop: Duration,
     /// In addition to the length of a pulse.
     pub acknowledgement: Duration,
-    /// After everything that was asked before is done.
+    /// After earlier requests finish. If an unused pool is returned as part
+    /// of terminal shutdown, that return shares this same close deadline.
     pub close: Duration,
     /// From the last message or the closed connection to the end of the process.
     pub exit: Duration,
@@ -156,7 +158,7 @@ pub struct Limits {
     /// How long one message may wait for a process that does not read.
     pub send: Duration,
     pub clean_up: Duration,
-    /// For the whole search, without the exchange of the versions.
+    /// For a standalone search, without the exchange of the versions.
     pub discover: Duration,
 }
 
@@ -315,8 +317,9 @@ impl Supervisor {
         check_access(&self.device, &self.device_path)
     }
 
-    /// Starts a process and checks its version. No camera is used before
-    /// [`CameraProcess::open`].
+    /// Starts a process and checks its version. Both [`CameraProcess::survey`]
+    /// and [`CameraProcess::open`] can open the board and ground its outputs.
+    /// Even after a survey alone, finish the process and call [`Self::settle`].
     ///
     /// Waits for the cleanup after the previous process first.
     pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {

@@ -52,10 +52,53 @@ fn is_started_as_a_camera_process() {
         assert!(matches!(next(), ToCameras::Start(1, _)));
     };
     match case.as_str() {
+        "unsolicited survey" | "duplicate survey" | "survey denies the board" | "skips survey" => {
+            if case == "unsolicited survey" {
+                assert!(matches!(next(), ToCameras::Open(_)));
+            } else {
+                assert!(matches!(next(), ToCameras::Survey(_)));
+            }
+            let answer = || FromCameras::Surveyed(Ok(cam_recorder_camera_simulation::inventory()));
+            if case != "skips survey" {
+                send(answer());
+            }
+            assert_eq!(next(), ToCameras::Close);
+            if case == "duplicate survey" {
+                send(answer());
+                send(FromCameras::Closed(Some(safe())));
+            } else {
+                send(FromCameras::Closed(None));
+            }
+            return;
+        }
         "closes unasked and hangs" => {
             assert!(matches!(next(), ToCameras::Open(_)));
             send(FromCameras::Opened(Ok(opened())));
             send(FromCameras::Closed(Some(safe())));
+        }
+        "refuses final return" | "exits after return" => {
+            assert!(matches!(next(), ToCameras::Open(_)));
+            send(FromCameras::Opened(Ok(opened())));
+            take_start(&mut next);
+            send(started(1));
+            assert!(matches!(next(), ToCameras::Stop(_)));
+            send(stopped());
+            send(FromCameras::LinkErrors(1, BTreeMap::new()));
+            assert_eq!(next(), ToCameras::ReturnPool);
+            assert_eq!(next(), ToCameras::Close);
+            let refuses = case == "refuses final return";
+            send(FromCameras::PoolReturned {
+                handover: Some(1),
+                result: if refuses {
+                    Err(CameraError::failed("still using the pool"))
+                } else {
+                    Ok(())
+                },
+            });
+            if refuses {
+                send(FromCameras::Closed(Some(safe())));
+            }
+            return;
         }
         "pool returned twice" => {
             assert_eq!(next(), ToCameras::TakePool { handover: 1 });
@@ -297,17 +340,7 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
             });
         }
         assert!(matches!(next(), ToCameras::Stop(_)));
-        let stopped = FromCameras::Stopped(
-            1,
-            Ok(CaptureEnd {
-                triggers_stopped: Ok(()),
-                boundaries: boundaries(),
-                lost: BTreeMap::new(),
-                has_last_counters: true,
-                acquisition_stopped: Ok(()),
-            }),
-        );
-        send(stopped);
+        send(stopped());
         if restart {
             // The grant is still valid, but the image was taken during capture 1.
             assert!(matches!(next(), ToCameras::Start(2, _)));
@@ -328,6 +361,19 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         }
     }
     send_all(socket, &encode(group).unwrap()).unwrap();
+}
+
+fn stopped() -> FromCameras {
+    FromCameras::Stopped(
+        1,
+        Ok(CaptureEnd {
+            triggers_stopped: Ok(()),
+            boundaries: boundaries(),
+            lost: BTreeMap::new(),
+            has_last_counters: true,
+            acquisition_stopped: Ok(()),
+        }),
+    )
 }
 
 fn started(id: u64) -> FromCameras {
@@ -500,6 +546,36 @@ fn a_fault_ends_both_groups_and_boundary_answers() {
     }
 }
 
+#[test]
+fn retiring_the_image_pool_requires_separate_proof_of_board_release() {
+    for case in ["refuses final return", "exits after return"] {
+        let bench = Bench::new();
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        open(&mut process, &request(2)).unwrap();
+        capture_into(&mut process, pool(layout(), 2), START);
+        assert!(matches!(next(&mut process), Ok(Event::Started(Ok(_)))));
+        process.stop_capture(STOP).unwrap();
+        assert!(matches!(next(&mut process), Ok(Event::Stopped(Ok(_)))));
+        let end = process.finish_retiring_pool();
+        assert!(matches!(end.events.first(), Some(Event::LinkErrors(_))));
+        if case == "refuses final return" {
+            assert!(matches!(
+                end.events.last(),
+                Some(Event::PoolReturned(Err(_)))
+            ));
+            assert_eq!(end.pool.unwrap().usage().free, 2);
+            assert_eq!(end.outputs, Outputs::Safe);
+            assert!(supervisor.settle().is_none());
+        } else {
+            assert!(end.pool.is_none());
+            assert!(end.failure.is_some());
+            assert_eq!(end.outputs, Outputs::Unknown);
+            assert!(supervisor.settle().is_some());
+        }
+    }
+}
+
 /// It would hand out slots that the process can still write to.
 #[test]
 fn an_answer_from_before_a_request_returns_no_other_pool() {
@@ -629,6 +705,34 @@ fn a_pipelined_start_can_only_succeed_after_the_cameras_opened() {
 }
 
 /// None of the reports counts then.
+#[test]
+fn a_wrong_survey_reply_or_a_missing_release_invalidates_the_board_state() {
+    for case in [
+        "unsolicited survey",
+        "duplicate survey",
+        "survey denies the board",
+        "skips survey",
+    ] {
+        let bench = Bench::new();
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        if case == "unsolicited survey" {
+            process.open(request(2)).unwrap();
+        } else {
+            process.survey(request(2)).unwrap();
+        }
+        // Drain even if the answer and release arrive together.
+        let end = process.finish();
+        assert!(
+            matches!(end.failure, Some(Failure::WrongMessage(_))),
+            "{case}"
+        );
+        assert_eq!(end.outputs, Outputs::Unknown, "{case}");
+        assert!(end.release.is_none());
+        assert!(supervisor.settle().is_some());
+    }
+}
+
 #[test]
 fn contradictory_last_messages_leave_the_outputs_unknown() {
     let bench = Bench::new();

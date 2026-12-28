@@ -42,7 +42,8 @@ enum Worker {
 
 fn worker(operation: Operation) -> Worker {
     match operation {
-        Operation::Open
+        Operation::Survey
+        | Operation::Open
         | Operation::Start
         | Operation::Stop
         | Operation::ReturnPool
@@ -59,6 +60,25 @@ impl Expectations {
     pub fn has(&self, operation: Operation) -> bool {
         let mut waiting = self.waiting.iter();
         waiting.any(|expected| expected.operation == operation)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// The final return and close are sent together after a clean stop.
+    /// Both must finish within the original close budget.
+    pub fn expect_return_and_close(&mut self, limit: Duration, now: Instant) {
+        debug_assert!(self.is_idle());
+        for operation in [Operation::Close, Operation::ReturnPool] {
+            self.waiting.push(Expectation {
+                operation,
+                limit,
+                requested: now,
+                begun: Some(now),
+                noticed: None,
+            });
+        }
     }
 
     /// Call this before the request is sent.
@@ -214,6 +234,17 @@ mod tests {
                 passed += 1;
             }
         }
+    }
+
+    #[test]
+    fn retiring_the_image_pool_does_not_extend_the_close_deadline() {
+        let mut clock = Clock::new();
+        clock
+            .expected
+            .expect_return_and_close(Duration::from_secs(5), clock.now);
+        assert!(clock.pass(4200).is_empty());
+        clock.answer(Operation::ReturnPool);
+        assert_eq!(clock.next(), (Operation::Close, 800));
     }
 
     #[test]

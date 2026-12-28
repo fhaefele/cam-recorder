@@ -14,7 +14,7 @@ use cam_recorder_camera_process::{
 };
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, ImageStatus,
-    MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport, driver_buffers,
+    Inventory, MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -61,60 +61,64 @@ impl SimulatedDriver {
     }
 }
 
+pub struct SimulatedSurvey {
+    hardware: Hardware,
+    safe: ReleaseReport,
+}
+
+fn untouched(error: CameraError) -> OpenFailure {
+    OpenFailure {
+        error,
+        readback: None,
+        released: None,
+    }
+}
+
 impl CameraDriver for SimulatedDriver {
     type Cameras = SimulatedCameras;
+    type Survey = SimulatedSurvey;
 
     const LONGEST_OPENING: Duration = Duration::from_secs(10);
 
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
-        let untouched = |error| OpenFailure {
-            error,
-            readback: None,
-            released: None,
-        };
-        let hardware = Hardware::connect(self.script, Step::Open).map_err(untouched)?;
-        let mut is_open = false;
-        let opened = hardware.call(Step::Open, || {
-            is_open = true;
-            Ok(())
-        });
-        opened.map_err(|error| OpenFailure {
-            // A failure after the effect leaves the board as it was found.
-            released: is_open.then(|| Box::new(unknown(&error))),
-            readback: None,
-            error,
-        })?;
-        // Before anything can fail, because an earlier process may have left them on.
-        let safe = hardware.make_safe();
-        let absent = |id: &String| hardware.script.absent.contains(id);
-        let ids = request.cameras.values().map(|camera| &camera.hardware_id);
-        let missing: Vec<_> = ids.filter(|id| absent(id)).cloned().collect();
-        if !missing.is_empty() {
-            return Err(OpenFailure {
-                error: CameraError::CamerasMissing { missing },
-                readback: None,
-                released: Some(Box::new(safe)),
-            });
-        }
+        let hardware = Hardware::connect(self.script).map_err(untouched)?;
+        hardware.open(request, None)
+    }
 
-        match set_up(&hardware.script, request) {
-            Ok((opened, cameras)) => {
-                if request.hardware.frame_trigger_output_enabled {
-                    hardware.board.note(PASSES_PULSES_ON);
-                }
-                let cameras = SimulatedCameras::new(hardware, &opened, cameras);
-                Ok((cameras, opened))
-            }
-            Err(OpenRefusal { error, readback }) => Err(OpenFailure {
+    fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure> {
+        let hardware = Hardware::connect(self.script).map_err(untouched)?;
+        let (safe, found) = hardware.search();
+        let board = SimulatedSurvey { hardware, safe };
+        match found.and_then(|inventory| {
+            board.safe.triggers_stopped.clone()?;
+            board.safe.acknowledgement_low.clone()?;
+            Ok(inventory)
+        }) {
+            Ok(inventory) => Ok((board, inventory)),
+            Err(error) => Err(OpenFailure {
                 error,
-                readback,
-                released: Some(Box::new(safe)),
+                readback: None,
+                released: Some(Box::new(Self::close_survey(board))),
             }),
         }
     }
 
+    fn close_survey(board: Self::Survey) -> ReleaseReport {
+        ReleaseReport {
+            released: board.hardware.close(),
+            ..board.safe
+        }
+    }
+
+    fn configure(
+        board: Self::Survey,
+        request: &OpenRequest,
+    ) -> Result<(Self::Cameras, Opened), OpenFailure> {
+        board.hardware.open(request, Some(board.safe))
+    }
+
     fn discover(self) -> Discovery {
-        let hardware = match Hardware::connect(self.script, Step::Discover) {
+        let hardware = match Hardware::connect(self.script) {
             Ok(hardware) => hardware,
             Err(error) => {
                 return Discovery {
@@ -123,12 +127,7 @@ impl CameraDriver for SimulatedDriver {
                 };
             }
         };
-        // As on a real board, before the search can fail.
-        let safe = hardware.make_safe();
-        let found = hardware.call(Step::Discover, || {
-            let planned = hardware.script.inventory.clone();
-            Ok(planned.unwrap_or_else(inventory))
-        });
+        let (safe, found) = hardware.search();
         Discovery {
             found,
             released: Some(safe),
@@ -136,7 +135,7 @@ impl CameraDriver for SimulatedDriver {
     }
 
     fn clean_up(self) -> ReleaseReport {
-        let connected = Hardware::connect(self.script, Step::CleanUp).and_then(|hardware| {
+        let connected = Hardware::connect(self.script).and_then(|hardware| {
             hardware.call(Step::CleanUp, || Ok(()))?;
             Ok(hardware)
         });
@@ -169,34 +168,123 @@ struct Hardware {
 }
 
 impl Hardware {
-    fn connect(mut script: Script, step: Step) -> Result<Self, CameraError> {
+    fn connect(script: Script) -> Result<Self, CameraError> {
         let board = Connection::new(script.board.as_deref()).map_err(CameraError::failed)?;
         if !script.board_is_shared {
             board.claim().map_err(CameraError::failed)?;
         }
-        let mut picture_offset = 0;
-        if step == Step::Open && !script.later_opens.is_empty() {
-            let path = script.board.as_deref().ok_or_else(|| {
+        Ok(Self {
+            picture_offset: 0,
+            happened: script.faults.iter().map(|_| AtomicU32::new(0)).collect(),
+            script,
+            board,
+            library: Mutex::default(),
+        })
+    }
+
+    fn search(&self) -> (ReleaseReport, Result<Inventory, CameraError>) {
+        // As on a real board, before the search can fail.
+        let safe = self.make_safe();
+        let found = self.call(Step::Discover, || {
+            let planned = self.script.inventory.clone();
+            Ok(planned.unwrap_or_else(inventory))
+        });
+        (safe, found)
+    }
+
+    /// The search always uses the initial script, even when a later opening
+    /// shares its connection.
+    fn select_script(&mut self) -> Result<(), CameraError> {
+        if !self.script.later_opens.is_empty() {
+            let path = self.script.board.as_deref().ok_or_else(|| {
                 CameraError::failed("a sequence of opens needs a simulated board")
             })?;
             let previous = crate::Board::read(path.as_ref())
                 .map_err(CameraError::failed)?
                 .calls(Step::Open);
             if previous > 0 {
-                let next = script
-                    .later_opens
-                    .get(previous - 1)
-                    .ok_or_else(|| CameraError::failed("no script for this extra camera open"))?;
-                script = Script::from_argument(next).map_err(CameraError::failed)?;
-                picture_offset = (previous as u64) << 24;
+                let next =
+                    self.script.later_opens.get(previous - 1).ok_or_else(|| {
+                        CameraError::failed("no script for this extra camera open")
+                    })?;
+                self.script = Script::from_argument(next).map_err(CameraError::failed)?;
+                self.happened = self
+                    .script
+                    .faults
+                    .iter()
+                    .map(|_| AtomicU32::new(0))
+                    .collect();
+                self.picture_offset = (previous as u64) << 24;
             }
         }
-        Ok(Self {
-            picture_offset,
-            happened: script.faults.iter().map(|_| AtomicU32::new(0)).collect(),
-            script,
-            board,
-            library: Mutex::default(),
+        Ok(())
+    }
+
+    fn open(
+        mut self,
+        request: &OpenRequest,
+        surveyed: Option<ReleaseReport>,
+    ) -> Result<(SimulatedCameras, Opened), OpenFailure> {
+        let mut is_open = false;
+        let opened = self.select_script().and_then(|()| {
+            self.call(Step::Open, || {
+                is_open = true;
+                Ok(())
+            })
+        });
+        let was_surveyed = surveyed.is_some();
+        let release = |mut report: ReleaseReport| {
+            if was_surveyed {
+                report.released = self.close();
+            }
+            Box::new(report)
+        };
+        if let Err(error) = opened {
+            // A fault after the effect leaves the outputs unknown. Before
+            // the effect we still own any board used for the survey.
+            let released = if is_open {
+                Some(unknown(&error))
+            } else {
+                surveyed
+            };
+            return Err(OpenFailure {
+                error,
+                readback: None,
+                released: released.map(release),
+            });
+        }
+        let safe = surveyed.unwrap_or_else(|| self.make_safe());
+        let absent = |id: &String| self.script.absent.contains(id);
+        let ids = request.cameras.values().map(|camera| &camera.hardware_id);
+        let missing: Vec<_> = ids.filter(|id| absent(id)).cloned().collect();
+        if !missing.is_empty() {
+            return Err(OpenFailure {
+                error: CameraError::CamerasMissing { missing },
+                readback: None,
+                released: Some(release(safe)),
+            });
+        }
+
+        match set_up(&self.script, request) {
+            Ok((opened, cameras)) => {
+                if request.hardware.frame_trigger_output_enabled {
+                    self.board.note(PASSES_PULSES_ON);
+                }
+                let cameras = SimulatedCameras::new(self, &opened, cameras);
+                Ok((cameras, opened))
+            }
+            Err(OpenRefusal { error, readback }) => Err(OpenFailure {
+                error,
+                readback,
+                released: Some(release(safe)),
+            }),
+        }
+    }
+
+    fn close(&self) -> Result<(), CameraError> {
+        self.call(Step::Close, || {
+            self.board.note(CLOSED);
+            Ok(())
         })
     }
 
@@ -954,10 +1042,7 @@ impl Cameras for SimulatedCameras {
     }
 
     fn close(self) -> Result<(), CameraError> {
-        self.hardware.call(Step::Close, || {
-            self.hardware.board.note(CLOSED);
-            Ok(())
-        })
+        self.hardware.close()
     }
 }
 

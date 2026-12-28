@@ -16,7 +16,7 @@ use cam_recorder_model::CameraName;
 use crate::{
     driver::{HIGH_REFERENCE, ground_trigger_output, stop_generators},
     error::Channels,
-    grabber::{FRONT_CONNECTOR, FrameGrabber, GrabbedImage},
+    grabber::{FRONT_CONNECTOR, FrameGrabber, GrabbedImage, on_channels},
 };
 
 /// Front input 0 receives the recording requests.
@@ -77,18 +77,17 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
     type Image<'a> = RealImage<'a, G>;
 
     fn start_acquisition(&self) -> Result<(), CameraError> {
-        for (&channel, &(count, layout)) in &self.buffers {
-            self.named(self.grabber.start_checked(channel, count, layout))?;
-        }
-        Ok(())
+        // Checked starts can share the hold on the stopped generator. Only
+        // the caller starts pulses after all channels pass the baseline.
+        let results = on_channels(self.buffers.iter(), |(&channel, &(count, layout))| {
+            self.grabber.start_checked(channel, count, layout)
+        });
+        self.named(results.into_iter().collect())
     }
 
     fn stop_acquisition(&self) -> Result<(), CameraError> {
-        let stopped = self
-            .channels
-            .all()
-            .map(|channel| self.grabber.stop(channel));
-        self.named(stopped.fold(Ok(()), Result::and))
+        let results = on_channels(self.channels.all(), |channel| self.grabber.stop(channel));
+        self.named(results.into_iter().collect())
     }
 
     fn start_triggers(&self) -> Result<(), CameraError> {

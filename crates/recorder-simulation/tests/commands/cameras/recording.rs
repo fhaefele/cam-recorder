@@ -164,6 +164,20 @@ fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) -> Rec
 }
 
 #[test]
+fn recording_checks_the_inventory_and_configures_without_reopening_the_board() {
+    let rig = Rig::recording();
+    let child = rig.start();
+    wait_for(&rig.session, "trigger-eligibility");
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Discover), 1);
+    assert_eq!(board.calls(Step::Open), 1);
+    assert_eq!(board.calls(Step::MakeSafe), 1, "{board:?}");
+    assert!(board.closed);
+}
+
+#[test]
 fn record_uses_readback_and_inspect_confirms_every_recording() {
     let mut rig = Rig::recording();
     rig.trigger();
@@ -529,6 +543,21 @@ fn ctrl_c_ends_a_blocked_reservation_without_an_acknowledgement() {
     rig.finish(child, 1);
     assert!(!rig.board().has_begun(Step::RaiseAcknowledgement));
     assert_ne!(one(&rig.log(), "request")["decision"], "accepted");
+}
+
+#[test]
+fn reserving_images_during_discovery_cannot_configure_cameras_on_cancel() {
+    let mut rig = Rig::recording();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Discover,
+        Fault::Slow(Duration::from_secs(1)),
+    ));
+    let child = rig.stall(start("", &rig.session), "image-pool");
+    rig.wait_on_board(|board| board.has_begun(Step::Discover));
+    signal(&child, Signal::INT);
+    rig.finish(child, 130);
+    assert!(rig.board().closed && !rig.board().has_begun(Step::Open));
+    assert!(rig.output("stderr").contains("Ending the hardware search"));
 }
 
 #[test]
@@ -1419,6 +1448,23 @@ fn the_exact_rate_after_opening_can_refuse_a_different_region() {
         last["message"].as_str().unwrap().contains("212.61 Hz"),
         "{last}"
     );
+}
+
+#[test]
+fn memory_lost_during_the_survey_prevents_camera_configuration() {
+    let rig = Rig::recording();
+    fs::write(
+        rig.session.directory.path().join("waiting"),
+        "MemAvailable: 8192 kB
+",
+    )
+    .unwrap();
+    let child = rig.with_stall(start("", &rig.session), "memory after survey");
+    let last = rig.finish(child, 1);
+    let reason = last["message"].as_str().unwrap();
+    assert!(reason.contains("exceeds available memory"), "{reason}");
+    assert!(rig.board().closed && !rig.board().has_begun(Step::Open));
+    assert!(!rig.session.directory.path().join("recordings").exists());
 }
 
 #[test]

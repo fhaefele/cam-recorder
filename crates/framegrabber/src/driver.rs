@@ -12,9 +12,9 @@ use basler_framegrabber::{
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
-    BoardConnection, CameraError, CameraFacts, CameraLimits, Discovery, Fact, OpenRefusal,
-    OpenRequest, Opened, ReleaseReport, RequestedCamera, board_serial, check_camera_model,
-    driver_buffers,
+    BoardConnection, CameraError, CameraFacts, CameraLimits, Discovery, Fact, Inventory,
+    OpenRefusal, OpenRequest, Opened, ReleaseReport, RequestedCamera, board_serial,
+    check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
@@ -53,8 +53,16 @@ impl<I> Driver<I> {
     }
 }
 
+/// The board and the result of the only bank check, made before opening it.
+pub struct Survey<I: Installation> {
+    driver: Driver<I>,
+    grabber: I::Grabber,
+    bank: Result<(), CameraError>,
+}
+
 impl<I: Installation> CameraDriver for Driver<I> {
     type Cameras = RealCameras<I::Grabber>;
+    type Survey = Survey<I>;
 
     const LONGEST_OPENING: Duration = BOARD_AND_CAMERAS.saturating_add(gpio_bank::LONGEST_READ);
 
@@ -72,14 +80,40 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let board = board_serial(&request.hardware.board_serial);
         let cameras = request.cameras.values();
         let serials: Vec<_> = cameras.map(|camera| camera.hardware_id.clone()).collect();
-        let bank = self.check_bank(request.front_gpio_board_index, gpio_bank::LONGEST_READ);
-        // This stops the generators and puts both outputs to ground before it searches
-        // the cameras. It is done with a wrong or unknown bank as well, because an earlier
-        // process may have left an output on.
-        let opened = self.installation.open(Some(&board), &serials);
-        let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
+        Self::configure(self.connect(Some(&board), &serials)?, request)
+    }
+
+    fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure> {
+        let connection = self.installation.connection().ok();
+        // Ground the actual board and show the recorder every connected camera,
+        // even if the configured board or cameras are missing.
+        let board = self.connect(None, &[])?;
+        if let Err(error) = board.bank.clone() {
+            return Err(OpenFailure {
+                error,
+                readback: None,
+                released: Some(Box::new(Self::close_survey(board))),
+            });
+        }
+        let inventory = discovery::inventory(&board.grabber, connection);
+        Ok((board, inventory))
+    }
+
+    fn close_survey(board: Self::Survey) -> ReleaseReport {
+        judged(give_back(board.grabber, &Channels::default()), board.bank)
+    }
+
+    fn configure(
+        board: Self::Survey,
+        request: &OpenRequest,
+    ) -> Result<(Self::Cameras, Opened), OpenFailure> {
+        let Survey {
+            driver,
+            grabber,
+            bank,
+        } = board;
         let channels = Channels::new(&grabber, request);
-        match self.set_up(&grabber, &channels, request, &bank) {
+        match driver.set_up(&grabber, &channels, request, &bank) {
             Ok((opened, generator, buffers)) => {
                 let cameras = RealCameras::new(grabber, channels, generator, buffers);
                 Ok((cameras, opened))
@@ -140,6 +174,24 @@ impl<I: Installation> CameraDriver for Driver<I> {
 }
 
 impl<I: Installation> Driver<I> {
+    fn connect(
+        self,
+        expected: Option<&str>,
+        required: &[String],
+    ) -> Result<Survey<I>, OpenFailure> {
+        let bank = self.check_bank(OPENED_BOARD, gpio_bank::LONGEST_READ);
+        // This stops the generators and puts both outputs to ground before it searches
+        // the cameras. It is done with a wrong or unknown bank as well, because an earlier
+        // process may have left an output on.
+        let opened = self.installation.open(expected, required);
+        let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
+        Ok(Survey {
+            driver: self,
+            grabber,
+            bank,
+        })
+    }
+
     /// Returns the generator channel and the DMA buffers for these settings.
     fn set_up(
         &self,
@@ -149,6 +201,24 @@ impl<I: Installation> Driver<I> {
         bank: &Result<(), CameraError>,
     ) -> Result<(Opened, u32, Buffers), OpenRefusal> {
         let library = |error| channels.error(error);
+        // Discovery opens without a selection. Check the actual board and
+        // cameras before applying anything, even if the recorder approved them.
+        let board = grabber.board();
+        let hardware = &request.hardware;
+        let expected = board_serial(&hardware.board_serial);
+        if !board.serial.eq_ignore_ascii_case(&expected) {
+            return Err(library(Error::UnexpectedBoard {
+                expected,
+                found: board.serial,
+            })
+            .into());
+        }
+        if request.front_gpio_board_index != OPENED_BOARD {
+            return Err(
+                CameraError::failed("recording.acknowledgement_board_index must be 0").into(),
+            );
+        }
+        check_pulse(hardware.pulse_width_us, hardware.frame_rate_hz)?;
         let found = grabber.cameras();
         let cameras = connected(&found, request)?;
         for (_, connected) in &cameras {
@@ -180,12 +250,12 @@ impl<I: Installation> Driver<I> {
             *first.ok_or_else(|| CameraError::failed("no camera was requested"))?;
         let source = Generator::of_channel(triggering.observed.dma)
             .ok_or_else(|| CameraError::failed("the board has no such channel"))?;
-        let (hardware, format) = (&request.hardware, request.pixel_format);
+        let format = request.pixel_format;
         let all: Vec<_> = cameras.iter().map(|&(_, camera)| camera).collect();
         let applied = configuration::apply(grabber, hardware, format, &all, source);
         let applied = applied.map_err(library)?;
         let mut opened = Opened {
-            board: grabber.board(),
+            board,
             board_hz: None,
             applied,
             cameras: [].into(),

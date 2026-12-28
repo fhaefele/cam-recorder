@@ -1,7 +1,11 @@
 //! The program against a frame grabber without hardware.
 
+mod layout;
+mod survey;
+
 use std::{
     collections::BTreeMap,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -225,13 +229,16 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
             assert!(named && text.contains(owner), "{call}: {text}");
         }
     }
+    // A failed initial layout probe means the full layout is written.
+    // These cameras lack ReverseX until the first write.
+    let layout = ["read 0 ReverseX", "read 1 ReverseX"];
     // A camera without these settings does not need them.
     let probe = ["read 0 TriggerActivation", "read 1 TriggerActivation"];
     let link = [
         "read 0 CxpLinkConfigurationStatus",
         "read 1 CxpLinkConfigurationStatus",
     ];
-    assert_eq!(accepted["Error"], [probe, link].concat());
+    assert_eq!(accepted["Error"], [layout, probe, link].concat());
     // The rest is read after the last check, only to report it.
     let reported = &accepted["OtherValue"];
     let last_check = calls.iter().rposition(|call| call.contains("FrontGPO0"));
@@ -241,9 +248,12 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
         .collect();
     let (probes, reports): (Vec<_>, Vec<_>) = reported
         .iter()
-        .partition(|call| call.contains("TriggerActivation"));
-    // Before writing and before checking, whatever it reads.
-    assert_eq!(probes, [probe, probe].concat().iter().collect::<Vec<_>>());
+        .partition(|call| call.contains("TriggerActivation") || call.contains("ReverseX"));
+    // An optional trigger setting is probed again in the final check.
+    assert_eq!(
+        probes,
+        [layout[0], probe[0], layout[1], probe[1], probe[0], probe[1]]
+    );
     assert!(
         reports.iter().all(|call| after.contains(call)),
         "{reports:?}"
@@ -581,6 +591,35 @@ fn set_up_cameras(fake: &Fake, channels: &[u32]) {
 }
 
 #[test]
+fn a_search_overlaps_channel_reads_and_returns_cameras_in_port_order() {
+    let fake = Fake::new(&SERIALS);
+    set_up_cameras(&fake, &[0, 1]);
+    let reads = Mutex::new([0; 2]);
+    let changed = Condvar::new();
+    let now = |channel: u32| {
+        // The third clock check follows the first SDK read. Hold both
+        // readers there until each has read its own link status.
+        let mut calls = reads.lock().unwrap();
+        calls[channel as usize] += 1;
+        if calls[channel as usize] == 3 {
+            changed.notify_all();
+            let (calls, _) = changed
+                .wait_timeout_while(calls, Duration::from_secs(3), |calls| {
+                    calls.iter().any(|count| *count < 3)
+                })
+                .unwrap();
+            assert!(calls.iter().all(|count| *count >= 3));
+        }
+        Instant::now()
+    };
+    let found = crate::discovery::inventory_at(&fake, None, now);
+    let channels: Vec<_> = found.cameras.iter().map(|camera| camera.channel).collect();
+    assert_eq!(channels, [1, 0]);
+    assert_eq!(found.cameras[0].link.as_deref(), Ok("CXP12_X2"));
+    assert_eq!(found.cameras[1].link.as_deref(), Ok("CXP12_X1"));
+}
+
+#[test]
 fn a_search_leaves_time_for_the_other_three_cameras() {
     let fake = Fake::new(&["a", "b", "c", "d"]);
     set_up_cameras(&fake, &[0, 1, 2, 3]);
@@ -591,20 +630,26 @@ fn a_search_leaves_time_for_the_other_three_cameras() {
     let start = Instant::now();
     let search = |delay| {
         fake.state().calls.clear();
-        // Each read, including the description and limits, advances the clock.
-        let now = || {
-            let mut time = start;
-            for call in &fake.state().calls {
-                time += if call.split_whitespace().nth(1) == Some("3") {
-                    delay
-                } else {
-                    Duration::from_millis(5)
-                };
-            }
-            time
+        // A slow read advances only that camera's clock. Other channels
+        // must see the same budget regardless of how the workers interleave.
+        let now = |channel: u32| {
+            let number = channel.to_string();
+            let calls = fake
+                .state()
+                .calls
+                .iter()
+                .filter(|call| call.split_whitespace().nth(1) == Some(number.as_str()))
+                .count();
+            let cost = if channel == 3 {
+                delay
+            } else {
+                Duration::from_millis(5)
+            };
+            start + cost * calls as u32
         };
         let found = crate::discovery::inventory_at(&fake, None, now);
-        assert!(now() - start < SHORT_RUN_LIMIT / 2, "{:?}", now() - start);
+        let total: Duration = (0..4).map(|channel| now(channel) - start).sum();
+        assert!(total < SHORT_RUN_LIMIT / 2, "{total:?}");
         found.cameras
     };
     let healthy = search(Duration::from_millis(5));
@@ -763,7 +808,14 @@ fn a_search_rejects_an_impossible_maximum_without_losing_the_other_axis() {
 #[test]
 fn a_search_uses_the_minimum_region_when_the_current_size_is_missing() {
     // Fail just the reading, leaving the limits of Width available.
-    let baseline = installed();
+    // Inject the failure by call number on a single channel, independently
+    // of the order in which the other workers would have run.
+    let one_camera = || {
+        let fake = installed();
+        fake.state().cameras.retain(|camera| camera.dma == 2);
+        fake
+    };
+    let baseline = one_camera();
     Driver::new(baseline.clone()).discover().found.unwrap();
     let width_read = baseline
         .state()
@@ -772,7 +824,7 @@ fn a_search_uses_the_minimum_region_when_the_current_size_is_missing() {
         .position(|call| call == "read 2 Width")
         .unwrap();
     for (x, maximum, fits) in [(0, 4, false), (16, 20, false), (16, 24, true)] {
-        let fake = installed();
+        let fake = one_camera();
         fake.put(2, p::OFFSET_X, x);
         fake.put(2, p::WIDTH_MAX, maximum);
         fake.state().trouble = Some((width_read, Trouble::Error));
@@ -1192,9 +1244,61 @@ fn ground_proves_nothing_with_another_front_gpio_bank() {
 }
 
 #[test]
+fn channels_overlap_during_both_start_and_stop() {
+    // Neither call can complete before the other starts. A serial loop
+    // fails at the deadline instead of hanging the test.
+    let together = || {
+        let arrived = Mutex::new([false; 2]);
+        let changed = Condvar::new();
+        Arc::new(move |channel: u32| {
+            let mut here = arrived.lock().unwrap();
+            assert!(!here[channel as usize]);
+            here[channel as usize] = true;
+            changed.notify_all();
+            let (here, _) = changed
+                .wait_timeout_while(here, Duration::from_secs(3), |here| {
+                    !here.iter().all(|v| *v)
+                })
+                .unwrap();
+            assert_eq!(*here, [true; 2]);
+        })
+    };
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    fake.state().on_acquisition = Some(together());
+    cameras.start_acquisition().unwrap();
+    assert_eq!(fake.state().acquiring.len(), 2);
+    fake.state().on_acquisition = Some(together());
+    cameras.stop_acquisition().unwrap();
+    assert!(fake.state().acquiring.is_empty());
+    cameras.close().unwrap();
+    assert!(fake.is_given_back());
+}
+
+#[test]
+fn simultaneous_layout_errors_report_the_first_dma_channel() {
+    let fake = Fake::new(&[SERIALS[1], SERIALS[0]]);
+    let cameras = cameras(&fake);
+    for channel in [0, 1] {
+        fake.put(channel, p::WIDTH, 8192);
+    }
+    assert!(matches!(
+        cameras.start_acquisition(),
+        Err(CameraError::SettingDiffers {
+            camera: Some(Camera2),
+            ..
+        })
+    ));
+    assert!(fake.state().acquiring.is_empty());
+    cameras.stop_acquisition().unwrap();
+    cameras.close().unwrap();
+    assert!(fake.is_given_back());
+}
+
+#[test]
 fn each_start_requires_the_layout_approved_for_that_camera() {
-    // Camera 1 is on the second DMA channel. The first can already be listening
-    // when the second refuses to start.
+    // Camera 1 is on the second DMA channel. Either camera can already
+    // be listening when the other refuses to start.
     for (camera, expected, actual) in [
         (Camera1, "1024 x 768 Mono12", "1024 x 768 Mono10"),
         (Camera2, "1280 x 512 Mono12", "8192 x 4096 Mono12"),
@@ -1220,11 +1324,8 @@ fn each_start_requires_the_layout_approved_for_that_camera() {
                 actual: actual.into(),
             })
         );
-        if camera == Camera1 {
-            assert_eq!(fake.state().acquiring, [(0, 32)].into());
-        } else {
-            assert!(fake.state().acquiring.is_empty());
-        }
+        let other_channel = if camera == Camera1 { 0 } else { 1 };
+        assert_eq!(fake.state().acquiring, [(other_channel, 32)].into());
         for channel in [0, 1] {
             assert_eq!(
                 fake.get(channel, p::TRIGGER_STATE),
@@ -1269,9 +1370,20 @@ fn a_stop_reaches_every_camera_although_one_fails() {
     fail_after(1);
     assert!(cameras.stop_triggers().is_err());
     assert_eq!(state(1), Some(Reading::Known(TriggerState::SyncStop)));
+    let before = fake.state().calls.len();
     fail_after(0);
     assert!(cameras.stop_acquisition().is_err());
-    assert!(fake.state().acquiring.keys().eq([&0]));
+    {
+        let state = fake.state();
+        let calls = &state.calls[before..];
+        let failed = match calls[0].as_str() {
+            "stop 0" => 0,
+            "stop 1" => 1,
+            other => panic!("unexpected call {other}"),
+        };
+        assert_eq!(calls[1], format!("stop {}", 1 - failed));
+        assert_eq!(state.acquiring, [(failed, 32)].into());
+    }
     cameras.stop_acquisition().unwrap();
     cameras.close().unwrap();
     assert!(fake.state().closed);
