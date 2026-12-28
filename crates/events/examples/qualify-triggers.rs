@@ -762,6 +762,40 @@ mod tests {
         fails(&session);
     }
 
+    // Only the final acquisition arms at ARMED.
+    fn time_through(session: &mut Recorder, name: &str) {
+        let end = session.place(name);
+        for (i, event) in session.events[..=end].iter_mut().enumerate() {
+            event["monotonic_ns"] = json!((i + 1) * 10_000_000);
+        }
+    }
+
+    #[test]
+    fn a_recovery_retry_discards_the_failed_attempts_gpio_readback() {
+        let mut session = trial_after("front-gpi0", true, Recorder::recover);
+        let retry = session.place("recovery-retry");
+        // Both attempts report the same acquisition index.
+        let failed_open = session.last("front-gpio-startup");
+        session.events.insert(retry, failed_open);
+        time_through(&mut session, "recovery-complete");
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+
+        let retry = session.place("recovery-retry");
+        let timestamp = session.events[retry]["monotonic_ns"].clone();
+        session.events[retry]["monotonic_ns"] = session.events[retry - 2]["monotonic_ns"].clone();
+        assert_eq!(
+            audit(session.log().as_bytes(), &mut Matrix::default()),
+            Err("session event time went backwards")
+        );
+
+        session.events[retry]["monotonic_ns"] = timestamp;
+        session.events.remove(session.place("front-gpio-startup"));
+        assert_eq!(
+            audit(session.log().as_bytes(), &mut Matrix::default()),
+            Err("startup without front GPIO readback")
+        );
+    }
+
     #[test]
     fn lock_requires_fresh_gpio_and_arming_on_the_same_revision() {
         let mut session = trial_after("keyboard", true, |run| {
@@ -777,11 +811,7 @@ mod tests {
             run.emit("tuning-locked", run.history());
             run.emit("lifecycle", json!({"state": "armed"}));
         });
-        // Only the second acquisition arms at ARMED.
-        let lock = session.place("tuning-locked");
-        for (i, event) in session.events[..=lock].iter_mut().enumerate() {
-            event["monotonic_ns"] = json!((i + 1) * 10_000_000);
-        }
+        time_through(&mut session, "tuning-locked");
         let accepted = session
             .events
             .iter()
