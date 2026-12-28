@@ -248,10 +248,35 @@ fn a_failed_capture_is_logged_before_shutdown() {
     failed_capture(Fault::Fail("image unavailable".into()));
 }
 
+#[test]
+fn a_failed_camera_close_keeps_its_own_diagnostics_after_a_capture_fault() {
+    let mut rig = Rig::recording();
+    rig.without_recovery();
+    let image = Step::TakeImage {
+        camera: CameraName::ALL[0],
+        pulse: 30,
+    };
+    rig.script.faults = vec![
+        PlannedFault::new(image, Fault::Print(50)),
+        PlannedFault::new(image, Fault::Fail("image unavailable".into())),
+        PlannedFault::new(Step::Close, Fault::Slow(Duration::from_millis(600))),
+        PlannedFault::new(Step::Close, Fault::Print(50)),
+        PlannedFault::new(Step::Close, Fault::Fail("camera release failed".into())),
+    ];
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable");
+    let errors = rig.output("stderr");
+    // The two time windows overlap. Show each line once.
+    assert_eq!(errors.matches("Camera program: vvv").count(), 4, "{errors}");
+}
+
 /// Nobody should look for a problem with closing the cameras.
 #[test]
 fn a_failed_start_is_not_called_a_failed_shutdown() {
     let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, Fault::Print(50)));
     let fault = Fault::Fail("synthetic".into());
     rig.script
         .faults
@@ -259,6 +284,7 @@ fn a_failed_start_is_not_called_a_failed_shutdown() {
     let last = rig.finish(rig.start(), 3);
     assert_eq!(last["code"], "hardware_unavailable", "{last}");
     let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
     let told = "Hardware initialization failed: The cameras cannot be started";
     assert!(errors.contains(told), "{errors}");
 }
