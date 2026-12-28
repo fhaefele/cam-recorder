@@ -43,8 +43,8 @@ const MOST_WAITING: usize = 1024;
 pub(crate) struct RunningComparison {
     rate: FrameRate,
     cameras: Vec<Camera>,
-    /// The groups since the last reading that was confirmed, and always the last one. Only those
-    /// with a frame that says something about its pulse.
+    /// Groups since the last confirmed reading, those still needed by a rising
+    /// count, and always the last one. Only frames that say something about a pulse.
     groups: VecDeque<Transfers>,
     /// A retired transfer may still place a later reading on the shared clock.
     retired: Option<GroupTimes>,
@@ -498,7 +498,12 @@ impl RunningComparison {
                     None => last,
                 });
                 self.compare(0);
-                let is_done = |group: &mut Transfers| group.times.group < last.after_group;
+                // A repeat needs only the earliest missing pulse, already
+                // kept with the reading. A rise can count that pulse but
+                // still miss any later one. Keep those groups for it.
+                let is_done = |group: &mut Transfers| {
+                    group.times.group < last.after_group && group.times.group <= pulses
+                };
                 while let Some(group) = self.groups.pop_front_if(is_done) {
                     group.times.keep_for_later(&mut self.retired);
                 }
