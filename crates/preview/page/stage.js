@@ -54,7 +54,7 @@ export class LiveStage extends Stage {
     const following = Boolean(this.shared?.following);
     this.element.toggleAttribute('data-following', following);
     for (const card of this.cards) card.view.inert = following;
-    $('native').disabled = $('fit').disabled = following;
+    $('native').disabled = $('fit').disabled = $('settings-camera').disabled = following;
     $('native').ariaPressed = String(this.isNative && this.scale === 1);
     $('fit').ariaPressed = String(!this.isNative);
     $('zoom-in').disabled = following || this.scale >= MAX_SCALE;

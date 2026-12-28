@@ -164,8 +164,11 @@ export class Fields {
   }
 
   select(name) {
-    if (!this.cameras.has(name) || name === this.selected) return;
-    this.selected = this.choices.value = name;
+    if (!this.cameras.has(name)) return;
+    // A late change event can move the dropdown after control has passed.
+    if (this.choices.value !== name) this.choices.value = name;
+    if (name === this.selected) return;
+    this.selected = name;
     for (const [camera, {group, region}] of this.cameras) group.hidden = region.hidden = camera !== name;
   }
 

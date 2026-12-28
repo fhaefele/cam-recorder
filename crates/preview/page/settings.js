@@ -96,7 +96,7 @@ export class SettingsPanel {
 
   select(name) {
     this.stage.select(name);
-    this.fields.select(name);
+    this.fields.select(this.stage.selected);
     this.draw();
   }
 
