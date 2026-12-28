@@ -13,7 +13,6 @@ mod error;
 mod fake;
 mod gpio_bank;
 mod grabber;
-#[cfg(test)]
 mod sdk_version;
 #[cfg(test)]
 mod tests;
