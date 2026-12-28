@@ -1900,36 +1900,46 @@ fn a_repeated_count_can_refute_a_group_that_left_the_queue() {
 }
 
 /// Reading two still leaves groups 2, 3 and 4 uncounted. A rise to three
-/// accounts for group 2 alone. Group 4's receipt places that reading after
-/// 8161 us, but group 3's pulse was shown by 8140 us.
+/// accounts for group 2 alone. Group 3's pulse was shown by 8140 us. Group
+/// 4's receipt places only the later reading of three after that time.
 #[test]
 fn a_rising_count_must_still_explain_the_next_uncounted_group() {
     let mut camera = Camera::steady(5).delayed(2, [1_940_000, 1_940_000]);
     (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
     let rig = without_readings(Rig::at(500.0, vec![camera]));
-    let mut run = rig.begin();
-    // The delay already makes the pairing uncertain. Later counter readings
-    // must still reveal any contradiction with those frames.
-    for group in rig.groups() {
-        let _ = run.observe(&group);
+    for us in [8130, 8170] {
+        let mut run = rig.begin();
+        // The delay already makes the pairing uncertain. Later counter readings
+        // must still reveal any contradiction with those frames.
+        for group in rig.groups() {
+            let _ = run.observe(&group);
+        }
+        assert_eq!(
+            run.fault().unwrap().cause,
+            PairingFaultCause::UnexplainedInterval
+        );
+        let first = Reading {
+            began: 1_000_000,
+            ..Reading::at(3_990_000)
+        };
+        let second = Reading {
+            began: 4_000_000,
+            ..Reading::at(6_120_000)
+        };
+        run.read(&first, 1);
+        run.read(&second, 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&Reading::at(us * 1000), 3);
+        if us == 8130 {
+            assert_eq!(run.contradiction(), None);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 3,
+                pulses: 3,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        }
     }
-    assert_eq!(
-        run.fault().unwrap().cause,
-        PairingFaultCause::UnexplainedInterval
-    );
-    let first = Reading {
-        began: 1_000_000,
-        ..Reading::at(6_110_000)
-    };
-    run.read(&first, 1);
-    run.read(&Reading::at(6_120_000), 2);
-    assert_eq!(run.contradiction(), None);
-    run.read(&Reading::at(8_170_000), 3);
-    let fewer = Contradiction::FewerPulsesThanGroups {
-        group: 3,
-        pulses: 3,
-    };
-    assert_eq!(run.contradictions(), [fewer]);
 }
 
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
