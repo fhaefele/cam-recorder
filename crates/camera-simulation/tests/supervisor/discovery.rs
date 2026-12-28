@@ -77,6 +77,36 @@ fn a_survey_can_be_declined_or_fail_without_configuring_the_cameras() {
 }
 
 #[test]
+fn a_survey_has_the_opening_budget_even_with_a_short_standalone_search_limit() {
+    let bench = Bench::new();
+    let script = Script {
+        faults: vec![PlannedFault::new(
+            Step::Discover,
+            Fault::Slow(Duration::from_secs(1)),
+        )],
+        ..bench.script()
+    };
+    let limits = Limits {
+        discover: Duration::from_millis(50),
+        ..long_limits()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), limits);
+    let mut process = supervisor.start().unwrap();
+    process.survey(request(2)).unwrap();
+    assert!(process.next(Instant::now() + PATIENCE).unwrap().is_none());
+    assert_eq!(process.take_survey(), Some(Ok(inventory())));
+    assert_eq!(process.finish().outputs, Outputs::Safe);
+    assert!(supervisor.settle().is_none());
+
+    let error = supervisor.discover().found.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the search for cameras did not end in time"
+    );
+    assert_cleaned_up(&bench, &mut supervisor);
+}
+
+#[test]
 fn losing_a_survey_requires_cleanup_even_without_an_open_request() {
     for (fault, hangs) in [(Fault::Crash, false), (Fault::Hang, true)] {
         let bench = Bench::new();
@@ -85,7 +115,7 @@ fn losing_a_survey_requires_cleanup_even_without_an_open_request() {
             ..bench.script()
         };
         let limits = Limits {
-            discover: Duration::from_millis(700),
+            open: Duration::from_millis(700),
             ..long_limits()
         };
         let mut supervisor = bench.supervisor(simulated(script), limits);

@@ -369,7 +369,9 @@ impl<'a> CameraProcess<'a> {
         if self.open_request.is_some() || self.survey.is_some() {
             return Err(RequestError::AskedBefore);
         }
-        let limit = self.supervisor.limits.discover;
+        // As with a direct open, the driver checks the output bank before
+        // connecting. A standalone inventory has no such step.
+        let limit = self.supervisor.limits.open;
         self.request(Operation::Survey, limit, ToCameras::Survey(request.clone()))?;
         self.survey = Some(Survey {
             request,
