@@ -81,20 +81,19 @@ struct Settings<'a, G> {
 
 impl<G: FrameGrabber> Settings<'_, G> {
     fn camera(&self, format: PixelFormat, settings: &CameraSettings) -> Result<CameraReadback> {
-        let [x, y, width, height] = settings.readout_region.to_array();
         self.text(p::TRIGGER_SELECTOR, "FrameStart")?;
         self.for_now(p::TRIGGER_MODE, "Off".to_owned())?;
         self.text(p::EXPOSURE_MODE, "Timed")?;
-        // Reversing moves the offsets, and an offset limits the size.
-        self.set(p::REVERSE_X, settings.reverse_horizontal)?;
-        self.set(p::REVERSE_Y, settings.reverse_vertical)?;
-        self.for_now(p::OFFSET_X, 0)?;
-        self.for_now(p::OFFSET_Y, 0)?;
-        self.set(p::WIDTH, pixels(width))?;
-        self.set(p::HEIGHT, pixels(height))?;
-        self.set(p::OFFSET_X, pixels(x))?;
-        self.set(p::OFFSET_Y, pixels(y))?;
-        self.set(p::PIXEL_FORMAT, of_library(format))?;
+        // Rewriting even an unchanged layout can delay acquisition. Only
+        // skip the entire group after a fresh, exact match. The final pass
+        // still checks it after all the other settings have been applied.
+        let check = Settings {
+            run: Run::Check,
+            ..*self
+        };
+        if matches!(self.run, Run::Check) || check.layout(format, settings).is_err() {
+            self.layout(format, settings)?;
+        }
         self.text(p::EXPOSURE_AUTO, "Off")?;
         self.text(p::GAIN_AUTO, "Off")?;
         // All others must be exactly as requested.
@@ -119,6 +118,20 @@ impl<G: FrameGrabber> Settings<'_, G> {
             pixel_format: format,
             settings: applied,
         })
+    }
+
+    fn layout(&self, format: PixelFormat, settings: &CameraSettings) -> Result<()> {
+        let [x, y, width, height] = settings.readout_region.to_array();
+        // Reversing moves the offsets, and an offset limits the size.
+        self.set(p::REVERSE_X, settings.reverse_horizontal)?;
+        self.set(p::REVERSE_Y, settings.reverse_vertical)?;
+        self.for_now(p::OFFSET_X, 0)?;
+        self.for_now(p::OFFSET_Y, 0)?;
+        self.set(p::WIDTH, pixels(width))?;
+        self.set(p::HEIGHT, pixels(height))?;
+        self.set(p::OFFSET_X, pixels(x))?;
+        self.set(p::OFFSET_Y, pixels(y))?;
+        self.set(p::PIXEL_FORMAT, of_library(format))
     }
 
     /// The board's side of one camera. All cameras listen to the same `generator`. Returns the

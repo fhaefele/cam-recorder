@@ -1,5 +1,6 @@
 //! The program against a frame grabber without hardware.
 
+mod layout;
 mod survey;
 
 use std::{
@@ -228,13 +229,16 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
             assert!(named && text.contains(owner), "{call}: {text}");
         }
     }
+    // A failed initial layout probe means the full layout is written.
+    // These cameras lack ReverseX until the first write.
+    let layout = ["read 0 ReverseX", "read 1 ReverseX"];
     // A camera without these settings does not need them.
     let probe = ["read 0 TriggerActivation", "read 1 TriggerActivation"];
     let link = [
         "read 0 CxpLinkConfigurationStatus",
         "read 1 CxpLinkConfigurationStatus",
     ];
-    assert_eq!(accepted["Error"], [probe, link].concat());
+    assert_eq!(accepted["Error"], [layout, probe, link].concat());
     // The rest is read after the last check, only to report it.
     let reported = &accepted["OtherValue"];
     let last_check = calls.iter().rposition(|call| call.contains("FrontGPO0"));
@@ -244,9 +248,12 @@ fn trouble_with_any_call_ends_the_opening_with_safe_outputs() {
         .collect();
     let (probes, reports): (Vec<_>, Vec<_>) = reported
         .iter()
-        .partition(|call| call.contains("TriggerActivation"));
-    // Before writing and before checking, whatever it reads.
-    assert_eq!(probes, [probe, probe].concat().iter().collect::<Vec<_>>());
+        .partition(|call| call.contains("TriggerActivation") || call.contains("ReverseX"));
+    // An optional trigger setting is probed again in the final check.
+    assert_eq!(
+        probes,
+        [layout[0], probe[0], layout[1], probe[1], probe[0], probe[1]]
+    );
     assert!(
         reports.iter().all(|call| after.contains(call)),
         "{reports:?}"
