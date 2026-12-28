@@ -56,6 +56,18 @@ struct Matrix {
 }
 
 impl Matrix {
+    fn add_run(&mut self, id: String) -> Result<(), &'static str> {
+        // RunId prints all 16 bytes as lowercase hex. Alternate spellings
+        // would otherwise let a single run count twice.
+        if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err("invalid recorder run ID");
+        }
+        if !self.runs.insert(id) {
+            return Err("duplicate run across logs");
+        }
+        Ok(())
+    }
+
     fn source(&mut self, source: &RequestSource) -> Result<&mut Counts, &'static str> {
         match source {
             RequestSource::Keyboard => Ok(&mut self.keyboard),
@@ -348,8 +360,9 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                     return Err("startup without front GPIO readback");
                 }
                 acquisition.started = true;
-                if revisions.is_empty() && !totals.runs.insert(startup.run_id) {
-                    return Err("duplicate run across logs");
+                // LogReader requires the same identity on every later startup.
+                if revisions.is_empty() {
+                    totals.add_run(startup.run_id)?;
                 }
                 let settings = Settings::read(&startup.resolved_configuration)
                     .ok_or("missing or invalid recording settings")?;
