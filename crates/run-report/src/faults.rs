@@ -233,16 +233,13 @@ impl Faults {
         self.everywhere.as_deref().or_else(of_acquisition)
     }
 
-    /// The cameras that skipped Frame Triggers, in one acquisition or in all.
+    /// Only a consistent count establishes a skip. Timing can locate it,
+    /// but a delayed transfer alone can give the same timing incident.
     pub(crate) fn skipping_cameras(&self, acquisition: Option<NonZeroU64>) -> BTreeSet<&str> {
         let first = acquisition.unwrap_or(NonZeroU64::MIN);
         let last = acquisition.unwrap_or(NonZeroU64::MAX);
         let meant = self.acquisitions.range(first..=last);
-        let cameras = meant.flat_map(|(_, one)| {
-            let located = one.located.iter().flat_map(|group| &group.cameras);
-            one.counted.keys().chain(located)
-        });
-        self.names(cameras)
+        self.names(meant.flat_map(|(_, one)| one.counted.keys()))
     }
 
     /// The cameras of the faults that can concern an acquisition.
@@ -832,19 +829,40 @@ impl Faults {
 }
 
 impl Acquisition {
+    /// A count from another camera still tells how many pulses were sent
+    /// to this one. A located skip needs at least one of them to be missing.
+    fn deliveries_fit(&self, camera: &Camera, frames: u64) -> bool {
+        if let Some(&delivered) = self.counted.get(camera) {
+            // count() already checked that delivered is below generated.
+            return frames <= delivered;
+        }
+        let Some(generated) = self.generated else {
+            return true;
+        };
+        if self
+            .located
+            .as_ref()
+            .is_some_and(|group| group.cameras.contains(camera))
+        {
+            frames < generated
+        } else {
+            frames <= generated
+        }
+    }
+
     /// A final count can be repeated in a summary before or after the
     /// observed totals. The driver can have lost additional images, but
     /// the frames already observed must fit in the count.
     fn check_skip_counts(&mut self) {
-        let limit = |camera: &Camera| self.counted.get(camera).copied().or(self.generated);
-        let impossible =
-            self.totals.iter().any(|(camera, totals)| {
-                limit(camera).is_some_and(|n| totals.observed_frames() > n)
-            }) || self.located.as_ref().is_some_and(|located| {
+        let impossible = self
+            .totals
+            .iter()
+            .any(|(camera, totals)| !self.deliveries_fit(camera, totals.observed_frames()))
+            || self.located.as_ref().is_some_and(|located| {
                 located
                     .group
                     .iter()
-                    .any(|(camera, _)| limit(camera).is_some_and(|n| n < located.minimum_frames))
+                    .any(|(camera, _)| !self.deliveries_fit(camera, located.minimum_frames))
             });
         if self.conflicting_counts || impossible {
             // Withdraw even a provisional attribution. Keep the raw
