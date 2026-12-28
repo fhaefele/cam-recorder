@@ -26,6 +26,7 @@ mod labels;
 mod listing;
 mod page;
 mod player;
+mod publications;
 mod render;
 mod session_log;
 mod transfer_times;
@@ -35,3 +36,4 @@ pub use collection::{Collection, EntryState, Listed, Overview, RecordingId, Sour
 pub use listing::Directory;
 pub use page::page;
 pub use player::Player;
+pub use publications::Publications;

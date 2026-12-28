@@ -73,8 +73,16 @@ export class Collection {
       this.error.textContent = '';
       this.open(recording);
     } catch (problem) {
-      this.refused.add(id);
       this.error.textContent = `Cannot open recording: ${problem.message}`;
+      // A writer can outlast the request timeout. Poll again after the
+      // usual delay, so an automatic first selection can still succeed.
+      if (problem.status === 422) this.refused.add(id);
+      else if (this.opensFirst) {
+        this.isOpening = false;
+        this.arrange();
+        this.timer = setTimeout(() => this.refresh(), POLL_MS);
+        return;
+      }
     }
     this.isOpening = false;
     this.arrange();

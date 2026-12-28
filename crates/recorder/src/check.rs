@@ -172,6 +172,7 @@ fn check<'a>(
             &ThisMachine,
             disk,
             file_size_limit(),
+            cam_recorder_preview::memory_headroom,
         ),
         broken_timing: broken_timing(session),
         comparisons: hardware.comparisons,

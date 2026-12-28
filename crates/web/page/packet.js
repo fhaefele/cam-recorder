@@ -51,7 +51,8 @@ export async function decodeAll(images, signal) {
 async function decode({part, width, height}) {
   if (!part) throw Error('an image is missing in the answer');
   // As they are in the file, without a colour profile.
-  const bitmap = await createImageBitmap(new Blob([part], {type: 'image/png'}), {colorSpaceConversion: 'none'});
+  const type = part[0] === 0xff && part[1] === 0xd8 ? 'image/jpeg' : 'image/png';
+  const bitmap = await createImageBitmap(new Blob([part], {type}), {colorSpaceConversion: 'none'});
   if (bitmap.width === width && bitmap.height === height) return bitmap;
   bitmap.close();
   throw Error('an image does not have the size of its camera');

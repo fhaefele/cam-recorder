@@ -6,8 +6,9 @@
 
 use crate::{
     configuration::{Configuration, Generation},
+    focus::live::{Comparisons, Report, Sample, Selection},
     limits::Counted,
-    picture::Region,
+    picture::{Analysis, Region},
     status::{Outcome, Reports, Status},
 };
 use cam_recorder_display::Settings;
@@ -37,6 +38,7 @@ pub(crate) struct Frame {
     pub(crate) generation: Generation,
     /// When the camera process finished copying them.
     pub(crate) since: Instant,
+    pub(crate) capture_rate_hz: Option<f64>,
     /// The version of the state whose display settings the pictures have.
     pub(crate) display_version: u64,
     pub(crate) cameras: BTreeMap<CameraName, Sent>,
@@ -47,7 +49,7 @@ pub(crate) struct Frame {
 pub(crate) struct Sent {
     pub(crate) region: Region,
     pub(crate) step: usize,
-    pub(crate) histogram: [u32; 256],
+    pub(crate) analysis: Option<Analysis>,
     pub(crate) file: Arc<Counted>,
 }
 
@@ -82,6 +84,7 @@ struct State {
     clients: Vec<Client>,
     reports: Reports,
     page: PageState,
+    focus: Comparisons,
     is_image_thread_running: bool,
 }
 
@@ -94,8 +97,20 @@ pub(crate) struct PageState {
     pub(crate) status: Option<Arc<Status>>,
     /// As the browser keeps them. They hold for all pages.
     pub(crate) display: BTreeMap<CameraName, Map<String, Value>>,
+    pub(crate) low_bandwidth: bool,
+    /// Frames encoded before this version may no longer be shown.
+    pub(crate) encoding_version: u64,
+    pub(crate) focus: Selection,
     pub(crate) end: Option<End>,
     settings: BTreeMap<CameraName, Settings>,
+}
+
+/// A display POST and a Live answer can arrive in either order.
+#[derive(serde::Serialize)]
+pub(crate) struct DisplayChange {
+    version: u64,
+    low_bandwidth: bool,
+    encoding_version: u64,
 }
 
 /// Why there are no more images.
@@ -145,6 +160,7 @@ pub(crate) struct Update {
     pub(crate) generation: Generation,
     /// If there are images that the page does not have.
     pub(crate) frame: Option<(u64, Arc<Frame>)>,
+    pub(crate) focus: Option<Report>,
     pub(crate) waited: Duration,
 }
 
@@ -164,9 +180,13 @@ impl Board {
                     version: 1,
                     status: None,
                     display: BTreeMap::new(),
+                    low_bandwidth: false,
+                    encoding_version: 1,
+                    focus: Selection::default(),
                     end: None,
                     settings: BTreeMap::new(),
                 },
+                focus: Comparisons::default(),
                 is_image_thread_running: false,
             }),
             changed: Condvar::new(),
@@ -196,6 +216,8 @@ impl Board {
         state.page.generation = generation;
         state.page.version += 1;
         state.frame = None;
+        state.page.focus = Selection::default();
+        state.focus = Comparisons::default();
         for client in &mut state.clients {
             client.crop = None;
         }
@@ -253,23 +275,39 @@ impl Board {
     pub(crate) fn for_images(
         &self,
         generation: Generation,
-    ) -> Option<(Arc<Configuration>, Vec<Crop>)> {
+    ) -> Option<(Arc<Configuration>, Vec<Crop>, Selection)> {
         let state = self.lock();
         if state.page.generation != generation {
             return None;
         }
-        Some((Arc::clone(&state.page.config), state.wanted_crops()))
+        Some((
+            Arc::clone(&state.page.config),
+            state.wanted_crops(),
+            state.page.focus,
+        ))
     }
 
-    /// The display settings, and the version of the state that they are from.
-    pub(crate) fn settings(&self) -> (u64, BTreeMap<CameraName, Settings>) {
+    /// Take the encoding mode and all camera adjustments from the same version.
+    pub(crate) fn settings(&self) -> (u64, bool, BTreeMap<CameraName, Settings>) {
         let state = self.lock();
-        (state.page.version, state.page.settings.clone())
+        (
+            state.page.version,
+            state.page.low_bandwidth,
+            state.page.settings.clone(),
+        )
     }
 
-    pub(crate) fn publish(&self, frame: Frame) {
+    #[cfg(test)]
+    fn publish(&self, frame: Frame) {
+        self.publish_measured(frame, None);
+    }
+
+    pub(crate) fn publish_measured(&self, frame: Frame, sample: Option<Sample>) {
         let mut state = self.lock();
-        if frame.generation != state.page.generation || state.is_stopping() {
+        if frame.generation != state.page.generation
+            || frame.display_version < state.page.encoding_version
+            || state.is_stopping()
+        {
             return;
         }
         let now = Instant::now();
@@ -283,6 +321,8 @@ impl Board {
         }
         state.number += 1;
         state.published = now;
+        let selection = state.page.focus;
+        state.focus.publish(selection, &frame.cameras, sample);
         let older = state.frame.replace(Arc::new(frame));
         drop(state);
         self.changed.notify_all();
@@ -344,6 +384,15 @@ impl Board {
         read(&state.page)
     }
 
+    /// A reporter can fail before the next page read sets the end state.
+    fn for_edit(&self) -> Result<MutexGuard<'_, State>, &'static str> {
+        let state = self.lock();
+        if state.page.end.is_some() || state.reports.failed() {
+            return Err("the preview has stopped");
+        }
+        Ok(state)
+    }
+
     /// Returns the version of the state that has these settings.
     pub(crate) fn set_display(
         &self,
@@ -351,8 +400,8 @@ impl Board {
         camera: CameraName,
         fields: Map<String, Value>,
         settings: Settings,
-    ) -> Result<u64, &'static str> {
-        let mut state = self.lock();
+    ) -> Result<DisplayChange, &'static str> {
+        let mut state = self.for_edit()?;
         if generation != state.page.generation {
             return Err("the cameras have changed");
         }
@@ -360,12 +409,72 @@ impl Board {
             return Err("unknown camera");
         }
         state.page.display.insert(camera, fields);
-        state.page.settings.insert(camera, settings);
+        let previous = state
+            .page
+            .settings
+            .insert(camera, settings)
+            .unwrap_or_default();
+        let change = state.page.low_bandwidth && previous.has_overlay() != settings.has_overlay();
+        Ok(self.display_changed(state, change))
+    }
+
+    pub(crate) fn set_bandwidth(
+        &self,
+        generation: Generation,
+        revision: u64,
+        enabled: bool,
+    ) -> Result<DisplayChange, &'static str> {
+        let mut state = self.for_edit()?;
+        if generation != state.page.generation || revision != state.page.encoding_version {
+            return Err("the cameras or display mode have changed");
+        }
+        let change = state.page.low_bandwidth != enabled;
+        state.page.low_bandwidth = enabled;
+        Ok(self.display_changed(state, change))
+    }
+
+    fn display_changed(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        encoding_changed: bool,
+    ) -> DisplayChange {
         state.page.version += 1;
-        let version = state.page.version;
+        if encoding_changed {
+            state.page.encoding_version = state.page.version;
+            state.frame = None;
+        }
+        let accepted = DisplayChange {
+            version: state.page.version,
+            low_bandwidth: state.page.low_bandwidth,
+            encoding_version: state.page.encoding_version,
+        };
         drop(state);
         self.changed.notify_all();
-        Ok(version)
+        accepted
+    }
+
+    /// There is one shared measurement. A delayed request from another tab
+    /// cannot take it over, even when it still names the same camera.
+    pub(crate) fn set_focus(
+        &self,
+        generation: Generation,
+        revision: u64,
+        camera: CameraName,
+        region: Option<Region>,
+        reset: bool,
+    ) -> Result<(u64, Selection), &'static str> {
+        let mut state = self.for_edit()?;
+        let State { page, focus, .. } = &mut *state;
+        if generation != page.generation || revision != page.focus.revision {
+            return Err("the cameras or focus region have changed");
+        }
+        let shown = page.config.cameras.get(&camera).ok_or("unknown camera")?;
+        page.focus = focus.change(page.focus, camera, shown, region, reset)?;
+        page.version += 1;
+        let accepted = (page.version, page.focus);
+        drop(state);
+        self.changed.notify_all();
+        Ok(accepted)
     }
 
     // ---- The end ----
@@ -512,6 +621,7 @@ impl Visit {
                 return Update {
                     generation,
                     page,
+                    focus: frame.as_ref().and(state.focus.latest),
                     frame,
                     waited,
                 };
@@ -538,7 +648,12 @@ impl Drop for Visit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{self, tests::status};
+    use crate::{
+        focus::live::Sampler,
+        simulation::{Cameras, settings},
+        status::{self, tests::status},
+    };
+    use cam_recorder_model::PixelFormat;
     use std::thread;
 
     fn crop(x: usize) -> Crop {
@@ -566,7 +681,7 @@ mod tests {
         Sent {
             region: crop(1).region,
             step: 1,
-            histogram: [0; 256],
+            analysis: None,
             file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
         }
     }
@@ -575,9 +690,210 @@ mod tests {
         Frame {
             generation: Generation::INITIAL,
             since: Instant::now(),
+            capture_rate_hz: None,
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
+        }
+    }
+
+    #[test]
+    fn bandwidth_overlay_and_focus_changes_are_refused_after_failure_or_shutdown() {
+        for end in [
+            Some(End::Failed("image thread failed".into())),
+            Some(End::Session(None)),
+            None,
+        ] {
+            let settings = focus_settings();
+            let config = Configuration::new(&settings, &settings.preview);
+            let (reporter, reports) = status::channel();
+            let board = Board::new(reports, config);
+            let initial = Generation::INITIAL;
+            let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+            board.publish(Frame {
+                display_version: jpeg.version,
+                ..frame(vec![])
+            });
+            if let Some(end) = end {
+                board.end(end);
+            } else {
+                // No page read or wait between this failure and the edits.
+                reporter.fail();
+                assert!(board.lock().page.end.is_none());
+            }
+            let before = board.settings();
+            let last = board.lock().frame.clone().unwrap();
+            assert!(select(&board, initial).is_err());
+            assert!(
+                board
+                    .set_bandwidth(initial, jpeg.encoding_version, false)
+                    .is_err()
+            );
+            for overlay in [r#"{"clipping":true}"#, r#"{"edges":true}"#] {
+                let fields = serde_json::from_str(overlay).unwrap();
+                let settings = Settings::from_json(overlay).unwrap();
+                assert!(
+                    board
+                        .set_display(initial, CameraName::Camera1, fields, settings)
+                        .is_err()
+                );
+            }
+            assert_eq!(board.settings(), before);
+            let state = board.lock();
+            assert_eq!(state.page.focus.revision, 0);
+            assert!(state.page.display.is_empty());
+            assert_eq!(state.page.encoding_version, jpeg.encoding_version);
+            assert!(Arc::ptr_eq(&last, state.frame.as_ref().unwrap()));
+        }
+    }
+
+    #[test]
+    fn changing_bandwidth_discards_published_and_in_flight_images() {
+        let board = Board::new(status::channel().1, Configuration::default());
+        let initial = Generation::INITIAL;
+        board.publish(frame(vec![]));
+        assert!(board.lock().frame.is_some());
+        let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+        assert!(board.lock().frame.is_none());
+        let encoding = Frame {
+            display_version: jpeg.version,
+            ..frame(vec![])
+        };
+        let png = board
+            .set_bandwidth(initial, jpeg.encoding_version, false)
+            .unwrap();
+        board.publish(encoding);
+        board.publish(frame(vec![])); // The original PNG is obsolete too.
+        assert!(board.lock().frame.is_none());
+        board.publish(Frame {
+            display_version: png.version,
+            ..frame(vec![])
+        });
+        assert!(board.lock().frame.is_some());
+        let next = board.replace(Configuration::default());
+        assert!(
+            board
+                .set_bandwidth(initial, png.encoding_version, true)
+                .is_err()
+        );
+        assert!(
+            board
+                .set_bandwidth(next, png.encoding_version, true)
+                .is_ok()
+        );
+    }
+
+    fn focus_settings() -> cam_recorder_config::Settings {
+        settings(&[(1, 16, 8, 0), (2, 16, 8, 0)], PixelFormat::Mono8, 200, "")
+    }
+
+    fn select(board: &Board, generation: Generation) -> Result<Selection, &'static str> {
+        board
+            .set_focus(
+                generation,
+                0,
+                CameraName::Camera1,
+                Some(Region::whole(16, 8)),
+                false,
+            )
+            .map(|(_, active)| active)
+    }
+
+    fn focus_sample(source: &Cameras, sampler: &mut Sampler, active: Selection) -> Sample {
+        let images = source
+            .group(|_, x, _| if x % 8 < 4 { 64 } else { 192 })
+            .unwrap();
+        let patch = sampler.copy(active, &images, Instant::now()).unwrap();
+        drop(images);
+        patch.measure()
+    }
+
+    #[test]
+    fn live_focus_needs_two_reliable_frames_after_a_missing_camera() {
+        let settings = focus_settings();
+        let config = Configuration::new(&settings, &settings.preview);
+        let board = Board::new(status::channel().1, config);
+        let active = select(&board, Generation::INITIAL).unwrap();
+        let source = Cameras::new(&settings, 1);
+        let mut sampler = Sampler::default();
+        let mut reliable = || {
+            let sample = focus_sample(&source, &mut sampler, active);
+            board.publish_measured(frame(Vec::new()), Some(sample));
+            let report = board.lock().focus.latest.unwrap().document();
+            assert_eq!(report["quality"], "reliable");
+            report
+        };
+        let missing = || {
+            let mut partial = frame(Vec::new());
+            partial.cameras = BTreeMap::from([(CameraName::Camera2, sent())]);
+            board.publish(partial);
+            assert!(board.lock().focus.latest.is_none());
+        };
+
+        assert!(reliable()["peak"].is_null());
+        missing();
+        assert!(reliable()["peak"].is_null());
+        let confirmed = reliable();
+        let score = confirmed["score"].as_f64().unwrap();
+        assert_eq!(confirmed["peak"], score);
+        missing();
+        assert_eq!(reliable()["peak"], score);
+    }
+
+    #[test]
+    fn live_focus_replacement_retires_old_scores_even_at_the_same_revision() {
+        let settings = focus_settings();
+        let config = || Configuration::new(&settings, &settings.preview);
+        let source = Cameras::new(&settings, 1);
+        for replace in [false, true] {
+            let board = Board::new(status::channel().1, config());
+            let initial = Generation::INITIAL;
+            let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+            let old_frame = || Frame {
+                capture_rate_hz: Some(200.0),
+                display_version: jpeg.version,
+                ..frame(vec![])
+            };
+            let active = select(&board, initial).unwrap();
+            let mut sampler = Sampler::default();
+            let mut sample = |choice| focus_sample(&source, &mut sampler, choice);
+            board.publish_measured(old_frame(), Some(sample(active)));
+            board.publish_measured(old_frame(), Some(sample(active)));
+            assert!(board.lock().focus.latest.unwrap().document()["peak"].is_number());
+            let late = sample(active);
+
+            let next = if replace {
+                board.replace(config())
+            } else {
+                board.restart()
+            };
+            {
+                let state = board.lock();
+                assert!(state.frame.is_none() && state.focus.latest.is_none());
+                assert_eq!(state.page.focus.revision, 0);
+            }
+            assert!(select(&board, initial).is_err());
+            let fresh = select(&board, next).unwrap();
+            assert_eq!(fresh.revision, active.revision);
+            // Neither old acquisition work nor an obsolete encoding can
+            // bring the previous frame or its rate back.
+            board.publish_measured(old_frame(), Some(late));
+            board.publish(Frame {
+                generation: next,
+                ..frame(vec![])
+            });
+            assert!(board.lock().frame.is_none());
+
+            let first = Frame {
+                generation: next,
+                display_version: board.settings().0,
+                ..frame(vec![])
+            };
+            board.publish_measured(first, Some(sample(fresh)));
+            let state = board.lock();
+            assert!(state.frame.as_ref().unwrap().capture_rate_hz.is_none());
+            let reading = state.focus.latest.unwrap().document();
+            assert!(reading["score"].is_number() && reading["peak"].is_null());
         }
     }
 

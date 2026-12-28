@@ -24,7 +24,7 @@ use cam_recorder_events::{
 use cam_recorder_requests::{Input, StopCause};
 use cam_recorder_segments::{Selector, State};
 use cam_recorder_timing::CaptureId;
-use cam_recorder_writer::CapturedImage;
+use cam_recorder_writer::{CapturedImage, PublishedFile};
 
 pub use self::acquisition::Pauses;
 use self::{
@@ -46,7 +46,7 @@ fn since(earlier: HostNanos, now: HostNanos) -> Duration {
 
 /// Something that has to be done outside of the session. None of it may block.
 pub(crate) enum Effect {
-    Log(Box<Event>),
+    Log(Box<Event>, Option<Box<PublishedFile>>),
     Cameras(CameraOrder),
     Files(FilesOrder),
     Write(Box<WriteJob>),
@@ -601,15 +601,22 @@ impl Core {
 
     /// Nothing comes after `shutdown-complete`.
     fn log(&mut self, body: EventBody) {
+        self.log_with_file(body, None);
+    }
+
+    fn log_with_file(&mut self, body: EventBody, file: Option<Box<PublishedFile>>) {
         if self.is_over {
             return;
         }
-        self.effects.push_back(Effect::Log(Box::new(Event {
-            monotonic_ns: self.now,
-            acquisition_index: self.acquisition,
-            configuration_revision: self.plan.revision.number,
-            body,
-        })));
+        self.effects.push_back(Effect::Log(
+            Box::new(Event {
+                monotonic_ns: self.now,
+                acquisition_index: self.acquisition,
+                configuration_revision: self.plan.revision.number,
+                body,
+            }),
+            file,
+        ));
     }
 
     /// No further request is accepted. An open capture goes on. Only the first reason

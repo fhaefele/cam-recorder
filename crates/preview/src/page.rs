@@ -7,6 +7,7 @@ pub(crate) fn answer(request: &Request, player: bool) -> Option<Response> {
         "/" => return Some(Page::Live.serve(request, include_str!("../page/index.html"), player)),
         "/live/connection.js" => (SCRIPT, include_str!("../page/connection.js")),
         "/live/display.js" => (SCRIPT, include_str!("../page/display.js")),
+        "/live/focus.js" => (SCRIPT, include_str!("../page/focus.js")),
         "/live/icon.svg" => (SVG, include_str!("../page/icon.svg")),
         "/live/live.css" => (STYLE, include_str!("../page/live.css")),
         "/live/main.js" => (SCRIPT, include_str!("../page/main.js")),

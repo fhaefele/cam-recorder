@@ -1645,7 +1645,7 @@ fn an_image_that_is_never_decoded_ends_the_wait() {
     status(&mut browser, "Changing playback alignment…");
     status(
         &mut browser,
-        "Cannot change playback alignment: no answer within 10 seconds",
+        "Cannot change playback alignment: no answer before the time limit",
     );
     assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
     browser.press("ArrowRight");
@@ -1655,7 +1655,7 @@ fn an_image_that_is_never_decoded_ends_the_wait() {
     browser.press("ArrowRight");
     status(
         &mut browser,
-        "Cannot display position 3: no answer within 10 seconds",
+        "Cannot display position 3: no answer before the time limit",
     );
     browser.press("ArrowRight");
     status(&mut browser, "Paused · position 4 · trigger-relative 1");

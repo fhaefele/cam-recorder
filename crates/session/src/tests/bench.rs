@@ -535,7 +535,16 @@ impl Bench {
             let due = self.now + turn.before_ms * MS;
             let answered = turn.after_ms * MS;
             match effect {
-                Effect::Log(event) => self.log_event(*event),
+                Effect::Log(event, file) => {
+                    match &event.body {
+                        EventBody::WriterComplete(report) => {
+                            let file = file.expect("missing publication identity");
+                            assert_eq!(file.path, Path::new(&report.path));
+                        }
+                        _ => assert!(file.is_none(), "identity without a completed publication"),
+                    }
+                    self.log_event(*event);
+                }
                 Effect::Cameras(order) => {
                     let result = if are_open {
                         self.cameras.order(order, self.now)
@@ -641,7 +650,7 @@ impl Bench {
                             self.written.insert(number, *written);
                             WriterAnswer::Stored
                         }
-                        Ok(Followed::Finished(publication)) => {
+                        Ok(Followed::Finished(publication, file)) => {
                             assert!(!is_over, "published after the end of the session");
                             if self.was_accused
                                 && let Publication::Complete(event) = &publication
@@ -667,7 +676,7 @@ impl Bench {
                                 }
                                 (publication, _) => publication,
                             };
-                            WriterAnswer::Finished(publication)
+                            WriterAnswer::Finished(publication, file)
                         }
                         Err(failure) => WriterAnswer::Failed(failure),
                     };
@@ -1069,6 +1078,78 @@ fn dies_while_high() -> Story {
         report_every_us: 20_000,
         troubles: vec![Trouble::Dies { ms: 350 }],
         ..Story::default()
+    }
+}
+
+#[test]
+fn the_player_gets_the_original_file_even_if_the_name_is_reused() {
+    use cam_recorder_events::SegmentRef;
+    use std::os::unix::fs::MetadataExt;
+
+    #[derive(Default)]
+    struct Player {
+        expected: Option<SegmentRef>,
+        received: usize,
+    }
+
+    impl crate::EventSink for &mut Player {
+        fn append(&mut self, event: &Event) {
+            if let EventBody::WriterComplete(report) = &event.body {
+                // Simulate a replacement after publication and before playback.
+                let path = Path::new(&report.path);
+                fs::rename(path, path.with_extension("original")).unwrap();
+                fs::write(path, b"unrelated file").unwrap();
+                self.expected = Some(report.segment.clone());
+            }
+        }
+
+        fn published(&mut self, path: &Path, metadata: &fs::Metadata, segment: &SegmentRef) {
+            assert_eq!(self.expected.take().as_ref(), Some(segment));
+            let original = fs::metadata(path.with_extension("original")).unwrap();
+            assert_eq!(
+                (metadata.dev(), metadata.ino()),
+                (original.dev(), original.ino())
+            );
+            assert_ne!(metadata.ino(), fs::metadata(path).unwrap().ino());
+            self.received += 1;
+        }
+
+        fn failure(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    // The failed acknowledgement postpones handover until camera closure.
+    // The shorter recording is complete but invalid. The other is incomplete.
+    for post in [1, 24] {
+        let (mut bench, _root) = captured(
+            &Story {
+                post,
+                ..dies_while_high()
+            },
+            false,
+            false,
+        );
+        bench.core.plan.limits.writers = Duration::from_secs(20);
+        let pool = bench.cameras.pool;
+        pool.reclaim_granted();
+        let id = pool.id();
+        let ended = safely_ended(Some(pool));
+        let mut player = Player::default();
+        let session = crate::Session::with_core(
+            bench.core,
+            bench.run,
+            ended.process.launch.clone(),
+            Some(id),
+            &mut player,
+        )
+        .unwrap();
+        let summary = session.finish(&ended, None).outcome.summary;
+        assert_eq!(summary.saved_invalid, u64::from(post == 1));
+        assert_eq!(summary.incomplete, u64::from(post == 24));
+        assert_eq!(player.received, usize::from(post == 1));
+        assert!(player.expected.is_none());
+        assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
     }
 }
 
