@@ -76,7 +76,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 [[package]]
 name = "basler-framegrabber"
 version = "0.1.0"
-source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=2a4bec4a3f326619c4f5fccc683f271098f81b8f#2a4bec4a3f326619c4f5fccc683f271098f81b8f"
+source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=95f001354cb6ecd4cb0016fa384f77b35c5a88b5#95f001354cb6ecd4cb0016fa384f77b35c5a88b5"
 dependencies = [
  "basler-framegrabber-sys",
 ]
@@ -84,7 +84,7 @@ dependencies = [
 [[package]]
 name = "basler-framegrabber-sys"
 version = "0.1.0"
-source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=2a4bec4a3f326619c4f5fccc683f271098f81b8f#2a4bec4a3f326619c4f5fccc683f271098f81b8f"
+source = "git+https://github.com/fhaefele/basler-framegrabber-rs?rev=95f001354cb6ecd4cb0016fa384f77b35c5a88b5#95f001354cb6ecd4cb0016fa384f77b35c5a88b5"
 dependencies = [
  "bindgen",
 ]
