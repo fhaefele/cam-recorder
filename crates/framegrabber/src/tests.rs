@@ -843,7 +843,7 @@ fn an_error_of_the_library_says_what_to_do() {
     for step in [
         "remove any newer SDK",
         "set BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory",
-        "cam-recorder self update --cameras",
+        "installed cam-recorder by its full path with `self update --cameras`",
     ] {
         assert!(newer.contains(step), "{newer}");
     }
@@ -865,7 +865,7 @@ fn an_error_of_the_library_says_what_to_do() {
         (
             search(Error::BuiltWithoutSdk),
             "without the Framegrabber SDK",
-            "cam-recorder self update --cameras",
+            "installed cam-recorder by its full path with `self update --cameras`",
         ),
         (
             search(Error::UnsupportedBoard {

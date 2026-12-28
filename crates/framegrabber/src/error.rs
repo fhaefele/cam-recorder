@@ -9,6 +9,10 @@ use basler_framegrabber::{
 use cam_recorder_camera_protocol::{CameraError, FailedImage, ImageStatus};
 use cam_recorder_model::CameraName;
 
+// The camera program does not know which recorder the shell would start.
+const REBUILD: &str = "Run the installed cam-recorder by its full path with `self update --cameras` \
+                       to rebuild the camera program with the SDK";
+
 /// These belong to the whole board, whichever channel an error names.
 const FRONT_CONNECTOR: [&str; 3] = [
     FRONT_INPUTS.name(),
@@ -78,15 +82,14 @@ impl Channels {
                 owner(channel, parameter)
             )),
             Error::MissingCameras { missing, .. } => CameraError::CamerasMissing { missing },
-            Error::BuiltWithoutSdk => CameraError::failed(
+            Error::BuiltWithoutSdk => CameraError::failed(format_args!(
                 "this camera program was built without the Framegrabber SDK, so it cannot use \
-                 cameras. Run `cam-recorder self update --cameras` to build it with the SDK",
-            ),
+                 cameras. {REBUILD}"
+            )),
             Error::UnsupportedSdk { version } => CameraError::failed(format_args!(
                 "unsupported Framegrabber SDK {version}. Please install Framegrabber SDK 5.11. \
                  The updater uses the newest SDK by default, so remove any newer SDK or set \
-                 BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory. Then run \
-                 `cam-recorder self update --cameras` to rebuild the camera program"
+                 BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory. {REBUILD}"
             )),
             Error::UnsupportedBoard { model } => CameraError::failed(format_args!(
                 "unsupported frame grabber {model}. Please use an imaWorx CXP-12 Quad"
