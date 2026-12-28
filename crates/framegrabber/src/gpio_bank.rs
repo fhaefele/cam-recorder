@@ -30,7 +30,7 @@ const LONGEST_OUTPUT: u64 = 64 * 1024;
 const LAST_LINES: usize = 5;
 const LAST_BYTES: u64 = 500;
 
-/// An attempt that failed in any other way than a crash is repeated once.
+/// Retry an ordinary failure once. An invalid reply stops the read immediately.
 ///
 /// After crashes only the time ends the attempts. While this process had the board open, the
 /// tool crashed in 40 to 60 % of its runs, and 4 of 100 openings were refused after six crashes
@@ -90,7 +90,8 @@ impl Reader {
             None => {
                 let configured = env::var_os("BASLER_FG_SDK_DIR");
                 let path = env::var_os("PATH").unwrap_or_default();
-                find(configured.as_deref(), Path::new("/opt/Basler"), &path).map(Self::Sdk)
+                let path = find(configured.as_deref(), Path::new("/opt/Basler"), &path)?;
+                Self::sdk(path, pylon)
             }
             Some(name) if name == "pylon" => {
                 if !is_elf(&pylon.join(TOOL)) || !pylon.join("lib").is_dir() {
@@ -104,6 +105,17 @@ impl Reader {
                 "unset {READER} for the SDK reader or set it to pylon"
             ))),
         }
+    }
+
+    fn sdk(path: PathBuf, pylon: &Path) -> Result<Self, CameraError> {
+        if let Ok(bundled) = pylon.join(TOOL).canonicalize()
+            && path.canonicalize().is_ok_and(|found| found == bundled)
+        {
+            return Err(CameraError::failed(format_args!(
+                "use {READER}=pylon for the bundled pylon GPIO reader"
+            )));
+        }
+        Ok(Self::Sdk(path))
     }
 
     fn command(&self, board: u64) -> Command {
@@ -457,6 +469,9 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
             continue;
         }
         // Something else begins here.
+        if line.starts_with("bank") || (line.starts_with("board") && line.contains("bank")) {
+            return Err("unrecognized GPIO bank heading");
+        }
         if line.starts_with("board") || line.contains("bank") {
             is_front = false;
         }
@@ -472,6 +487,7 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
             ["inputs", "have", "pull-downs"] => bias.see("pd"),
             ["outputs", "are", "not-inverted"] => outputs.see("ni"),
             ["outputs", "are", "inverted"] => outputs.see("in"),
+            ["outputs" | "inputs", ..] => return Err("unrecognized front bank property"),
             _ => {}
         }
     }
@@ -634,6 +650,8 @@ mod tests {
     #[test]
     fn retries_cannot_erase_an_unsafe_or_untrustworthy_reading() {
         for first in [
+            "echo '0: se,pu,ni'; echo 'Board 0 , bank 0: se,pu,in'",
+            "echo '0: se,pu,ni'; echo 'Bank 0:'; echo 'Outputs are unknown'",
             "echo '0: ds,pu'",
             "echo 'Board 4, bank 0: se,pu,ni'",
             "echo 'Board 0, bank 0: se,pu,in'; echo 'Board 4'",
@@ -976,6 +994,9 @@ mod tests {
         symlink("/bin/sh", root.join(TOOL)).unwrap();
         assert!(Reader::select(choice, root).is_err());
         fs::create_dir(root.join("lib")).unwrap();
+        let alias = root.join("other-name");
+        symlink(root.join(TOOL), &alias).unwrap();
+        assert!(Reader::sdk(alias, root).is_err());
         let command = Reader::select(choice, root).unwrap().command(7);
         assert_eq!(command.get_program(), root.join(TOOL));
         assert!(command.get_args().eq(["-b", "7", "-g"]));
