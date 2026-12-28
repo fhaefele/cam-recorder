@@ -597,6 +597,7 @@ fn capture<'a, 'b>(
     // recording. Publish the routes only after startup, before announcing Live.
     let routes = Arc::new(OnceLock::<Option<Routes>>::new());
     let handler = routes.clone();
+    let presentation = routes.clone();
     let live = session.sink_mut().live.start(
         settings,
         &directory,
@@ -604,7 +605,13 @@ fn capture<'a, 'b>(
         player_enabled,
         &mut events,
         Services::default()
-            .settings(move |request| Routes::answer_during_startup(&handler, request)),
+            .settings(move |request| Routes::answer_during_startup(&handler, request))
+            .presentation(move |client, run, lease, epoch| {
+                presentation
+                    .get()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|routes| routes.may_edit(client, run, lease, epoch))
+            }),
     );
     let mut tuning = if live
         && let Some((controller, connected)) = Controller::connect(
@@ -619,6 +626,9 @@ fn capture<'a, 'b>(
         let _ = routes.set(Some(connected));
         controller
     } else {
+        // The controller will never be installed. An unavailable or stale
+        // lease during a running session must never take this path.
+        session.sink_mut().live.without_controller();
         let _ = routes.set(None);
         Controller::default()
     };

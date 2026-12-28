@@ -159,6 +159,27 @@ fn live_sidebar_stages_a_full_sensor_crop_and_restores_without_applying() {
     tab.wait_for("button('phase').textContent === 'Locked'");
     click(&mut tab, "claim");
     click(&mut tab, "unlock");
+    tab.wait_for("!button('edit-region').disabled");
+    // A restart would cancel an unconfirmed selection and reopen on
+    // the previous camera. Try both directions before the debounce.
+    for camera in ["camera2", "camera1"] {
+        assert_eq!(
+            tab.run(&format!(
+                "(() => {{
+                    const choice = button('settings-camera');
+                    choice.value = '{camera}';
+                    choice.dispatchEvent(new Event('change'));
+                    return button('edit-region').disabled;
+                }})()"
+            )),
+            true
+        );
+        tab.wait_for("!button('edit-region').disabled");
+        assert_eq!(
+            page::get(port, "/api/state").json()["viewport"]["camera"],
+            camera
+        );
+    }
     click(&mut tab, "edit-region");
     rig.wait_for_event(recorder.child(), "tuning-roi-context", 1);
     tab.wait_for(

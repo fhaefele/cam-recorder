@@ -45,8 +45,18 @@ export class Commands {
     return this.status?.controller === this.client && this.lease !== null;
   }
 
-  // Called on Live updates and at least every 200 ms. Probe once even when
-  // closed, then keep reading only while somebody can see the panel.
+  // A controlled tab cannot fall back to an unclaimed edit after losing
+  // its lease. The recorder also checks these fields when the edit arrives.
+  presentation(generation) {
+    if (!this.ready || this.retry || this.generation !== generation) return null;
+    const {controller, version, unclaimed_epoch} = this.status;
+    const identity = {client: this.client, run: version.run};
+    if (controller) return this.mine ? {...identity, lease: this.lease.number} : null;
+    if (this.lease || typeof unclaimed_epoch !== 'string') return null;
+    return {...identity, unclaimed_epoch};
+  }
+
+  // Probe once, then follow control changes whenever Live needs them.
   update(session, visible, generation) {
     const active = Boolean(session && this.available !== false && (visible || this.available === null));
     if (active !== this.active || generation !== this.generation) {

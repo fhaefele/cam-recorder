@@ -20,11 +20,13 @@ export class Stage {
     this.selected = null;
     this.isLarge = false;
     this.isNative = false;
+    this.scale = 1;
     this.sizes = new ResizeObserver(changed);
     this.watchScale();
   }
 
   open(cameras) {
+    this.selectedCard?.stopPan();
     this.cards = cameras.map(camera => new this.CardType(camera, () => this.select(camera.name)));
     this.element.replaceChildren(...this.cards.map(card => card.element));
     this.sizes.disconnect();
@@ -38,6 +40,7 @@ export class Stage {
   watchScale() {
     const scale = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
     scale.addEventListener('change', () => {
+      this.selectedCard?.stopPan();
       this.arrange();
       this.watchScale();
     }, {once: true});
@@ -45,12 +48,14 @@ export class Stage {
 
   select(name) {
     const isOther = this.selected !== name;
+    if (isOther) this.selectedCard?.stopPan();
     this.selected = name;
     this.arrange();
     if (isOther && this.isLarge) this.element.parentElement.scrollTo({top: 0});
   }
 
   setLayout({isLarge = this.isLarge, isNative = this.isNative}) {
+    if (isLarge !== this.isLarge || isNative !== this.isNative) this.selectedCard?.stopPan();
     Object.assign(this, {isLarge, isNative});
     this.arrange();
   }
@@ -59,7 +64,7 @@ export class Stage {
     this.element.dataset.layout = this.isLarge ? 'large' : 'grid';
     for (const card of this.cards) {
       const isSelected = card.camera.name === this.selected;
-      card.arrange({isSelected, isNative: isSelected && this.isNative});
+      card.arrange({isSelected, isNative: isSelected && this.isNative, scale: this.scale});
     }
     this.changed();
   }
@@ -80,6 +85,7 @@ export class Card {
     this.width = isTurned ? camera.height : camera.width;
     this.height = isTurned ? camera.width : camera.height;
     this.isNative = false;
+    this.canPan = true;
     this.offset = null;
     this.times = [];
 
@@ -109,15 +115,19 @@ export class Card {
 
   listen(select) {
     this.view.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || this.pan) return;
       select();
-      if (this.isNative && event.target === this.canvas) this.drag(event);
+      if (this.canPan && this.isNative && event.target === this.canvas) this.drag(event);
     });
-    this.view.addEventListener('click', select);
+    this.view.addEventListener('click', event => {
+      // A pointer already selected on press. Control may have changed before
+      // release. Keep activation without a pointer, e.g. by a screen reader.
+      if (event.detail === 0) select();
+    });
     this.view.addEventListener('keydown', event => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
       const direction = PAN_KEYS[event.code];
-      if (direction && this.isNative) {
+      if (direction && this.isNative && this.canPan) {
         event.preventDefault();
         const {clientWidth, clientHeight} = this.view;
         this.view.scrollBy(direction[0] * clientWidth * PAN_STEP, direction[1] * clientHeight * PAN_STEP);
@@ -137,27 +147,60 @@ export class Card {
 
   drag(start) {
     const {scrollLeft, scrollTop} = this.view;
-    const move = event => this.view.scrollTo(
-      scrollLeft + start.clientX - event.clientX, scrollTop + start.clientY - event.clientY);
+    const {pointerId, clientX, clientY} = start;
     const end = new AbortController();
-    this.view.setPointerCapture(start.pointerId);
-    this.view.addEventListener('pointermove', move, end);
-    for (const name of ['pointerup', 'pointercancel']) {
-      this.view.addEventListener(name, () => end.abort(), end);
+    this.view.setPointerCapture(pointerId);
+    this.pan = {pointerId, end};
+    this.view.addEventListener('pointermove', event => {
+      if (event.pointerId !== pointerId) return;
+      this.view.scrollTo(scrollLeft + clientX - event.clientX, scrollTop + clientY - event.clientY);
+    }, end);
+    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      this.view.addEventListener(name, event => {
+        if (event.pointerId !== pointerId) return;
+        // A touch can first be captured by the canvas, then by the view.
+        if (name !== 'lostpointercapture' || event.target === this.view) this.stopPan();
+      }, end);
     }
   }
 
-  arrange({isSelected, isNative}) {
+  stopPan() {
+    if (!this.pan) return;
+    const {pointerId, end} = this.pan;
+    this.pan = null;
+    end.abort();
+    if (this.view.hasPointerCapture(pointerId)) this.view.releasePointerCapture(pointerId);
+  }
+
+  arrange({isSelected, isNative, scale}) {
     this.element.toggleAttribute('data-selected', isSelected);
     this.view.ariaPressed = String(isSelected);
+    // Keep the same point in the middle when changing magnification. On
+    // an axis that fits, the canvas is centered with automatic margins.
+    const ratio = window.devicePixelRatio / scale;
+    const zooming = isNative && this.isNative && ratio !== this.ratio;
+    if (zooming) this.stopPan();
+    const {view} = this;
+    const center = zooming && !this.canvas.hidden && [
+      Math.min(this.width / 2, view.clientWidth * this.ratio / 2) + view.scrollLeft * this.ratio,
+      Math.min(this.height / 2, view.clientHeight * this.ratio / 2) + view.scrollTop * this.ratio,
+    ];
     const starts = isNative && !this.isNative;
     this.isNative = isNative;
     this.view.toggleAttribute('data-native', isNative);
-    // One sensor pixel on one pixel of the screen, whatever the system scales.
-    const scale = window.devicePixelRatio;
-    this.canvas.style.width = isNative ? `${this.width / scale}px` : '';
-    this.canvas.style.height = isNative ? `${this.height / scale}px` : '';
-    if (starts) this.place();
+    this.canvas.style.width = isNative ? `${this.width / ratio}px` : '';
+    this.canvas.style.height = isNative ? `${this.height / ratio}px` : '';
+    if (isNative && this.ratio !== ratio) {
+      this.ratio = ratio; // Image pixels per CSS pixel, independent of bitmap size.
+      this.offset = null;
+    }
+    if (center) this.center(...center);
+    else if (starts || zooming) this.place();
+  }
+
+  center(x, y) {
+    this.offset = [x / this.ratio - this.view.clientWidth / 2, y / this.ratio - this.view.clientHeight / 2];
+    this.place();
   }
 
   /** Shows the same part of the image as before, or at first its middle. */

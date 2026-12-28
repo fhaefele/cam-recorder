@@ -5,7 +5,7 @@ use crate::{
     image_thread::ImageThread,
     limits,
     routes::Routes,
-    services::Services,
+    services::{Presentation, Services},
     status::{self, Outcome, Reporter},
 };
 use cam_recorder_config::Settings;
@@ -86,7 +86,7 @@ impl Preview {
     fn start_threads(
         settings: &Settings,
         run_directory: &Path,
-        services: Services,
+        mut services: Services,
     ) -> Result<Started, String> {
         let port = settings.preview.port;
         let server =
@@ -98,7 +98,8 @@ impl Preview {
             ssh_forwarding: Some(format!("ssh -N -L {port}:127.0.0.1:{port} <camera-host>")),
         };
 
-        let (mut started, mut routes) = Self::start_live(settings, ready)?;
+        let (mut started, mut routes) =
+            Self::start_live(settings, ready, services.presentation.take())?;
         routes.player_id = services.player_id.clone();
         // If this fails, the drop of the preview ends the image thread.
         let server = server
@@ -111,11 +112,13 @@ impl Preview {
     pub(crate) fn start_live(
         settings: &Settings,
         ready: PreviewReady,
+        presentation: Option<Box<Presentation>>,
     ) -> Result<(Started, Routes), String> {
         let (reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(
+        let board = Arc::new(Board::with_presentation(
             reports,
             Configuration::new(settings, &settings.preview),
+            presentation,
         ));
         let period = Duration::from_secs(1) / u32::from(settings.preview.frame_rate_hz.max(1));
         let (feed, handover) = handover::channel(period);
@@ -146,6 +149,14 @@ impl Preview {
             },
             routes,
         ))
+    }
+
+    /// Use standalone Live controls for the rest of this run. Call only at
+    /// startup, before announcing Live, if the controller could not be installed.
+    /// A failed authority check or a disconnected browser must never trigger this.
+    /// Does not wait for a browser or change the camera generation.
+    pub fn without_presentation(&mut self) {
+        self.board.without_presentation();
     }
 
     /// Installs the verified cameras between acquisitions. The server and its

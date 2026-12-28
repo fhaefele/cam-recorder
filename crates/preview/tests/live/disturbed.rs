@@ -398,6 +398,7 @@ fn a_late_display_reply_does_not_undo_another_pages_change() {
            return answer;
          }; 0",
     );
+    browser.run("document.querySelector('[name=edges]').scrollIntoView({block: 'nearest'})");
     browser.click("[name=edges]");
     browser.wait_for("Boolean(window.release)");
     let session = recorder.state()["session"].as_str().unwrap().to_owned();

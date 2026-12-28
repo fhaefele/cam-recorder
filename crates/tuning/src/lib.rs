@@ -145,7 +145,7 @@ pub use apply::{
     TriggerReadback, judge,
 };
 pub use command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Request, Version};
-pub use control::Tuning;
+pub use control::{LiveControl, Tuning};
 pub use field::{CameraField, Field, UnknownField, changes};
 pub use limits::{CameraRanges, FieldError, Limits, Problem, SettingRange, check_draft};
 pub use rate::{CameraSpeed, Conflict, Suggestion, SuggestionKind, check_exposure, check_rate};

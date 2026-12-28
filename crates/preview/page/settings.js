@@ -50,9 +50,12 @@ function describe([kind, values]) {
 }
 
 export class SettingsPanel {
-  constructor(stage) {
+  constructor(stage, controlChanged) {
     this.stage = stage;
-    this.commands = new Commands(() => this.render(), () => this.fields.undo());
+    this.commands = new Commands(() => {
+      controlChanged();
+      this.render();
+    }, () => this.fields.undo());
     this.region = new Region($('region'), $('region-hint'), rect => this.fields.edit(rect), () => this.draw());
     $('edit-region').addEventListener('click', () => {
       this.draw();
@@ -83,8 +86,9 @@ export class SettingsPanel {
     });
   }
 
-  update(session, generation) {
-    this.commands.update(document.hidden ? null : session, !$('settings').hidden, generation);
+  update(session, generation, shared) {
+    // Shared presentation controls remain visible with the sidebar closed.
+    this.commands.update(document.hidden ? null : session, shared || !$('settings').hidden, generation);
     if ($('settings').hidden || !this.fields) return;
     this.fields.select(this.stage.selected);
     this.draw();
@@ -92,7 +96,7 @@ export class SettingsPanel {
 
   select(name) {
     this.stage.select(name);
-    this.fields.select(name);
+    this.fields.select(this.stage.selected);
     this.draw();
   }
 
@@ -100,7 +104,8 @@ export class SettingsPanel {
     const {fresh, status, confirmedAt} = this.commands;
     const card = fresh && !$('settings').hidden && !document.hidden ? this.stage.selectedCard : null;
     this.region.update(card, status, this.fields, this.editable, confirmedAt);
-    $('edit-region').disabled = !this.region.enabled || this.fields.dirty || status.cameras.state !== 'Verified';
+    $('edit-region').disabled = !this.region.enabled || this.fields.dirty
+      || status.cameras.state !== 'Verified' || !this.stage.shared.selectionConfirmed;
   }
 
   render() {
