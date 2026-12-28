@@ -21,7 +21,7 @@ use crate::{
     Error,
     computer::Computer,
     github::GitHub,
-    manifest::{CAMERA_PROGRAM, Manifest},
+    manifest::{CAMERA_PROGRAM, Manifest, SDK_FILES},
     process,
 };
 
@@ -61,16 +61,11 @@ impl Sdk {
             return None;
         }
         let real = directory.canonicalize().ok()?;
-        let required = [
-            "include/basler_fg.h",
-            "include/siso_genicam.h",
-            "lib64/libfglib5.so",
-            "lib64/libsiso_genicam.so",
-        ];
         // A helper built without the bank reader cannot verify front outputs.
         let reader = real.join("bin/impl/gpioTool");
-        if !required.iter().all(|file| real.join(file).is_file())
-            || !reader.is_file()
+        if !SDK_FILES
+            .split_ascii_whitespace()
+            .all(|file| real.join(file).is_file())
             || access(&reader, Access::EXEC_OK).is_err()
         {
             return None;
