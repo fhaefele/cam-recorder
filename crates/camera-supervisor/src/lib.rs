@@ -134,6 +134,7 @@ const LIBRARY_MISSING: i32 = 127;
 pub struct Limits {
     /// From the start of the program to its version.
     pub hello: Duration,
+    /// For each survey or open, including the front output bank check.
     pub open: Duration,
     /// Taking or returning the image pool.
     pub pool: Duration,
@@ -156,7 +157,7 @@ pub struct Limits {
     /// How long one message may wait for a process that does not read.
     pub send: Duration,
     pub clean_up: Duration,
-    /// For the whole search, without the exchange of the versions.
+    /// For a standalone search, without the exchange of the versions.
     pub discover: Duration,
 }
 
