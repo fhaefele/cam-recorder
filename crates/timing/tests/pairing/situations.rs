@@ -1937,6 +1937,48 @@ fn a_later_count_keeps_the_time_bound_from_an_earlier_group() {
     }
 }
 
+/// Group 28 ended and arrived at 148.68 ms. Confirming count 33 retires
+/// that group, but the 180 ms reading is still at least 176.085 ms (less
+/// rounding) on the transfer clock. Group 35 was shown by 175.2 ms.
+#[test]
+fn a_retired_transfer_can_refute_a_later_count_after_counter_loss() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(36); 2]);
+    rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+    rig.host.latencies_ns = vec![0; 36];
+    rig.host.latencies_ns[29] = 10 * MS;
+    rig.host.latencies_ns[30..].fill(20 * MS);
+    let groups = rig.groups();
+    for ms in [178, 180] {
+        let mut run = rig.begin();
+        for group in &groups[..30] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(164 * MS), 33);
+        run.read(&Reading::at(169 * MS), 34);
+        run.read(&Reading::at(ms * MS), 35);
+        for at in [181, 182] {
+            run.try_to_read(&Reading::at(at * MS), 1000).unwrap_err();
+        }
+        assert!(run.is_counter_lost());
+        for group in &groups[30..35] {
+            run.observe(group).unwrap();
+        }
+        assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        run.observe(&groups[35]).unwrap();
+        if ms == 178 {
+            assert_eq!(run.contradiction(), None);
+            assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 35,
+                pulses: 35,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+            assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+        }
+    }
+}
+
 /// The reading before pulse 29 did not count it, and its frames ended too soon for that pulse.
 /// The second fact says more.
 #[test]
