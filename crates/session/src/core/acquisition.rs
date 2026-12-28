@@ -51,6 +51,7 @@ struct History {
     received: HostNanos,
     /// Camera work at that point, including groups delayed in transit.
     worked: Duration,
+    reported_input_wait: bool,
 }
 
 impl History {
@@ -291,6 +292,7 @@ impl Core {
             self.capture.history = Some(History {
                 received: self.capture.deliveries.last_received,
                 worked: self.capture.watch.worked,
+                reported_input_wait: false,
             });
             if self.disposition == Disposition::Recovering {
                 self.history_ready();
@@ -298,11 +300,24 @@ impl Core {
         }
     }
 
-    fn can_arm(&self) -> bool {
-        self.filling()
-            && !self.reservations_pending()
-            && self.capture.watches_input()
-            && self.pulse.is_idle()
+    /// Ask last, after this acquisition's history and counter requirements.
+    fn can_arm(&mut self) -> bool {
+        if !self.filling() || self.reservations_pending() || !self.pulse.is_idle() {
+            return false;
+        }
+        if self.capture.watches_input() {
+            return true;
+        }
+        if !self.gate.stays_unlocked()
+            && !self.waiting_for_slot()
+            && let Some(history) = &mut self.capture.history
+            && !history.reported_input_wait
+            && let Some(tuning) = &mut self.tuning
+        {
+            history.reported_input_wait = true;
+            tuning.waiting_for_input();
+        }
+        false
     }
 
     /// The initial selector starts open. Allow reservation as soon as the
@@ -311,9 +326,9 @@ impl Core {
     pub(super) fn arm_initial(&mut self) {
         if self.gate == Gate::Arming
             && self.disposition == Disposition::Recording
-            && self.can_arm()
             && self.capture.history.is_some()
             && self.selector.as_ref().is_some_and(Selector::is_eligible)
+            && self.can_arm()
         {
             self.capture.history = None;
             self.locked();
@@ -329,9 +344,9 @@ impl Core {
         };
         let recovering = self.disposition == Disposition::Recovering;
         if !(recovering || self.gate == Gate::Locking)
-            || !self.can_arm()
             || history.awaits_pulses(self.capture.last_pulses)
             || self.capture.counters.counted_until() <= Some(history.received)
+            || !self.can_arm()
         {
             return;
         }
@@ -340,7 +355,7 @@ impl Core {
         };
         match selector.reopen(self.now) {
             Ok(()) => {
-                if self.gate.tuning() && self.gate != Gate::Locking {
+                if self.gate.stays_unlocked() {
                     // Unlock may have arrived after the fault. The selector
                     // then just reopened into Open, with admission still shut
                     // here. Otherwise it already returned to tuning.

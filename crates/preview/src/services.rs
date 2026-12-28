@@ -53,6 +53,10 @@ impl Services {
         Ok(None)
     }
 
+    pub(crate) fn has_settings(&self) -> bool {
+        self.settings.is_some()
+    }
+
     /// The settings panel belongs to Live. Its handler answers only its own requests.
     pub fn settings(
         mut self,
@@ -77,7 +81,8 @@ impl Services {
                     path if self.player.is_none() && path.starts_with("/player/") => {
                         "Player is unavailable for this run"
                     }
-                    "/api/tuning" | "/api/tuning/tuned-session.toml" if self.settings.is_none() => {
+                    // A mounted handler can still be waiting for tuning startup.
+                    "/api/tuning" | "/api/tuning/tuned-session.toml" => {
                         "Settings are unavailable for this run"
                     }
                     _ => "not found",
