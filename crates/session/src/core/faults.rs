@@ -447,6 +447,7 @@ mod tests {
             (DeliveryIdDiscontinuity(frame), true),
             (
                 FrameTriggerCorrespondence(CorrespondenceFault {
+                    corroborated_skips: Vec::new(),
                     frame_period_ns: 1,
                     frame_ids: Default::default(),
                     frame_intervals_ns: Default::default(),

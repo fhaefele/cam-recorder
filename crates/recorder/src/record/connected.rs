@@ -12,7 +12,7 @@ use super::{
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
     cameras::ENDING_SEARCH,
-    check::compare,
+    check::compare_for_record,
     hardware::{problem, unknown_outputs},
 };
 use cam_recorder_camera_protocol::{ExitReason, Inventory, OpenRequest, Opened};
@@ -141,7 +141,9 @@ fn search(
     }
     let inventory = found?;
     controls.check()?;
-    let findings = compare(loaded.session.settings(), &inventory);
+    let findings = compare_for_record(loaded.session.settings(), &inventory, |note| {
+        status.warning(note);
+    });
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
     Ok((supervisor, Preflight { space, inventory }))

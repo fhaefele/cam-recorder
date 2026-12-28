@@ -4,7 +4,7 @@ mod compare;
 mod report;
 mod required;
 
-pub(crate) use compare::compare;
+pub(crate) use compare::{compare, compare_for_record};
 pub use required::required_comparisons;
 
 use crate::{

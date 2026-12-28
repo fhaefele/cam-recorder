@@ -16,17 +16,23 @@ pub fn skipped(run: &mut Run, camera: &str, missing: u64) {
     run.event(
         "integrity-fault",
         json!({"kind": "skipped-frame-triggers", "reason": "fewer frames than Frame Triggers",
-            "camera_id": camera, "generated_frame_triggers": 900, "delivered_frames": 900 - missing}),
+            "camera_id": camera, "generated_frame_triggers": 900 + missing, "delivered_frames": 900}),
     );
 }
 
-/// The first camera group after a skip shows a longer interval.
+/// A long interval without corroboration, as in older logs.
 pub fn correspondence(group: u64) -> Value {
     let time = group * 10_000_000;
     json!({"kind": "frame-trigger-correspondence", "reason": "different Frame Triggers",
         "frame_intervals_ns": {"SYN-A": 10_000_000, "SYN-C": 20_000_000},
         "frame_period_ns": 10_000_000, "frame_ids": {"SYN-A": group, "SYN-C": group},
         "frame_timestamps_ns": {"SYN-A": time + 1, "SYN-C": time + 10_000_001}})
+}
+
+pub fn corroborated(group: u64) -> Value {
+    let mut fault = correspondence(group);
+    fault["corroborated_skips"] = json!(["SYN-C"]);
+    fault
 }
 
 pub fn transport(overflows: u64) -> Value {
@@ -702,13 +708,89 @@ fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
     assert_eq!(runtime["failures"][0]["camera_ids"], json!(["SYN-C"]));
 }
 
-/// The transfer times show which recording has the gap.
+/// A delayed transfer can take two periods without a missed pulse. The
+/// count at shutdown could then be from before the recording.
+#[test]
+fn an_unexplained_interval_does_not_locate_a_later_skip_count() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = correspondence(41);
+    fault["reason"] = json!("Late transfers do not establish which cameras skipped a pulse");
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    let first = report
+        .incidents()
+        .iter()
+        .find(|incident| incident.event == "integrity-fault")
+        .unwrap();
+    assert!(first.cameras.is_empty(), "{}", report.text());
+    assert!(!first.description.contains("came 1 Frame Trigger late"));
+}
+
+/// One skip with 4 ms extra delay at 200 Hz gives 14 ms between transfers.
+/// Scale both times to the 100 Hz of this session.
+#[test]
+fn a_late_transfer_does_not_locate_a_second_skip() {
+    for (count, state) in [(1, Valid), (2, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = corroborated(41);
+        fault["frame_intervals_ns"]["SYN-C"] = json!(28_000_000);
+        fault["frame_timestamps_ns"]["SYN-C"] = json!(428_000_001);
+        run.event("integrity-fault", fault);
+        skipped(&mut run, "SYN-C", count);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{count}");
+    }
+}
+
+#[test]
+fn incomplete_or_inconsistent_evidence_cannot_locate_a_skip() {
+    for (field, value) in [
+        ("corroborated_skips", json!([])),
+        ("corroborated_skips", json!(["SYN-C", "SYN-C"])),
+        ("corroborated_skips", json!(["SYN-A", "SYN-C"])),
+        ("corroborated_skips", json!(["SYN-A"])),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": null})),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": 0})),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": 1})),
+        ("frame_ids", json!({"SYN-A": 8, "SYN-C": 41})),
+        ("frame_timestamps_ns", json!({"SYN-C": 420_000_001})),
+        (
+            "frame_intervals_ns",
+            json!({"SYN-A": 20_000_000, "SYN-C": 20_000_000}),
+        ),
+        (
+            "frame_intervals_ns",
+            json!({"SYN-A": 10_000_000, "SYN-C": -1}),
+        ),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = corroborated(41);
+        fault[field] = value;
+        run.event("integrity-fault", fault.clone());
+        skipped(&mut run, "SYN-C", 1);
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)], "{fault}");
+        assert!(
+            report.incidents().iter().next().unwrap().cameras.is_empty(),
+            "{fault}"
+        );
+    }
+}
+
+/// The pulse comparison and transfer times show which recording has the gap.
 #[test]
 fn a_located_skip_does_not_affect_the_recordings_before_it() {
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.accept("two");
-    run.about("two", "integrity-fault", correspondence(41));
+    run.about("two", "integrity-fault", corroborated(41));
     run.finish("two", End::Invalid);
     skipped(&mut run, "SYN-C", 1);
     run.stop();
@@ -807,14 +889,156 @@ fn a_skip_that_is_located_later_does_not_explain_an_earlier_count() {
         let mut run = Run::start();
         run.record("one", End::Valid);
         if located_first {
-            run.event("integrity-fault", correspondence(41));
+            run.event("integrity-fault", corroborated(41));
         }
         skipped(&mut run, "SYN-C", 1);
         if !located_first {
-            run.event("integrity-fault", correspondence(41));
+            run.event("integrity-fault", corroborated(41));
         }
         run.stop();
         assert_eq!(states(&run.report()), [("one", state)]);
+    }
+}
+
+/// A located skip has an image after it and nine settling groups before
+/// it at 100 Hz, even when the first delivery number is zero.
+/// There is only one final pulse count, however often the log repeats it.
+#[test]
+fn a_located_skip_needs_possible_and_consistent_final_counts() {
+    for (delivered, state) in [
+        (&[900, 900][..], Valid),
+        (&[0], Doubtful),
+        (&[1], Doubtful),
+        (&[9], Doubtful),
+        (&[899], Doubtful),
+        (&[900, 901], Doubtful),
+        (&[901, 900], Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        for &frames in delivered {
+            run.event(
+                "integrity-fault",
+                json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                    "camera_id": "SYN-C", "generated_frame_triggers": frames + 1,
+                    "delivered_frames": frames}),
+            );
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{delivered:?}");
+        if state == Doubtful {
+            assert!(
+                !report.text().contains("camera SYN-C skipped"),
+                "{}",
+                report.text()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_located_skip_can_follow_overlapping_windows() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.record("two", End::Valid);
+    // Both windows could have used the same five groups. The log does
+    // not give either window's first frame number.
+    run.event("integrity-fault", corroborated(14));
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid), ("two", Valid)]);
+}
+
+#[test]
+fn a_located_skip_needs_enough_images_from_the_reference_camera() {
+    for (observed, state) in [(5, Doubtful), (14, Doubtful), (15, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        run.stop_acquisition()["observed_counts"] = json!({"SYN-A": observed, "SYN-C": 900});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+    }
+}
+
+#[test]
+fn a_located_skip_cannot_have_later_numbers_than_the_final_images() {
+    for (last_a, last_c, state) in [
+        (940, 941, Doubtful),
+        (941, 940, Doubtful),
+        (941, 941, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(941));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
+/// Nine settling groups and a valid five-frame window precede this
+/// fault. Its first possible delivery number is 14 when numbering from zero.
+#[test]
+fn a_skip_after_settling_must_leave_room_for_the_prior_recording() {
+    for (number, delivered, state) in [
+        (9, 10, Doubtful),
+        (13, 15, Doubtful),
+        (14, 14, Doubtful),
+        (14, 15, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(number));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        run.stop_acquisition()["observed_counts"] =
+            json!({"SYN-A": delivered + 1, "SYN-C": delivered});
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{number} {delivered}"
+        );
+    }
+}
+
+#[test]
+fn cameras_cannot_count_different_pulse_totals_in_one_acquisition() {
+    for generated in [[901, 902], [902, 901]] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        for (camera, pulses) in ["SYN-A", "SYN-C"].into_iter().zip(generated) {
+            run.event(
+                "integrity-fault",
+                json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                    "camera_id": camera, "generated_frame_triggers": pulses,
+                    "delivered_frames": pulses - 1}),
+            );
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)]);
+        assert!(
+            !report.text().contains("skipped Frame Triggers"),
+            "{}",
+            report.text()
+        );
+        assert!(
+            !reason(&report, 0).contains("skipped 1"),
+            "{}",
+            report.text()
+        );
     }
 }
 
@@ -829,7 +1053,7 @@ fn a_count_needs_every_skip_of_its_camera() {
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        run.event("integrity-fault", correspondence(41));
+        run.event("integrity-fault", corroborated(41));
         skipped(&mut run, camera, missing);
         run.stop();
         assert_eq!(
@@ -1806,11 +2030,11 @@ fn a_skip_is_located_although_the_interval_is_a_little_short() {
         (15_000_000, 1, Valid),
         (19_990_000, 1, Valid),
         (24_990_000, 2, Doubtful),
-        (25_000_000, 2, Valid),
+        (25_000_000, 2, Doubtful),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        let mut fault = correspondence(41);
+        let mut fault = corroborated(41);
         fault["frame_intervals_ns"]["SYN-C"] = json!(interval);
         run.event("integrity-fault", fault);
         skipped(&mut run, "SYN-C", missing);

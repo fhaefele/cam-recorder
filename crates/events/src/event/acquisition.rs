@@ -114,7 +114,7 @@ pub enum FaultEvidence {
     FailedObservation(ObservationFault),
     /// The identifier of a frame does not follow the one before it.
     DeliveryIdDiscontinuity(ObservationFault),
-    /// Frames of one group belong to different Frame Triggers.
+    /// The correspondence of frames to Frame Triggers could not be established.
     FrameTriggerCorrespondence(CorrespondenceFault),
     /// A camera delivered fewer frames than Frame Triggers were generated.
     SkippedFrameTriggers(SkippedFrameTriggers),
@@ -230,17 +230,23 @@ pub struct CorrespondenceFault {
     pub frame_period_ns: u64,
     pub frame_ids: PerCamera<Option<u64>>,
     pub frame_timestamps_ns: PerCamera<DeviceNanos>,
+    /// Cameras for which the pulse comparison clears the prefix before this
+    /// fault and the pairing monitor locates a skip within its doubtful groups.
+    /// The intervals describe the first group and may include transfer delay.
+    /// Each named camera accounts for only one missing pulse.
+    /// Absent in older logs and whenever the cause is uncertain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corroborated_skips: Vec<String>,
 }
 
 /// The counts of one camera since the start of the acquisition.
 ///
 /// A camera skips a Frame Trigger if the trigger packet is lost on its cable.
 /// Its frame identifiers continue without a gap, so only these counts and the
-/// transfer times show it. The counts do not tell when it happened. If the
-/// transfer times do, there is also a
-/// [`FrameTriggerCorrespondence`](FaultEvidence::FrameTriggerCorrespondence)
-/// fault in the same acquisition. Without one, every recording of the
-/// acquisition can have frames of different Frame Triggers in one group.
+/// transfer times show it. The counts do not tell when it happened. Unless
+/// [`CorrespondenceFault::corroborated_skips`] explains the count in the same
+/// acquisition, any of its recordings can have frames of different Frame
+/// Triggers in one group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedFrameTriggers {
     /// The serial number.
