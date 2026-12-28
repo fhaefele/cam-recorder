@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::VecDeque,
-    io::{self, PipeReader, Read},
+    io::{self, PipeReader},
     ops::Range,
     os::fd::OwnedFd,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -79,6 +79,7 @@ impl Output {
 /// blocks it.
 #[derive(Debug)]
 pub struct OutputReader {
+    pipe: Arc<PipeReader>,
     kept: Arc<Mutex<Kept>>,
     stop: Arc<OwnedFd>,
     thread: Option<JoinHandle<()>>,
@@ -154,18 +155,24 @@ impl Kept {
 }
 
 impl OutputReader {
-    pub fn start(mut pipe: PipeReader) -> io::Result<Self> {
+    pub fn start(pipe: PipeReader) -> io::Result<Self> {
+        // A snapshot can empty the pipe after the thread polls it. Neither
+        // reader may wait for more data while holding the history lock.
+        rustix::io::ioctl_fionbio(&pipe, true)?;
+        let pipe = Arc::new(pipe);
         let kept = Arc::<Mutex<Kept>>::default();
         let stop = Arc::new(eventfd(0, EventfdFlags::CLOEXEC)?);
         let thread = thread::Builder::new().name("camera output".to_owned());
         let thread = {
+            let pipe = Arc::clone(&pipe);
             let (kept, stop) = (Arc::clone(&kept), Arc::clone(&stop));
             thread.spawn(move || {
                 // Without the pipe there is nothing more to show.
-                let _ = empty(&mut pipe, &stop, &kept);
+                let _ = empty(&pipe, &stop, &kept);
             })?
         };
         Ok(Self {
+            pipe,
             kept,
             stop,
             thread: Some(thread),
@@ -176,6 +183,25 @@ impl OutputReader {
         // Do not hold up the drain while preparing a terminal message.
         let kept = lock(&self.kept).clone();
         kept.output(MonotonicNanos::now())
+    }
+
+    /// The answer arrives on a different socket. Include everything already
+    /// written to the output pipe before starting a fresh history.
+    pub fn take_output(&self) -> Output {
+        let mut kept = lock(&self.kept);
+        let mut remaining = LAST_BYTES;
+        while remaining > 0 {
+            let Ok(read) = read_batch(&self.pipe, &mut kept) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(read);
+        }
+        let history = std::mem::take(&mut *kept);
+        drop(kept);
+        history.output(MonotonicNanos::now())
     }
 
     /// Reads what is in the pipe and ends. The process has ended, but one that it
@@ -195,12 +221,21 @@ impl Drop for OutputReader {
     }
 }
 
-fn empty(pipe: &mut PipeReader, stop: &OwnedFd, kept: &Mutex<Kept>) -> io::Result<()> {
+// Keep the read and append together so a snapshot cannot split them.
+fn read_batch(pipe: &PipeReader, kept: &mut Kept) -> rustix::io::Result<usize> {
     let mut buffer = [0; 16 * 1024];
+    let read = retry_on_intr(|| rustix::io::read(pipe, &mut buffer[..]))?;
+    if read > 0 {
+        kept.append(&buffer[..read], MonotonicNanos::now());
+    }
+    Ok(read)
+}
+
+fn empty(pipe: &PipeReader, stop: &OwnedFd, kept: &Mutex<Kept>) -> io::Result<()> {
     let mut last_bytes = LAST_BYTES;
     while last_bytes > 0 {
         let mut sources = [
-            PollFd::new(&*pipe, PollFlags::IN),
+            PollFd::new(pipe, PollFlags::IN),
             PollFd::new(stop, PollFlags::IN),
         ];
         retry_on_intr(|| poll(&mut sources, None))?;
@@ -208,14 +243,12 @@ fn empty(pipe: &mut PipeReader, stop: &OwnedFd, kept: &Mutex<Kept>) -> io::Resul
         if !readable {
             return Ok(());
         }
-        let read = pipe.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(());
+        match read_batch(pipe, &mut lock(kept)) {
+            Ok(0) => return Ok(()),
+            Ok(read) if stopped => last_bytes = last_bytes.saturating_sub(read),
+            Ok(_) | Err(rustix::io::Errno::AGAIN) => {}
+            Err(error) => return Err(error.into()),
         }
-        if stopped {
-            last_bytes = last_bytes.saturating_sub(read);
-        }
-        lock(kept).append(&buffer[..read], MonotonicNanos::now());
     }
     Ok(())
 }
@@ -228,6 +261,23 @@ fn lock(kept: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taking_output_separates_two_steps_even_before_the_reader_runs() {
+        use std::io::Write;
+
+        let (pipe, mut writer) = io::pipe().unwrap();
+        let mut reader = OutputReader::start(pipe).unwrap();
+        writer.write_all(b"survey\n").unwrap();
+        assert_eq!(reader.take_output().text, "survey\n");
+        assert!(reader.take_output().text.is_empty());
+        writer.write_all(b"open\n").unwrap();
+        drop(writer);
+        reader.finish();
+        let output = reader.output();
+        assert_eq!(output.text, "open\n");
+        assert_eq!(output.recent(None, false), "open\n");
+    }
 
     const fn second(value: u64) -> MonotonicNanos {
         MonotonicNanos(value * 1_000_000_000)

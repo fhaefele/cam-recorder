@@ -131,7 +131,8 @@ impl Pulses {
                     return Err("a reading outside its capture");
                 }
             }
-            Opened(_) | PoolReturned { .. } | Closed(_) | CleanedUp(_) | Found(_) => {}
+            Surveyed(_) | Opened(_) | PoolReturned { .. } | Closed(_) | CleanedUp(_) | Found(_) => {
+            }
         }
         Ok(())
     }
