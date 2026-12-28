@@ -71,8 +71,9 @@ pub struct State {
     /// The counters of each camera, of which `None` cannot be read. A camera that is not
     /// here does not answer.
     pub link_errors: BTreeMap<u32, Vec<(&'static str, Option<u64>)>>,
-    /// The board rounds the width of the pulses to steps of this length.
+    /// Channel and actual frequency reported by the selected generator.
     pub generator_readback: Option<(u32, f64)>,
+    /// The board rounds the width of the pulses to steps of this length.
     pub pulse_width_step_us: Option<f64>,
     /// The output for the pulses does not go to ground any more.
     pub trigger_output_stays: bool,
