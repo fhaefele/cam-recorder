@@ -11,7 +11,7 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, LINK_ERRORS_LIMIT,
+    CameraError, CaptureEnd, CaptureStart, ExitReason, FromCameras, Inventory, LINK_ERRORS_LIMIT,
     LinkErrorRise, MOST_IMAGE_BYTES, MessageReader, OpenRefusal, OpenRequest, Opened, PulseReading,
     QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched,
     ToCameras,
@@ -71,6 +71,7 @@ fn release_result<const N: usize>(
 /// What the main thread does, in the order it was asked.
 #[derive(Debug)]
 pub enum Work {
+    Survey(OpenRequest),
     Open(OpenRequest),
     Start(u64, StartCapture, Option<Handover>),
     /// A start that arrived while a stop was pending must still be refused
@@ -177,6 +178,7 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             }
         }
         let request = match message {
+            Ok(Some(ToCameras::Survey(request))) => Work::Survey(request),
             Ok(Some(ToCameras::Open(request))) => Work::Open(request),
             Ok(Some(ToCameras::Start(id, request))) => {
                 if id <= latest {
@@ -248,6 +250,10 @@ pub struct Session<D: CameraDriver> {
 
 enum State<D: CameraDriver> {
     Unopened(D),
+    Surveyed {
+        request: OpenRequest,
+        board: D::Survey,
+    },
     Open(Open<D::Cameras>),
     /// Contains what is known about the outputs.
     Released(Option<ReleaseReport>),
@@ -364,6 +370,7 @@ impl<D: CameraDriver> Session<D> {
             && let Ok(work) = work.recv()
         {
             let answer = match work {
+                Work::Survey(request) => FromCameras::Surveyed(self.survey(request)),
                 Work::Open(request) => FromCameras::Opened(self.open(&request)),
                 Work::Start(id, request, handover) => {
                     match self.start(id, request, handover.as_ref()) {
@@ -423,24 +430,70 @@ impl<D: CameraDriver> Session<D> {
         self.shared.outputs.exit(reason)
     }
 
+    fn survey(&mut self, request: OpenRequest) -> Result<Inventory, CameraError> {
+        check(&request)?;
+        let State::Unopened(driver) = mem::replace(&mut self.state, State::Released(None)) else {
+            unreachable!("only the first request may survey the board");
+        };
+        // A surveyed board stays under the opening watchdog until Open or Close.
+        self.shared.outputs.opening();
+        match driver.survey(&request) {
+            Ok((board, inventory)) => match crate::report::survey(inventory) {
+                Ok(inventory) => {
+                    self.state = State::Surveyed { request, board };
+                    Ok(inventory)
+                }
+                Err(error) => {
+                    self.not_opened(Some(D::close_survey(board)));
+                    Err(error)
+                }
+            },
+            Err(failure) => {
+                self.not_opened(failure.released.map(|report| *report));
+                Err(failure.error)
+            }
+        }
+    }
+
+    fn not_opened(&mut self, released: Option<ReleaseReport>) {
+        self.shared.outputs.not_opened(released.as_ref());
+        self.state = State::Released(released);
+    }
+
     fn open(&mut self, request: &OpenRequest) -> Result<Opened, OpenRefusal> {
-        let driver = match mem::replace(&mut self.state, State::Released(None)) {
-            State::Unopened(driver) => driver,
+        let opening = match mem::replace(&mut self.state, State::Released(None)) {
+            State::Unopened(driver) => {
+                if let Err(error) = check(request) {
+                    self.state = State::Unopened(driver);
+                    return Err(error.into());
+                }
+                self.shared.outputs.opening();
+                driver.open(request)
+            }
+            State::Surveyed {
+                request: original,
+                board,
+            } => {
+                let allowed = if request == &original {
+                    self.shared.check_start()
+                } else {
+                    Err(not_now("the open request differs from the survey"))
+                };
+                if let Err(error) = allowed {
+                    self.not_opened(Some(D::close_survey(board)));
+                    return Err(error.into());
+                }
+                D::configure(board, request)
+            }
             other => {
                 self.state = other;
                 return Err(not_now("the cameras were opened before").into());
             }
         };
-        if let Err(error) = check(request) {
-            self.state = State::Unopened(driver);
-            return Err(error.into());
-        }
-        let outputs = &self.shared.outputs;
-        outputs.opening();
-        match driver.open(request) {
+        match opening {
             Ok((cameras, opened)) => {
                 let cameras = Arc::new(cameras);
-                outputs.connect(Arc::clone(&cameras));
+                self.shared.outputs.connect(Arc::clone(&cameras));
                 self.state = State::Open(Open {
                     cameras,
                     layout: request.slot_layout(&opened.applied),
@@ -459,9 +512,7 @@ impl<D: CameraDriver> Session<D> {
                 released,
                 readback,
             }) => {
-                let released = released.map(|report| *report);
-                outputs.not_opened(released.as_ref());
-                self.state = State::Released(released);
+                self.not_opened(released.map(|report| *report));
                 Err(OpenRefusal { error, readback })
             }
         }
@@ -470,7 +521,9 @@ impl<D: CameraDriver> Session<D> {
     fn opened(&mut self) -> Result<&mut Open<D::Cameras>, CameraError> {
         match &mut self.state {
             State::Open(open) => Ok(open),
-            State::Unopened(_) | State::Released(_) => Err(not_now("no camera is open")),
+            State::Unopened(_) | State::Surveyed { .. } | State::Released(_) => {
+                Err(not_now("no camera is open"))
+            }
         }
     }
 
@@ -596,6 +649,11 @@ impl<D: CameraDriver> Session<D> {
     fn release(&mut self) -> Option<ReleaseReport> {
         let mut open = match mem::replace(&mut self.state, State::Released(None)) {
             State::Unopened(_) => return None,
+            State::Surveyed { board, .. } => {
+                let report = D::close_survey(board);
+                self.shared.outputs.not_opened(Some(&report));
+                return Some(report);
+            }
             State::Released(report) => return report,
             State::Open(open) => open,
         };
