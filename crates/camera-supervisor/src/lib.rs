@@ -194,6 +194,9 @@ pub struct Supervisor {
     /// Open and locked.
     device: Arc<File>,
     keeper: Option<Arc<Keeper>>,
+    /// Authorizing the next helper replaces the watched process. If the
+    /// helper never uses the board, the earlier obligation still applies.
+    cleanup_before_launch: bool,
     device_path: PathBuf,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
@@ -276,6 +279,7 @@ impl Supervisor {
             program,
             limits,
             keeper,
+            cleanup_before_launch: false,
             device: file,
             device_path: device.to_owned(),
             clean_up: None,
@@ -362,8 +366,10 @@ impl Supervisor {
             self.stuck = Some(Stuck::Running(child));
         } else if !given_back {
             self.begin_clean_up(None);
-        } else {
+        } else if board_was_opened {
             self.retired(true);
+        } else {
+            self.untouched();
         }
         let found = match discovery {
             Some(discovery) => search_result(discovery, report.exit, report.timed_out),
@@ -399,6 +405,7 @@ impl Supervisor {
             }
             StartError::Program(error)
         })?;
+        self.cleanup_before_launch = self.keeper.as_deref().is_some_and(Keeper::owes_cleanup);
         let mut may_have_begun = false;
         let error = match child.greet(&socket, deadline, self.keeper.as_deref()) {
             Err(GreetError::Keeper(error)) => {
@@ -436,8 +443,7 @@ impl Supervisor {
         } else if may_have_begun {
             self.begin_clean_up(None);
         } else if !matches!(error, StartError::Program(_)) {
-            // The process could not have used the board.
-            self.retired(true);
+            self.untouched();
         }
         Err(error)
     }
@@ -495,6 +501,12 @@ impl Supervisor {
         }
         self.last_clean_up = Some(end);
         self.stuck = stuck;
+    }
+
+    fn untouched(&self) {
+        if !self.cleanup_before_launch {
+            self.retired(true);
+        }
     }
 
     fn retired(&self, released: bool) {

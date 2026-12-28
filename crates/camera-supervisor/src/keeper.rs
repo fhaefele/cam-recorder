@@ -220,6 +220,10 @@ impl Keeper {
         }
     }
 
+    pub fn owes_cleanup(&self) -> bool {
+        !self.retired.load(Ordering::SeqCst)
+    }
+
     pub fn cleanup_barrier(&self) -> Option<Arc<io::PipeWriter>> {
         self.barrier.clone()
     }
