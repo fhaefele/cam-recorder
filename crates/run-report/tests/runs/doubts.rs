@@ -1182,6 +1182,64 @@ fn only_an_unnumbered_failure_can_explain_an_extra_observation() {
     }
 }
 
+#[test]
+fn two_reports_of_one_image_loss_have_to_agree_on_the_number() {
+    for (fault_id, observed_id, budget, state) in [
+        (650, 651, 2, Doubtful),
+        (650, 650, 1, Doubtful),
+        (650, 650, 2, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "integrity-fault",
+            json!({"kind":"failed-observation","reason":"damaged",
+            "camera_id":"SYN-A","previous_frame_id":649,"frame_id":fault_id,
+            "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"corrupt",
+            "error_code":null,"error_description":null}),
+        );
+        run.event(
+            "frame-loss",
+            json!({"phase":"observed","camera_id":"SYN-A","frame_id":observed_id,
+            "timestamp_ns":null,"status":"corrupt","source":"framegrabber_sdk",
+            "error_code":null,"error_description":null}),
+        );
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(budget);
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{fault_id} {observed_id} {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_forward_number_gap_accounts_for_the_missing_image() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.event(
+        "integrity-fault",
+        json!({"kind":"delivery-id-discontinuity","reason":"skipped a number",
+        "camera_id":"SYN-A","previous_frame_id":650,"frame_id":652,
+        "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"accepted",
+        "error_code":null,"error_description":null}),
+    );
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 927, "SYN-C": 926});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    stopped["observation_losses"] = json!(1);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
