@@ -38,7 +38,7 @@ cat >"$program" <<END
 echo 'cam-recorder-framegrabber $(cat version)'
 echo 'commit $CAM_RECORDER_COMMIT'
 echo 'sdk $sdk'
-[ -e '$BASLER_FG_SDK_DIR/lib64/library' ]
+[ -e '$BASLER_FG_SDK_DIR/lib64/libfglib5.so' ]
 END
 chmod +x "$program"
 "#;
@@ -59,9 +59,14 @@ pub(super) fn add_sdk(online: &Online, version: &str) -> PathBuf {
     sdk_in(&online.scene, version)
 }
 
-fn sdk_in(scene: &Scene, version: &str) -> PathBuf {
+pub(super) fn sdk_in(scene: &Scene, version: &str) -> PathBuf {
     let sdk = scene.path(&format!("vendor/FramegrabberSDK{version}"));
-    for file in ["include/basler_fg.h", "lib64/library"] {
+    for file in [
+        "include/basler_fg.h",
+        "include/siso_genicam.h",
+        "lib64/libfglib5.so",
+        "lib64/libsiso_genicam.so",
+    ] {
         let file = sdk.join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "").unwrap();
@@ -607,6 +612,11 @@ fn only_complete_supported_sdk_versions_are_selected() {
         "6.0.1.2.3",
         "6.1.0rc1",
         "6.0.0.4294967296",
+        "6.0.0-abc",
+        "6.0.0.1-",
+        "6.0.0.1-1g",
+        "6.0.0.1-ff-aa",
+        "5.11.9.81396-b816d1532",
     ] {
         let path = sdk_in(&scene, name);
         let explicit = Computer {
@@ -616,12 +626,48 @@ fn only_complete_supported_sdk_versions_are_selected() {
         assert_eq!(Sdk::find(&explicit), None, "{name}");
     }
     assert_eq!(Sdk::find(&computer), None);
-    for version in ["5.11.10", "5.11.10.9", "5.11.10.11", "5.12.0", "6.0.0"] {
+    for version in [
+        "5.11.10",
+        "5.11.10.9",
+        "5.11.10.11",
+        "5.11.10.81396-b816d1532",
+        "5.12.0",
+        "6.0.0",
+    ] {
         sdk_in(&scene, version);
         assert_eq!(
             Sdk::find(&computer).unwrap().version.as_deref(),
             Some(version)
         );
+    }
+}
+
+#[test]
+fn an_incomplete_sdk_cannot_hide_a_usable_one() {
+    let scene = Scene::new();
+    let computer = Scene::computer(scene.home.path());
+    let usable = sdk_in(&scene, "5.11.10");
+    let newer = sdk_in(&scene, "5.12.0");
+    let named = Computer {
+        sdk: Some(newer.clone()),
+        ..computer.clone()
+    };
+    for file in [
+        "include/basler_fg.h",
+        "include/siso_genicam.h",
+        "lib64/libfglib5.so",
+        "lib64/libsiso_genicam.so",
+    ] {
+        let path = newer.join(file);
+        let moved = scene.path("missing");
+        fs::rename(&path, &moved).unwrap();
+        assert_eq!(Sdk::find(&named), None, "{file}");
+        assert_eq!(
+            Sdk::find(&computer).unwrap().directory,
+            usable.canonicalize().unwrap(),
+            "{file}"
+        );
+        fs::rename(moved, path).unwrap();
     }
 }
 
@@ -673,6 +719,28 @@ fn a_custom_sdk_without_a_version_leaves_the_check_to_the_camera_program() {
         .unwrap();
     assert_eq!(sdk_of_active(&online).as_deref(), Some("unknown"));
     assert_eq!(named.status().unwrap().sdk.unwrap().version, None);
+
+    // Both roots say unknown. An explicit rebuild must use the second
+    // directory. The next ordinary update must leave that build alone.
+    let second = online.scene.path("second");
+    fs::rename(add_sdk(&online, "5.12.3"), &second).unwrap();
+    let computer = Computer {
+        sdk: Some(second.clone()),
+        ..online.computer()
+    };
+    let selected = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
+    selected.update(None, &cameras(Channel::Stable)).unwrap();
+    let log = || fs::read_to_string(online.scene.path("cargo.log")).unwrap();
+    let library = second.join("lib64").canonicalize().unwrap();
+    assert!(
+        log()
+            .lines()
+            .next_back()
+            .unwrap()
+            .contains(&format!("-rpath,{}", library.display()))
+    );
+    selected.update(None, &Options::default()).unwrap();
+    assert_eq!(log().lines().count(), 2);
 }
 
 #[test]

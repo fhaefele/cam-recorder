@@ -264,6 +264,15 @@ impl Installation {
                 let Some(sdk) = self.sdk() else {
                     return Some(Sdk::missing(&self.computer));
                 };
+                // Two custom SDK directories can both report "unknown". Only
+                // an explicit build request should force an otherwise intact
+                // program to be rebuilt when their identity cannot be checked.
+                if options.cameras == Cameras::Build
+                    && sdk.version.is_none()
+                    && built.sdk == "unknown"
+                {
+                    return Some("the selected SDK has no version to compare with the installed camera program".to_owned());
+                }
                 // As the camera program calls it.
                 let wanted = sdk.version.as_deref().unwrap_or("unknown");
                 (wanted != built.sdk).then(|| {

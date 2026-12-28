@@ -1062,10 +1062,7 @@ fn a_repair_explains_how_to_keep_the_installed_sdk() {
         .installation()
         .install(&scene.release(OLD), &options)
         .unwrap();
-    let sdk = scene.path("FramegrabberSDK5.12.0");
-    fs::create_dir_all(sdk.join("include")).unwrap();
-    fs::create_dir(sdk.join("lib64")).unwrap();
-    fs::write(sdk.join("include/basler_fg.h"), "").unwrap();
+    let sdk = cameras::sdk_in(&scene, "5.12.0");
     let computer = Computer {
         sdk: Some(sdk),
         ..Scene::computer(scene.home.path())

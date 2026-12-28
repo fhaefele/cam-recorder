@@ -60,7 +60,13 @@ impl Sdk {
             return None;
         }
         let real = directory.canonicalize().ok()?;
-        if !real.join("include/basler_fg.h").is_file() || !real.join("lib64").is_dir() {
+        let required = [
+            "include/basler_fg.h",
+            "include/siso_genicam.h",
+            "lib64/libfglib5.so",
+            "lib64/libsiso_genicam.so",
+        ];
+        if !required.iter().all(|file| real.join(file).is_file()) {
             return None;
         }
         // Prefer the version behind a symlink, including when it is too old.
@@ -96,6 +102,7 @@ impl Sdk {
 }
 
 /// The optional fourth number is the vendor build. An omitted build sorts as zero.
+/// The hexadecimal revision after a build does not affect the order.
 fn supported_version(version: &str) -> Option<[u32; 4]> {
     let mut parts = version.split('.');
     let component = |part: &str| {
@@ -104,12 +111,20 @@ fn supported_version(version: &str) -> Option<[u32; 4]> {
         }
         part.parse::<u32>().ok()
     };
-    let numbers = [
-        component(parts.next()?)?,
-        component(parts.next()?)?,
-        component(parts.next()?)?,
-        component(parts.next().unwrap_or("0"))?,
-    ];
+    let major = component(parts.next()?)?;
+    let minor = component(parts.next()?)?;
+    let patch = component(parts.next()?)?;
+    let build = parts.next().unwrap_or("0");
+    let build = match build.split_once('-') {
+        Some((_, revision))
+            if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return None;
+        }
+        Some((number, _)) => number,
+        None => build,
+    };
+    let numbers = [major, minor, patch, component(build)?];
     (parts.next().is_none() && numbers >= [5, 11, 10, 0]).then_some(numbers)
 }
 
