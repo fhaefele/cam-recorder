@@ -951,6 +951,25 @@ fn a_located_skip_needs_enough_images_from_the_reference_camera() {
     }
 }
 
+#[test]
+fn a_located_skip_cannot_have_later_numbers_than_the_final_images() {
+    for (last_a, last_c, state) in [
+        (940, 941, Doubtful),
+        (941, 940, Doubtful),
+        (941, 941, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(941));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
