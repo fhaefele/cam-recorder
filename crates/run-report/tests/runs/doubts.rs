@@ -756,6 +756,8 @@ fn incomplete_or_inconsistent_evidence_cannot_locate_a_skip() {
         ("corroborated_skips", json!(["SYN-A"])),
         ("frame_ids", json!({"SYN-A": 41, "SYN-C": null})),
         ("frame_ids", json!({"SYN-A": 41, "SYN-C": 0})),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": 1})),
+        ("frame_ids", json!({"SYN-A": 8, "SYN-C": 41})),
         ("frame_timestamps_ns", json!({"SYN-C": 420_000_001})),
         (
             "frame_intervals_ns",
@@ -898,7 +900,8 @@ fn a_skip_that_is_located_later_does_not_explain_an_earlier_count() {
     }
 }
 
-/// A located skip has an image after it and at least one before it.
+/// A located skip has an image after it and nine settling groups before
+/// it at 100 Hz, even when the first delivery number is zero.
 /// There is only one final pulse count, however often the log repeats it.
 #[test]
 fn a_located_skip_needs_possible_and_consistent_final_counts() {
@@ -906,6 +909,8 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
         (&[900, 900][..], Valid),
         (&[0], Doubtful),
         (&[1], Doubtful),
+        (&[9], Doubtful),
+        (&[899], Doubtful),
         (&[900, 901], Doubtful),
         (&[901, 900], Doubtful),
     ] {
@@ -923,6 +928,21 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
         run.stop();
         assert_eq!(states(&run.report()), [("one", state)], "{delivered:?}");
     }
+}
+
+#[test]
+fn a_skip_after_settling_allows_delivery_numbers_starting_at_zero() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(9));
+    run.event(
+        "integrity-fault",
+        json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+            "camera_id": "SYN-C", "generated_frame_triggers": 11, "delivered_frames": 10}),
+    );
+    run.stop_acquisition()["observed_counts"] = json!({"SYN-A": 11, "SYN-C": 10});
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
 /// Another camera or fewer skips than were counted explain nothing.
