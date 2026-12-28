@@ -1434,6 +1434,73 @@ fn a_failed_preview_always_returns_to_the_verified_settings() {
 }
 
 #[test]
+fn a_refused_end_keeps_the_same_preview_until_the_operator_tries_again() {
+    let mut rig = Rig::unlocked();
+    let configure = rig.begin(Request::EditRegion(Camera2));
+    let start = rig.configure(configure, |_| ()).unwrap();
+    assert_eq!(rig.tuning.preview_started(start.id, Ok(())), None);
+    rig.stage(|values| camera(values, Camera2).readout_region[0] = 64.0);
+    let before = rig.tuning.status();
+    let restore = rig.begin(Request::EndRegionEdit);
+    let pending = rig.tuning.status();
+    assert_eq!(pending.cameras, CameraState::Changing);
+    let refused = Err(NotStarted("too little memory".into()));
+    assert_eq!(rig.tuning.configured(restore.id, refused), None);
+    let after = rig.tuning.status();
+    assert_ne!(after.version, pending.version);
+    assert_eq!(after.phase, Phase::Unlocked);
+    assert_eq!(after.cameras, CameraState::Previewing(Camera2));
+    assert_eq!(
+        after.operation.unwrap().state,
+        OperationState::Failed("too little memory".into())
+    );
+    assert_eq!(after.draft, before.draft);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.applied, before.applied);
+    assert!(!rig.can_record());
+    for request in [Request::Apply, Request::Lock, Request::EditRegion(Camera1)] {
+        assert_eq!(rig.refused(request), RefusalReason::PreviewActive);
+    }
+
+    let retry = rig.begin(Request::EndRegionEdit);
+    assert_eq!(settings_to_write(&retry), session());
+    let resume = rig.configure(retry, |_| ()).unwrap();
+    assert_eq!(resume.task, CameraTask::Resume);
+    rig.tuning.resumed(resume.id, Ok(()));
+    assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
+    assert_eq!(rig.tuning.status().draft, before.draft);
+    assert!(!rig.can_record());
+}
+
+#[test]
+fn a_refused_rollback_after_a_failed_preview_leaves_the_cameras_unverified() {
+    let mut rig = Rig::unlocked();
+    let configure = rig.begin(Request::EditRegion(Camera1));
+    let start = rig.configure(configure, |_| ()).unwrap();
+    let rollback = rig
+        .tuning
+        .preview_started(start.id, Err("no image".into()))
+        .unwrap();
+    let refused = Err(NotStarted("cannot restore".into()));
+    assert_eq!(rig.tuning.configured(rollback.id, refused), None);
+    let status = rig.tuning.status();
+    assert_eq!(
+        status.cameras,
+        CameraState::Unverified("cannot restore".into())
+    );
+    assert_eq!(
+        status.operation.unwrap().state,
+        OperationState::Failed("no image".into())
+    );
+    assert!(!rig.can_record());
+    assert_eq!(rig.refused(Request::Lock), RefusalReason::NotVerified);
+    assert_eq!(
+        rig.refused(Request::EndRegionEdit),
+        RefusalReason::NoPreview
+    );
+}
+
+#[test]
 fn a_failed_return_from_preview_keeps_recording_disabled() {
     let mut rig = Rig::unlocked();
     let configure = rig.begin(Request::EditRegion(Camera1));
@@ -1516,12 +1583,29 @@ fn a_fault_ends_a_preview_and_late_images_do_not_bring_it_back() {
             rig.refused(Request::EditRegion(Camera2)),
             RefusalReason::CamerasRecovering
         );
+        let old = start.id;
         end_every_way(&mut rig.tuning, &Action::Cameras(start));
         assert_eq!(rig.tuning.status(), lost);
         let resume = rig.recover(recovery).unwrap();
         assert_eq!(resume.task, CameraTask::Resume);
         rig.tuning.resumed(resume.id, Ok(()));
         assert_eq!(rig.tuning.status().cameras, CameraState::Verified);
+        assert!(!rig.can_record());
+
+        let configure = rig.begin(Request::EditRegion(Camera1));
+        let next = rig.configure(configure, |_| ()).unwrap();
+        let pending = rig.tuning.status();
+        assert_eq!(pending.phase, Phase::ChangingPreview);
+        for result in [Ok(()), Err("old image failed".into())] {
+            assert_eq!(rig.tuning.preview_started(old, result), None);
+            assert_eq!(rig.tuning.status(), pending);
+            assert!(!rig.can_record());
+        }
+        assert_eq!(rig.tuning.preview_started(next.id, Ok(())), None);
+        assert_eq!(
+            rig.tuning.status().cameras,
+            CameraState::Previewing(Camera1)
+        );
         assert!(!rig.can_record());
     }
 }
