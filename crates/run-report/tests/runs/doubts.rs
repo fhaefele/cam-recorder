@@ -1072,6 +1072,89 @@ fn counter_coverage_stops_at_the_first_mixed_receipt() {
     }
 }
 
+/// The writer waits for the missing counter. The report that supplies it
+/// can also reveal a rise of a different counter that was already covered.
+#[test]
+fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
+    for case in [
+        "other camera",
+        "same camera",
+        "also rose",
+        "still missing",
+        "no baseline",
+        "too late",
+    ] {
+        let mut run = counter_run();
+        if case != "no baseline" {
+            let initial = run
+                .events
+                .iter_mut()
+                .find(|e| e["event"] == "integrity-counters")
+                .unwrap();
+            initial["sampled_at_ns"] = initial["monotonic_ns"].clone();
+        }
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let capture = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        capture["last_received_ns"] = json!(LAST_RECEIVED);
+        let writer = run
+            .events
+            .iter()
+            .position(|e| e["event"] == "writer-complete")
+            .unwrap();
+        let partial = run.read_counters();
+        partial["sampled_at_ns"] = json!(LAST_RECEIVED + 1);
+        let unread = if case == "same camera" {
+            "SYN-A"
+        } else {
+            "SYN-C"
+        };
+        partial["unavailable"][unread] = json!(["overflow_count"]);
+        run.event("integrity-fault", transport(2));
+        if case == "also rose" {
+            run.event("integrity-fault", transport(1))["camera_id"] = json!("SYN-C");
+        }
+        if case != "too late" {
+            let fresh = run.read_counters();
+            fresh["sampled_at_ns"] = json!(LAST_RECEIVED + 2);
+            if case == "still missing" {
+                fresh["unavailable"]["SYN-C"] = json!(["overflow_count"]);
+            }
+        }
+        // Move writer-complete and capacity-released after the reports,
+        // keeping all the original event times in order.
+        let queued = &mut run.events[writer..];
+        let times: Vec<_> = queued
+            .iter()
+            .map(|event| event["monotonic_ns"].clone())
+            .collect();
+        queued.rotate_left(2);
+        for (event, time) in queued.iter_mut().zip(times) {
+            event["monotonic_ns"] = time;
+        }
+        if case == "too late" {
+            run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED + 2);
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if case == "other camera" {
+            Valid
+        } else {
+            Doubtful
+        };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
+    }
+}
+
 /// The snapshots of the second recording still show the reading from
 /// before the last image of the first. Only the stop reveals the rise.
 #[test]
