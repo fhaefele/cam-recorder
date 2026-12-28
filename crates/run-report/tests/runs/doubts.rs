@@ -938,6 +938,19 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
     }
 }
 
+#[test]
+fn a_located_skip_needs_enough_images_from_the_reference_camera() {
+    for (observed, state) in [(5, Doubtful), (14, Doubtful), (15, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        run.stop_acquisition()["observed_counts"] = json!({"SYN-A": observed, "SYN-C": 900});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+    }
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
