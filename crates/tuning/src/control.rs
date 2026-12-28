@@ -289,13 +289,14 @@ impl Tuning {
                 || !self.saved.has_same_settings(&self.current.applied),
             invalid: self.check_draft().err().unwrap_or_default(),
             conflict: self.conflict(),
-            waiting_for_input: matches!(
-                self.state,
-                State::Locking {
-                    waiting_for_input: true,
-                    ..
-                }
-            ),
+            waiting_for_input: matches!(self.images, Some(Images::Restart(_)))
+                && matches!(
+                    self.state,
+                    State::Locking {
+                        waiting_for_input: true,
+                        ..
+                    }
+                ),
             operation: self.operation.clone(),
             last_apply: self.last_apply.clone(),
         }

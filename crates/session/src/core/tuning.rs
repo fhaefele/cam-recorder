@@ -24,6 +24,9 @@ pub trait Admission: Send {
         false
     }
 
+    /// Only the first sample of Front GPI0 is still missing for this restart.
+    fn waiting_for_input(&mut self) {}
+
     /// Complete the current Restart action with this instant as the lower
     /// bound for new requests. A refusal keeps the gate closed.
     fn ready(&mut self, now: HostNanos) -> bool;
@@ -56,7 +59,11 @@ pub(super) enum Gate {
 
 impl Gate {
     pub(super) fn tuning(self) -> bool {
-        matches!(self, Self::Draining | Self::Unlocked | Self::Locking)
+        self.stays_unlocked() || self == Self::Locking
+    }
+
+    pub(super) fn stays_unlocked(self) -> bool {
+        matches!(self, Self::Draining | Self::Unlocked)
     }
 }
 
@@ -85,6 +92,10 @@ enum LockPhase {
 }
 
 impl Controller {
+    pub(super) fn waiting_for_input(&mut self) {
+        self.admission.waiting_for_input();
+    }
+
     pub(super) fn remember(&mut self, body: &EventBody) {
         match body {
             EventBody::Startup(startup) => {

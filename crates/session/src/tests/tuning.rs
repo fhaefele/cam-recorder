@@ -280,6 +280,40 @@ fn initial_arming_is_the_same_with_and_without_the_settings_controller() {
 }
 
 #[test]
+fn locking_reports_when_only_the_first_front_input_sample_is_missing() {
+    // At 200 Hz history fills in about 110 ms. Only a restart needs
+    // the counter report at 300 ms. The first input arrives at 500 ms.
+    let done = play(&Story {
+        front: true,
+        troubles: vec![Trouble::NoInput {
+            ms: 0,
+            until_ms: 500,
+        }],
+        report_every_us: 300_000,
+        tuning: vec![
+            (50, ExpectWaitingForInput(false)),
+            (220, ExpectWaitingForInput(true)),
+            (560, ExpectWaitingForInput(false)),
+            (600, Unlock),
+            (700, Lock),
+            (920, ExpectWaitingForInput(false)),
+            (1100, ExpectWaitingForInput(true)),
+            (1320, ExpectWaitingForInput(false)),
+        ],
+        requests_ms: vec![250, 1100, 1350],
+        stop_ms: 1800,
+        ..Story::default()
+    });
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.count("tuning-locked"), 1);
+    assert_eq!(
+        rejected(&done),
+        [RejectionReason::NotArmed, RejectionReason::Tuning]
+    );
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+}
+
+#[test]
 fn lock_on_the_same_process_requires_new_history_and_discards_old_input() {
     for pre in [0, 3] {
         let done = play(&Story {

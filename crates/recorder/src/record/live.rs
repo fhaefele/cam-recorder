@@ -101,12 +101,13 @@ impl Live {
         player_enabled: bool,
         events: &mut Vec<EventBody>,
         services: Services,
-    ) {
+    ) -> bool {
         if !settings.preview.enabled {
-            return;
+            return false;
         }
         if let Some(message) = warning {
-            return events.push(EventBody::PreviewFailure(PreviewFailure { message }));
+            events.push(EventBody::PreviewFailure(PreviewFailure { message }));
+            return false;
         }
         let directory = directory.to_owned();
         let start = move || {
@@ -126,7 +127,10 @@ impl Live {
         };
         let (started, publications) = match bounded("start preview", start) {
             Ok(started) => started,
-            Err(failure) => return events.push(EventBody::PreviewFailure(failure)),
+            Err(failure) => {
+                events.push(EventBody::PreviewFailure(failure));
+                return false;
+            }
         };
         let mut ready = started.preview.ready().clone();
         if let Some(host) = events.iter().find_map(|event| match event {
@@ -150,6 +154,7 @@ impl Live {
         }
         self.started = Some(started);
         events.push(EventBody::PreviewReady(ready));
+        true
     }
 
     /// Admission includes the task and descriptor checks during server

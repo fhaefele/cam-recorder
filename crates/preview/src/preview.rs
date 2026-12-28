@@ -60,9 +60,10 @@ impl Preview {
                 .map_err(|error| format!("cannot lower the priority: {error}"))?;
             let writers = settings.recording.writer_workers;
             let mut services = services;
+            let tuning = services.has_settings();
             let warning = services.fit_player(|player| {
                 limits::check_file_descriptors(writers, player)?;
-                limits::check_tasks(writers, player)
+                limits::check_tasks(writers, player, tuning)
             })?;
             let mut started = Self::start_threads(settings, run_directory, services)?;
             started.preview.player_warning = warning;
