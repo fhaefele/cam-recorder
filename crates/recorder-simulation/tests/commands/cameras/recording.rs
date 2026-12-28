@@ -804,7 +804,8 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     // Give the recorder time to arm. At 25 Hz the input rises near pulse 37.
     // Block roughly halfway through the 32 post-trigger frames so that
     // scheduling delays can move the boundary without losing the window.
-    rig.session.change("frame_rate_hz = 125", "frame_rate_hz = 25");
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 25");
     rig.script.front_input = vec![(Duration::from_millis(1500), true)];
     let blocked = Step::TakeImage {
         camera: CameraName::ALL[0],
