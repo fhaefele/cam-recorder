@@ -262,18 +262,37 @@ fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start()
 /// taken before the driver has answered for all cameras.
 #[test]
 fn an_image_that_is_taken_during_the_last_question_refuses_the_start() {
+    stray_during_last_question(Vec::new());
+}
+
+/// The driver has removed the image from its queue, but the call that took it
+/// has not returned when the last queue reading finishes.
+#[test]
+fn an_image_still_being_taken_after_the_last_question_refuses_the_start() {
+    let take = Step::TakeImage {
+        camera: Camera1,
+        pulse: 0,
+    };
+    stray_during_last_question(vec![PlannedFault::new(
+        take,
+        Fault::Slow(Duration::from_millis(500)),
+    )]);
+}
+
+fn stray_during_last_question(mut faults: Vec<PlannedFault>) {
     let ms = Duration::from_millis;
     // Two readings of the counts come before, until 300 ms, and the last look asks twice. Only
     // about the second camera does the thread that takes the images ask as well.
     let step = Step::ReadWaitingImages { camera: Camera1 };
     let slow = PlannedFault::new(step, Fault::Slow(ms(500))).after_effect();
+    faults.push(slow.after(3).times(1));
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
         incidents: vec![Incident::StrayImage {
             camera: Camera1,
             after: ms(600),
         }],
-        faults: vec![slow.after(3).times(1)],
+        faults,
         ..bench.script()
     });
     let start = StartCapture {
