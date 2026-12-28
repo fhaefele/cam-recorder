@@ -292,7 +292,20 @@ fn a_different_executable_cannot_receive_a_capture_greeting() {
     let mut command = start("", &rig.session);
     rig.configure(&mut command);
     command.env("SIMULATED_CAMERAS", CAMERAS);
-    let last = rig.finish(rig.spawn(command), 3);
+    // An unverified program cannot be trusted to ground the board. The
+    // simulator starts with both outputs on, so do not claim a safe exit.
+    assert_eq!(end_of(rig.spawn(command)).code(), Some(3));
+    let shown = lines(rig.output("stdout").as_bytes());
+    let last = shown.last().unwrap();
+    assert_eq!(last["exit_code"], 3);
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .contains("may still be on"),
+        "{last}"
+    );
+    assert!(!rig.board().is_safe());
     assert!(
         last["message"]
             .as_str()
