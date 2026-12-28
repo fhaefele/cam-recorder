@@ -238,15 +238,17 @@ proptest! {
             });
             harm(&run, &name, step);
             let mut located = 0;
+            let mut counted = false;
             for (number, fault) in (0..).zip(&step.faults) {
                 match fault {
                     Fault::Counted(missing) => {
-                        if *missing > located {
+                        if counted || *missing > located {
                             let line = run.events.len();
                             unexplained.entry(run.acquisition).or_default().push(line);
                         }
-                        // The same count twice is one fault.
-                        let generated = 90 + number;
+                        // Distinct totals in the same acquisition conflict.
+                        counted = true;
+                        let generated = 901 + number;
                         run.event("integrity-fault", json!({"kind": "skipped-frame-triggers",
                             "reason": "fewer frames than Frame Triggers", "camera_id": "SYN-C",
                             "generated_frame_triggers": generated,

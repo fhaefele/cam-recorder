@@ -472,7 +472,7 @@ impl History {
                 .settings
                 .corroborated_skips(record.configuration_revision, &fault.evidence);
             let is_new = self.faults.observe(at, record, fault, place, skips);
-            let described = Described::of(&fault.evidence, skips);
+            let described = Described::of(&fault.evidence, skips.cameras);
             self.faults.blame(record, place, &described.cameras);
             let is_repeated = !is_new && place != Place::Here;
             if !is_repeated {

@@ -16,7 +16,7 @@ pub fn skipped(run: &mut Run, camera: &str, missing: u64) {
     run.event(
         "integrity-fault",
         json!({"kind": "skipped-frame-triggers", "reason": "fewer frames than Frame Triggers",
-            "camera_id": camera, "generated_frame_triggers": 900, "delivered_frames": 900 - missing}),
+            "camera_id": camera, "generated_frame_triggers": 900 + missing, "delivered_frames": 900}),
     );
 }
 
@@ -929,7 +929,11 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
         let report = run.report();
         assert_eq!(states(&report), [("one", state)], "{delivered:?}");
         if state == Doubtful {
-            assert!(!report.text().contains("camera SYN-C skipped"), "{}", report.text());
+            assert!(
+                !report.text().contains("camera SYN-C skipped"),
+                "{}",
+                report.text()
+            );
         }
     }
 }
@@ -965,8 +969,16 @@ fn cameras_cannot_count_different_pulse_totals_in_one_acquisition() {
         run.stop();
         let report = run.report();
         assert_eq!(states(&report), [("one", Doubtful)]);
-        assert!(!report.text().contains("skipped Frame Triggers"), "{}", report.text());
-        assert!(!reason(&report, 0).contains("skipped 1"), "{}", report.text());
+        assert!(
+            !report.text().contains("skipped Frame Triggers"),
+            "{}",
+            report.text()
+        );
+        assert!(
+            !reason(&report, 0).contains("skipped 1"),
+            "{}",
+            report.text()
+        );
     }
 }
 

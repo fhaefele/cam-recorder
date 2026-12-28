@@ -3,6 +3,7 @@
 use cam_recorder_events::{
     CameraTimings, Capacity, ConfigurationApplied, Decision, EventBody, FaultEvidence, Startup,
 };
+use cam_recorder_timing::{FrameRate, PulseRun};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,6 +28,13 @@ const BY_CAMERA: [&str; 15] = [
     "transport_counters_before",
     "unavailable",
 ];
+
+/// What a checked correspondence fault tells us about each named camera.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Corroboration<'a> {
+    pub cameras: &'a [String],
+    pub minimum_frames: u64,
+}
 
 /// What a log says about the settings of its session and the cameras in them.
 ///
@@ -244,9 +252,15 @@ impl LoggedSettings {
         &self,
         revision: u64,
         evidence: &'a FaultEvidence,
-    ) -> &'a [String] {
+    ) -> Corroboration<'a> {
         let FaultEvidence::FrameTriggerCorrespondence(fault) = evidence else {
-            return &[];
+            return Corroboration::default();
+        };
+        let Some(rate) = self
+            .rate(revision)
+            .and_then(|hz| FrameRate::from_hz(hz).ok())
+        else {
+            return Corroboration::default();
         };
         let skips = &fault.corroborated_skips;
         let intervals = &fault.frame_intervals_ns;
@@ -254,7 +268,6 @@ impl LoggedSettings {
         if skips.is_empty()
             || skips.len() >= intervals.len()
             || intervals.len() > 4
-            || self.rate(revision).is_none()
             || period == 0
             || !self.has_the_period(revision, fault.frame_period_ns)
             || self
@@ -263,11 +276,14 @@ impl LoggedSettings {
             || fault.frame_ids.len() != intervals.len()
             || fault.frame_timestamps_ns.len() != intervals.len()
         {
-            return &[];
+            return Corroboration::default();
         }
+        // The first delivery can be numbered zero. Pairing requires
+        // consecutive numbers without wrap throughout settling.
+        let settling = PulseRun::settling_groups(rate);
         let complete = intervals.iter().all(|(name, &interval)| {
             interval > 0
-                && matches!(fault.frame_ids.get(name), Some(Some(id)) if *id > 0)
+                && matches!(fault.frame_ids.get(name), Some(Some(id)) if *id >= settling)
                 && fault
                     .frame_timestamps_ns
                     .get(name)
@@ -279,9 +295,12 @@ impl LoggedSettings {
             !skips[..i].contains(camera) && intervals.get(camera).is_some_and(|&ns| long(ns))
         });
         if complete && reference && consistent {
-            skips
+            Corroboration {
+                cameras: skips,
+                minimum_frames: settling + 1,
+            }
         } else {
-            &[]
+            Corroboration::default()
         }
     }
 
