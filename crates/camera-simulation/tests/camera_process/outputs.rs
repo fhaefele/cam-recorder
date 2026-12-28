@@ -10,9 +10,9 @@ use cam_recorder_camera_protocol::{
     CameraError, ExitReason, FromCameras, QuietBoundaries, ReleaseReport, StartCapture,
     StopCapture, SwitchError, ToCameras,
 };
-use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{Board, Fault, Incident, Pace, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::CameraName::{Camera1, Camera2};
+use cam_recorder_model::CameraName::{self, Camera1, Camera2};
 
 use crate::{
     recorder::{Recorder, accept},
@@ -171,7 +171,7 @@ fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
 fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
     let ms = Duration::from_millis;
     let camera = Camera1;
-    // The fourth reading is the last one before the pulses.
+    // The fourth reading ends the pair of quiet readings.
     let slow_count = PlannedFault::new(Step::ReadPulseCount, Fault::Slow(ms(500)));
     let slow_count = slow_count.after(3).times(1);
     // Each of these calls takes 5 ms.
@@ -229,20 +229,71 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
 /// the last look before the pulses waits for such a call.
 #[test]
 fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start() {
+    other_camera_arrives_during_wait(Duration::from_millis(890));
+}
+
+/// The first camera's next call is still running after the queues were
+/// checked a second time. An empty answer says nothing about camera 2.
+#[test]
+fn an_image_queued_during_the_second_wait_refuses_the_start() {
+    other_camera_arrives_during_wait(Duration::from_millis(1100));
+}
+
+#[test]
+fn a_receiver_that_fails_during_the_last_question_prevents_pulses() {
+    let ms = Duration::from_millis;
+    let wait = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
+    let first = Step::ReadWaitingImages { camera: Camera1 };
+    let second = Step::ReadWaitingImages { camera: Camera2 };
+    let bench = Bench::new();
+    // Hold the fourth question to camera 1 open. By now the baseline has
+    // asked camera 2 three times and the receiver four times. Its fifth
+    // attempt fails before the baseline can see another empty queue.
+    let mut recorder = with_faults(
+        &bench,
+        [
+            PlannedFault::new(wait, Fault::Slow(ms(250))),
+            PlannedFault::new(first, Fault::Slow(ms(400)))
+                .after_effect()
+                .after(3)
+                .times(1),
+            fail(second, "camera 2 queue unreadable").after(7).times(1),
+        ],
+    );
+    let start = StartCapture {
+        quiet: ms(300),
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 4, start);
+    assert_eq!(start_error(&mut recorder), "camera 2 queue unreadable");
+    close(recorder);
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
+fn other_camera_arrives_during_wait(after: Duration) {
     let ms = Duration::from_millis;
     let step = Step::WaitImage {
         camera: Camera1,
         taken: 0,
     };
+    // Let the fifth wait begin before the receiver is asked to pause.
+    let queue = Step::ReadWaitingImages { camera: Camera1 };
+    let fourth = PlannedFault::new(queue, Fault::Slow(ms(60)))
+        .after_effect()
+        .after(3)
+        .times(1);
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
-        // The last look begins with the fourth call and ends with it. On a busy computer it is
-        // later, and then the image has come before.
+        // After the quiet readings, the fourth wait ends at about 1000 ms
+        // and the fifth at 1250 ms. On a busy computer the image may arrive earlier.
         incidents: vec![Incident::StrayImage {
             camera: Camera2,
-            after: ms(890),
+            after,
         }],
-        faults: vec![PlannedFault::new(step, Fault::Slow(ms(250)))],
+        faults: vec![PlannedFault::new(step, Fault::Slow(ms(250))), fourth],
         ..bench.script()
     });
     let start = StartCapture {
@@ -262,18 +313,105 @@ fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start()
 /// taken before the driver has answered for all cameras.
 #[test]
 fn an_image_that_is_taken_during_the_last_question_refuses_the_start() {
+    stray_during_last_question(3, Vec::new());
+}
+
+/// The driver has removed the image from its queue, but the call that took it
+/// has not returned when the last queue reading finishes.
+#[test]
+fn an_image_still_being_taken_after_the_last_question_refuses_the_start() {
+    let take = Step::TakeImage {
+        camera: Camera1,
+        pulse: 0,
+    };
+    stray_during_last_question(
+        3,
+        vec![PlannedFault::new(
+            take,
+            Fault::Slow(Duration::from_millis(500)),
+        )],
+    );
+}
+
+/// Camera 1 reports an empty queue, but a stray image arrives before the
+/// answer reaches the caller. The paused receiver cannot take it.
+#[test]
+fn a_stale_queue_reading_while_the_receiver_is_paused_cannot_start_pulses() {
+    stray_during_last_question(4, Vec::new());
+}
+
+/// At 2 Hz the first foreign pulse arrives at 1 s, after the quiet readings.
+/// The slow survey returns around 1.22 s. Until 1.35 s only the pulse
+/// counter can show that the queued image count of zero is misleading.
+#[test]
+fn a_foreign_pulse_during_the_final_survey_refuses_start_before_its_image_arrives() {
     let ms = Duration::from_millis;
-    // Two readings of the counts come before, until 300 ms, and the last look asks twice. Only
-    // about the second camera does the thread that takes the images ask as well.
+    let mut request = request(1);
+    request.hardware.frame_rate_hz = 2.0;
+    let start = StartCapture {
+        quiet: ms(550),
+        group_limit: ms(1100),
+        ..START
+    };
+    let queue = Step::ReadWaitingImages { camera: Camera1 };
+    for (step, before) in [(queue, 4), (Step::ReadPulseCount, 3)] {
+        let bench = Bench::new();
+        let stale = PlannedFault::new(step, Fault::Slow(ms(650)))
+            .after_effect()
+            .after(before)
+            .times(1);
+        let mut recorder = Recorder::start(Script {
+            pace: Pace::RealTime,
+            incidents: vec![
+                Incident::DelayedForeignPulses { by: ms(500) },
+                Incident::LateImage {
+                    camera: Camera1,
+                    pulse: 1,
+                    by: ms(350),
+                },
+            ],
+            faults: vec![stale],
+            ..bench.script()
+        });
+        let _pool = recorder.capture(&request, 4, start);
+        assert_eq!(
+            start_error(&mut recorder),
+            "images or pulses arrive although the generator is stopped"
+        );
+        close(recorder);
+        assert!(!bench.board().has_begun(Step::StartTriggers));
+    }
+}
+
+#[test]
+fn a_permanently_slow_pulse_counter_cannot_keep_start_waiting_or_allow_pulses() {
+    let bench = Bench::new();
+    let step = Step::ReadPulseCount;
+    let slow = PlannedFault::new(step, Fault::Slow(Duration::from_millis(25)));
+    let mut recorder = with_faults(&bench, [slow]);
+    let began = Instant::now();
+    let _pool = recorder.default_capture(&request(1));
+    let error = start_error(&mut recorder);
+    assert!(error.contains("did not return in time"), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(5));
+    close(recorder);
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
+fn stray_during_last_question(before: u32, mut faults: Vec<PlannedFault>) {
+    let ms = Duration::from_millis;
+    // Two readings of the counts come before, until 300 ms. The last look
+    // asks twice with the reader running, then once with it paused.
     let step = Step::ReadWaitingImages { camera: Camera1 };
     let slow = PlannedFault::new(step, Fault::Slow(ms(500))).after_effect();
+    faults.push(slow.after(before).times(1));
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
         incidents: vec![Incident::StrayImage {
             camera: Camera1,
             after: ms(600),
         }],
-        faults: vec![slow.after(3).times(1)],
+        faults,
         ..bench.script()
     });
     let start = StartCapture {
@@ -287,7 +425,34 @@ fn an_image_that_is_taken_during_the_last_question_refuses_the_start() {
         "images or pulses arrive although the generator is stopped"
     );
     close(recorder);
-    assert!(!bench.board().log.contains(&"pulses on".to_owned()));
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
+fn the_final_queue_check_can_retry_only_until_the_start_deadline() {
+    let step = Step::ReadWaitingImages { camera: Camera1 };
+    let stale = PlannedFault::new(step, Fault::Slow(Duration::from_millis(25)))
+        .after_effect()
+        .after(4);
+    for recovers in [true, false] {
+        let bench = Bench::new();
+        let fault = if recovers {
+            stale.clone().times(1)
+        } else {
+            stale.clone()
+        };
+        let mut recorder = with_faults(&bench, [fault]);
+        let _pool = recorder.default_capture(&request(2));
+        if recovers {
+            recorder.wait_until_started();
+        } else {
+            let error = start_error(&mut recorder);
+            assert!(error.contains("did not return in time"), "{error}");
+        }
+        assert!(bench.board().calls(step) >= 6);
+        close(recorder);
+        assert_eq!(bench.board().has_begun(Step::StartTriggers), recovers);
+    }
 }
 
 /// The board was opened, so what an earlier process left on is off.
@@ -386,6 +551,59 @@ fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {
     let board = bench.board();
     assert!(board.log.contains(&"pulses on".to_owned()));
     assert!(!board.pulses_running);
+    close(recorder);
+}
+
+/// A slow readback keeps Start pending while the first groups arrive.
+/// With every camera affected there is no Group to tell of these images.
+#[test]
+fn a_failed_start_names_every_damaged_image() {
+    for pulse in 1..=3 {
+        let bench = Bench::new();
+        let slow = Fault::Slow(Duration::from_millis(200));
+        let started = PlannedFault::new(Step::StartTriggers, slow).after_effect();
+        let corrupt = [Camera1, Camera2].map(|camera| Incident::CorruptImage { camera, pulse });
+        let mut recorder = Recorder::start(Script {
+            faults: vec![started],
+            incidents: corrupt.into(),
+            ..bench.script()
+        });
+        let _pool = recorder.default_capture(&request(2));
+        for _ in 1..pulse {
+            assert!(matches!(recorder.next(), FromCameras::Group(..)));
+        }
+        let answer = recorder.next();
+        let FromCameras::Started(1, Err(CameraError::Failed(text))) = answer else {
+            panic!("unexpected {answer:?}");
+        };
+        for camera in [Camera1, Camera2] {
+            assert!(text.contains(&format!("{camera} image {pulse}")), "{text}");
+        }
+        assert!(!bench.board().pulses_running);
+        close(recorder);
+    }
+}
+
+#[test]
+fn a_failed_start_leaves_room_for_the_last_camera_after_a_long_error() {
+    let bench = Bench::new();
+    let faults = CameraName::ALL.map(|camera| {
+        let first = Step::TakeImage { camera, pulse: 1 };
+        let reason = format!("buffer {camera} {}", "—".repeat(700));
+        fail(first, &reason)
+    });
+    let mut recorder = with_faults(&bench, faults);
+    let _pool = recorder.default_capture(&request(4));
+    let text = start_error(&mut recorder);
+    assert!(text.len() <= 2000);
+    for camera in CameraName::ALL {
+        assert!(
+            text.contains(&format!("{camera} image number unknown")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("buffer {camera}")), "{text}");
+    }
+    assert!(!bench.board().pulses_running);
     close(recorder);
 }
 
