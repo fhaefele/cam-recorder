@@ -67,6 +67,42 @@ computer first and keep it open. Use **Grid** to see all cameras and **Focus**
 to check detail. Live can skip updates or stop while recording continues.
 Check the recording result for evidence of frame loss.
 
+## Tune cameras in Live
+
+Open **Settings** and choose **Take control**. To hand control to another
+tab, choose **Release control** and let that tab claim it. **Take over**
+transfers control directly. Check the current draft and camera state after
+a handover.
+
+While one tab has control, other viewers follow its camera selection, zoom,
+pan, **Display** adjustments, **Focus** region and **Low bandwidth** setting.
+These affect Live only. With no controlling tab, viewers can adjust the view.
+
+1. Choose **Unlock settings**. New Recording Triggers are refused while
+   accepted recordings finish. Wait for **Unlocked**. Closing the panel or
+   releasing control leaves recording paused.
+2. Edit the frame rate, recording window or selected camera's settings.
+   **Stage edits** moves local changes into the shared draft. **Undo local
+   edits** drops changes in this tab. **Discard draft** returns the draft to
+   the applied values.
+3. For a readout region (ROI), use **Fit** and **Show full sensor**. This
+   restarts the cameras for framing. Wait for the selected camera's full
+   image, then drag the region or enter sensor pixels. Stage or undo local
+   edits and choose **Restore applied view** before applying or locking.
+   The draft survives the restore. Preview images never enter recordings.
+4. Choose **Apply** to test the draft on the cameras. Check **Last Apply**,
+   the revision and any rounded values. On refusal the recorder may restore
+   the previous settings. Check for **Verified** before relying on them.
+   If **Unverified**, resolve the problem and apply again or stop the session.
+5. To update the session file, choose **Save** and check the file status.
+   Apply alone leaves the file unchanged. **Reload** reads tunable values
+   from the file into the draft. Review them before applying. Save and Reload
+   require an unlocked session with no pending edits. **Export** downloads
+   the applied settings as `tuned-session.toml`, even with a pending draft.
+6. With verified cameras and no pending edits, choose **Lock**. Wait for
+   fresh pre-trigger images, **Locked** and the terminal's **Ready for a
+   Recording Trigger** before requesting a recording.
+
 ## Recover or stop
 
 With `recording.auto_recovery` enabled, a recoverable acquisition fault pauses
