@@ -1009,7 +1009,7 @@ fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
 
 #[test]
 fn counter_coverage_rejects_an_invalid_receipt_even_without_a_later_fault() {
-    for received in [0, time_of("one") + 2, u64::MAX] {
+    for received in [0, time_of("one") + 1, time_of("one") + 2, u64::MAX] {
         let mut run = counter_run();
         run.finish("one", End::Valid);
         matching_receipts(&run);
@@ -1024,6 +1024,48 @@ fn counter_coverage_rejects_an_invalid_receipt_even_without_a_later_fault() {
         assert_eq!(
             states(&report),
             [("one", Doubtful)],
+            "{received}: {}",
+            report.text()
+        );
+    }
+}
+
+/// Rule 7 lets the segment summary reach the log before capture-complete.
+#[test]
+fn counter_coverage_uses_the_receipt_even_if_the_summary_comes_first() {
+    for (received, expected) in [
+        (0, Doubtful),
+        (LAST_RECEIVED - 1, Doubtful),
+        (LAST_RECEIVED, Valid),
+    ] {
+        let mut run = counter_run();
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let complete = run
+            .events
+            .iter()
+            .position(|e| e["event"] == "capture-complete")
+            .unwrap();
+        let summary = run
+            .events
+            .iter()
+            .position(|e| e["phase"] == "segment-summary")
+            .unwrap();
+        let first = run.events[complete]["monotonic_ns"].clone();
+        let last = run.events[summary]["monotonic_ns"].clone();
+        run.events.swap(complete, summary);
+        run.events[complete]["monotonic_ns"] = first;
+        run.events[summary]["monotonic_ns"] = last;
+        run.events[summary]["last_received_ns"] = json!(received);
+        if expected == Valid {
+            run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED + 1);
+            run.event("integrity-fault", transport(2));
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
             "{received}: {}",
             report.text()
         );
