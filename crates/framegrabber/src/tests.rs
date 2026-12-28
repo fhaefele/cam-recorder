@@ -462,6 +462,13 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
         fake.state().connection = connection;
         let (_, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
         assert_eq!(opened.warnings.len(), 1);
+        if connection.is_none() {
+            let warning = &opened.warnings[0];
+            assert!(
+                warning.contains("slot speed") && warning.contains("lane count"),
+                "{warning}"
+            );
+        }
         assert!(
             opened.warnings[0].contains(expected),
             "{:?}",
@@ -836,7 +843,7 @@ fn an_error_of_the_library_says_what_to_do() {
     for step in [
         "remove any newer SDK",
         "set BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory",
-        "cam-recorder self update --cameras",
+        "installed cam-recorder by its full path with `self update --cameras`",
     ] {
         assert!(newer.contains(step), "{newer}");
     }
@@ -858,7 +865,7 @@ fn an_error_of_the_library_says_what_to_do() {
         (
             search(Error::BuiltWithoutSdk),
             "without the Framegrabber SDK",
-            "cam-recorder self update --cameras",
+            "installed cam-recorder by its full path with `self update --cameras`",
         ),
         (
             search(Error::UnsupportedBoard {

@@ -809,7 +809,8 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     // Give the recorder time to arm. At 25 Hz the input rises near pulse 37.
     // Block roughly halfway through the 32 post-trigger frames so that
     // scheduling delays can move the boundary without losing the window.
-    rig.session.change("frame_rate_hz = 125", "frame_rate_hz = 25");
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 25");
     rig.script.front_input = vec![(Duration::from_millis(1500), true)];
     let blocked = Step::TakeImage {
         camera: CameraName::ALL[0],
@@ -1126,7 +1127,14 @@ fn ctrl_c_during_a_failed_search_keeps_the_failure_after_cleanup() {
     let child = rig.start();
     rig.wait_on_board(|board| board.has_begun(Step::Discover));
     signal(&child, Signal::INT);
+    // The operator should see progress while the search is still running.
+    rig.wait_on_board(|board| {
+        board.has_begun(Step::CleanUp)
+            || rig.output("stderr").contains("Ending the hardware search")
+    });
+    let before_cleanup = !rig.board().has_begun(Step::CleanUp);
     let last = rig.finish(child, 3);
+    assert!(before_cleanup, "{}", rig.output("stderr"));
     assert_eq!(last["code"], "discovery_failed", "{last}");
     assert!(
         last["message"].as_str().unwrap().contains("signal 6"),
