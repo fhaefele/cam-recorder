@@ -80,11 +80,12 @@ impl CleanUp {
         let (program, limits, device) = (program.clone(), limits.clone(), Arc::clone(device));
         let path = path.to_owned();
         let (send, receive) = mpsc::sync_channel(1);
+        let worker_launch = launch.clone();
         let worker = thread::Builder::new()
             .name("camera cleanup".to_owned())
             .spawn(move || {
                 let (mut end, stuck) = run(&program, &limits, &device, &path, keeper.as_deref());
-                end.launch = launch;
+                end.launch = worker_launch;
                 if let Some(Stuck::Starting(spawn)) = stuck {
                     // Report the failure immediately. Even a successful late attempt
                     // cannot authorize recovery or replace this launch's error.
@@ -96,9 +97,9 @@ impl CleanUp {
                 }
             })
             .map_err(|error| {
-                Box::new(CleanUpEnd::failed(format!(
-                    "cannot start a thread: {error}"
-                )))
+                let mut end = CleanUpEnd::failed(format!("cannot start a thread: {error}"));
+                end.launch = launch;
+                Box::new(end)
             })?;
         Ok(Self {
             worker,
