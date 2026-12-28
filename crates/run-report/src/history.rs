@@ -581,7 +581,32 @@ impl History {
         {
             // The one that it was accepted in, so that there is only one.
             let acquisition = request.segment.capture_acquisition_index;
-            let (end, doubt) = self.faults.ended(index, acquisition, record.monotonic_ns);
+            let covered = match body {
+                EventBody::CaptureComplete(complete)
+                    if complete.segment == request.segment
+                        && acquisition == record.acquisition_index
+                        && segment.configuration_revision == record.configuration_revision =>
+                {
+                    complete.last_received_ns.filter(|&received| {
+                        request
+                            .acceptance
+                            .as_ref()
+                            .is_some_and(|accepted| accepted.committed_ns < received)
+                            && self.settings.cameras().is_some_and(|cameras| {
+                                self.faults.covered(
+                                    acquisition,
+                                    cameras,
+                                    received,
+                                    record.monotonic_ns,
+                                )
+                            })
+                    })
+                }
+                _ => None,
+            };
+            let (end, doubt) = self
+                .faults
+                .ended(index, acquisition, record.monotonic_ns, covered);
             request.ended = Some(end);
             request.doubt = request.doubt.or(doubt);
         }

@@ -238,6 +238,15 @@ impl Told<'_> {
         })
     }
 
+    /// A reset, wrap or unknown increase cannot date a rise to the
+    /// interval between two numeric readings.
+    pub(crate) fn increased(&self, counter: Counter) -> bool {
+        self.fault.is_some_and(|fault| {
+            let values = counter.of(&fault.before).zip(counter.of(&fault.after));
+            values.is_some_and(|(before, after)| after > before) && wrong_increment(fault).is_none()
+        })
+    }
+
     pub(crate) fn has_unrecognized_counter(&self) -> bool {
         self.fault.is_some_and(|fault| {
             fault
@@ -302,6 +311,9 @@ pub(crate) struct Level {
     known: Option<Known>,
     /// The last reading that found no fault in it.
     pub(crate) read: Option<HostNanos>,
+    /// Coverage with an explicit date, including an excused counter on a
+    /// follower. Only a real reading can also update `read`.
+    pub(crate) covered: Option<HostNanos>,
     /// When it could begin again, and what was known before. A line can still
     /// tell a value from that time.
     restarted: Option<HostNanos>,
@@ -370,6 +382,7 @@ impl Level {
 
     /// Notes that the counter can begin again at this time.
     pub(crate) fn restart(&mut self, time: HostNanos) {
+        self.covered = None;
         self.restarted = self.restarted.max(Some(time));
         if let Some(mut known) = self.known.take() {
             // It can begin again several times.
@@ -406,8 +419,9 @@ fn is_of_follower(reason: &str) -> bool {
     })
 }
 
-/// The counters of each camera that a reading has a value for.
-pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, Counter)> {
+/// Counters with a value, or excused on a follower. The latter cover
+/// their camera without proving anything about an actual counter rise.
+pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, Counter, bool)> {
     let cameras = event.unavailable.iter().filter(|_| event.error.is_none());
     cameras.flat_map(|(camera, missing)| {
         let reasons = event.unavailable_reasons.get(camera).into_iter().flatten();
@@ -418,9 +432,15 @@ pub(crate) fn read(event: &IntegrityCounters) -> impl Iterator<Item = (&str, Cou
         let are_known = missing
             .iter()
             .all(|name| counts_no_fault.contains(name) || Counter::named(name).is_some());
-        Counter::all()
-            .filter(move |counter| are_known && !missing.contains(counter.name()))
-            .map(move |counter| (camera.as_str(), counter))
+        let reasons = event.unavailable_reasons.get(camera);
+        Counter::all().filter_map(move |counter| {
+            let has_value = !missing.contains(counter.name());
+            (are_known && (has_value || is_excused(counter.name(), reasons))).then_some((
+                camera.as_str(),
+                counter,
+                has_value,
+            ))
+        })
     })
 }
 
