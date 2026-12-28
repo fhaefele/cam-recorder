@@ -213,6 +213,7 @@ fn a_search_killed_after_its_answer_keeps_the_inventory_and_the_output_warning()
     let DiscoverError::Incomplete {
         inventory: shown,
         reason,
+        release_failure_only: false,
     } = error
     else {
         panic!("expected display-only inventory: {error}");
@@ -320,6 +321,7 @@ fn a_search_that_fails_to_release_the_board_keeps_inventory_for_display_only() {
         let DiscoverError::Incomplete {
             inventory: shown,
             reason: diagnostic,
+            release_failure_only: true,
         } = error
         else {
             panic!("expected display-only inventory");

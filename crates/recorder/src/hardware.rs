@@ -143,15 +143,19 @@ fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<prot
         None => (!search.board_was_opened).then(unknown_outputs),
     };
     let mut failures = Vec::new();
-    let inventory = match search.found {
-        Ok(inventory) => Some(inventory),
-        Err(DiscoverError::Incomplete { inventory, reason }) => {
+    let (inventory, release_failure_only) = match search.found {
+        Ok(inventory) => (Some(inventory), false),
+        Err(DiscoverError::Incomplete {
+            inventory,
+            reason,
+            release_failure_only,
+        }) => {
             failures.push(reason);
-            Some(*inventory)
+            (Some(*inventory), release_failure_only)
         }
         Err(error) => {
             failures.push(error.to_string());
-            None
+            (None, false)
         }
     };
     if let Some(end) = cleanup
@@ -168,9 +172,9 @@ fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<prot
     }
     let (found, display_only) = match (inventory, &mut outputs) {
         (Some(inventory), _) if failures.is_empty() => (Ok(inventory), None),
-        // List and check still show cameras alongside an unsafe-output
-        // warning. The same warning prevents record from opening them.
-        (Some(inventory), Some(warning)) => {
+        // A timely search can report a problem with the outputs. A crash
+        // or timeout must remain a failed search even with this warning.
+        (Some(inventory), Some(warning)) if release_failure_only => {
             warning.push_str(&format!("; {}", failures.join("; ")));
             (Ok(inventory), None)
         }
@@ -230,6 +234,7 @@ fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
     let partial = DiscoverError::Incomplete {
         inventory: Box::new(inventory.clone()),
         reason: "release failed".into(),
+        release_failure_only: true,
     };
     let result = checked_search(search(Err(partial)), Some(&end));
     assert!(result.outputs.is_none());

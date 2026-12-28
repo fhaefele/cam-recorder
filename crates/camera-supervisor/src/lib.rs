@@ -762,6 +762,11 @@ fn search_result(
         Ok(inventory) => Err(DiscoverError::Incomplete {
             inventory: Box::new(inventory),
             reason: failures.join("; "),
+            release_failure_only: !timed_out
+                && matches!(
+                    exit,
+                    Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
+                ),
         }),
         Err(error) => {
             failures.push(error.to_string());
@@ -781,6 +786,9 @@ pub enum DiscoverError {
     Incomplete {
         inventory: Box<Inventory>,
         reason: String,
+        /// The search ended on time with a release problem and no other
+        /// failure. A crash or timeout is independent of the output state.
+        release_failure_only: bool,
     },
     /// The process failed to answer or ended unexpectedly.
     NoAnswer(String),
@@ -830,7 +838,7 @@ mod tests {
         let error =
             search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true).unwrap_err();
         assert!(error.to_string().contains("did not end in time"), "{error}");
-        let displays_inventory = |error: &DiscoverError| matches!(error, DiscoverError::Incomplete { inventory: shown, .. } if **shown == inventory);
+        let displays_inventory = |error: &DiscoverError| matches!(error, DiscoverError::Incomplete { inventory: shown, release_failure_only: false, .. } if **shown == inventory);
         assert!(displays_inventory(&error));
         let error = search_result(discovery, crash, false).unwrap_err();
         assert!(error.to_string().contains(&crash.to_string()), "{error}");
