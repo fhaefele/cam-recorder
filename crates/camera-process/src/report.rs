@@ -211,6 +211,19 @@ mod tests {
     }
 
     #[test]
+    fn a_survey_shortens_errors_but_refuses_oversized_readings() {
+        let inventory = survey(search("link".into()).found.unwrap()).unwrap();
+        assert_eq!(inventory.cameras.len(), 4);
+        assert!(encode(FromCameras::Surveyed(Ok(inventory))).is_ok());
+        let inventory = search("x".repeat(MAX_MESSAGE_BYTES)).found.unwrap();
+        let error = survey(inventory).unwrap_err().to_string();
+        assert!(
+            error.contains("cannot send the camera inventory"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_failed_send_is_reported() {
         let (socket, other) = UnixStream::pair().unwrap();
         drop(other);

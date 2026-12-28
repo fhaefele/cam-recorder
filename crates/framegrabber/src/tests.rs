@@ -1,5 +1,7 @@
 //! The program against a frame grabber without hardware.
 
+mod survey;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Condvar, Mutex},
