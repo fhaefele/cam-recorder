@@ -420,6 +420,56 @@ fn an_invalid_handoff_keeps_the_failed_read_when_final_counts_arrive_late() {
     check_late_contradiction(&mut rig, handoff, fault);
 }
 
+/// A late frame can prove a stronger contradiction while the writer
+/// stores the first one, or before it has even asked for clearance.
+#[test]
+fn an_invalid_handoff_keeps_both_contradictions_across_rewrites() {
+    for rewrites_first in [true, false] {
+        let mut rig = unproven();
+        assert!(!rig.end_unread());
+        let handoff = rig.hand_over().unwrap();
+        let id = handoff.segment.handoff_id();
+        drop(handoff.segment);
+        let mut slot = handoff.slot;
+        let mut written = handoff.provisional_outcome;
+        let mut expected = loss_texts(&written);
+        assert_eq!(expected.len(), 1);
+        assert!(expected[0].ends_with("no pulse count"));
+
+        rig.skipped[1] = 1;
+        let missing = rig.end_after(rig.pulses()).unwrap();
+        assert!(missing.reason.ends_with("no timestamp shows why"));
+        expected.push(missing.reason);
+        if rewrites_first {
+            let refusal = rig.selector.clear_for_publication(slot, &written);
+            let NotCleared::Changed {
+                slot: again,
+                outcome,
+            } = refusal.unwrap_err()
+            else {
+                panic!("the slot is known");
+            };
+            assert_eq!(loss_texts(&outcome), expected);
+            slot = again;
+            written = outcome;
+        }
+
+        rig.skipped[1] = 0;
+        let faults = rig.observe().faults;
+        assert_eq!(faults.len(), 1);
+        assert!(faults[0].reason.starts_with(CONTRADICTION));
+        expected.push(faults[0].reason.clone());
+        assert_eq!(loss_texts(&rig.selector.outcome_of(&id).unwrap()), expected);
+        let refusal = rig.selector.clear_for_publication(slot, &written);
+        let NotCleared::Changed { slot, outcome } = refusal.unwrap_err() else {
+            panic!("the slot is known");
+        };
+        assert_eq!(loss_texts(&outcome), expected);
+        let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+        rig.selector.release(clearance).unwrap();
+    }
+}
+
 /// The program was busy for longer than the limit. The next group proves the segment.
 #[test]
 fn a_group_that_comes_late_still_proves_a_segment() {
