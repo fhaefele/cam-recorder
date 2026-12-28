@@ -16,7 +16,7 @@ pub trait CameraDriver: Send + 'static {
     /// A grounded board held while the recorder checks its inventory.
     type Survey;
 
-    /// Opens the requested board and reads its inventory without applying any
+    /// Opens the actual board and reads its full inventory without applying any
     /// settings to the cameras. The outputs must be known to be low on success.
     fn survey(self, request: &OpenRequest) -> Result<(Self::Survey, Inventory), OpenFailure>;
 

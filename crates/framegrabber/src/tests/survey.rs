@@ -83,3 +83,62 @@ fn a_failed_configuration_releases_the_surveyed_board() {
     assert!(report.outputs_are_safe() && report.released.is_ok());
     assert!(fake.is_given_back());
 }
+
+#[test]
+fn the_survey_finds_the_actual_board_and_cameras_but_cannot_apply_a_mismatch() {
+    for wrong_board in [true, false] {
+        let fake = Fake::new(&SERIALS);
+        let mut request = request();
+        if wrong_board {
+            request.hardware.board_serial = "other".into();
+        } else {
+            request.cameras.get_mut(&Camera1).unwrap().hardware_id = "missing".into();
+        }
+        let (board, inventory) = Driver::new(fake.clone()).survey(&request).unwrap();
+        assert_eq!(fake.state().calls[1], "open None []");
+        assert_eq!(inventory.board.serial, "00ab12");
+        let mut found: Vec<_> = inventory
+            .cameras
+            .iter()
+            .map(|camera| camera.serial.as_str())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, [SERIALS[1], SERIALS[0]]);
+
+        let failure = error(Driver::<Fake>::configure(board, &request));
+        if wrong_board {
+            assert!(
+                failure
+                    .error
+                    .to_string()
+                    .contains("expected frame grabber other")
+            );
+        } else {
+            assert_eq!(
+                failure.error,
+                CameraError::CamerasMissing {
+                    missing: vec!["missing".into()]
+                }
+            );
+        }
+        assert!(failure.released.unwrap().outputs_are_safe());
+        assert!(fake.is_given_back());
+        let calls = &fake.state().calls;
+        assert!(!calls.iter().any(|call| call.contains("TriggerSelector")));
+    }
+}
+
+#[test]
+fn only_the_requested_cameras_are_configured_after_full_discovery() {
+    let fake = Fake::new(&SERIALS);
+    let mut request = request();
+    request.cameras.remove(&Camera2).unwrap();
+    let (board, inventory) = Driver::new(fake.clone()).survey(&request).unwrap();
+    assert_eq!(inventory.cameras.len(), 2);
+    let (cameras, opened) = Driver::<Fake>::configure(board, &request).unwrap();
+    assert_eq!(opened.cameras.len(), 1);
+    assert_eq!(opened.cameras[&Camera1].serial, SERIALS[0]);
+    assert!(fake.get(1, p::WIDTH).is_none());
+    cameras.close().unwrap();
+    assert!(fake.is_given_back());
+}
