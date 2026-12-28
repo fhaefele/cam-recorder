@@ -1240,6 +1240,29 @@ fn a_forward_number_gap_accounts_for_the_missing_image() {
     assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
+#[test]
+fn a_numbered_drop_consumes_a_delivery_without_an_observation() {
+    for (observed, state) in [(900, Doubtful), (899, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "frame-loss",
+            json!({"phase":"observed","camera_id":"SYN-C","frame_id":650,
+            "timestamp_ns":null,"status":"dropped","source":"framegrabber_sdk",
+            "error_code":null,"error_description":null}),
+        );
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 899});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observed_counts"]["SYN-C"] = json!(observed);
+        stopped["observation_losses"] = json!(1);
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+    }
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
