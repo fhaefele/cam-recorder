@@ -83,10 +83,10 @@ pub(crate) struct LoggedRequest {
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     pub(crate) uncompressed_bytes: Option<u64>,
     pub(crate) pulse: LoggedPulse,
-    /// When the capture ended.
+    /// First indication that the capture ended, for cached snapshots.
     ended: Option<Moment>,
-    /// Receipt used for counter coverage, pending comparison with the file.
-    pub(crate) receipt: Receipt,
+    /// Nothing until capture-complete or segment-incomplete itself.
+    pub(crate) receipt: Option<Receipt>,
     /// Other counters that were still pending at a rise caught up
     /// before the writer reported success.
     pub(crate) settled_by_publication: bool,
@@ -404,10 +404,10 @@ impl History {
                     // the original capture may confirm its publication.
                     && acquisition <= record.acquisition_index
                     && segment.configuration_revision == record.configuration_revision
-                    && let Receipt::At(received) = request.receipt
+                    && let Some(receipt @ Receipt::At(received)) = request.receipt
                     && self
                         .faults
-                        .unsettled(acquisition, request.receipt)
+                        .unsettled(acquisition, receipt)
                         .is_some()
                     && let Some(cameras) = self.settings.cameras()
                 {
@@ -603,7 +603,8 @@ impl History {
         }
     }
 
-    /// Notes when a capture ended. The first of these lines tells it.
+    /// The summary and capture-complete can come in either order. The
+    /// first bounds snapshots, but only capture-complete dates the image.
     fn capture_ended(&mut self, record: &Record, segment: &SegmentRef, body: &EventBody) {
         let has_ended = matches!(
             body,
@@ -615,10 +616,15 @@ impl History {
         let index = self.by_id.get(&segment.event_id).filter(|_| has_ended);
         if let Some(&index) = index
             && let request = &mut self.requests[index]
-            && request.ended.is_none()
+            && request.receipt.is_none()
         {
-            // The one that it was accepted in, so that there is only one.
             let acquisition = request.segment.capture_acquisition_index;
+            request
+                .ended
+                .get_or_insert_with(|| self.faults.snapshot(acquisition, record.monotonic_ns));
+            if matches!(body, EventBody::FrameLoss(_)) {
+                return;
+            }
             let receipt = if let EventBody::CaptureComplete(complete) = body
                 && let Some(received) = complete.last_received_ns
             {
@@ -640,11 +646,10 @@ impl History {
             } else {
                 Receipt::Legacy
             };
-            let (end, doubt) = self
+            let doubt = self
                 .faults
                 .ended(index, acquisition, record.monotonic_ns, receipt);
-            request.ended = Some(end);
-            request.receipt = receipt;
+            request.receipt = Some(receipt);
             request.doubt = request.doubt.or(doubt);
         }
     }
@@ -671,7 +676,7 @@ impl History {
             uncompressed_bytes: None,
             pulse: LoggedPulse::default(),
             ended: None,
-            receipt: Receipt::Legacy,
+            receipt: None,
             settled_by_publication: false,
             doubt: None,
             conflict: None,

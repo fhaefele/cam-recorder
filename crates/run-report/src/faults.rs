@@ -313,6 +313,21 @@ impl Faults {
         missing.then_some(Doubt::MissingCoverage(at))
     }
 
+    /// A summary can give an earlier upper bound for the counter
+    /// snapshots than the capture-complete line that follows it.
+    pub(crate) fn snapshot(&self, index: NonZeroU64, time: HostNanos) -> Moment {
+        let reading = self
+            .acquisitions
+            .get(&index)
+            .and_then(|acquisition| acquisition.reading)
+            .filter(|reading| reading.logged < time);
+        Moment {
+            time: Some(time),
+            reading,
+            latest: Some(time),
+        }
+    }
+
     /// Notes the end of a capture. The recording comes back from
     /// [`tell`](Self::tell) or [`happened`](Self::happened) if a later line raises
     /// doubt.
@@ -322,18 +337,10 @@ impl Faults {
         acquisition: NonZeroU64,
         time: HostNanos,
         receipt: Receipt,
-    ) -> (Moment, Option<Doubt>) {
-        let Some(acquisition) = self.acquisition(acquisition) else {
-            return (Moment::default(), None);
-        };
-        let reading = acquisition.reading.filter(|reading| reading.logged < time);
-        let end = Moment {
-            time: Some(time),
-            reading,
-            latest: Some(time),
-        };
+    ) -> Option<Doubt> {
+        let acquisition = self.acquisition(acquisition)?;
         if let Some(first) = acquisition.first {
-            return (end, Some(Doubt::AfterRise(first)));
+            return Some(Doubt::AfterRise(first));
         }
         let before = acquisition.ended.last();
         let logged = before.map_or(time, |end| time.max(end.logged));
@@ -344,7 +351,7 @@ impl Faults {
             receipt,
         });
         self.latest_end = self.latest_end.max(Some(logged));
-        (end, None)
+        None
     }
 
     /// Notes which counters were read. The recorder tells of a fault that it

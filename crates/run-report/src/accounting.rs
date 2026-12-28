@@ -577,7 +577,7 @@ impl Judge<'_> {
             .map(str::to_owned)
             .or_else(|| self.request.doubt.map(|doubt| doubt.to_string()))
             .or_else(other_settings)
-            .or_else(|| match self.request.receipt {
+            .or_else(|| match self.request.receipt? {
                 Receipt::Invalid => Some(
                     "the logged receipt time of the last image is invalid for this capture".into(),
                 ),
