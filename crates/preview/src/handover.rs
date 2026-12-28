@@ -269,7 +269,6 @@ impl Feed {
         let due = self.pace.is_due(now);
         if due && wish == WANTED {
             if self.hand_over(generation, images, since, capture_rate_hz) {
-                self.is_lent = true;
                 self.pace.advance(now);
                 return;
             }
@@ -336,7 +335,7 @@ impl Feed {
     }
 
     fn hand_over(
-        &self,
+        &mut self,
         generation: Generation,
         images: &ImageLease,
         since: Instant,
@@ -358,6 +357,7 @@ impl Feed {
             since,
             capture_rate_hz,
         });
+        self.is_lent = true;
         drop(exchange);
         drop(returned);
         if older.is_some() {
@@ -379,9 +379,14 @@ impl Feed {
     }
 
     /// Takes the borrowed images back, for example to free their pool. `false`
-    /// means that the preview is copying from them. That takes a few
-    /// milliseconds, so ask again. Do not offer images of that pool any more.
+    /// means a copy or brief lock contention prevented a confirmed return.
+    /// Ask again. Once confirmed, the return holds until the next offer.
     pub fn withdraw(&mut self) -> bool {
+        // Only this feed can lend another group. An idle worker polling
+        // the exchange during a camera restart cannot undo a return.
+        if !self.is_lent {
+            return true;
+        }
         let Some(mut exchange) = try_lock(&self.exchange) else {
             return false;
         };
