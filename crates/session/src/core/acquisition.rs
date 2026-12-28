@@ -309,21 +309,27 @@ impl Core {
             || self.reservations_pending()
             || !self.capture.watches_input()
             || !self.pulse.is_idle()
-            || history.awaits_pulses(self.capture.last_pulses)
-            || self.capture.counters.counted_until() <= Some(history.received)
         {
             return;
         }
         let Some(selector) = &mut self.selector else {
             return;
         };
-        // The initial selector starts open. The controller still needs
-        // all the same proof as after a restart.
+        // The initial selector starts open. Preview must not delay the
+        // first eligible trigger until the next periodic counter report.
+        // Publication still needs evidence covering the last image.
         let recovering = self.disposition == Disposition::Recovering;
         if !recovering && self.gate == Gate::Arming {
             if selector.is_eligible() {
+                self.capture.history = None;
                 self.locked();
             }
+            return;
+        }
+        // Lock and recovery need fresh evidence from the new acquisition.
+        if history.awaits_pulses(self.capture.last_pulses)
+            || self.capture.counters.counted_until() <= Some(history.received)
+        {
             return;
         }
         match selector.reopen(self.now) {
