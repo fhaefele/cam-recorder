@@ -75,6 +75,8 @@ pub(crate) struct Capture {
     link_rises: PerCamera<BTreeMap<String, Option<i64>>>,
     /// What arrived before the counts from before the first pulse, in this order.
     early: Vec<CameraEvent>,
+    /// The notice is immediate, but even before Started it proves an image arrived.
+    waited_for_slot: bool,
     front_input: FrontInput,
     /// Whether somebody looks at the front input, or it is not enabled. Before that a request
     /// there would be missed.
@@ -191,6 +193,7 @@ impl Capture {
             counters: Counters::new(cameras),
             link_rises: BTreeMap::new(),
             early: Vec::new(),
+            waited_for_slot: false,
             front_input: FrontInput::new(
                 recording.front_gpio_active_edge,
                 recording.front_gpio_debounce_ms,
@@ -236,6 +239,7 @@ impl Capture {
     fn failed_before_images(&self) -> bool {
         self.phase == Phase::Starting
             && !self.is_lost()
+            && !self.waited_for_slot
             && self
                 .early
                 .iter()
@@ -452,11 +456,14 @@ impl Core {
                 self.links_received();
             }
             CameraEvent::BoundaryFound { request } => self.boundary_found(request),
-            CameraEvent::SlotWait => self.acquisition_notice(format!(
-                "The camera process waited at least {} ms for a free image slot. \
-                 Pre-trigger history and recordings being written can hold slots.",
-                cam_recorder_camera_protocol::SLOT_WAIT_THRESHOLD.as_millis()
-            )),
+            CameraEvent::SlotWait => {
+                self.capture.waited_for_slot = true;
+                self.acquisition_notice(format!(
+                    "The camera process waited at least {} ms for a free image slot. \
+                     Pre-trigger history and recordings being written can hold slots.",
+                    cam_recorder_camera_protocol::SLOT_WAIT_THRESHOLD.as_millis()
+                ));
+            }
             CameraEvent::InputFailed(error) => self.fail(
                 ErrorType::Hardware,
                 format!("Front GPI polling failed: {error}"),
