@@ -89,10 +89,22 @@ impl Budget {
         settings: &Settings,
         buffer_counts: &BTreeMap<String, u64>,
     ) -> Result<Self, EstimateTooLarge> {
+        Self::for_session(settings, buffer_counts, false)
+    }
+
+    /// When changing settings the Player can already be serving requests.
+    /// Include its reservation in the peak before checking the new settings.
+    pub fn for_session(
+        settings: &Settings,
+        buffer_counts: &BTreeMap<String, u64>,
+        player_running: bool,
+    ) -> Result<Self, EstimateTooLarge> {
         let slot_bytes = slot_layout(settings)
             .map_err(|TooLarge| EstimateTooLarge)?
             .slot_bytes();
-        Self::checked(settings, slot_bytes as u128, buffer_counts).ok_or(EstimateTooLarge)
+        let player_bytes = if player_running { PLAYER } else { 0 };
+        Self::checked(settings, slot_bytes as u128, buffer_counts, player_bytes)
+            .ok_or(EstimateTooLarge)
     }
 
     /// Returns nothing if a number does not fit into 128 bits.
@@ -100,6 +112,7 @@ impl Budget {
         settings: &Settings,
         slot_bytes: u128,
         buffer_counts: &BTreeMap<String, u64>,
+        player_bytes: u128,
     ) -> Option<Self> {
         let recording = &settings.recording;
         let pre_trigger = u128::from(recording.window.pre_trigger_frames());
@@ -149,7 +162,8 @@ impl Budget {
             .checked_add(buffers)?
             .checked_add(writers)?
             .checked_add(PROCESS_OVERHEAD)?
-            .checked_add(preview_worker_bytes)?;
+            .checked_add(preview_worker_bytes)?
+            .checked_add(player_bytes)?;
         let margin = LEAST_MARGIN.max(five_percent(subtotal));
 
         // Without compression, chunks reach the disk with their unused rows.
@@ -170,7 +184,7 @@ impl Budget {
             writer_overhead_bytes: writers,
             process_overhead_bytes: PROCESS_OVERHEAD,
             preview_worker_bytes,
-            player_bytes: 0,
+            player_bytes,
             preview_worker_cpu_percent,
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,

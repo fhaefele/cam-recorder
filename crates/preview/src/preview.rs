@@ -19,6 +19,9 @@ const SERVER_GRACE: Duration = Duration::from_millis(100);
 /// More than a picture with every display setting takes on a busy computer.
 const TIME_FOR_LAST_PICTURE: Duration = Duration::from_millis(500);
 
+/// Camera descriptions ready to publish after the new acquisition is confirmed.
+pub struct PreparedChange(Arc<Configuration>);
+
 /// A running preview.
 pub struct Preview {
     board: Arc<Board>,
@@ -57,9 +60,10 @@ impl Preview {
                 .map_err(|error| format!("cannot lower the priority: {error}"))?;
             let writers = settings.recording.writer_workers;
             let mut services = services;
+            let tuning = services.has_settings();
             let warning = services.fit_player(|player| {
                 limits::check_file_descriptors(writers, player)?;
-                limits::check_tasks(writers, player)
+                limits::check_tasks(writers, player, tuning)
             })?;
             let mut started = Self::start_threads(settings, run_directory, services)?;
             started.preview.player_warning = warning;
@@ -153,6 +157,20 @@ impl Preview {
         let generation = self.board.replace(config);
         self.handover.switch_to(generation);
         generation
+    }
+
+    /// Prepare a camera change without making it visible to pages.
+    pub fn prepare_change(&self, settings: &Settings) -> PreparedChange {
+        PreparedChange(Arc::new(Configuration::new(settings, &self.limits)))
+    }
+
+    /// Install a verified change without waiting for a browser or image worker.
+    /// On contention keep the change and retry on the next recorder turn. Only
+    /// offer images once the new generation is known.
+    pub fn try_replace(&mut self, change: PreparedChange) -> Result<Generation, PreparedChange> {
+        let generation = self.board.try_replace(change.0).map_err(PreparedChange)?;
+        self.handover.switch_to(generation);
+        Ok(generation)
     }
 
     /// Starts another acquisition with unchanged cameras and settings. This

@@ -1206,9 +1206,12 @@ fn a_recorder_that_stops_accepts_nothing_more() {
     assert_eq!(rig.tuning.status().phase, Phase::Stopping);
     let mut rig = Rig::unlocked();
     let restart = rig.begin(Request::Lock);
+    rig.tuning.waiting_for_input(restart.id);
+    assert!(rig.tuning.status().waiting_for_input);
     rig.tuning.stop();
     let stopped = rig.tuning.status();
     assert_eq!(stopped.phase, Phase::Stopping);
+    assert!(!stopped.waiting_for_input);
     end_every_way(&mut rig.tuning, &Action::Cameras(restart));
     assert_eq!(rig.tuning.status(), stopped);
 }

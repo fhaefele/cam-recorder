@@ -12,8 +12,24 @@ impl Rig {
         rig
     }
 
-    fn reopen(&mut self, script: Script) {
+    pub(super) fn reopen(&mut self, script: Script) {
         self.script.later_opens.push(script.into_argument());
+    }
+
+    pub(super) fn check_greeting_diagnostics(&self) {
+        let status = self.output("stdout");
+        let errors = self.output("stderr");
+        let log = fs::read_to_string(self.session.run_directory().join("runtime.jsonl")).unwrap();
+        assert!(log.contains("camera program did not answer"), "{log}");
+        for source in ["stdout", "stderr"] {
+            let text = format!("synthetic {source} before greeting");
+            assert!(!log.contains(&text), "{log}");
+            assert!(!status.contains(&text), "{status}");
+            assert!(
+                errors.contains(&format!("Camera program: {text}")),
+                "{errors}"
+            );
+        }
     }
 
     fn missing_camera(&mut self) {
@@ -24,17 +40,17 @@ impl Rig {
     }
 
     // Allow time for one real 12 s interval between attempts at a time.
-    fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
+    pub(super) fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
         let event = format!("\"event\":\"{name}\"");
         self.wait_for_log(child, &event, count, Duration::from_secs(30));
     }
 }
 
-fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+pub(super) fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
     log.iter().filter(|line| line["event"] == name).collect()
 }
 
-fn check_run(log: &[Value]) {
+pub(super) fn check_run(log: &[Value]) {
     for name in ["session-start", "resource-preflight", "shutdown-complete"] {
         assert_eq!(events(log, name).len(), 1, "{name}");
     }
@@ -73,7 +89,7 @@ fn check_run(log: &[Value]) {
     assert_eq!(log[boundary]["next_acquisition_index"], 2);
 }
 
-fn live_with_fault(pulse: u64) -> Rig {
+pub(super) fn live_with_fault(pulse: u64) -> Rig {
     let mut rig = live::configured("port = 0");
     rig.script.incidents.push(Incident::CorruptImage {
         camera: CameraName::ALL[0],
@@ -312,19 +328,7 @@ fn a_failed_greeting_keeps_camera_output_off_the_status_and_log() {
         command.env("SIMULATED_NO_HELLO_AFTER_OPENS", previous_opens.to_string());
         rig.finish(rig.spawn(command), 3);
         assert_eq!(rig.board().calls(Step::Open), previous_opens);
-        let status = rig.output("stdout");
-        let errors = rig.output("stderr");
-        let log = fs::read_to_string(rig.session.run_directory().join("runtime.jsonl")).unwrap();
-        assert!(log.contains("camera program did not answer"), "{log}");
-        for source in ["stdout", "stderr"] {
-            let text = format!("synthetic {source} before greeting");
-            assert!(!log.contains(&text), "{log}");
-            assert!(!status.contains(&text), "{status}");
-            assert!(
-                errors.contains(&format!("Camera program: {text}")),
-                "{errors}"
-            );
-        }
+        rig.check_greeting_diagnostics();
     }
 }
 

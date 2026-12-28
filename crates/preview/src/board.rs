@@ -1,8 +1,8 @@
 //! What the image thread and the requests of the browsers share: the newest
 //! images, who waits for some, and the state of the page.
 //!
-//! Only preview threads use it during acquisition. The recorder may replace the
-//! cameras between acquisitions.
+//! The recorder can replace the cameras after startup confirms a new
+//! acquisition. It must not wait for a browser to release the board.
 
 use crate::{
     configuration::{Configuration, Generation},
@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -237,8 +237,23 @@ impl Board {
 
     /// Installs a changed configuration between acquisitions.
     pub(crate) fn replace(&self, config: Configuration) -> Generation {
-        let config = Arc::new(config);
-        let mut state = self.lock();
+        self.install(self.lock(), Arc::new(config))
+    }
+
+    /// The recorder retries on another turn if a browser has the lock.
+    pub(crate) fn try_replace(
+        &self,
+        config: Arc<Configuration>,
+    ) -> Result<Generation, Arc<Configuration>> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(state)) => state.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(config),
+        };
+        Ok(self.install(state, config))
+    }
+
+    fn install(&self, mut state: MutexGuard<'_, State>, config: Arc<Configuration>) -> Generation {
         state.page.config = config;
         state.page.settings.clear();
         state.page.display.clear();
@@ -922,6 +937,25 @@ mod tests {
         board.publish(frame(vec![]));
         assert!(board.lock().frame.is_none());
         assert_eq!(board.replace(Configuration::default()), Generation(3));
+    }
+
+    #[test]
+    fn a_suspended_browser_delays_the_change_without_blocking_capture() {
+        let board = Board::new(status::channel().1, Configuration::default());
+        board.publish(frame(vec![]));
+        let next = Arc::new(Configuration::default());
+        let client = board.lock();
+        let pending = board.try_replace(Arc::clone(&next)).unwrap_err();
+        assert!(Arc::ptr_eq(&pending, &next));
+        assert_eq!(client.page.generation, Generation::INITIAL);
+        drop(client);
+
+        let generation = board.try_replace(pending).ok().unwrap();
+        assert_ne!(generation, Generation::INITIAL);
+        board.publish(frame(vec![]));
+        let state = board.lock();
+        assert!(Arc::ptr_eq(&next, &state.page.config));
+        assert!(state.frame.is_none());
     }
 
     #[test]

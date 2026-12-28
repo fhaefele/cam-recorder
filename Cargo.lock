@@ -152,6 +152,7 @@ dependencies = [
  "cam-recorder-requests",
  "cam-recorder-session",
  "cam-recorder-tuning",
+ "cam-recorder-tuning-web",
  "clap",
  "libc",
  "num-bigint",

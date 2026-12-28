@@ -136,6 +136,7 @@ fn story() -> impl Strategy<Value = Story> {
                     front,
                     auto_recovery,
                     requests_ms: requests(&time.0, &troubles),
+                    tuning: vec![],
                     keys_ms: time.1,
                     stop_ms: time.2,
                     troubles,

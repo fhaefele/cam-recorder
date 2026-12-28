@@ -259,6 +259,9 @@ impl<'a> Log<'a> {
             | EventBody::RecoveryRetry(_)
             | EventBody::RecoveryCancelled(_)
             | EventBody::RecoveryFailed(_)
+            | EventBody::ConfigurationApplied(_)
+            | EventBody::TuningOverwrite(_)
+            | EventBody::TuningOperationFailed(_)
             | EventBody::CleanupFailure(_)
             | EventBody::IntegrityFault(_)
             | EventBody::Failure(_)
@@ -421,6 +424,7 @@ impl EventSink for &mut Log<'_> {
         // Keep this context even when we defer the final event until after cleanup.
         self.acquisition_index = match &event.body {
             EventBody::RecoveryRestarting(restart) => restart.next_acquisition_index,
+            EventBody::TuningRestarting(restart) => restart.next_acquisition_index,
             _ => event.acquisition_index,
         };
         // A writer can still be reporting a recording made with older settings.
@@ -522,8 +526,41 @@ fn command_events_follow_the_restart_even_before_startup_and_during_cleanup() {
 }
 
 #[test]
-fn a_failed_open_keeps_even_a_run_without_requests() {
-    use cam_recorder_events::StatusStream;
+fn a_tuning_restart_changes_the_acquisition_before_the_revision() {
+    use cam_recorder_events::{LogReader, StatusStream, Stopped, TuningRestarting};
+
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut log = Log::start(file.reopen().unwrap(), &mut status).unwrap();
+    let mut restart = example("recovery-restarting");
+    restart.configuration_revision = 3;
+    restart.body = EventBody::TuningRestarting(TuningRestarting {
+        next_acquisition_index: NonZeroU64::new(2).unwrap(),
+        stopped: Stopped {
+            acknowledgement_output: AcknowledgementOutput::Low,
+            frame_triggers_stopped: Some(true),
+            outstanding_segments: 0,
+        },
+    });
+    (&mut log).append(&restart);
+    log.notice("Checking the new settings");
+    log.close(None, Outputs::Safe).unwrap();
+    let bytes = std::fs::read(file.path()).unwrap();
+    let notice = LogReader::new(&bytes[..])
+        .nth(1)
+        .unwrap()
+        .content
+        .unwrap()
+        .into_event()
+        .unwrap();
+    assert_eq!(notice.body.name(), "notice");
+    assert_eq!(notice.acquisition_index.get(), 2);
+    assert_eq!(notice.configuration_revision, 3);
+}
+
+#[cfg(test)]
+fn assert_kept_without_requests(event: Event) {
+    use cam_recorder_events::{LogReader, StatusStream};
 
     let directory = tempfile::tempdir().unwrap();
     let mut run = RunDirectory::create(directory.path(), std::time::SystemTime::now()).unwrap();
@@ -531,9 +568,40 @@ fn a_failed_open_keeps_even_a_run_without_requests() {
     run.save_settings(0, "# synthetic settings").unwrap();
     let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
     let mut log = Log::start(run.create_log().unwrap(), &mut status).unwrap();
-    (&mut log).append(&example("recovery-retry"));
-    assert!(!log.close(Some(run), Outputs::Safe).unwrap());
-    assert!(path.join("runtime.jsonl").is_file());
+    (&mut log).append(&event);
+    assert!(
+        !log.close(Some(run), Outputs::Safe).unwrap(),
+        "{}",
+        event.body.name()
+    );
+    let bytes = std::fs::read(path.join("runtime.jsonl")).unwrap();
+    let first = LogReader::new(&bytes[..]).next().unwrap().content.unwrap();
+    assert_eq!(first.into_event(), Some(event));
+}
+
+#[test]
+fn a_failed_open_keeps_even_a_run_without_requests() {
+    assert_kept_without_requests(example("recovery-retry"));
+}
+
+#[test]
+fn a_tuning_overwrite_keeps_even_a_run_without_requests() {
+    // Saving the initial settings can change the operator's file without
+    // adding a revision file to the run directory.
+    let mut overwrite = example("tuning-overwrite");
+    overwrite.configuration_revision = 0;
+    assert_kept_without_requests(overwrite);
+}
+
+#[test]
+fn a_failed_tuning_operation_keeps_even_a_run_without_requests() {
+    assert_kept_without_requests(example("tuning-operation-failed"));
+}
+
+#[test]
+fn applied_settings_keep_even_a_run_without_requests() {
+    // The log must survive even if the revision file is no longer there.
+    assert_kept_without_requests(example("configuration-applied"));
 }
 
 #[test]

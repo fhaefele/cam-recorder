@@ -2,9 +2,10 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use cam_recorder_camera_protocol::{OpenRequest, Opened};
+use cam_recorder_camera_protocol::{CameraError, OpenRefusal, OpenRequest, Opened, driver_buffers};
 use cam_recorder_config::{AppliedSession, RequestedSession, Settings};
-use cam_recorder_events::AcknowledgementRoute;
+use cam_recorder_events::{AcknowledgementRoute, Startup};
+use cam_recorder_images::ImageShape;
 use cam_recorder_model::{CameraName, RunId};
 use cam_recorder_timing::{
     CameraTiming, FrameRate, InvalidTiming, PulseRole, PulseRun, capture_deadline,
@@ -72,6 +73,43 @@ impl Revision {
             return Err(PlanError::ChangedHardware);
         }
         Ok(())
+    }
+
+    pub(crate) fn check_tuning(&self, current: &Self) -> Result<(), PlanError> {
+        if self.number <= current.number
+            || !current
+                .applied
+                .with_tuned_values(&self.requested.tuned_values())
+                .is_ok_and(|request| request == *self.requested)
+        {
+            return Err(PlanError::OtherSettings);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_startup(&self, startup: &Startup) -> bool {
+        let settings = self.settings();
+        let recording = &settings.recording;
+        startup.configuration_sha256 == self.applied.sha256()
+            && startup.requested_configuration_sha256 == self.requested.sha256()
+            && startup.frame_rate_hz == Some(settings.hardware.frame_rate_hz)
+            && startup.camera_count == settings.cameras.len() as u64
+            && startup.pre_trigger_frames == u64::from(recording.window.pre_trigger_frames())
+            && startup.post_trigger_frames == u64::from(recording.window.post_trigger_frames())
+            && startup.capacity.recording_capacity.get() == recording.recording_capacity
+            && startup.capacity.outstanding_segments == 0
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                self.applied.canonical_json(),
+            )
+            .as_ref()
+            .ok()
+                == Some(&startup.resolved_configuration)
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                self.requested.canonical_json(),
+            )
+            .as_ref()
+            .ok()
+                == Some(&startup.requested_configuration)
     }
 
     pub(crate) fn settings(&self) -> &Settings {
@@ -144,12 +182,71 @@ pub(crate) struct Cameras {
 
 impl Cameras {
     pub fn reopened(revision: &Revision, first: &Opened, next: &Opened) -> Result<Self, PlanError> {
-        if first.board != next.board
-            || first.generator != next.generator
-            || first.cameras.len() != next.cameras.len()
-            || next.cameras.len() != revision.settings().cameras.len()
-            || first.applied.cameras.keys().ne(next.applied.cameras.keys())
+        Self::replacement(revision, first, next, false)
+    }
+
+    /// Verify the hardware before deciding whether a settings refusal
+    /// allows another open. A refused group may lack camera speed readings
+    /// and never reports the board or generator.
+    pub(crate) fn check_identity(
+        first: &Opened,
+        reply: Result<&Opened, &OpenRefusal>,
+    ) -> Result<(), PlanError> {
+        let (applied, cameras) = match reply {
+            Ok(next) => {
+                if first.board != next.board
+                    || first.generator != next.generator
+                    || first.cameras.len() != next.cameras.len()
+                    || first.applied.cameras.len() != next.applied.cameras.len()
+                {
+                    return Err(PlanError::ChangedHardware);
+                }
+                (&next.applied, &next.cameras)
+            }
+            Err(refusal) => {
+                // A fresh process has no earlier Open and has not seen Start.
+                if matches!(
+                    refusal.error,
+                    CameraError::NotPossibleNow(_) | CameraError::UnsettledBaseline
+                ) {
+                    return Err(PlanError::InvalidOpenReply);
+                }
+                let Some(readback) = &refusal.readback else {
+                    return Ok(());
+                };
+                (&readback.applied, &readback.cameras)
+            }
+        };
+        if applied
+            .cameras
+            .keys()
+            .any(|id| !first.applied.cameras.contains_key(id))
         {
+            return Err(PlanError::ChangedHardware);
+        }
+        for (name, new) in cameras {
+            let old = first.cameras.get(name).ok_or(PlanError::ChangedHardware)?;
+            if old.serial != new.serial
+                || old.model != new.model
+                || old.connector != new.connector
+                || old.channel != new.channel
+            {
+                return Err(PlanError::ChangedHardware);
+            }
+        }
+        Ok(())
+    }
+
+    /// A planned change can alter the frame rate and dimensions and therefore
+    /// the buffer allocation. Recovery and restoration require the old counts.
+    pub(crate) fn replacement(
+        revision: &Revision,
+        first: &Opened,
+        next: &Opened,
+        changing: bool,
+    ) -> Result<Self, PlanError> {
+        Self::check_identity(first, Ok(next))?;
+        if next.cameras.len() != revision.settings().cameras.len() {
             return Err(PlanError::ChangedHardware);
         }
         for (name, old) in &first.cameras {
@@ -157,12 +254,19 @@ impl Cameras {
                 .cameras
                 .get(name)
                 .ok_or(PlanError::OtherCameras(*name))?;
-            if old.serial != new.serial
-                || old.model != new.model
-                || old.connector != new.connector
-                || old.channel != new.channel
-                || old.driver_buffers != new.driver_buffers
-            {
+            let expected_buffers = if changing {
+                let settings = revision.settings();
+                let camera = settings
+                    .cameras
+                    .get(name)
+                    .ok_or(PlanError::OtherCameras(*name))?;
+                let shape = ImageShape::new(camera.settings.readout_region, settings.pixel_format)
+                    .map_err(|_| PlanError::OtherSettings)?;
+                driver_buffers(shape, revision.requested.settings().hardware.frame_rate_hz)
+            } else {
+                old.driver_buffers
+            };
+            if expected_buffers != new.driver_buffers {
                 return Err(PlanError::ChangedHardware);
             }
         }
@@ -258,6 +362,7 @@ impl Cameras {
 pub enum PlanError {
     Timing(InvalidTiming),
     ChangedHardware,
+    InvalidOpenReply,
     /// The reported link cannot carry the requested and applied frame rates.
     BoardRate {
         limit: f64,
@@ -289,6 +394,9 @@ impl std::fmt::Display for PlanError {
             ),
             Self::ChangedHardware => {
                 f.write_str("the board, camera group or acknowledgement route changed")
+            }
+            Self::InvalidOpenReply => {
+                f.write_str("the camera process gave an invalid reply to its first open request")
             }
             Self::NotRecovering => f.write_str("the session cannot start another acquisition"),
             Self::Timing(error) => error.fmt(f),

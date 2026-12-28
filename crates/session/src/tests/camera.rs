@@ -137,10 +137,14 @@ pub enum Trouble {
     LowerFails,
     /// The counts of the end are not final.
     Unsettled,
+    ImageInTransit,
+    NoFinalPulseCount,
     /// They have one image of each camera less than came, which cannot be.
     ImageUncounted,
     /// Nobody can read at the end how many images the driver has lost.
     LossesUnknown,
+    RefuseSecondStart,
+    SlowSecondStart,
     /// The counts before the first pulse are not final, for so many starts.
     UnsettledStart {
         starts: u64,
@@ -160,6 +164,8 @@ impl Trouble {
             | Self::HalfRate { pulse, .. } => pulse * PERIOD - PERIOD,
             Self::Late { .. }
             | Self::LinkErrors { .. }
+            | Self::RefuseSecondStart
+            | Self::SlowSecondStart
             | Self::UnsettledStart { .. }
             | Self::NoInput { .. }
             | Self::SlowCopy { .. }
@@ -177,7 +183,11 @@ impl Trouble {
             | Self::NoReports { ms }
             | Self::Dies { ms } => ms * MS,
             // It only concerns what was not proven before.
-            Self::Unsettled | Self::ImageUncounted | Self::LossesUnknown => return None,
+            Self::Unsettled
+            | Self::ImageInTransit
+            | Self::NoFinalPulseCount
+            | Self::ImageUncounted
+            | Self::LossesUnknown => return None,
         })
     }
 }
@@ -306,6 +316,22 @@ impl Cameras {
         }
     }
 
+    /// Simulate a fresh process, including its side of the pool handover.
+    /// Faults scheduled by start number span the whole tuning operation.
+    pub fn replace_for_tuning(&mut self, pool: ImagePool) {
+        assert!(self.running.is_none());
+        assert_ne!(self.pool.id(), pool.id());
+        let starts = self.starts;
+        *self = Self::new(
+            self.acquisition,
+            self.names.clone(),
+            pool,
+            self.troubles.clone(),
+            self.report_every,
+        );
+        self.starts = starts;
+    }
+
     /// When the recorder goes on, if it does nothing at this time.
     pub fn back(&self, at: u64) -> Option<u64> {
         let origin = self.origin?;
@@ -352,6 +378,8 @@ impl Cameras {
             CameraOrder::Start(start) => self.start(start, now),
             CameraOrder::Stop(_) => {
                 if self.running.take_if(|run| now < run.first_pulse).is_some() {
+                    // The counter thread finishes before the Start refusal.
+                    self.send_report(now, None);
                     let error =
                         CameraError::NotPossibleNow("stopped before the first pulse".into());
                     self.send(now, CameraEvent::Started(Err(error)));
@@ -406,11 +434,22 @@ impl Cameras {
         self.group_limit = start.group_limit.as_nanos() as u64;
         self.reading_interval = start.pulse_reading_interval.as_nanos() as u64;
         let count = self.names.len();
-        let first_pulse = now + 12 * MS;
+        let slow = self.starts == 1 && self.troubles.contains(&Trouble::SlowSecondStart);
+        let first_pulse = now + if slow { 380 } else { 12 } * MS;
         self.origin = Some(first_pulse);
         self.first_group = self.groups.len();
         self.starts += 1;
-        self.send_report(now + MS, None);
+        // A slow baseline can be cancelled before the first reading.
+        if !slow {
+            self.send_report(now + MS, None);
+        }
+        if self.starts == 2 && self.troubles.contains(&Trouble::RefuseSecondStart) {
+            self.send(
+                first_pulse,
+                CameraEvent::Started(Err(CameraError::failed("refused restart"))),
+            );
+            return;
+        }
         if self.troubles.iter().any(|trouble| {
             matches!(trouble, Trouble::UnsettledStart { starts } if self.starts <= *starts)
         }) {
@@ -860,7 +899,13 @@ impl Cameras {
             && !self.troubles.contains(&Trouble::Unsettled);
         let missing = u64::from(self.troubles.contains(&Trouble::ImageUncounted));
         let counted: Vec<u64> = running.sent.iter().map(|sent| sent - missing).collect();
-        let boundaries = self.boundaries(COUNT_BEFORE + running.made, &counted, is_complete);
+        let mut boundaries = self.boundaries(COUNT_BEFORE + running.made, &counted, is_complete);
+        if self.troubles.contains(&Trouble::ImageInTransit) {
+            boundaries.is_none_on_its_way = false;
+        }
+        if self.troubles.contains(&Trouble::NoFinalPulseCount) {
+            boundaries.later.pulse_count = Err(CameraError::Failed("no final pulse count".into()));
+        }
         let is_known = !self.troubles.contains(&Trouble::LossesUnknown);
         let unknown = || CameraError::Failed("a synthetic refusal".into());
         let lost = running.lost.iter();
@@ -893,9 +938,7 @@ impl Cameras {
                 errors.insert(self.names[camera], Ok(rises));
             }
         }
-        if !errors.is_empty() {
-            self.send(now + 300_000, CameraEvent::LinkErrors(errors));
-        }
+        self.send(now + 300_000, CameraEvent::LinkErrors(errors));
         true
     }
 }

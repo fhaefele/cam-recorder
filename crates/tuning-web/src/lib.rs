@@ -1,6 +1,7 @@
 //! Settings routes for the shared web server. The session keeps sole ownership of
 //! [Tuning]. Call [Owner::service] once per turn, also while draining or recovering.
-//! Do its returned camera or drain action in the same turn. File work is internal.
+//! Handle [Service::Action] in the same turn and log [Service::File] before
+//! servicing another command. The worker alone accesses the session file.
 //!
 //! POST /api/tuning takes {client, id, version, lease?, request}. A receipt
 //! acknowledges acceptance only. After a lost answer retry the identical body.
@@ -15,7 +16,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -23,10 +24,15 @@ use std::{
 
 use cam_recorder_config::LoadedSession;
 use cam_recorder_session_file::Export;
-use cam_recorder_tuning::{Accepted, Action, LastingTask, Operation, Refusal, Status, Tuning};
+use cam_recorder_tuning::{
+    Accepted, Action, LastingTask, Operation, OperationState, Refusal, Status, Tuning,
+};
 use cam_recorder_web::{Method, Piece, Request, Response};
 use files::Work;
+pub use files::{FileEvent, FileOutcome};
 
+const TUNING_PATH: &str = "/api/tuning";
+const EXPORT_PATH: &str = "/api/tuning/tuned-session.toml";
 const CAPACITY: usize = 8;
 const WAIT: Duration = Duration::from_millis(500);
 type Receipt = Result<Accepted, Refusal>;
@@ -58,6 +64,13 @@ pub struct Owner {
     changed: bool,
 }
 
+#[derive(Debug, PartialEq)]
+#[must_use = "execute camera and drain actions and log file results"]
+pub enum Service {
+    Action(Action),
+    File(FileEvent),
+}
+
 /// Pass the file loaded at session start, even if it has since changed on disk.
 pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owner)> {
     let (sender, inbox) = mpsc::sync_channel(CAPACITY);
@@ -83,10 +96,24 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
 }
 
 impl Routes {
+    /// Live can accept requests before the recorder has finished connecting
+    /// tuning. The recorder publishes None if tuning cannot start.
+    pub fn answer_during_startup(
+        routes: &OnceLock<Option<Self>>,
+        request: &Request,
+    ) -> Option<Response> {
+        match routes.get() {
+            Some(result) => result.as_ref()?.answer(request),
+            // Live falls back to 404, which tells the browser to stop polling.
+            None => matches!(request.path.as_str(), TUNING_PATH | EXPORT_PATH)
+                .then(|| Response::error(503, "camera tuning is starting")),
+        }
+    }
+
     /// None leaves the request for another route.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         let response = match (request.path.as_str(), request.method) {
-            ("/api/tuning", Method::Get) => {
+            (TUNING_PATH, Method::Get) => {
                 let snapshot = self.published.lock().ok()?.clone();
                 let mut status = protocol::status(&snapshot.status, &self.limits);
                 if let (Some(client), Some(id)) =
@@ -100,19 +127,17 @@ impl Routes {
                 }
                 Response::json(&status)
             }
-            ("/api/tuning", Method::Post) => {
+            (TUNING_PATH, Method::Post) => {
                 let Some(order) = protocol::parse(&request.body) else {
                     return Some(Response::error(400, "invalid tuning command"));
                 };
                 self.send(order)
             }
-            ("/api/tuning/tuned-session.toml", Method::Get) => {
+            (EXPORT_PATH, Method::Get) => {
                 let content = self.published.lock().ok()?.export.clone();
                 Response::new("application/octet-stream", vec![Piece::Shared(content)])
             }
-            ("/api/tuning" | "/api/tuning/tuned-session.toml", _) => {
-                Response::error(405, "method not allowed")
-            }
+            (TUNING_PATH | EXPORT_PATH, _) => Response::error(405, "method not allowed"),
             _ => return None,
         };
         Some(response)
@@ -137,28 +162,41 @@ impl Owner {
     /// During shutdown keep servicing outstanding file work until it ends or
     /// the session deadline expires. An overdue save can still replace the file.
     pub fn file_pending(&self) -> bool {
-        self.files.pending.is_some()
+        self.files.pending()
     }
 
-    /// At most one file result and one browser message. A disconnected browser
-    /// does not cancel work that the owner accepted.
-    pub fn service(&mut self, tuning: &mut Tuning, now: Instant) -> Option<Action> {
-        self.files.service(tuning, now);
+    /// One file notification or at most one browser message. A disconnected
+    /// browser does not cancel work that the owner accepted.
+    pub fn service(&mut self, tuning: &mut Tuning, now: Instant) -> Option<Service> {
+        let file = self.files.service(tuning, now);
         self.publish(tuning);
-        let Message(order, reply) = self.inbox.try_recv().ok()?;
-        let handled = tuning.command(&order.client, &order.id, order.command);
+        if let Some(mut file) = file {
+            // Reading the file can succeed even when Tuning cannot stage it.
+            if file.outcome == FileOutcome::Reloaded
+                && let Some(Operation {
+                    state: OperationState::Failed(reason),
+                    ..
+                }) = &self.latest.status.operation
+            {
+                file.outcome = FileOutcome::NotStaged(reason.clone());
+            }
+            return Some(Service::File(file));
+        }
+        let Message(message, reply) = self.inbox.try_recv().ok()?;
+        let handled = tuning.command(&message.client, &message.id, message.command);
         self.publish(tuning);
         let _ = reply.try_send(handled.reply);
         let action = handled.action?;
         let Action::Lasting(order) = action else {
-            return Some(action);
+            return Some(Service::Action(action));
         };
         let work = match order.task {
-            LastingTask::Drain => return Some(Action::Lasting(order)),
+            LastingTask::Drain => return Some(Service::Action(Action::Lasting(order))),
             LastingTask::Save(settings) => Work::Save(settings),
             LastingTask::Reload => Work::Reload,
         };
-        self.files.submit(order.id, work, now);
+        self.files
+            .submit(order.id, work, message.id, tuning.current().number, now);
         None
     }
 

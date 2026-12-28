@@ -1,20 +1,20 @@
-//! Facts shared by the first revision, the log and the recording files.
+//! Facts shared by each revision, the log and the recording files.
 
 use super::connected::{Result, hardware, resources};
 use crate::{HardwareFindings, RecordError, RecordProblem, required_comparisons};
 use cam_recorder_budget::{Available, Budget, ThisMachine, file_size_limit, slot_layout};
-use cam_recorder_camera_protocol::{CameraFacts, Opened};
-use cam_recorder_config::{AppliedSession, LoadedSession};
+use cam_recorder_camera_protocol::{CameraFacts, Opened, board_serial};
+use cam_recorder_config::{AppliedSession, LoadedSession, RequestedSession};
 use cam_recorder_events::{
-    AcknowledgementRoute, Capacity, EventBody, FrontGpio, HardwareConfiguration, Machine,
-    ResourcePreflight, RouteDetails, Startup,
+    AcknowledgementRoute, Capacity, ConfigurationApplied, EventBody, FrontGpio,
+    HardwareConfiguration, Machine, ResourcePreflight, RouteDetails, Startup,
 };
 use cam_recorder_images::ImagePool;
 use cam_recorder_model::{CameraName, RunId};
 use cam_recorder_output::{RunDirectory, check_output};
-use cam_recorder_session::{Limits, Plan, Revision};
+use cam_recorder_session::{Limits, Plan, Revision, Snapshot};
 use serde_json::json;
-use std::{fs, io::Read, num::NonZeroUsize, thread};
+use std::{fs, io::Read, num::NonZeroUsize, path::Path, thread};
 
 pub(super) struct Space {
     budget: Budget,
@@ -111,18 +111,35 @@ pub(super) fn read_back(
     opened: &Opened,
     pool: &ImagePool,
 ) -> Result<AppliedSession> {
-    let applied = loaded.session.applied(&opened.applied).map_err(hardware)?;
-    let settings = applied.settings();
-    if let Some(error) = settings.timing_errors().first() {
-        return Err(hardware(error));
-    }
-    if pool.layout() != &slot_layout(settings).map_err(resources)? {
+    let applied = checked_readback(&loaded.session, opened)?;
+    if pool.layout() != &slot_layout(applied.settings()).map_err(resources)? {
         return Err(hardware(
             "the open cameras have a different image size or pixel format",
         ));
     }
+    Ok(applied)
+}
+
+fn checked_readback(requested: &RequestedSession, opened: &Opened) -> Result<AppliedSession> {
+    let applied = requested.applied(&opened.applied).map_err(hardware)?;
+    let settings = applied.settings();
+    if let Some(error) = settings.timing_errors().first() {
+        return Err(hardware(error));
+    }
+    if board_serial(&settings.hardware.board_serial) != opened.board.serial
+        || opened.cameras.len() != settings.cameras.len()
+        || !settings.cameras.contains_key(&opened.generator)
+    {
+        return Err(hardware(
+            "the open board or camera group differs from the request",
+        ));
+    }
     for (&name, camera) in &settings.cameras {
-        camera_facts(opened, name)?
+        let facts = camera_facts(opened, name)?;
+        if facts.serial != camera.hardware_id {
+            return Err(hardware(format!("{name} is not the requested camera")));
+        }
+        facts
             .limits(camera.settings.exposure_time_us)
             .check(name, settings.hardware.frame_rate_hz)
             .map_err(hardware)?;
@@ -137,9 +154,27 @@ pub(super) struct Saved {
     pub(super) facts: Facts,
 }
 
-/// Recovery keeps the paths, settings and identity of the original run.
+/// The facts that recovery must reproduce for the current revision.
 pub(super) struct Facts {
     startup: Startup,
+    number: u32,
+    applied: AppliedSession,
+}
+
+/// Keep these together until a successful start confirms the settings.
+pub(super) struct Candidate {
+    pub(super) facts: Facts,
+    pub(super) revision: Revision,
+    pub(super) route: AcknowledgementRoute,
+    pub(super) events: Vec<EventBody>,
+}
+
+/// Read only at initial startup. Later revisions inherit the same values.
+struct Run {
+    configuration_path: String,
+    run_directory: String,
+    run_id: String,
+    machine: Machine,
 }
 
 pub(super) fn save(
@@ -157,35 +192,10 @@ pub(super) fn save(
         .save_settings(0, applied.effective_toml())
         .map_err(resources)?;
     run.check_location().map_err(resources)?;
-    let settings = applied.settings();
-    let recording = &settings.recording;
-    let startup = Startup {
+    let origin = Run {
         configuration_path: loaded.path.display().to_string(),
         run_directory: run.path().display().to_string(),
         run_id: run_id.to_string(),
-        filename_template: recording.filename.as_str().into(),
-        configuration_sha256: applied.sha256().into(),
-        effective_configuration_path: saved.path.display().to_string(),
-        camera_count: settings.cameras.len() as u64,
-        capacity: Capacity {
-            recording_capacity: recording
-                .recording_capacity
-                .try_into()
-                .expect("positive capacity"),
-            outstanding_segments: 0,
-        },
-        frame_rate_hz: Some(settings.hardware.frame_rate_hz),
-        pre_trigger_frames: recording.window.pre_trigger_frames().into(),
-        post_trigger_frames: recording.window.post_trigger_frames().into(),
-        keyboard_binding: recording
-            .keyboard_enabled
-            .then(|| recording.keyboard_binding.as_str().into()),
-        front_gpio_enabled: recording.front_gpio_enabled,
-        resolved_configuration: serde_json::from_str(applied.canonical_json())
-            .map_err(resources)?,
-        requested_configuration: serde_json::from_str(loaded.session.canonical_json())
-            .map_err(resources)?,
-        requested_configuration_sha256: loaded.session.sha256().into(),
         machine: Machine {
             node: fs::read_to_string("/proc/sys/kernel/hostname")
                 .unwrap_or_default()
@@ -197,12 +207,29 @@ pub(super) fn save(
                 .map(|count| count.get() as u64),
         },
     };
-    let facts = Facts { startup };
-    let (route, events) = facts.events(&applied, &opened, facts.startup.capacity)?;
+    let recording = &applied.settings().recording;
     let processors = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let writer_threads = writer_threads(processors, recording.writer_workers);
-    let revision = Revision::new(0, loaded.session, applied)
-        .map_err(|error| RecordError::new(RecordProblem::Configuration, error.to_string()))?;
+    let capacity = Capacity {
+        recording_capacity: recording
+            .recording_capacity
+            .try_into()
+            .expect("positive capacity"),
+        outstanding_segments: 0,
+    };
+    let Candidate {
+        facts,
+        revision,
+        route,
+        events,
+    } = origin.prepare(
+        loaded.session,
+        applied,
+        saved.revision,
+        &saved.path,
+        &opened,
+        capacity,
+    )?;
     let plan = Plan {
         revision,
         run_id,
@@ -223,7 +250,131 @@ pub(super) fn save(
     })
 }
 
+impl Run {
+    fn prepare(
+        self,
+        requested: RequestedSession,
+        applied: AppliedSession,
+        number: u32,
+        path: &Path,
+        opened: &Opened,
+        capacity: Capacity,
+    ) -> Result<Candidate> {
+        if checked_readback(&requested, opened)? != applied {
+            return Err(hardware(
+                "the applied settings differ from the camera readback",
+            ));
+        }
+        let settings = applied.settings();
+        let recording = &settings.recording;
+        if capacity.recording_capacity.get() != recording.recording_capacity {
+            return Err(resources("the recording capacity changed"));
+        }
+        if capacity.outstanding_segments != 0 {
+            return Err(resources(
+                "the recording slots must be drained before changing settings",
+            ));
+        }
+        let startup = Startup {
+            configuration_path: self.configuration_path,
+            run_directory: self.run_directory,
+            run_id: self.run_id,
+            machine: self.machine,
+            filename_template: recording.filename.as_str().into(),
+            configuration_sha256: applied.sha256().into(),
+            effective_configuration_path: path.display().to_string(),
+            camera_count: settings.cameras.len() as u64,
+            capacity,
+            frame_rate_hz: Some(settings.hardware.frame_rate_hz),
+            pre_trigger_frames: recording.window.pre_trigger_frames().into(),
+            post_trigger_frames: recording.window.post_trigger_frames().into(),
+            keyboard_binding: recording
+                .keyboard_enabled
+                .then(|| recording.keyboard_binding.as_str().into()),
+            front_gpio_enabled: recording.front_gpio_enabled,
+            resolved_configuration: serde_json::from_str(applied.canonical_json())
+                .map_err(resources)?,
+            requested_configuration: serde_json::from_str(requested.canonical_json())
+                .map_err(resources)?,
+            requested_configuration_sha256: requested.sha256().into(),
+        };
+        let revision = Revision::new(number.into(), requested, applied.clone())
+            .map_err(|error| RecordError::new(RecordProblem::Configuration, error.to_string()))?;
+        let facts = Facts {
+            startup,
+            number,
+            applied,
+        };
+        let (route, events) = facts.events(opened, capacity)?;
+        Ok(Candidate {
+            facts,
+            revision,
+            route,
+            events,
+        })
+    }
+}
+
 impl Facts {
+    /// Prepare a verified tuning trial without changing the running revision.
+    /// The caller checks the process, route and pool, then installs these facts
+    /// and announces the events only after a successful start and commit.
+    pub(super) fn candidate(
+        &self,
+        requested: RequestedSession,
+        applied: AppliedSession,
+        snapshot: &Snapshot,
+        opened: &Opened,
+        capacity: Capacity,
+    ) -> Result<Candidate> {
+        let current = &self.startup;
+        let name = format!("effective-session-{:04}.toml", snapshot.revision);
+        let expected = Path::new(&current.run_directory).join(name);
+        if snapshot.revision <= self.number
+            || snapshot.path.as_os_str() != expected.as_os_str()
+            || snapshot.configuration_sha256 != applied.sha256()
+        {
+            return Err(resources(
+                "the saved settings do not match the proposed revision",
+            ));
+        }
+        if !self
+            .applied
+            .with_tuned_values(&requested.tuned_values())
+            .is_ok_and(|tuned| tuned == requested)
+        {
+            return Err(RecordError::new(
+                RecordProblem::Configuration,
+                "the proposed session changes settings outside Camera Tuning",
+            ));
+        }
+        let origin = Run {
+            configuration_path: current.configuration_path.clone(),
+            run_directory: current.run_directory.clone(),
+            run_id: current.run_id.clone(),
+            machine: current.machine.clone(),
+        };
+        let mut candidate = origin.prepare(
+            requested,
+            applied,
+            snapshot.revision,
+            &snapshot.path,
+            opened,
+            capacity,
+        )?;
+        let startup = &candidate.facts.startup;
+        candidate.events.insert(
+            0,
+            EventBody::ConfigurationApplied(ConfigurationApplied {
+                configuration_sha256: startup.configuration_sha256.clone(),
+                resolved_configuration: startup.resolved_configuration.clone(),
+                requested_configuration: startup.requested_configuration.clone(),
+                snapshot: startup.effective_configuration_path.clone(),
+            }),
+        );
+        Ok(candidate)
+    }
+
     /// Build these after `read_back`. Announce them only once the session has
     /// accepted the new camera process, readback and acknowledgement route.
     pub(super) fn replacement(
@@ -232,17 +383,16 @@ impl Facts {
         opened: &Opened,
         capacity: Capacity,
     ) -> Result<(AcknowledgementRoute, Vec<EventBody>)> {
-        if applied.sha256() != self.startup.configuration_sha256
+        if applied != &self.applied
             || capacity.recording_capacity != self.startup.capacity.recording_capacity
         {
             return Err(hardware("the recording settings changed during recovery"));
         }
-        self.events(applied, opened, capacity)
+        self.events(opened, capacity)
     }
 
     fn events(
         &self,
-        applied: &AppliedSession,
         opened: &Opened,
         capacity: Capacity,
     ) -> Result<(AcknowledgementRoute, Vec<EventBody>)> {
@@ -266,7 +416,7 @@ impl Facts {
         let events = vec![
             EventBody::FrontGpioStartup(gpio),
             EventBody::Startup(Box::new(startup)),
-            EventBody::HardwareConfiguration(configuration(applied, opened)?),
+            EventBody::HardwareConfiguration(configuration(&self.applied, opened)?),
             EventBody::AcknowledgementStartup(route.clone()),
         ];
         Ok((route, events))
@@ -323,7 +473,219 @@ fn configuration(applied: &AppliedSession, opened: &Opened) -> Result<HardwareCo
 
 #[cfg(test)]
 mod tests {
-    use super::writer_threads;
+    use super::*;
+    use cam_recorder_camera_protocol::BoardFacts;
+    use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
+
+    fn initial() -> (Facts, Opened) {
+        let data = include_bytes!("../../../session-file/tests/data/session.toml");
+        let requested = DeclaredSession::parse(data)
+            .unwrap()
+            .with_directory(Path::new("/recordings"))
+            .unwrap();
+        let settings = requested.settings();
+        let mut opened = Opened {
+            board: BoardFacts {
+                serial: "board-7".into(),
+                model: "synthetic".into(),
+                applet: "synthetic".into(),
+                sdk_version: "0".into(),
+            },
+            board_hz: None,
+            generator: CameraName::Camera4,
+            cameras: Default::default(),
+            applied: Readback {
+                frame_rate_hz: 125.0,
+                pulse_width_us: 12.0,
+                cameras: Default::default(),
+            },
+            warnings: Vec::new(),
+        };
+        for (channel, (&name, camera)) in (0u8..).zip(&settings.cameras) {
+            opened.cameras.insert(
+                name,
+                CameraFacts {
+                    serial: camera.hardware_id.clone(),
+                    model: "synthetic".into(),
+                    connector: channel + 1,
+                    channel,
+                    driver_buffers: 8,
+                    sensor_readout_us: 300.0,
+                    highest_acquisition_rate_hz: 250.0,
+                    highest_transfer_rate_hz: 225.0,
+                    link: Ok("simulated".into()),
+                },
+            );
+            opened.applied.cameras.insert(
+                camera.hardware_id.clone(),
+                CameraReadback {
+                    pixel_format: settings.pixel_format,
+                    settings: camera.settings.clone(),
+                },
+            );
+        }
+        let run = Run {
+            configuration_path: "/session.toml".into(),
+            run_directory: "/recordings/run".into(),
+            run_id: RunId::from_bytes([7; 16]).to_string(),
+            machine: Machine {
+                node: "synthetic".into(),
+                platform: "test".into(),
+                cpu_count: Some(4),
+            },
+        };
+        let capacity = Capacity {
+            recording_capacity: settings.recording.recording_capacity.try_into().unwrap(),
+            outstanding_segments: 0,
+        };
+        let applied = requested.applied(&opened.applied).unwrap();
+        let first = run
+            .prepare(
+                requested,
+                applied,
+                0,
+                Path::new("/recordings/run/effective-session.toml"),
+                &opened,
+                capacity,
+            )
+            .unwrap();
+        assert_eq!(first.events.len(), 4);
+        (first.facts, opened)
+    }
+
+    #[test]
+    fn a_candidate_uses_the_saved_revision_without_changing_recovery() {
+        let (current, mut opened) = initial();
+        let mut values = current.applied.tuned_values();
+        values.pre_trigger_frames = 0.0;
+        values.post_trigger_frames = 3.0;
+        values.frame_rate_hz = 100.0;
+        let requested = current.applied.with_tuned_values(&values).unwrap();
+        opened.applied.frame_rate_hz = 100.0;
+        opened
+            .applied
+            .cameras
+            .get_mut("cam-left")
+            .unwrap()
+            .settings
+            .gain_db = 6.0005;
+        let applied = requested.applied(&opened.applied).unwrap();
+        assert_ne!(requested.sha256(), applied.sha256());
+        // Earlier files can occupy the first two numbers.
+        let snapshot = Snapshot {
+            revision: 3,
+            path: "/recordings/run/effective-session-0003.toml".into(),
+            configuration_sha256: applied.sha256().into(),
+        };
+        let capacity = current.startup.capacity;
+        let candidate = current
+            .candidate(
+                requested.clone(),
+                applied.clone(),
+                &snapshot,
+                &opened,
+                capacity,
+            )
+            .unwrap();
+        let [
+            EventBody::ConfigurationApplied(change),
+            EventBody::FrontGpioStartup(_),
+            EventBody::Startup(start),
+            EventBody::HardwareConfiguration(hardware),
+            EventBody::AcknowledgementStartup(route),
+        ] = candidate.events.as_slice()
+        else {
+            panic!("missing or out-of-order startup events")
+        };
+        assert_eq!(candidate.facts.number, 3);
+        assert_eq!(
+            change.snapshot,
+            "/recordings/run/effective-session-0003.toml"
+        );
+        assert_eq!(start.effective_configuration_path, change.snapshot);
+        assert_eq!(
+            start.requested_configuration,
+            change.requested_configuration
+        );
+        assert_eq!(start.resolved_configuration, change.resolved_configuration);
+        assert_eq!(start.configuration_sha256, change.configuration_sha256);
+        assert_eq!(start.configuration_sha256, applied.sha256());
+        assert_eq!(start.requested_configuration_sha256, requested.sha256());
+        assert_eq!(start.run_id, current.startup.run_id);
+        assert_eq!(start.run_directory, current.startup.run_directory);
+        assert_eq!(start.machine, current.startup.machine);
+        assert_eq!(start.configuration_path, current.startup.configuration_path);
+        assert_eq!(start.frame_rate_hz, Some(100.0));
+        assert_eq!(
+            (start.pre_trigger_frames, start.post_trigger_frames),
+            (0, 3)
+        );
+        assert_eq!(hardware.cameras["cam-left"]["camera"]["gain"], 6.0005);
+        assert_eq!(route, &candidate.route);
+
+        assert!(current.replacement(&applied, &opened, capacity).is_err());
+        let (_, events) = candidate
+            .facts
+            .replacement(&applied, &opened, capacity)
+            .unwrap();
+        assert_eq!(events.as_slice(), &candidate.events[1..]);
+        assert!(
+            candidate
+                .facts
+                .candidate(requested, applied, &snapshot, &opened, capacity)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_candidate_requires_matching_snapshot_readback_and_empty_slots() {
+        let (current, mut opened) = initial();
+        let applied = &current.applied;
+        let requested = applied.with_tuned_values(&applied.tuned_values()).unwrap();
+        let mut snapshot = Snapshot {
+            revision: 1,
+            path: "/recordings/run/effective-session-0001.toml".into(),
+            configuration_sha256: applied.sha256().into(),
+        };
+        let capacity = current.startup.capacity;
+        let prepare = |proof: &Snapshot, cameras: &Opened, slots| {
+            current.candidate(requested.clone(), applied.clone(), proof, cameras, slots)
+        };
+        assert!(prepare(&snapshot, &opened, capacity).is_ok());
+        let busy = Capacity {
+            outstanding_segments: 1,
+            ..capacity
+        };
+        assert!(prepare(&snapshot, &opened, busy).is_err());
+        assert!(current.replacement(applied, &opened, busy).is_ok());
+        snapshot.revision = 2;
+        assert!(prepare(&snapshot, &opened, capacity).is_err());
+        snapshot.revision = 1;
+        snapshot.configuration_sha256.clear();
+        assert!(prepare(&snapshot, &opened, capacity).is_err());
+        let other = DeclaredSession::parse(include_bytes!(
+            "../../../session-file/tests/data/session.toml"
+        ))
+        .unwrap()
+        .with_directory(Path::new("/other"))
+        .unwrap();
+        let elsewhere = other.applied(&opened.applied).unwrap();
+        snapshot.configuration_sha256 = elsewhere.sha256().into();
+        assert!(
+            current
+                .candidate(other, elsewhere, &snapshot, &opened, capacity)
+                .is_err()
+        );
+        snapshot.configuration_sha256 = applied.sha256().into();
+        opened
+            .applied
+            .cameras
+            .get_mut("cam-left")
+            .unwrap()
+            .settings
+            .gain_db = 6.0005;
+        assert!(prepare(&snapshot, &opened, capacity).is_err());
+    }
 
     #[test]
     fn writers_share_at_most_half_of_the_processors() {

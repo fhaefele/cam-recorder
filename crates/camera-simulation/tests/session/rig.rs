@@ -569,6 +569,7 @@ enum Attempt {
     StaleOpening,
     StaleTerminal,
     BeforeOpen,
+    FailedStartCleanup,
     ProcessDeath { contradiction: bool },
 }
 
@@ -603,6 +604,11 @@ fn a_contradiction_after_lost_delivery_prevents_reuse_even_after_cleanup() {
 }
 
 #[test]
+fn a_failed_start_cleanup_prevents_restart_even_if_close_stops_acquisition() {
+    replacement(Attempt::FailedStartCleanup);
+}
+
+#[test]
 fn a_stop_during_the_greeting_retires_the_unused_process_without_an_open_attempt() {
     replacement(Attempt::BeforeOpen);
 }
@@ -618,6 +624,13 @@ fn replacement(attempt: Attempt) {
         }],
         ..Setup::default()
     };
+    if matches!(attempt, Attempt::FailedStartCleanup) {
+        let fail = |step, text: &str| PlannedFault::new(step, Fault::Fail(text.into())).times(1);
+        setup.faults = vec![
+            fail(Step::StartTriggers, "start refused"),
+            fail(Step::StopAcquisition, "still acquiring"),
+        ];
+    }
     if matches!(attempt, Attempt::ProcessDeath { .. }) {
         setup.incidents.clear();
         let take = Step::TakeImage {
@@ -670,6 +683,24 @@ fn replacement(attempt: Attempt) {
     session.enable_recovery();
     let (sender, inputs) = mpsc::channel();
     let mut ended = session.capture(process, &inputs);
+    if matches!(attempt, Attempt::FailedStartCleanup) {
+        let board = Board::read(&root.path().join(BOARD)).unwrap();
+        assert_eq!(board.calls(Step::StartAcquisition), 1);
+        assert_eq!(board.calls(Step::StopAcquisition), 2);
+        assert!(board.closed && board.is_safe());
+        let retired = session.retire(&mut ended, supervisor.settle());
+        assert!(
+            retired.is_err_and(|problem| problem.kind == cam_recorder_events::ErrorType::Hardware)
+        );
+        assert_eq!(
+            session.disposition(),
+            cam_recorder_session::Disposition::Stopping
+        );
+        let report = session.finish_retired();
+        assert!(report.outcome.problem.is_some());
+        assert!(log.close(PATIENCE).failure.is_none());
+        return;
+    }
     if let Attempt::ProcessDeath { contradiction } = attempt {
         let cleanup = supervisor.settle().unwrap();
         assert!(cleanup.outputs_are_safe());
@@ -793,6 +824,7 @@ fn replacement(attempt: Attempt) {
             assert!(matches!(refused, PlanError::OtherSettings));
         }
         Attempt::BeforeOpen
+        | Attempt::FailedStartCleanup
         | Attempt::StaleOpening
         | Attempt::StaleTerminal
         | Attempt::ProcessDeath { .. } => {

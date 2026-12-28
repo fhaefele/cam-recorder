@@ -200,6 +200,11 @@ impl<H> Selector<H> {
         self.obstacle(None).is_none()
     }
 
+    /// Whether the last acknowledgement is known to have ended safely.
+    pub fn acknowledgement_low(&self) -> bool {
+        self.output == Output::Ready
+    }
+
     /// Whether a post-trigger window is open, in any state.
     pub fn is_capturing(&self) -> bool {
         self.capture.is_some()

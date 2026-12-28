@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf, thread};
 
-use cam_recorder_tuning::{CameraTask, Committed, NotStarted};
+use cam_recorder_tuning::{CameraTask, Committed, FileProblem, NotStarted};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -17,6 +17,7 @@ struct Recorder {
     owner: Owner,
     tuning: Tuning,
     action: Option<Action>,
+    events: Vec<FileEvent>,
     now: Instant,
 }
 
@@ -44,6 +45,7 @@ impl Recorder {
             owner,
             tuning,
             action: None,
+            events: Vec::new(),
             now: Instant::now(),
         }
     }
@@ -67,11 +69,13 @@ impl Recorder {
     }
 
     fn turn(&mut self) {
-        if let Some(action) = self.owner.service(&mut self.tuning, self.now) {
-            assert!(
+        match self.owner.service(&mut self.tuning, self.now) {
+            Some(Service::File(event)) => self.events.push(event),
+            Some(Service::Action(action)) => assert!(
                 self.action.replace(action).is_none(),
                 "repeated hardware action"
-            );
+            ),
+            None => (),
         }
     }
 
@@ -123,6 +127,32 @@ impl Recorder {
             assert_eq!(self.tuning.committed(commit.id, Ok(7)), Committed::InEffect);
         }
         self.turn();
+    }
+}
+
+#[test]
+fn early_settings_requests_can_retry_until_tuning_starts_or_fails() {
+    let recorder = Recorder::new();
+    for connected in [Some(recorder.routes.clone()), None] {
+        let routes = OnceLock::new();
+        let status = |method, path| {
+            Routes::answer_during_startup(&routes, &request(method, path, vec![]))
+                .map(|response| response.status())
+        };
+        // A missing handler is a permanent 404 in Live. Only startup is temporary.
+        let paths = ["/api/tuning", "/api/tuning/tuned-session.toml"];
+        for path in paths {
+            assert_eq!(status(Method::Get, path), Some(503));
+        }
+        assert_eq!(status(Method::Post, "/api/tuning"), Some(503));
+        assert_eq!(status(Method::Get, "/api/tuning/other"), None);
+
+        let expected = connected.as_ref().map(|_| 200);
+        assert!(routes.set(connected).is_ok());
+        for path in paths {
+            assert_eq!(status(Method::Get, path), expected);
+        }
+        assert_eq!(status(Method::Get, "/api/tuning/other"), None);
     }
 }
 
@@ -234,12 +264,62 @@ fn a_save_requires_reload_after_an_external_edit_and_preserves_comments() {
     assert_eq!(r.file("write", "save")["outcome"]["state"], "complete");
     assert!(fs::read_to_string(&r.path).unwrap().contains("# lamp"));
     assert_eq!(r.file("again", "save")["file"]["state"], "Known");
+    assert!(matches!(
+        r.events.as_slice(),
+        [
+            FileEvent {
+                outcome: FileOutcome::Failed(FileProblem::Unknown(_)),
+                ..
+            },
+            FileEvent {
+                outcome: FileOutcome::Reloaded,
+                ..
+            },
+            FileEvent {
+                outcome: FileOutcome::Overwritten { not_synced: None },
+                ..
+            },
+            FileEvent {
+                outcome: FileOutcome::Unchanged { not_synced: None },
+                ..
+            },
+        ]
+    ));
+}
+
+#[test]
+fn a_file_answer_precedes_the_next_command_and_retry_does_not_repeat_it() {
+    let mut r = Recorder::new();
+    let (files, work, done) = files::Files::channels();
+    r.owner.files = files;
+    let request = r.command("save-once", json!("save"));
+    let accepted = r.send(&request);
+    assert!(matches!(work.try_recv(), Ok(Work::Save(_))));
+    let retry = r.queue(&request);
+    done.send(Err(FileProblem::AsKnown("disk full".into())))
+        .unwrap();
+    r.turn();
+    assert!(matches!(retry.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(r.status("save-once")["outcome"]["state"], "failed");
+    r.turn();
+    assert_eq!(protocol::receipt(retry.try_recv().unwrap()), accepted);
+    assert!(work.try_recv().is_err());
+    assert_eq!(
+        r.events,
+        [FileEvent {
+            operation: "save-once".into(),
+            action: "save",
+            revision: 0,
+            late: false,
+            outcome: FileOutcome::Failed(FileProblem::AsKnown("disk full".into())),
+        }]
+    );
 }
 
 #[test]
 fn export_tracks_the_applied_revision_while_a_save_is_stuck() {
     let mut r = Recorder::new();
-    let (files, work, _done) = files::Files::channels();
+    let (files, work, done) = files::Files::channels();
     r.owner.files = files;
     let get = request(Method::Get, "/api/tuning/tuned-session.toml", vec![]);
     let old = r.routes.answer(&get).unwrap();
@@ -278,6 +358,30 @@ fn export_tracks_the_applied_revision_while_a_save_is_stuck() {
     assert_eq!(second.body(), first.body());
     assert_ne!(old.body(), first.body());
     assert_eq!(old.body(), initial.as_bytes());
+    done.send(Ok((
+        support::session(),
+        FileOutcome::Overwritten {
+            not_synced: Some("sync failed".into()),
+        },
+    )))
+    .unwrap();
+    r.turn();
+    assert!(!r.owner.file_pending());
+    assert_eq!(r.status("apply")["outcome"]["state"], "complete");
+    assert_eq!(r.status("write")["outcome"]["state"], "failed");
+    assert!(matches!(r.events[0].outcome, FileOutcome::Overdue(_)));
+    assert_eq!(
+        r.events[1..],
+        [FileEvent {
+            operation: "write".into(),
+            action: "save",
+            revision: 0,
+            late: true,
+            outcome: FileOutcome::Overwritten {
+                not_synced: Some("sync failed".into())
+            },
+        }]
+    );
 }
 
 #[test]
