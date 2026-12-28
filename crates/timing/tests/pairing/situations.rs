@@ -1899,6 +1899,33 @@ fn a_repeated_count_can_refute_a_group_that_left_the_queue() {
     }
 }
 
+/// Reading two still leaves groups 2, 3 and 4 uncounted. A rise to three
+/// accounts for group 2 alone. Group 4's receipt places that reading after
+/// 8161 us, but group 3's pulse was shown by 8140 us.
+#[test]
+fn a_rising_count_must_still_explain_the_next_uncounted_group() {
+    let mut camera = Camera::steady(5).delayed(2, [1_940_000, 1_940_000]);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    let mut run = rig.begin();
+    for group in rig.groups() {
+        run.observe(&group).unwrap();
+    }
+    let first = Reading {
+        began: 1_000_000,
+        ..Reading::at(6_110_000)
+    };
+    run.read(&first, 1);
+    run.read(&Reading::at(6_120_000), 2);
+    assert_eq!(run.contradiction(), None);
+    run.read(&Reading::at(8_170_000), 3);
+    let fewer = Contradiction::FewerPulsesThanGroups {
+        group: 3,
+        pulses: 3,
+    };
+    assert_eq!(run.contradictions(), [fewer]);
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
