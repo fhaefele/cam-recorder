@@ -1,6 +1,7 @@
 //! Allocate only after the retired camera process and all borrowers have
 //! released the old mapping. Keep servicing the session throughout this work.
 
+use super::PoolUse;
 use cam_recorder_budget::{Available, Budget, System, ThisMachine, file_size_limit, slot_layout};
 use cam_recorder_camera_protocol::{MOST_IMAGE_BYTES, Opened, driver_buffers};
 use cam_recorder_config::{AppliedSession, RequestedSession};
@@ -42,7 +43,7 @@ struct Job {
     applied: AppliedSession,
     opened: Opened,
     old: Option<ImagePool>,
-    player_running: bool,
+    usage: PoolUse,
     deadline: Instant,
     reply: SyncSender<Answer>,
 }
@@ -91,7 +92,7 @@ impl Allocator {
         applied: &AppliedSession,
         opened: &Opened,
         old: Option<ImagePool>,
-        player_running: bool,
+        usage: PoolUse,
     ) -> Result<(), String> {
         let matches = match (&self.state, &old) {
             (State::Initial, Some(_)) | (State::Restore, None) => true,
@@ -109,7 +110,7 @@ impl Allocator {
             applied: applied.clone(),
             opened: opened.clone(),
             old,
-            player_running,
+            usage,
             deadline,
             reply,
         };
@@ -182,9 +183,6 @@ impl Job {
         }
         check_time()?;
         let (budget, layout) = self.budget()?;
-        if let Some(shortage) = file_limit.and_then(|limit| budget.file_size_shortage(limit)) {
-            return Err(Failure::Refused(shortage.to_string()));
-        }
         let directory = self.requested.directory();
         // A slow filesystem must not leave the memory measurement stale.
         let disk_bytes = Available::measure_disk(system, directory)
@@ -194,15 +192,18 @@ impl Job {
             .map_err(|error| Failure::Refused(error_text(&error)))?;
         // Live is already running. Reserve its full budget, without dropping
         // preview or taking credit for any previously resident pages.
-        budget
+        self.usage
             .require(
-                &Available {
+                &budget,
+                Available {
                     memory_bytes,
                     disk_bytes,
                 },
                 directory,
+                file_limit,
+                0,
             )
-            .map_err(|error| Failure::Refused(error.to_string()))?;
+            .map_err(Failure::Refused)?;
         let slots = budget
             .pool_slots()
             .map_err(|error| Failure::Refused(error.to_string()))?;
@@ -239,8 +240,10 @@ impl Job {
             }
             counts.insert(camera.serial.clone(), u64::from(camera.driver_buffers));
         }
-        let budget = Budget::for_session(settings, &counts, self.player_running)
-            .map_err(|error| Failure::Refused(error.to_string()))?;
+        let budget = self
+            .usage
+            .estimate(settings, &counts)
+            .map_err(Failure::Refused)?;
         Ok((budget, layout))
     }
 }
@@ -346,7 +349,9 @@ enabled = true
             requested,
             opened,
             old: Some(ImagePool::allocate(layout, 1u32.try_into().unwrap(), 1 << 20).unwrap()),
-            player_running: false,
+            usage: PoolUse::Recording {
+                player_running: false,
+            },
             deadline: Instant::now() + LIMIT,
             reply: mpsc::sync_channel(0).0,
         }
@@ -396,7 +401,9 @@ enabled = true
             memory: startup.peak_memory_bytes as u64 - 1,
             disk: startup.disk_total_bytes as u64,
         };
-        job.player_running = true;
+        job.usage = PoolUse::Recording {
+            player_running: true,
+        };
         let stop = AtomicBool::new(false);
         for replacing in [true, false] {
             assert_eq!(job.old.is_some(), replacing);
@@ -408,6 +415,51 @@ enabled = true
         machine.memory += 1;
         let pool = job.replace(&stop, &machine, None).unwrap();
         assert_eq!(u128::from(pool.bytes()), startup.shared_memory_bytes);
+    }
+
+    #[test]
+    fn only_a_disarmed_sensor_preview_can_drop_the_segment_slots() {
+        use cam_recorder_session::RestartPurpose;
+        let mut job = fixture();
+        let stop = AtomicBool::new(false);
+        let usage = |purpose| PoolUse::for_change(purpose, &job.requested, true).unwrap();
+        job.usage = usage(RestartPurpose::Restore);
+        let (recording, layout) = job.budget().unwrap();
+        job.usage = usage(RestartPurpose::Preview(Camera1));
+        let (view, _) = job.budget().unwrap();
+        assert_eq!(view.acquisition_buffer_bytes, 2 * 30 * 80 * 60);
+        assert!(view.preview_worker_bytes > 0 && view.player_bytes > 0);
+        assert!(view.peak_memory_bytes < recording.peak_memory_bytes);
+        let mut machine = Machine {
+            memory: recording.peak_memory_bytes as u64,
+            disk: recording.disk_total_bytes as u64,
+        };
+        let limit = recording.recording_file_bytes as u64;
+        // The small pool fits all three limits. The return still has to fit.
+        for (memory, disk, file) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let short = Machine {
+                memory: machine.memory - memory,
+                disk: machine.disk - disk,
+            };
+            assert!(matches!(
+                job.replace(&stop, &short, Some(limit - file)),
+                Err(Failure::Refused(_))
+            ));
+        }
+        let pool = job.replace(&stop, &machine, Some(limit)).unwrap();
+        assert_eq!(pool.slots(), 1 + 4);
+        assert_eq!(pool.bytes(), 5 * layout.slot_bytes() as u64);
+        job.old = Some(pool);
+        job.usage = PoolUse::for_change(RestartPurpose::Restore, &job.requested, true).unwrap();
+        machine.memory -= 1;
+        assert!(matches!(
+            job.replace(&stop, &machine, None),
+            Err(Failure::Refused(_))
+        ));
+        machine.memory += 1;
+        let restored = job.replace(&stop, &machine, Some(limit)).unwrap();
+        assert_eq!(u128::from(restored.bytes()), recording.shared_memory_bytes);
+        assert!(restored.slots() > 5);
     }
 
     #[test]
@@ -446,7 +498,15 @@ enabled = true
         };
         let mut job = fixture();
         let begin = |allocator: &mut Allocator, old| {
-            allocator.start(&job.requested, &job.applied, &job.opened, old, false)
+            allocator.start(
+                &job.requested,
+                &job.applied,
+                &job.opened,
+                old,
+                PoolUse::Recording {
+                    player_running: false,
+                },
+            )
         };
         assert!(begin(&mut allocator, None).is_err());
         begin(&mut allocator, job.old.take()).unwrap();

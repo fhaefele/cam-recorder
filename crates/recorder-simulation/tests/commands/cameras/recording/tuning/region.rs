@@ -113,6 +113,15 @@ fn history(rig: &Rig, log: &[Value]) {
     expected["hardware"]["frame_rate_hz"] = json!(20.0);
     assert_eq!(context["temporary_configuration"], expected);
 
+    // Two Mono8 images per page-aligned slot. Only the disarmed preview
+    // drops the 36 segment slots. Both normal return and recovery need them.
+    let stopped = events(log, "acquisition-stopped");
+    let bytes = |index: usize| stopped[index]["preallocated_image_bytes"].as_u64().unwrap();
+    let slot = |pixels: u64| (pixels + 80 * 60).next_multiple_of(4096);
+    assert_eq!(bytes(0), (36 + 4 + 4) * slot(80 * 60));
+    assert_eq!(bytes(1), (4 + 4) * slot(160 * 120));
+    assert_eq!(bytes(2), bytes(0));
+
     let hardware = events(log, "hardware-configuration");
     assert_eq!(hardware.len(), starts.len() + 1);
     assert_eq!(hardware[1]["acquisition_index"], 2);

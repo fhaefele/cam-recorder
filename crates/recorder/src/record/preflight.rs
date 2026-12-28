@@ -3,14 +3,16 @@
 
 use cam_recorder_budget::{Available, Budget, System, ThisMachine, file_size_limit, slot_layout};
 use cam_recorder_camera_protocol::{MOST_IMAGE_BYTES, driver_buffers};
-use cam_recorder_config::{AppliedSession, CameraReadback, Readback, RequestedSession};
+use cam_recorder_config::{AppliedSession, CameraReadback, Readback, RequestedSession, Settings};
 use cam_recorder_events::error_text;
 use cam_recorder_images::{ImagePool, PageResidence};
-use cam_recorder_session::Revision;
+use cam_recorder_session::{RestartPurpose, Revision};
 use cam_recorder_tuning::{FieldError, Limits, check_draft, check_exposure};
 use std::{
+    collections::BTreeMap,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -33,6 +35,69 @@ impl From<&ImagePool> for ActivePool {
                 PageResidence::Present => 0,
             },
         }
+    }
+}
+
+/// Preflight and actual allocation must agree on what the pool can hold.
+/// A preview replaces the recording pool, and must leave a viable way back.
+pub(super) enum PoolUse {
+    Recording { player_running: bool },
+    SensorPreview(Box<Budget>),
+}
+
+impl PoolUse {
+    pub fn for_change(
+        purpose: RestartPurpose,
+        current: &RequestedSession,
+        player_running: bool,
+    ) -> Result<Self, String> {
+        if !matches!(purpose, RestartPurpose::Preview(_)) {
+            return Ok(Self::Recording { player_running });
+        }
+        // Verified regions and formats match the request. Buffer counts use
+        // the requested rate, even when the generator rounded its readback.
+        let settings = current.settings();
+        let counts = crate::check::requested_buffers(settings);
+        let recording = Budget::for_session(settings, &counts, player_running)
+            .map_err(|error| error.to_string())?;
+        Ok(Self::SensorPreview(Box::new(recording)))
+    }
+
+    pub fn estimate(&self, settings: &Settings, counts: &BTreeMap<String, u64>) -> Answer {
+        match self {
+            Self::Recording { player_running } => {
+                Budget::for_session(settings, counts, *player_running)
+            }
+            Self::SensorPreview(recording) => recording.sensor_preview(settings, counts),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    pub fn require(
+        &self,
+        allocation: &Budget,
+        available: Available,
+        directory: &Path,
+        file_limit: Option<u64>,
+        locked_bytes: u64,
+    ) -> Result<(), String> {
+        let check = |budget: &Budget| {
+            if let Some(shortage) = file_limit.and_then(|limit| budget.file_size_shortage(limit)) {
+                return Err(shortage.to_string());
+            }
+            // Check each pool in turn against the same measurement. Never
+            // credit more locked pages than that pool can replace.
+            let mut space = available;
+            let covered = budget.shared_memory_bytes.min(u128::from(locked_bytes));
+            space.memory_bytes = space.memory_bytes.saturating_add(covered as u64);
+            budget
+                .require(&space, directory)
+                .map_err(|error| error.to_string())
+        };
+        if let Self::SensorPreview(recording) = self {
+            check(recording)?;
+        }
+        check(allocation)
     }
 }
 
@@ -89,7 +154,7 @@ impl Preflight {
         candidate: &RequestedSession,
         limits: &Limits,
         pool: ActivePool,
-        player_running: bool,
+        usage: PoolUse,
     ) -> Result<(), String> {
         let deadline = Instant::now() + LIMIT;
         if matches!(self.state, State::Discard) {
@@ -107,7 +172,7 @@ impl Preflight {
                 &candidate,
                 &limits,
                 pool,
-                player_running,
+                usage,
                 &ThisMachine,
                 file_size_limit(),
             )
@@ -193,7 +258,7 @@ fn check(
     candidate: &RequestedSession,
     limits: &Limits,
     pool: ActivePool,
-    player_running: bool,
+    usage: PoolUse,
     system: &impl System,
     file_limit: Option<u64>,
 ) -> Answer {
@@ -222,23 +287,10 @@ fn check(
             u64::from(count),
         );
     }
-    let budget = Budget::for_session(settings, &counts, player_running)
-        .map_err(|error| error.to_string())?;
-    if let Some(shortage) = file_limit.and_then(|limit| budget.file_size_shortage(limit)) {
-        return Err(shortage.to_string());
-    }
+    let budget = usage.estimate(settings, &counts)?;
     let directory = candidate.directory();
-    let mut available =
-        Available::measure(system, directory).map_err(|error| error_text(&error))?;
-    // The pool is reused or released before allocation. If a smaller
-    // session keeps a larger pool, its surplus slots are still occupied.
-    let covered = budget
-        .shared_memory_bytes
-        .min(u128::from(pool.locked_bytes));
-    available.memory_bytes = available.memory_bytes.saturating_add(covered as u64);
-    budget
-        .require(&available, directory)
-        .map_err(|error| error.to_string())?;
+    let available = Available::measure(system, directory).map_err(|error| error_text(&error))?;
+    usage.require(&budget, available, directory, file_limit, pool.locked_bytes)?;
     Ok(budget)
 }
 
@@ -247,7 +299,9 @@ mod tests {
     use super::*;
     use cam_recorder_config::DeclaredSession;
     use cam_recorder_tuning::{CameraRanges, SettingRange};
-    use std::path::Path;
+    const RECORDING: PoolUse = PoolUse::Recording {
+        player_running: false,
+    };
 
     const NO_CREDIT: ActivePool = ActivePool { locked_bytes: 0 };
     const AMPLE: Machine = Machine {
@@ -320,7 +374,10 @@ mod tests {
     fn only_a_tunable_and_storable_candidate_can_pass() {
         let (current, candidate, limits) = fixture();
         let refused = |request| {
-            check(&current, &request, &limits, NO_CREDIT, false, &AMPLE, None).unwrap_err()
+            check(
+                &current, &request, &limits, NO_CREDIT, RECORDING, &AMPLE, None,
+            )
+            .unwrap_err()
         };
         assert!(refused(session("/another")).contains("outside Camera Tuning"));
         let mut values = candidate.tuned_values();
@@ -343,7 +400,7 @@ mod tests {
         let (current, candidate, limits) = fixture();
         let estimate = |machine: &Machine, file_limit, pool| {
             check(
-                &current, &candidate, &limits, pool, false, machine, file_limit,
+                &current, &candidate, &limits, pool, RECORDING, machine, file_limit,
             )
         };
         let budget = estimate(&AMPLE, None, NO_CREDIT).unwrap();
@@ -386,11 +443,79 @@ mod tests {
     }
 
     #[test]
+    fn sensor_preview_must_fit_both_the_live_view_and_the_recording_on_return() {
+        let (current, _, limits) = fixture();
+        let recording = session("/recordings");
+        let mut values = current.tuned_values();
+        let (&first, camera) = values.cameras.iter_mut().next().unwrap();
+        camera.readout_region = [0.0, 0.0, 4096.0, 3072.0];
+        values.frame_rate_hz = 20.0;
+        let candidate = current.with_tuned_values(&values).unwrap();
+        let preview = RestartPurpose::Preview(first);
+        let estimate = |purpose, machine: &Machine, file_limit| {
+            let usage = PoolUse::for_change(purpose, &recording, true).unwrap();
+            check(
+                &current, &candidate, &limits, NO_CREDIT, usage, machine, file_limit,
+            )
+        };
+        let original = Budget::for_session(
+            recording.settings(),
+            &crate::check::requested_buffers(recording.settings()),
+            true,
+        )
+        .unwrap();
+        let view = estimate(preview, &AMPLE, None).unwrap();
+        let full = estimate(RestartPurpose::Apply, &AMPLE, None).unwrap();
+        assert_eq!(view.pool_slots().unwrap().get(), 40 + 4);
+        assert!(view.peak_memory_bytes < full.peak_memory_bytes);
+        assert_eq!(view.writer_overhead_bytes, original.writer_overhead_bytes);
+        assert_eq!(view.player_bytes, original.player_bytes);
+        assert_eq!(view.preview_worker_bytes, original.preview_worker_bytes);
+        assert_eq!(view.disk_total_bytes, 0);
+        let limit = original
+            .shared_memory_bytes
+            .max(original.recording_file_bytes)
+            .max(view.shared_memory_bytes) as u64;
+        let mut machine = Machine {
+            memory: original.peak_memory_bytes.max(view.peak_memory_bytes) as u64,
+            disk: original.disk_total_bytes as u64,
+        };
+        assert_eq!(estimate(preview, &machine, Some(limit)).unwrap(), view);
+        assert!(estimate(RestartPurpose::Apply, &machine, Some(limit)).is_err());
+        assert!(
+            estimate(preview, &machine, Some(limit - 1))
+                .unwrap_err()
+                .contains("limit")
+        );
+        machine.memory -= 1;
+        assert!(
+            estimate(preview, &machine, None)
+                .unwrap_err()
+                .contains("memory")
+        );
+        machine.memory += 1;
+        machine.disk -= 1;
+        assert!(
+            estimate(preview, &machine, None)
+                .unwrap_err()
+                .contains("disk")
+        );
+    }
+
+    #[test]
     fn apply_reserves_only_the_player_that_was_admitted() {
         let (current, candidate, limits) = fixture();
         let estimate = |machine: &Machine, running| {
             check(
-                &current, &candidate, &limits, NO_CREDIT, running, machine, None,
+                &current,
+                &candidate,
+                &limits,
+                NO_CREDIT,
+                PoolUse::Recording {
+                    player_running: running,
+                },
+                machine,
+                None,
             )
         };
         let mut startup = estimate(&AMPLE, false).unwrap();
@@ -412,7 +537,13 @@ mod tests {
         let (current, _, limits) = fixture();
         let mut owner = Preflight::new().unwrap();
         owner
-            .start(&current, &session("/another"), &limits, NO_CREDIT, false)
+            .start(
+                &current,
+                &session("/another"),
+                &limits,
+                NO_CREDIT,
+                RECORDING,
+            )
             .unwrap();
         let error = owner.answers.recv_timeout(LIMIT).unwrap().unwrap_err();
         assert!(error.contains("outside Camera Tuning"), "{error}");
@@ -422,11 +553,12 @@ mod tests {
     fn a_stalled_or_cancelled_job_cannot_answer_a_retry() {
         let (current, candidate, limits) = fixture();
         let (mut owner, work, done) = Preflight::channels();
-        let begin =
-            |owner: &mut Preflight| owner.start(&current, &candidate, &limits, NO_CREDIT, false);
+        let begin = |owner: &mut Preflight| {
+            owner.start(&current, &candidate, &limits, NO_CREDIT, RECORDING)
+        };
         let success = || {
             check(
-                &current, &candidate, &limits, NO_CREDIT, false, &AMPLE, None,
+                &current, &candidate, &limits, NO_CREDIT, RECORDING, &AMPLE, None,
             )
         };
         begin(&mut owner).unwrap();
