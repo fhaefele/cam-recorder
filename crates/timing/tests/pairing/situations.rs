@@ -1835,6 +1835,34 @@ fn a_queued_group_can_place_an_earlier_reading_after_a_missing_pulse() {
     }
 }
 
+/// At 500 Hz, transfers 1 and 2 were delayed, ending at 4040 and 6040 us. With
+/// exposure and readout together only 100 us, their pulses were shown by 4140 and
+/// 6140 us. Group 3 ended at 6100 us and arrived at 6110 us, before the second
+/// reading. That places the first reading after 4142 us and the second after
+/// 6134 us. Only the first count is contradicted.
+#[test]
+fn a_queued_receipt_before_one_reading_can_refute_an_older_count() {
+    let mut camera = Camera::steady(4).delayed(1, [1_940_000, 1_940_000]);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let mut rig = without_readings(Rig::at(500.0, vec![camera]));
+    rig.host.latencies_ns = vec![0, 360_000, 50_000, 10_000];
+    let groups = rig.groups();
+    let mut run = rig.begin();
+    run.read(&Reading::at(4_370_000), 1);
+    for group in &groups[..2] {
+        let _ = run.observe(group);
+    }
+    run.read(&Reading::at(6_150_000), 2);
+    let _ = run.observe(&groups[2]);
+    assert_eq!(run.contradiction(), None);
+    let _ = run.observe(&groups[3]);
+    let fewer = Contradiction::FewerPulsesThanGroups {
+        group: 1,
+        pulses: 1,
+    };
+    assert_eq!(run.contradictions(), [fewer]);
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
