@@ -435,6 +435,7 @@ impl Supervisor {
                 StartError::NoAnswer {
                     exit,
                     output: child.output(),
+                    timed_out: !closed,
                 }
             }
         };
@@ -654,7 +655,10 @@ pub enum StartError {
     /// The program did not send its version.
     NoAnswer {
         exit: Exit,
+        /// For stderr only. The error itself can enter a session log.
         output: Output,
+        /// The startup deadline had passed before the supervisor could confirm a version.
+        timed_out: bool,
     },
     /// An earlier process could not be ended, and it may still use the board.
     PreviousStillRuns {
@@ -664,21 +668,34 @@ pub enum StartError {
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const ADVICE: &str = ". Check the system load. Once the camera process has ended, run \
+                              `cam-recorder list` before trying to record";
         match self {
-            Self::Program(error) => write!(f, "cannot start the camera program: {error}"),
+            Self::Program(error) => {
+                write!(f, "cannot start the camera program: {error}")?;
+                if error.kind() == io::ErrorKind::TimedOut {
+                    f.write_str(ADVICE)?;
+                }
+                Ok(())
+            }
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
-            Self::NoAnswer { exit, output } => {
-                write!(f, "the camera program did not answer: {exit}")?;
+            Self::NoAnswer {
+                exit, timed_out, ..
+            } => {
+                if *timed_out {
+                    write!(f, "the camera program did not answer in time: {exit}")?;
+                } else {
+                    write!(f, "the camera program did not answer: {exit}")?;
+                }
                 if *exit == Exit::Code(LIBRARY_MISSING) {
                     f.write_str(
                         ", because a library is missing: install the version of the Framegrabber \
                          SDK that this release needs",
                     )?;
+                } else if *timed_out && *exit != Exit::StillRunning {
+                    f.write_str(ADVICE)?;
                 }
-                match output.text.trim() {
-                    "" => Ok(()),
-                    text => write!(f, "\n{text}"),
-                }
+                Ok(())
             }
             Self::PreviousStillRuns { id } => write!(
                 f,
@@ -737,22 +754,21 @@ fn search_result(
     if failures.is_empty() {
         return found.map_err(DiscoverError::Cameras);
     }
-    let can_display = !timed_out
-        && matches!(
-            exit,
-            Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
-        );
     match found {
-        Ok(inventory) if can_display => {
-            return Err(DiscoverError::Incomplete {
-                inventory: Box::new(inventory),
-                reason: failures.join("; "),
-            });
+        Ok(inventory) => Err(DiscoverError::Incomplete {
+            inventory: Box::new(inventory),
+            reason: failures.join("; "),
+            release_failure_only: !timed_out
+                && matches!(
+                    exit,
+                    Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
+                ),
+        }),
+        Err(error) => {
+            failures.push(error.to_string());
+            Err(DiscoverError::NoAnswer(failures.join("; ")))
         }
-        Ok(_) => {}
-        Err(error) => failures.push(error.to_string()),
     }
-    Err(DiscoverError::NoAnswer(failures.join("; ")))
 }
 
 /// Why [`Supervisor::discover`] cannot authorize using the cameras.
@@ -761,10 +777,14 @@ pub enum DiscoverError {
     Start(StartError),
     /// The board or the cameras could not be read.
     Cameras(CameraError),
-    /// The board was not safely released. The inventory is for display only.
+    /// The search reported an inventory but failed to release the board or
+    /// finish normally and on time. The inventory is for display only.
     Incomplete {
         inventory: Box<Inventory>,
         reason: String,
+        /// The search ended on time with a release problem and no other
+        /// failure. A crash or timeout is independent of the output state.
+        release_failure_only: bool,
     },
     /// The process failed to answer or ended unexpectedly.
     NoAnswer(String),
@@ -789,6 +809,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launch_timeout_suggests_how_to_check_before_recording() {
+        let error = StartError::Program(io::Error::from(io::ErrorKind::TimedOut)).to_string();
+        assert!(error.contains("cam-recorder list"), "{error}");
+    }
+
+    #[test]
     fn a_crash_after_a_complete_search_answer_is_reported() {
         let inventory = Inventory {
             board: cam_recorder_camera_protocol::BoardFacts {
@@ -802,17 +828,17 @@ mod tests {
         };
         let crash = Exit::Signal(libc::SIGSEGV);
         let discovery = Discovery {
-            found: Ok(inventory),
+            found: Ok(inventory.clone()),
             released: None,
         };
-        let error = search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("did not end in time"), "{error}");
-        let error = search_result(discovery, crash, false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&crash.to_string()), "{error}");
+        let error =
+            search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true).unwrap_err();
+        assert!(error.to_string().contains("did not end in time"), "{error}");
+        let displays_inventory = |error: &DiscoverError| matches!(error, DiscoverError::Incomplete { inventory: shown, release_failure_only: false, .. } if **shown == inventory);
+        assert!(displays_inventory(&error));
+        let error = search_result(discovery, crash, false).unwrap_err();
+        assert!(error.to_string().contains(&crash.to_string()), "{error}");
+        assert!(displays_inventory(&error));
         let failure = CameraError::failed("no board");
         let discovery = Discovery {
             found: Err(failure),

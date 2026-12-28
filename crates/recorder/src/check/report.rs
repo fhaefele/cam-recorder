@@ -17,8 +17,8 @@ pub(super) struct Report<'a> {
     pub comparisons: Vec<Comparison>,
     /// Why no camera can be started with these settings, whatever is connected.
     pub broken_timing: Option<Failure>,
-    /// Why nothing could be compared, if the search for hardware failed.
-    pub not_found: Option<Failure>,
+    /// Why the search failed, even if it reported cameras before failing.
+    pub search_failure: Option<Failure>,
     /// Why outputs of the frame grabber may still be on.
     pub outputs: Option<String>,
     pub output: Output,
@@ -262,7 +262,7 @@ impl Report<'_> {
 
     /// What every other command would report instead of its work.
     pub fn failure(&self) -> Option<&Failure> {
-        self.broken_timing.as_ref().or(self.not_found.as_ref())
+        self.broken_timing.as_ref().or(self.search_failure.as_ref())
     }
 
     /// What has to be said beside the report, which can go to a file that nobody reads.
@@ -270,10 +270,10 @@ impl Report<'_> {
         let Some(timing) = &self.broken_timing else {
             // A search that failed names the outputs itself.
             let outputs = self.outputs.clone().map(unsafe_outputs);
-            return self.not_found.clone().or(outputs);
+            return self.search_failure.clone().or(outputs);
         };
         let mut problem = timing.clone();
-        let search = self.not_found.as_ref().map(ToString::to_string);
+        let search = self.search_failure.as_ref().map(ToString::to_string);
         let reasons = problem.reason.into_iter().chain(search);
         let reasons: Vec<_> = reasons.chain(self.outputs.clone()).collect();
         problem.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
@@ -281,7 +281,8 @@ impl Report<'_> {
     }
 
     fn hardware_fits(&self) -> bool {
-        self.outputs.is_none()
+        self.search_failure.is_none()
+            && self.outputs.is_none()
             && self.comparisons.iter().all(|comparison| comparison.passed)
             && self.not_compared().is_empty()
     }
@@ -296,10 +297,10 @@ impl Report<'_> {
         let mut reasons: Vec<_> = timing.iter().map(ToString::to_string).collect();
         reasons.extend(self.outputs.clone());
         reasons.extend(self.resources.shortages());
-        if let Some(failure) = &self.not_found {
-            // It is also the reason why nothing else is known about the hardware.
+        if let Some(failure) = &self.search_failure {
             reasons.push(failure.to_string());
-        } else {
+        }
+        if self.search_failure.is_none() || !self.comparisons.is_empty() {
             reasons.extend(self.misfits());
         }
         reasons.extend(self.output.problem.clone());
@@ -457,12 +458,13 @@ impl Report<'_> {
             String::new(),
             format!(
                 "  Hardware checks: {}",
-                match self.not_found {
-                    Some(_) => verdict(false, "not possible"),
-                    None => passed(
+                if self.search_failure.is_some() && self.comparisons.is_empty() {
+                    verdict(false, "not possible")
+                } else {
+                    passed(
                         self.comparisons.iter().filter(|item| item.passed).count(),
-                        self.comparisons.len() + self.not_compared().len()
-                    ),
+                        self.comparisons.len() + self.not_compared().len(),
+                    )
                 }
             ),
             format!(
@@ -683,7 +685,7 @@ mod tests {
                 })
                 .collect(),
             broken_timing: None,
-            not_found: None,
+            search_failure: None,
             outputs: None,
             output: Output {
                 will_create: false,
