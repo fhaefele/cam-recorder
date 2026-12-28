@@ -237,6 +237,54 @@ impl LoggedSettings {
         self.implicit_restarts
     }
 
+    /// A long interval alone can be a delayed transfer. Require the recorder's
+    /// judgement and the corresponding observations for the known cameras and
+    /// period. Older logs have the observations only.
+    pub(crate) fn corroborated_skips<'a>(
+        &self,
+        revision: u64,
+        evidence: &'a FaultEvidence,
+    ) -> &'a [String] {
+        let FaultEvidence::FrameTriggerCorrespondence(fault) = evidence else {
+            return &[];
+        };
+        let skips = &fault.corroborated_skips;
+        let intervals = &fault.frame_intervals_ns;
+        let period = i128::from(fault.frame_period_ns);
+        if skips.is_empty()
+            || skips.len() >= intervals.len()
+            || intervals.len() > 4
+            || self.rate(revision).is_none()
+            || period == 0
+            || !self.has_the_period(revision, fault.frame_period_ns)
+            || self
+                .cameras()
+                .is_none_or(|names| !names.iter().eq(intervals.keys()))
+            || fault.frame_ids.len() != intervals.len()
+            || fault.frame_timestamps_ns.len() != intervals.len()
+        {
+            return &[];
+        }
+        let complete = intervals.iter().all(|(name, &interval)| {
+            interval > 0
+                && matches!(fault.frame_ids.get(name), Some(Some(id)) if *id > 0)
+                && fault
+                    .frame_timestamps_ns
+                    .get(name)
+                    .is_some_and(|time| time.0 > interval as u64)
+        });
+        let long = |ns: i64| 2 * i128::from(ns) >= 3 * period;
+        let reference = intervals.values().any(|&ns| !long(ns));
+        let consistent = skips.iter().enumerate().all(|(i, camera)| {
+            !skips[..i].contains(camera) && intervals.get(camera).is_some_and(|&ns| long(ns))
+        });
+        if complete && reference && consistent {
+            skips
+        } else {
+            &[]
+        }
+    }
+
     /// The first camera of a line that is not one of the session.
     pub(crate) fn stranger<'a>(&self, fields: &'a Map<String, Value>) -> Option<&'a str> {
         let known = self.cameras.as_ref()?;
@@ -331,7 +379,7 @@ fn cameras_of<'a>(fields: &'a Map<String, Value>, names: &mut Vec<&'a str>) {
         match (&**key, value) {
             ("resolved_configuration" | "requested_configuration", _) => {}
             ("camera_id", Value::String(name)) => names.push(name),
-            ("expected" | "observed", Value::Array(all)) => {
+            ("expected" | "observed" | "corroborated_skips", Value::Array(all)) => {
                 names.extend(all.iter().filter_map(Value::as_str));
             }
             (key, Value::Object(cameras)) if BY_CAMERA.contains(&key) => {

@@ -468,8 +468,11 @@ impl History {
                 let what = format!("gives another increment of {counter} than its values show");
                 self.contradicts(at.line, &what, problems);
             }
-            let is_new = self.faults.observe(at, record, fault, place);
-            let described = Described::of(&fault.evidence);
+            let skips = self
+                .settings
+                .corroborated_skips(record.configuration_revision, &fault.evidence);
+            let is_new = self.faults.observe(at, record, fault, place, skips);
+            let described = Described::of(&fault.evidence, skips);
             self.faults.blame(record, place, &described.cameras);
             let is_repeated = !is_new && place != Place::Here;
             if !is_repeated {

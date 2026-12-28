@@ -1,7 +1,7 @@
 //! Random runs with random damage, compared with a model that knows what was
 //! done to them. The model never looks at the log or at the files.
 
-use crate::{doubts::correspondence, run::*};
+use crate::{doubts::corroborated, run::*};
 use cam_recorder_run_report::{FileRole, Outcome, RequestState, RunReport};
 use proptest::{prelude::*, sample::select};
 use serde_json::json;
@@ -254,7 +254,11 @@ proptest! {
                     }
                     Fault::Located => {
                         located += 1;
-                        run.event("integrity-fault", correspondence(10 + number));
+                        // Only the first group can be corroborated before the restart.
+                        if located > 1 {
+                            unexplained.entry(run.acquisition).or_default().push(run.events.len());
+                        }
+                        run.event("integrity-fault", corroborated(10 + number));
                     }
                 }
             }
