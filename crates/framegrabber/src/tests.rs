@@ -545,6 +545,8 @@ fn set_up_cameras(fake: &Fake, channels: &[u32]) {
         let base = f64::from(channel) * 250.0;
         fake.put(channel, p::SENSOR_WIDTH, 2448);
         fake.put(channel, p::SENSOR_HEIGHT, 2048);
+        fake.put(channel, p::WIDTH_MAX, 2448);
+        fake.put(channel, p::HEIGHT_MAX, 2048);
         // The limits that a region of 1024 x 768 leaves.
         fake.put(channel, p::OFFSET_X, 16);
         fake.put(channel, p::OFFSET_Y, 32);
@@ -648,6 +650,13 @@ fn a_search_leaves_time_for_the_other_three_cameras() {
 #[test]
 fn a_search_reads_all_cameras_and_changes_none() {
     let fake = installed();
+    // Another program left 2 by 2 binning on. The region starts at (16, 32).
+    fake.put(2, p::WIDTH_MAX, 1224);
+    fake.put(2, p::HEIGHT_MAX, 1024);
+    fake.put_range(2, p::OFFSET_X, (0, 200, Some(4)));
+    fake.put_range(2, p::OFFSET_Y, (0, 256, Some(2)));
+    fake.put_range(2, p::WIDTH, (8, 1208, Some(4)));
+    fake.put_range(2, p::HEIGHT, (6, 992, Some(2)));
     let discovery = Driver::new(fake.clone()).discover();
     assert!(discovery.released.unwrap().outputs_are_safe());
     assert!(fake.is_given_back());
@@ -698,11 +707,14 @@ fn a_search_reads_all_cameras_and_changes_none() {
         (range.lowest, range.highest, range.step)
     };
     let ranges = &state.ranges;
-    // The whole sensor, and not what the current region leaves.
-    assert_eq!(shown(&ranges.offset_x), (0.0, 2447.0, Some(4.0)));
-    assert_eq!(shown(&ranges.offset_y), (0.0, 2047.0, Some(2.0)));
-    assert_eq!(shown(&ranges.width), (8.0, 2448.0, Some(4.0)));
-    assert_eq!(shown(&ranges.height), (6.0, 2048.0, Some(2.0)));
+    // Changing the region can use the entire binned image.
+    assert_eq!(shown(&ranges.offset_x), (0.0, 1223.0, Some(4.0)));
+    assert_eq!(shown(&ranges.offset_y), (0.0, 1023.0, Some(2.0)));
+    assert_eq!(shown(&ranges.width), (8.0, 1224.0, Some(4.0)));
+    assert_eq!(shown(&ranges.height), (6.0, 1024.0, Some(2.0)));
+    let unbinned = &inventory.cameras[1].state.as_ref().unwrap().ranges;
+    assert_eq!(shown(&unbinned.width), (8.0, 2448.0, Some(4.0)));
+    assert_eq!(shown(&unbinned.height), (6.0, 2048.0, Some(2.0)));
     for (range, lowest) in [
         (&ranges.exposure_time_us, 500.0),
         (&ranges.gain_db, 510.0),
@@ -724,6 +736,27 @@ fn a_search_reads_all_cameras_and_changes_none() {
         pulse_width_us: Ok(551.0),
     };
     assert_eq!(state.trigger, expected);
+}
+
+#[test]
+fn a_search_rejects_an_impossible_maximum_without_losing_the_other_axis() {
+    // The current region needs at least 32 + 768 rows including the offset.
+    for height in [i64::MIN, 0, 799, i64::MAX] {
+        let fake = installed();
+        fake.put(2, p::HEIGHT_MAX, height);
+        let discovery = Driver::new(fake.clone()).discover();
+        assert!(discovery.released.unwrap().outputs_are_safe());
+        assert!(fake.is_given_back());
+        let inventory = discovery.found.unwrap();
+        let state = inventory.cameras[0].state.as_ref().unwrap();
+        assert_eq!(state.settings.height, Ok(768));
+        assert_eq!(state.settings.offset_y, Ok(32));
+        assert!(state.ranges.width.is_ok() && state.ranges.offset_x.is_ok());
+        for range in [&state.ranges.height, &state.ranges.offset_y] {
+            let error = range.as_ref().unwrap_err().to_string();
+            assert!(error.contains("HeightMax"), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -928,9 +961,13 @@ fn a_fact_that_cannot_be_read_hides_no_other() {
     );
 
     let fake = installed();
-    fake.state().unreadable = vec![(2, p::SENSOR_WIDTH.name())];
+    fake.state().unreadable = vec![(2, p::WIDTH_MAX.name())];
     let state = look(fake);
-    assert!(state.ranges.offset_x.is_err() && state.ranges.width.is_err());
+    for range in [&state.ranges.width, &state.ranges.offset_x] {
+        let error = range.as_ref().unwrap_err().to_string();
+        assert!(error.contains("WidthMax"), "{error}");
+    }
+    assert_eq!(state.ranges.offset_y, good.ranges.offset_y);
     assert_eq!(state.ranges.height, good.ranges.height);
     assert_eq!(state.settings, good.settings);
 
