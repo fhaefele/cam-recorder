@@ -941,6 +941,47 @@ mod tests {
     }
 
     #[test]
+    fn stopping_requires_low_but_can_precede_writer_completion() {
+        let mut session = trial("keyboard", true);
+        let stopped = session.place("acquisition-stopped");
+        session.events[stopped]["outstanding_segments"] = json!(1);
+        for event in ["shutdown-requested", "lifecycle", "acquisition-stopped"] {
+            let at = session.place(event);
+            session.events[at]["monotonic_ns"] = json!(REFUSAL + 1);
+            session.move_before(event, "frame-loss");
+        }
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+
+        // The last low report must already be in the log at camera closure,
+        // even if both events are stamped on the same clock tick.
+        let stopped = session.place("acquisition-stopped");
+        session.events[stopped]["monotonic_ns"] = json!(LOW_DONE);
+        session.move_before("acquisition-stopped", "acknowledgement");
+        fails(&session);
+    }
+
+    #[test]
+    fn shutdown_and_acquisition_stop_cannot_predate_prior_evidence() {
+        for (event, time) in [
+            ("shutdown-complete", COMMIT + 1),
+            ("shutdown-complete", STORED - 1),
+            ("shutdown-complete", STORED + 999_999),
+            ("acquisition-stopped", LOW_DONE - 1),
+            ("shutdown-requested", STORED - 1),
+            ("publication-monitor", STORED),
+        ] {
+            let mut session = trial("keyboard", true);
+            let at = session.place(event);
+            session.events[at]["monotonic_ns"] = json!(time);
+            assert_eq!(
+                audit(session.log().as_bytes(), &mut Matrix::default()),
+                Err("session event time went backwards"),
+                "{event} at {time}"
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_or_contradictory_evidence_fails() {
         fails(&trial("keyboard", false));
         let mut missing = trial("keyboard", true);
