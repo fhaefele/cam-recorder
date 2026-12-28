@@ -394,9 +394,8 @@ impl Supervisor {
         let deadline = Instant::now() + self.limits.hello;
         let started = Child::start_until(&self.program, role, &self.device, None, deadline);
         let (mut child, socket) = started.map_err(|(error, stuck)| {
-            if stuck.is_some() {
-                self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
-                self.stuck = stuck;
+            if let Some(stuck) = stuck {
+                self.remember_stuck(stuck);
             }
             StartError::Program(error)
         })?;
@@ -450,12 +449,7 @@ impl Supervisor {
         self.wait_for_clean_up();
         if let Some(mut stuck) = self.stuck.take() {
             if !stuck.ended() {
-                // What a cleanup could not do says more than that it still runs.
-                let end = self.last_clean_up.take();
-                let end = end.filter(|end| !end.outputs_are_safe());
-                self.last_clean_up =
-                    Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
-                self.stuck = Some(stuck);
+                self.remember_stuck(stuck);
             } else if matches!(stuck, Stuck::Running(_)) {
                 // Only now is the stuck process known to have exited.
                 self.keep_device();
@@ -469,6 +463,18 @@ impl Supervisor {
             }
         }
         self.last_clean_up.as_ref()
+    }
+
+    fn remember_stuck(&mut self, stuck: Stuck) {
+        // An ungreeted process cannot supersede a failed cleanup. A live
+        // process, on the other hand, can invalidate even a safe output report.
+        if self.last_clean_up.as_ref().is_none_or(|end| match &stuck {
+            Stuck::Starting(_) => end.is_complete(),
+            Stuck::Running(_) => end.outputs_are_safe(),
+        }) {
+            self.last_clean_up = Some(CleanUpEnd::failed(stuck.error().to_string()));
+        }
+        self.stuck = Some(stuck);
     }
 
     fn wait_for_clean_up(&mut self) {
