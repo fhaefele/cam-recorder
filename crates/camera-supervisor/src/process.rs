@@ -240,7 +240,8 @@ pub struct End {
     pub events: Vec<Event>,
     /// The pool that the process had, ready for the next one. `None` as well if
     /// the process [still runs](Exit::StillRunning) and can write to it. Leases
-    /// stay valid in any case.
+    /// stay valid in any case. [`CameraProcess::finish_retiring_pool`] can
+    /// already have disposed of an unused pool.
     pub pool: Option<ImagePool>,
     pub output: Output,
 }
@@ -282,6 +283,8 @@ pub struct CameraProcess<'a> {
     opening: Option<Result<Opened, OpenRefusal>>,
     /// From the answer to a start until the answer to its stop.
     is_capturing: bool,
+    /// Only a confirmed stop of this capture permits an early pool return.
+    stopped_cleanly: bool,
     /// The times of the capture that was started last.
     running: CaptureTimes,
     /// The times in a request to start that has no answer yet.
@@ -344,6 +347,7 @@ impl<'a> CameraProcess<'a> {
             survey: None,
             opening: None,
             is_capturing: false,
+            stopped_cleanly: false,
             running: CaptureTimes::default(),
             requested: None,
             stopping: Duration::ZERO,
@@ -462,6 +466,7 @@ impl<'a> CameraProcess<'a> {
             send_all(socket, &take)?;
             pool.send_to(socket)
         });
+        self.stopped_cleanly = false;
         self.pool = Some(pool);
         Ok(())
     }
@@ -503,6 +508,7 @@ impl<'a> CameraProcess<'a> {
         // Before the first message of the capture can arrive.
         let id = self.arrivals.starting();
         self.request(Operation::Start, limit, ToCameras::Start(id, capture))?;
+        self.stopped_cleanly = false;
         self.requested = Some(requested);
         Ok(())
     }
@@ -611,7 +617,31 @@ impl<'a> CameraProcess<'a> {
     /// the board show them, because no [`CaptureEnd`] comes. Whoever needs all images or
     /// their counts calls [`Self::next`] until [`Event::Stopped`] first.
     pub fn finish(mut self) -> End {
-        self.end(true)
+        self.end(true, None)
+    }
+
+    /// Like [`Self::finish`] when no replacement will need the pool. After
+    /// a clean stop, let the kernel reclaim the unused image pages while the
+    /// camera process closes the board. Wait for both before returning.
+    pub fn finish_retiring_pool(mut self) -> End {
+        if !self.stopped_cleanly
+            || self.failure.is_some()
+            || !self.expected.is_idle()
+            || self.pool().is_none_or(|pool| pool.usage().retained != 0)
+        {
+            return self.finish();
+        }
+        thread::scope(|scope| {
+            let (release, returned) = mpsc::channel::<ImagePool>();
+            let worker = thread::Builder::new().name("release images".into());
+            if worker
+                .spawn_scoped(scope, move || drop(returned.recv()))
+                .is_err()
+            {
+                return self.finish();
+            }
+            self.end(true, Some(release))
+        })
     }
 
     /// Interrupt an unanswered open without waiting for its deadline. This ends
@@ -620,7 +650,7 @@ impl<'a> CameraProcess<'a> {
     ///
     /// Call [`Supervisor::settle`] afterwards, even when stopping the recorder.
     pub fn abort(mut self) -> End {
-        self.end(false)
+        self.end(false, None)
     }
 
     fn request(
@@ -853,6 +883,13 @@ impl<'a> CameraProcess<'a> {
             }
             FromCameras::Stopped(_, result) => {
                 self.answered(Operation::Stop, arrived)?;
+                self.stopped_cleanly = self.is_capturing
+                    && result.as_ref().is_ok_and(|end| {
+                        end.triggers_stopped.is_ok()
+                            && end.acquisition_stopped.is_ok()
+                            && end.boundaries.settled()
+                            && end.has_last_counters
+                    });
                 self.is_capturing = false;
                 Event::Stopped(result.map(Box::new))
             }
@@ -974,19 +1011,38 @@ impl<'a> CameraProcess<'a> {
         })
     }
 
-    fn end(&mut self, ask: bool) -> End {
+    fn end(&mut self, ask: bool, release: Option<mpsc::Sender<ImagePool>>) -> End {
         let limits = self.supervisor.limits.clone();
         let mut events = Vec::new();
         self.is_ending = true;
         if ask && self.failure.is_none() {
             self.expected.end(Operation::DeliverGroup, Instant::now());
-            // Nothing of this kind is outstanding, and the message is short.
-            let _ = self.request(Operation::Close, limits.close, ToCameras::Close);
+            if release.is_some() {
+                self.expected
+                    .expect_return_and_close(limits.close, Instant::now());
+                self.write(|socket| {
+                    let mut bytes = encode(ToCameras::ReturnPool).map_err(io::Error::other)?;
+                    bytes.extend(encode(ToCameras::Close).map_err(io::Error::other)?);
+                    Ok(send_all(socket, &bytes)?)
+                });
+            } else {
+                // Nothing of this kind is outstanding, and the message is short.
+                let _ = self.request(Operation::Close, limits.close, ToCameras::Close);
+            }
             // The requests limit the time.
             while self.closed.is_none()
                 && let Ok(Some(arrival)) = self.receive(after(Duration::MAX))
             {
-                events.extend(self.handle(arrival));
+                // Only a trusted answer for the current handover can return
+                // the pool. A failed return leaves it here until process exit.
+                match (self.handle(arrival), &release) {
+                    (Some(Event::PoolReturned(Ok(pool))), Some(worker))
+                        if pool.usage().retained == 0 =>
+                    {
+                        let _ = worker.send(pool);
+                    }
+                    (event, _) => events.extend(event),
+                }
             }
         }
         let Some(mut child) = self.child.take() else {
@@ -1071,7 +1127,7 @@ impl<'a> CameraProcess<'a> {
 impl Drop for CameraProcess<'_> {
     fn drop(&mut self) {
         if self.child.is_some() {
-            mem::drop(self.end(false));
+            mem::drop(self.end(false, None));
         }
     }
 }
