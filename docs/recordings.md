@@ -87,8 +87,10 @@ zero-based image index `P`. Never align cameras by stored row after a loss.
 - `recording/recording_trigger` records request detection, decision and
   boundary commitment separately. The `trigger_timestamp_ns` attribute of
   `recording` is the latest host receipt in the boundary group, the last
-  complete group before commitment. Acknowledgement times describe software
-  commands. The file cannot verify physical output edges.
+  complete group before commitment. Check `acknowledgement_failure` before
+  using the acknowledgement times. When a switch report is missing, the
+  recorder writes zero for both times of that switch. Even a successful
+  command records software timing only. Verify electrical edges separately.
 - The Rust writer uses host monotonic nanoseconds for image `timestamp_ns`
   and trigger times. Check `clock_source` in older files. In `observations`,
   `received_timestamp_ns` is `-1` when missing and `timestamp_ns` can then
@@ -97,9 +99,10 @@ zero-based image index `P`. Never align cameras by stored row after a loss.
   clock measures physical exposure time or gives a UTC date.
 - Read `frame_id` with its `source`. The current writer records SDK DMA
   numbers. They can stay consecutive across a missed pulse. Scope comparisons
-  to one camera and acquisition. Use `capture_acquisition_index` and
-  `configuration_revision` from the request even if writing finished after
-  a restart.
+  to one camera and acquisition. Match the file's `event_id` to an entry
+  in `requests` in the session report. Use that entry's
+  `capture_acquisition_index` and `configuration_revision` even if writing
+  finished after a restart.
 - `timing` summarizes cadence and gaps. In the Rust writer, `accounting`
   derives `expected_input_pulses` and `generated_camera_triggers` from
   observations. These fields provide no independent pulse count.

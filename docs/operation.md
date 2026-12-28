@@ -91,7 +91,8 @@ Look under `recording.directory`. A relative path starts at the session file's
 directory. The run directory holds `runtime.jsonl`, `effective-session.toml`
 and the recording files. A routine stop can remove an unused run directory.
 
-Compare the **accepted** and **saved valid** counts in the summary. Keep
-`.incomplete.h5` files. Run `cam-recorder inspect` with the run directory or
-a recording path. A complete file can still contain an invalid recording.
-See [recordings](recordings.md) for how to interpret the report.
+After shutdown, compare the **accepted** and **saved valid** counts in the
+summary. Keep `.incomplete.h5` files. Run `cam-recorder inspect` on the
+run directory and check each request's state. A later fault in the session
+log can cast doubt on an apparently valid file. Inspect individual files
+for details. See [recordings](recordings.md) for how to interpret both reports.
