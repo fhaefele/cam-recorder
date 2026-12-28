@@ -210,9 +210,26 @@ function counts({accepted, saved_valid, saved_invalid, incomplete, publication_f
 
 // ---- Start ----
 
+// The sidebar is optional. A failed Settings load must leave Live usable.
+let settings = null;
+const updateSettings = () => settings?.update(connectionState() === 'connected' ? connection.session : null);
+const linked = location.hash === '#settings';
 const showPanel = setUpView(stage, {
-  adjustments: $('display'), focus: $('show-focus'), warnings: $('show-warnings'),
-}, () => focus.render());
+  adjustments: $('display'), focus: $('show-focus'),
+  settings: $('show-settings'), warnings: $('show-warnings'),
+}, name => {
+  focus.render();
+  if (name !== 'settings' && location.hash === '#settings') {
+    const url = new URL(location.href);
+    url.hash = '';
+    history.replaceState(history.state, '', url);
+  }
+  updateSettings();
+});
+if (linked) showPanel('settings');
+addEventListener('hashchange', () => {
+  if (location.hash === '#settings') showPanel('settings');
+});
 addEventListener('keydown', event => {
   if (event.key === 'Escape') showPanel(null);
 });
@@ -221,3 +238,12 @@ document.addEventListener('visibilitychange', showState);
 setInterval(showState, 200);
 connection.run();
 $('startup').remove();
+
+import('./settings.js').then(({SettingsPanel}) => {
+  settings = new SettingsPanel(stage);
+  document.addEventListener('visibilitychange', updateSettings);
+  setInterval(updateSettings, 200);
+  updateSettings();
+}).catch(() => {
+  $('settings-link').textContent = 'Settings could not be loaded. Reload the page.';
+});

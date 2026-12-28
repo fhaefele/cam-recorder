@@ -370,10 +370,10 @@ fn display_settings_of_one_page_appear_on_the_other() {
     first.wait_for(&field("edges", "checked"));
     assert_eq!(first.run(&field("hdrEnabled", "checked")), true);
     // The images change, and those of the other camera do not.
-    let brightest = "Math.max(...document.querySelectorAll('canvas')[INDEX + 1].getContext('2d')
+    let brightest = "Math.max(...document.querySelector('#stage .card[aria-label=CAMERA] canvas').getContext('2d')
                        .getImageData(0, 0, 64, 64).data.filter((_, index) => index % 4 === 0))";
-    first.wait_for(&format!("{} > 50", brightest.replace("INDEX", "1")));
-    assert_eq!(first.run(&brightest.replace("INDEX", "0")), 7);
+    first.wait_for(&format!("{} > 50", brightest.replace("CAMERA", "camera2")));
+    assert_eq!(first.run(&brightest.replace("CAMERA", "camera1")), 7);
     assert_eq!(recorder.state()["display"]["camera1"], Value::Null);
 
     second.click("#reset-display");

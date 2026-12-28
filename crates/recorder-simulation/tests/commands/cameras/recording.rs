@@ -10,6 +10,34 @@ use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
 use cam_recorder_recording::{CompletionState, Recording, Samples};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fs::{fcntl_getfl, fcntl_setfl},
+    io::Errno,
+};
+
+/// Reap the simulated recorder even if the terminal handshake or a browser
+/// assertion fails. Only hand it off to the caller for a normal shutdown.
+struct Recorder(Option<Child>);
+
+impl Recorder {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn into_child(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 impl Rig {
     fn recording() -> Self {
@@ -550,31 +578,98 @@ fn press(screen: &mut File) {
     screen.write_all(b"\x1b[114;5u\x1b[114;1:3u").unwrap();
 }
 
-impl Rig {
-    fn armed_keyboard(&self, stall: Option<&str>) -> (File, File, Child, String) {
-        let (mut screen, terminal) = terminal::terminal(80);
-        let before = format!("{:?}", tcgetattr(&terminal).unwrap());
-        let command = self.keyboard(&terminal);
-        let child = match stall {
-            Some(what) => self.with_stall(command, what),
-            None => self.spawn(command),
-        };
+impl Recorder {
+    fn answer_keyboard_queries(&mut self, screen: &mut File) -> io::Result<()> {
+        // We keep the program side open to check its settings after exit, so
+        // the screen cannot tell us when the recorder has gone away.
+        let flags = fcntl_getfl(&*screen)?;
+        fcntl_setfl(&*screen, flags | OFlags::NONBLOCK)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let interval = Duration::from_millis(20).try_into().unwrap();
         // The parent terminal already requested the extended keyboard protocol.
         let mut shown = b"\x1b[=7u".to_vec();
         let mut buffer = [0; 4096];
-        for _ in 0..2 {
+        for query in 1..=2 {
             loop {
-                let read = screen.read(&mut buffer).unwrap();
-                assert_ne!(read, 0);
-                shown.extend(&buffer[..read]);
-                if terminal::answer(&mut screen, &shown) {
+                if let Some(status) = self.child().try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "recorder exited before keyboard query {query} ({status})"
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for keyboard query {query}"),
+                    ));
+                }
+                let mut waiting = [PollFd::new(screen, PollFlags::IN)];
+                match poll(&mut waiting, Some(&interval)) {
+                    Ok(0) | Err(Errno::INTR) => continue,
+                    result => result?,
+                };
+                match rustix::io::read(&*screen, &mut buffer) {
+                    Err(Errno::AGAIN | Errno::INTR) => continue,
+                    Ok(0) => return Err(io::Error::other("terminal closed during keyboard setup")),
+                    result => shown.extend(&buffer[..result?]),
+                }
+                if shown.len() > 64 * 1024 {
+                    return Err(io::Error::other("unexpected output during keyboard setup"));
+                }
+                if terminal::answer(screen, &shown) {
                     break;
                 }
             }
         }
+        fcntl_setfl(screen, flags)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn keyboard_setup_detects_a_silent_recorder_exit() {
+    let (mut screen, terminal) = terminal::terminal(80);
+    let child = Command::new("false")
+        .stdin(terminal.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let mut recorder = Recorder(Some(child));
+    let error = recorder.answer_keyboard_queries(&mut screen).unwrap_err();
+    assert!(
+        error.to_string().contains("exited before keyboard query 1"),
+        "{error}"
+    );
+    assert_eq!(
+        recorder.child().try_wait().unwrap().unwrap().code(),
+        Some(1)
+    );
+}
+
+impl Rig {
+    fn armed_keyboard(&self, stall: Option<&str>) -> (File, File, Child, String) {
+        let (screen, terminal, recorder, before) = self.guarded_keyboard(stall);
+        (screen, terminal, recorder.into_child(), before)
+    }
+
+    fn guarded_keyboard(&self, stall: Option<&str>) -> (File, File, Recorder, String) {
+        let (mut screen, terminal) = terminal::terminal(80);
+        let before = format!("{:?}", tcgetattr(&terminal).unwrap());
+        let command = self.keyboard(&terminal);
+        let mut recorder = Recorder(Some(match stall {
+            Some(what) => self.with_stall(command, what),
+            None => self.spawn(command),
+        }));
+        recorder
+            .answer_keyboard_queries(&mut screen)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{error}\n{}\n{}",
+                    self.output("stderr"),
+                    self.output("stdout")
+                )
+            });
         wait_for(&self.session, "trigger-eligibility");
         assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
-        (screen, terminal, child, before)
+        (screen, terminal, recorder, before)
     }
 }
 

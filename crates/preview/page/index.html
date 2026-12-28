@@ -7,6 +7,7 @@
 <link rel="icon" href="/live/icon.svg">
 <link rel="stylesheet" href="/shared/style.css">
 <link rel="stylesheet" href="/live/live.css">
+<link rel="stylesheet" href="/live/settings.css">
 <script src="/shared/startup.js"></script>
 <script type="module" src="/live/main.js"></script>
 </head>
@@ -37,6 +38,9 @@
   <button class="action" id="show-focus" aria-label="Focus assist" aria-controls="focus">
     <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><circle cx="12" cy="12" r="4"/></svg>
     Focus</button>
+  <button class="action" id="show-settings" aria-label="Settings" aria-controls="settings" hidden>
+    <svg viewBox="0 0 24 24"><path d="M4 5h4m4 0h8M4 12h10m4 0h2M4 19h2m4 0h10"/><circle cx="10" cy="5" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="19" r="2"/></svg>
+    Settings</button>
   <hr>
   <span class="spring"></span>
   <button class="action" id="show-warnings" aria-label="Warnings" aria-controls="warnings">
@@ -123,6 +127,73 @@
     <p class="note">Drag the box to move it or a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
     <p class="note">Only the central 512 × 512 pixels of a larger region contribute. Moving or resizing the box resets the peak.</p>
   </section>
+</aside>
+
+<aside id="settings" class="panel" aria-label="Settings" hidden>
+  <header><h2>Settings</h2><button class="close" aria-label="Close settings">✕</button></header>
+  <p id="settings-link" role="alert">Waiting for the recorder…</p>
+  <div id="settings-content" hidden>
+    <section>
+      <div id="settings-state" role="status">
+        <h3 id="phase"></h3>
+        <p id="verification"></p>
+        <p id="pending-changes"></p>
+        <p id="controller"></p>
+      </div>
+      <div class="row">
+        <button id="claim">Take control</button>
+        <button id="take-over">Take over</button>
+        <button id="release">Release control</button>
+        <button id="unlock">Unlock settings</button>
+      </div>
+      <p class="note">Unlocking pauses new recordings. Closing this panel or releasing control leaves settings and recording unchanged.</p>
+      <p id="operation" role="status"></p>
+      <p id="command-error" role="alert"></p>
+      <button id="retry" hidden>Retry identical request</button>
+    </section>
+    <section>
+      <h3>Recording</h3>
+      <div id="common-fields"></div>
+    </section>
+    <section>
+      <label class="camera-choice">Camera <select id="settings-camera"></select></label>
+      <div id="camera-fields"></div>
+      <h3>Readout region</h3>
+      <canvas id="region" width="560" height="360" role="img" aria-label="Sensor and selected readout region" hidden></canvas>
+      <p class="note" id="region-hint"></p>
+      <div id="region-fields"></div>
+      <p class="note">Copy sends a staged value to every camera. Reset uses the last value read from the session file.</p>
+    </section>
+    <section>
+      <h3>Draft</h3>
+      <p id="local-changes" role="status"></p>
+      <div class="row">
+        <button id="stage-edits">Stage edits</button>
+        <button id="undo-edits">Undo local edits</button>
+      </div>
+      <ul id="field-errors" role="alert"></ul>
+      <div id="suggestions"></div>
+      <p class="note">Staging changes the draft only. Apply tests the draft on the cameras. Lock waits for fresh images before recording can resume.</p>
+      <div class="row">
+        <button id="discard">Discard draft</button>
+        <button id="apply">Apply</button>
+        <button id="lock">Lock</button>
+      </div>
+      <p id="last-apply"></p>
+      <ul id="rounded"></ul>
+    </section>
+    <section>
+      <h3>Session file</h3>
+      <p id="file-state"></p>
+      <p class="note">Save writes applied settings. Reload reads the file into the draft. Export downloads the applied settings.</p>
+      <div class="row">
+        <button id="save">Save</button>
+        <button id="reload">Reload</button>
+        <button id="export">Export</button>
+        <p id="export-error" role="alert"></p>
+      </div>
+    </section>
+  </div>
 </aside>
 
 <aside id="warnings" class="panel" aria-label="Warnings" hidden>

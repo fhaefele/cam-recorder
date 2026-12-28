@@ -57,6 +57,7 @@ export class LiveStage extends Stage {
       }
       card.times = [];
       card.taken = card.step = card.focus = null;
+      card.showsWholeImage = false;
       card.isMissing = false;
       card.showAge(card.target, card.reason, null);
     }
@@ -77,6 +78,7 @@ class LiveCard extends Card {
     this.isMissing = false;
     /** Of the image on the screen, every so many pixels. */
     this.step = null;
+    this.showsWholeImage = false;
     this.nativeSince = null;
     this.say('Waiting for images');
   }
@@ -100,7 +102,8 @@ class LiveCard extends Card {
   prepareImage(image) {
     const {taken, bitmap, region, step} = image;
     const {width, height} = this.camera;
-    const show = this.prepare(bitmap, this.isPart(image) ? {x: region.x, y: region.y, width, height} : {});
+    const partial = this.isPart(image);
+    const show = this.prepare(bitmap, partial ? {x: region.x, y: region.y, width, height} : {});
     return () => {
       // A suspended tab can get a new image before its next age check.
       if (this.taken !== null && performance.now() - this.taken > STALE_MS) this.times.length = 0;
@@ -109,6 +112,7 @@ class LiveCard extends Card {
       // First, because the line takes room from the view.
       const live = this.showAge(this.target, this.reason, null);
       show();
+      this.showsWholeImage = !partial;
       if (live) this.count();
     };
   }

@@ -2,6 +2,9 @@
 //! pipes, files and terminals.
 
 mod cameras;
+#[path = "../../../playback/tests/player/chromium.rs"]
+#[allow(dead_code, reason = "the tests of the Player use the rest")]
+mod chromium;
 mod record;
 mod reports;
 mod terminal;
@@ -229,6 +232,7 @@ fn end_of(mut child: Child) -> ExitStatus {
         }
         if started.elapsed() > Duration::from_secs(30) {
             child.kill().unwrap();
+            child.wait().unwrap();
             panic!("it hangs");
         }
         thread::sleep(Duration::from_millis(2));
