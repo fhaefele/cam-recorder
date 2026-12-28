@@ -96,3 +96,36 @@ impl Slots {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use cam_recorder_images::{ImagePool, ImageShape, SlotLayout};
+    use cam_recorder_model::{CameraName, PixelFormat, ReadoutRegion};
+
+    use super::*;
+
+    #[test]
+    fn reusing_a_handover_number_does_not_revive_a_queued_request() {
+        let region = ReadoutRegion::new(0, 0, 40, 20).unwrap();
+        let shape = ImageShape::new(region, PixelFormat::Mono8).unwrap();
+        let layout = SlotLayout::new(&[(CameraName::ALL[0], shape)].into()).unwrap();
+        let pool = ImagePool::allocate(layout, 2.try_into().unwrap(), 1 << 20).unwrap();
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let slots = Slots::default();
+        let hand_over = || {
+            pool.send_to(&sender).unwrap();
+            slots.set(1, CameraPool::receive_from(&receiver).unwrap());
+            slots.handover().unwrap()
+        };
+        let old = hand_over();
+        assert!(slots.give_back(&old));
+        assert!(old.pool.upgrade().is_none());
+        let next = hand_over();
+        assert!(slots.current(&old).is_none());
+        assert!(!slots.give_back(&old));
+        assert!(slots.current(&next).is_some());
+        assert!(slots.give_back(&next));
+    }
+}
