@@ -393,6 +393,39 @@ fn a_failed_start_with_a_failed_stop_forbids_another_start_and_survives_close() 
     }
 }
 
+#[test]
+fn closing_an_active_capture_leaves_the_link_quiet_for_the_next_process() {
+    let bench = Bench::new();
+    let mut recorder = with_faults(&bench, []);
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    let before_close = Instant::now();
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    let report = closed(&messages);
+    assert!(report.outputs_are_safe() && report.released.is_ok());
+    assert!(before_close.elapsed() >= QuietBoundaries::LATEST_IMAGE);
+    assert!(bench.board().is_safe());
+    assert_eq!(recorder.reason(), Some(ExitReason::Finished));
+}
+
+/// A new process can take over as soon as Close has succeeded. It has
+/// no access to the transfer deadline of the failed capture.
+#[test]
+fn close_after_a_failed_start_protects_the_next_process() {
+    let bench = Bench::new();
+    let started = fail(Step::StartTriggers, "no readback").after_effect();
+    let mut recorder = with_faults(&bench, [started]);
+    let before_start = Instant::now();
+    let _pool = recorder.default_capture(&request(2));
+    assert_eq!(start_error(&mut recorder), "no readback");
+    let board = bench.board();
+    assert!(board.log.contains(&"pulses on".to_owned()));
+    assert!(!board.pulses_running);
+    close(recorder);
+    assert!(before_start.elapsed() >= QuietBoundaries::LATEST_IMAGE);
+}
+
 /// The first image fails before the call that starts the pulses has returned.
 #[test]
 fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {
