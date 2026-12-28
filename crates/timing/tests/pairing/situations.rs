@@ -1793,6 +1793,48 @@ fn a_group_passed_on_after_counter_loss_can_refute_earlier_proofs() {
     }
 }
 
+/// Group 29's pulse was shown by 145.2 ms. Neither the groups already passed on at
+/// the reading nor group 29 itself put the reading that late on the transfer clock.
+/// A queued group before it or the prompt receipt of the next group does.
+#[test]
+fn a_queued_group_can_place_an_earlier_reading_after_a_missing_pulse() {
+    for (before, reading_ms, reveals) in [(27, 146, 29), (25, 147, 30)] {
+        let mut rig = Rig::at(200.0, vec![Camera::steady(32); 2]);
+        rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+        rig.host.latencies_ns = vec![0; 32];
+        if reveals == 29 {
+            rig.host.latencies_ns[29] = 20 * MS;
+        } else {
+            rig.host.latencies_ns[25..=29].fill(2 * MS);
+        }
+        let groups = rig.groups();
+        for lose_counter in [false, true] {
+            let mut run = rig.begin();
+            for group in &groups[..before] {
+                run.observe(group).unwrap();
+            }
+            run.read(&Reading::at(reading_ms * MS), 29);
+            if lose_counter {
+                for ms in [reading_ms + 1, reading_ms + 2] {
+                    run.try_to_read(&Reading::at(ms * MS), 1000).unwrap_err();
+                }
+            }
+            assert_eq!(run.is_counter_lost(), lose_counter);
+            for group in &groups[before..reveals] {
+                run.observe(group).unwrap();
+            }
+            assert_eq!(judge(START..before, &run), SegmentProof::Proven);
+            run.observe(&groups[reveals]).unwrap();
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 29,
+                pulses: 29,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+            assert_eq!(judge(START..before, &run), SegmentProof::Refuted);
+        }
+    }
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
