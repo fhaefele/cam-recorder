@@ -353,6 +353,58 @@ fn a_request_is_refused_if_nobody_knows_its_boundary() {
     assert_eq!(done.outcome.problem, None);
 }
 
+/// The camera process found the boundary and received the next group
+/// while the session was still waiting for the boundary message.
+#[test]
+fn counter_coverage_includes_a_single_post_frame_received_before_commitment() {
+    let story = Story {
+        requests_ms: vec![410],
+        post: 1,
+        report_every_us: 240_000,
+        troubles: vec![
+            Trouble::SlowMessages { ms: 6 },
+            Trouble::BoardLoss { camera: 1, ms: 600 },
+        ],
+        auto_recovery: false,
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    let (decided, committed) = done
+        .events
+        .iter()
+        .find_map(|event| {
+            let EventBody::Request(request) = &event.body else {
+                return None;
+            };
+            let Decision::Accepted {
+                boundary_committed_ns,
+                ..
+            } = &request.decision
+            else {
+                return None;
+            };
+            Some((request.decision_timestamp_ns, *boundary_committed_ns))
+        })
+        .unwrap();
+    let received = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::CaptureComplete(capture) => capture.last_received_ns,
+            _ => None,
+        })
+        .unwrap();
+    assert!(decided < received && received < committed, "{}", done.log());
+    assert_eq!(
+        done.report.count(RequestState::Valid),
+        1,
+        "{}",
+        done.report.text()
+    );
+    check(&story, &done);
+}
+
 /// A report at 480 ms covers the last image. The acknowledgement or the
 /// comparison with the pulse counter delays handover past that report.
 #[test]
