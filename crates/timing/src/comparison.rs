@@ -43,9 +43,11 @@ const MOST_WAITING: usize = 1024;
 pub(crate) struct RunningComparison {
     rate: FrameRate,
     cameras: Vec<Camera>,
-    /// The groups since the last reading that was confirmed, and always the last one. Only those
-    /// with a frame that says something about its pulse.
+    /// Groups since the last confirmed reading, those still needed by a rising
+    /// count, and always the last one. Only frames that say something about a pulse.
     groups: VecDeque<Transfers>,
+    /// A retired transfer may still place a later reading on the shared clock.
+    retired: Option<GroupTimes>,
     readings: EarlierReadings,
     next_pulse: Option<NextPulse>,
     /// From the last reading, until a later one shows that the pulses went on.
@@ -114,6 +116,20 @@ impl GroupTimes {
     /// The earliest time on the clock of the transfers.
     fn at_least_ns(&self, time: HostNanos) -> i128 {
         self.ended_ns + at_least(signed_ns(time, self.received))
+    }
+
+    /// For readings after receipt, every transfer advances the lower bound by
+    /// 7/8 of the elapsed host time. Keep the highest bound before rounding.
+    /// Always evaluate the signed interval in `at_least_ns`, even if a reading
+    /// began before this receipt.
+    fn keep_for_later(self, retired: &mut Option<Self>) {
+        let offset = |times: Self| {
+            let tolerance = HOST_CLOCK_TOLERANCE;
+            tolerance * times.ended_ns - (tolerance - 1) * i128::from(times.received.0)
+        };
+        if self.received.0 != u64::MAX && retired.is_none_or(|old| offset(self) > offset(old)) {
+            *retired = Some(self);
+        }
     }
 
     fn received_since(&self, time: HostNanos) -> bool {
@@ -337,6 +353,7 @@ impl RunningComparison {
                 })
                 .collect(),
             groups: VecDeque::new(),
+            retired: None,
             readings: EarlierReadings::default(),
             next_pulse: None,
             unconfirmed: None,
@@ -412,11 +429,13 @@ impl RunningComparison {
             return;
         }
         self.groups.push_back(Transfers { times, ended_ns });
-        if self.groups.len() > MOST_WAITING {
-            let left_out = self.groups.pop_front().map(|left_out| left_out.times.group);
+        if self.groups.len() > MOST_WAITING
+            && let Some(left_out) = self.groups.pop_front()
+        {
+            left_out.times.keep_for_later(&mut self.retired);
             // A reading counts only if all groups after it are compared with it.
             self.unconfirmed
-                .take_if(|reading| left_out > Some(reading.after_group));
+                .take_if(|reading| left_out.times.group > reading.after_group);
         }
         // If a frame came too early, that says more than the count.
         self.compare(self.groups.len() - 1);
@@ -437,7 +456,9 @@ impl RunningComparison {
         let times = self
             .groups
             .iter()
-            .map(|group| group.times.at_least_ns(began));
+            .map(|group| group.times)
+            .chain(self.retired)
+            .map(|times| times.at_least_ns(began));
         let reading = EarlierReading {
             pulses,
             began,
@@ -477,8 +498,20 @@ impl RunningComparison {
                     None => last,
                 });
                 self.compare(0);
-                let is_done = |group: &mut Transfers| group.times.group < last.after_group;
-                while self.groups.pop_front_if(is_done).is_some() {}
+                // A repeat needs only the earliest missing pulse, already
+                // kept with the reading. A rise can count that pulse but
+                // still miss any later one. Keep those groups for it.
+                // Only receipts before this reading can already be ranked
+                // together at 7/8. Keep overlapping ones until the lower
+                // time bound catches up. Unknown receipts never set a bound.
+                let is_done = |group: &mut Transfers| {
+                    group.times.group < last.after_group
+                        && group.times.group <= pulses
+                        && !group.times.received_since(began)
+                };
+                while let Some(group) = self.groups.pop_front_if(is_done) {
+                    group.times.keep_for_later(&mut self.retired);
+                }
             }
             None => {}
         }

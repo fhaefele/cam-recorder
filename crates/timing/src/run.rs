@@ -440,7 +440,7 @@ impl PulseRun {
         self.running.observe(number, deliveries, received);
         if let Err(fault) = &mut status {
             if is_first_fault {
-                self.pairing.trust_only(self.running.frames());
+                self.pairing.trust_only(&self.running);
                 self.running.stop_proving();
             }
             if let Some(trusted) = self.pairing.fault() {
@@ -472,7 +472,9 @@ impl PulseRun {
     /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
     /// wrapped unnoticed. Then the [counter is lost](Self::is_counter_lost): every later reading
     /// is an error, and nothing more is proven. The same follows if more than 1024 readings with
-    /// different counts wait for groups that were not passed on, about 5 s at 200 Hz.
+    /// different counts wait for groups that were not passed on. With steady pulses and
+    /// readings every [`reading_interval`](Self::reading_interval), this takes about
+    /// 5.1 s at 200 Hz or 2.4 s at 700 Hz. Repeated counts take no extra space.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,

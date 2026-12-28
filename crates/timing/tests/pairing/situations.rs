@@ -660,8 +660,8 @@ fn the_reason_of_a_fault_names_the_cameras() {
     );
     assert_eq!(
         reason(vec![skipping(), skipping()]),
-        "imaWorx deliveries contain an unexplained Frame Trigger interval: \
-         frames of left, right came too late for their group"
+        "imaWorx deliveries contain an unexplained Frame Trigger interval. \
+         Late transfers for left, right do not show which cameras, if any, skipped a pulse"
     );
     // Both are late from the start on, and the right one is the first on time.
     let late = |groups| steady().delayed(0, vec![4_700_000; groups]);
@@ -1608,6 +1608,32 @@ fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
     }
 }
 
+/// At 200 Hz some readings repeat a count. At 700 Hz pulses come faster than readings.
+#[test]
+fn time_until_the_reading_queue_fills_without_groups() {
+    for (hz, expected_ms) in [(200, 5120), (700, 2367)] {
+        let rig = without_readings(Rig::at(hz as f64, vec![Camera::steady(6 * hz)]));
+        let shown = rig.shown_ns();
+        let interval = PulseRun::reading_interval(rig.rate()).as_nanos() as usize;
+        let mut run = rig.begin();
+        let mut readings = (0..=*shown.last().unwrap()).step_by(interval);
+        let (elapsed, error) = readings
+            .find_map(|ns| {
+                let count = shown.partition_point(|&at| at <= ns);
+                run.try_to_read(&Reading::at(ns), count)
+                    .err()
+                    .map(|error| (ns, error))
+            })
+            .expect("the counter should be lost within six seconds");
+        assert_eq!(
+            error,
+            PulseCountError::GroupsTooFarBehind { readings: 1024 }
+        );
+        assert_eq!((elapsed + MS / 2) / MS, expected_ms);
+        assert!(run.is_counter_lost());
+    }
+}
+
 /// The readings go on without the groups. The last one has no room any more, and it is the one
 /// that the last group would contradict.
 #[test]
@@ -1899,6 +1925,109 @@ fn a_repeated_count_can_refute_a_group_that_left_the_queue() {
     }
 }
 
+/// Reading two still leaves groups 2, 3 and 4 uncounted. A rise to three
+/// accounts for group 2 alone. Group 3's pulse was shown by 8140 us. Group
+/// 4's receipt places only the later reading of three after that time.
+#[test]
+fn a_rising_count_must_still_explain_the_next_uncounted_group() {
+    let mut camera = Camera::steady(5).delayed(2, [1_940_000, 1_940_000]);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    for us in [8130, 8170] {
+        let mut run = rig.begin();
+        // The delay already makes the pairing uncertain. Later counter readings
+        // must still reveal any contradiction with those frames.
+        for group in rig.groups() {
+            let _ = run.observe(&group);
+        }
+        assert_eq!(
+            run.fault().unwrap().cause,
+            PairingFaultCause::UnexplainedInterval
+        );
+        let first = Reading {
+            began: 1_000_000,
+            ..Reading::at(3_990_000)
+        };
+        let second = Reading {
+            began: 4_000_000,
+            ..Reading::at(6_120_000)
+        };
+        run.read(&first, 1);
+        run.read(&second, 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&Reading::at(us * 1000), 3);
+        if us == 8130 {
+            assert_eq!(run.contradiction(), None);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 3,
+                pulses: 3,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        }
+    }
+}
+
+/// The readings reach us in order after the last group, but only their
+/// lower time bounds constrain the pulses they missed. At 7 ms the count
+/// must include pulse 3 (shown by 6.2 ms), even with no pairing fault.
+#[test]
+fn a_rising_count_can_contradict_steady_groups() {
+    let mut camera = Camera::steady(5);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    check_three_counts(&rig, 8_110_000, 3_900_000, [6_100_000, 7_000_000]);
+}
+
+/// Group 3 arrived at 6.1 ms, before the second reading began. Counting
+/// group 2 still leaves group 3's pulse, shown by 6.2 ms, unaccounted for.
+/// The delayed receipt of group 4 cannot establish the contradiction alone.
+#[test]
+fn a_rising_count_can_miss_a_group_received_before_the_previous_reading() {
+    let mut camera = Camera::steady(5).deviating(2, 1_940_000);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let mut rig = without_readings(Rig::at(500.0, vec![camera]));
+    rig.host.latencies_ns = vec![0, 0, 0, 0, 2 * MS];
+    check_three_counts(&rig, 10_110_000, 6_120_000, [6_180_000, 6_300_000]);
+}
+
+/// Group 1 arrived at 13.68 ms, placing the 15.5 ms reading after 15.27 ms.
+/// Group 2 would be stronger for a reading after its receipt at 18.68 ms,
+/// but here places the reading only after 15.10 ms. Group 3's pulse was
+/// shown by 15.2 ms.
+#[test]
+fn a_reading_can_begin_between_receipts_of_already_counted_groups() {
+    let rig = without_readings(Rig::at(200.0, vec![Camera::steady(5)]));
+    check_three_counts(&rig, 28_690_000, 9_000_000, [15_400_000, 15_500_000]);
+}
+
+/// The counter is sampled after all five groups. The lower bounds may overlap.
+fn check_three_counts(rig: &Rig, first: i64, second_began: i64, third_begins: [i64; 2]) {
+    for began in third_begins {
+        let mut run = rig.begin();
+        for group in rig.groups() {
+            run.observe(&group).unwrap();
+        }
+        let reading = |began, ended| Reading {
+            began,
+            ..Reading::at(ended)
+        };
+        run.read(&reading(1_000_000, first), 1);
+        run.read(&reading(second_began, first + 10_000), 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&reading(began, first + 20_000), 3);
+        if began == third_begins[0] {
+            assert_eq!(run.contradiction(), None);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 3,
+                pulses: 3,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        }
+    }
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
@@ -1934,6 +2063,48 @@ fn a_later_count_keeps_the_time_bound_from_an_earlier_group() {
         };
         assert_eq!(run.contradictions(), [fewer]);
         assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+    }
+}
+
+/// Group 28 ended and arrived at 148.68 ms. Confirming count 33 retires
+/// that group, but the 180 ms reading is still at least 176.085 ms (less
+/// rounding) on the transfer clock. Group 35 was shown by 175.2 ms.
+#[test]
+fn a_retired_transfer_can_refute_a_later_count_after_counter_loss() {
+    let mut rig = Rig::at(200.0, vec![Camera::steady(36); 2]);
+    rig.host.readings = Some((1..=20).map(|p| Reading::at(p * 5 * MS - 1000)).collect());
+    rig.host.latencies_ns = vec![0; 36];
+    rig.host.latencies_ns[29] = 10 * MS;
+    rig.host.latencies_ns[30..].fill(20 * MS);
+    let groups = rig.groups();
+    for ms in [178, 180] {
+        let mut run = rig.begin();
+        for group in &groups[..30] {
+            run.observe(group).unwrap();
+        }
+        run.read(&Reading::at(164 * MS), 33);
+        run.read(&Reading::at(169 * MS), 34);
+        run.read(&Reading::at(ms * MS), 35);
+        for at in [181, 182] {
+            run.try_to_read(&Reading::at(at * MS), 1000).unwrap_err();
+        }
+        assert!(run.is_counter_lost());
+        for group in &groups[30..35] {
+            run.observe(group).unwrap();
+        }
+        assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        run.observe(&groups[35]).unwrap();
+        if ms == 178 {
+            assert_eq!(run.contradiction(), None);
+            assert_eq!(judge(START..29, &run), SegmentProof::Proven);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 35,
+                pulses: 35,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+            assert_eq!(judge(START..29, &run), SegmentProof::Refuted);
+        }
     }
 }
 
@@ -2574,6 +2745,64 @@ fn no_camera_is_blamed_if_a_common_skip_gives_the_same_times() {
             assert_eq!(fault.groups.last().unwrap().group as usize, last);
         }
     }
+}
+
+/// Both cameras catch up over sixteen frames, then skip the pulse that would
+/// have established the expected time. Only the right camera looks late.
+#[test]
+fn a_common_skip_after_a_delayed_start_does_not_identify_one_camera() {
+    let delays = (0..16).rev().map(|n| 3_250_000 + n * 300_000);
+    let left = Camera::steady(24).delayed(0, delays).skipping(&[16]);
+    let right = left.clone().delayed(17, [1_500_000; 7]);
+    let rig = Rig::at(200.0, vec![left, right]);
+    let (run, _, fault) = play(&rig);
+    let fault = fault.unwrap();
+    assert!((0..=17).all(|group| !rig.is_torn(group)));
+    assert_eq!(fault.first_group(), 16);
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(judge(START..18, &run), SegmentProof::Refuted);
+}
+
+/// The left camera skipped the first pulse. The right camera answers every
+/// pulse, but starts a period late and falls another period behind.
+#[test]
+fn a_long_delay_does_not_blame_the_camera_that_skipped_nothing() {
+    let left = Camera::steady(30).skipping(&[0]);
+    let right = Camera::steady(30)
+        .delayed(0, [5 * MS; 20])
+        .delayed(20, [10 * MS; 10]);
+    let rig = Rig::at(200.0, vec![left, right]);
+    let (run, _, fault) = play(&rig);
+    let fault = fault.unwrap();
+    assert_eq!((rig.pulse(0, 20), rig.pulse(1, 20)), (21, 20));
+    assert_eq!(fault.first_group(), 20);
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(fault.kind(), "frame-trigger-correspondence");
+    assert!(
+        fault
+            .reason(&["left", "right"])
+            .contains("Late transfers for right do not show")
+    );
+    assert_eq!(fault.groups[0].frames[1].interval_ns, Some(10 * MS));
+    assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
+}
+
+/// The same relative timestamps are possible when the right camera skipped
+/// pulse 20. A comparison with the counter distinguishes the two runs.
+#[test]
+fn naming_a_camera_needs_evidence_for_the_other_frames() {
+    let cameras = vec![Camera::steady(30), Camera::steady(30).skipping(&[20])];
+    let rig = Rig::at(200.0, cameras);
+    let known = fault(&rig);
+    assert_eq!(known.cause, different(&[1]));
+    let (mut run, _, uncertain) = play(&without_readings(rig));
+    let uncertain = uncertain.unwrap();
+    assert_eq!(uncertain.first_group(), known.first_group());
+    assert_eq!(uncertain.cause, PairingFaultCause::UnexplainedInterval);
+    // A delayed reading cannot change a fault that has already been reported.
+    run.read(&Reading::at(114 * MS), 23);
+    assert_eq!(run.fault(), Some(&uncertain));
+    assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
 }
 
 /// Camera 1 may have skipped the same pulse if its last frame has no timestamp, even if it was
