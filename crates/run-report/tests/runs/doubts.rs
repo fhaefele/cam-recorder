@@ -926,7 +926,11 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
             );
         }
         run.stop();
-        assert_eq!(states(&run.report()), [("one", state)], "{delivered:?}");
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{delivered:?}");
+        if state == Doubtful {
+            assert!(!report.text().contains("camera SYN-C skipped"), "{}", report.text());
+        }
     }
 }
 
@@ -943,6 +947,27 @@ fn a_skip_after_settling_allows_delivery_numbers_starting_at_zero() {
     run.stop_acquisition()["observed_counts"] = json!({"SYN-A": 11, "SYN-C": 10});
     run.shut_down();
     assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+#[test]
+fn cameras_cannot_count_different_pulse_totals_in_one_acquisition() {
+    for generated in [[901, 902], [902, 901]] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        for (camera, pulses) in ["SYN-A", "SYN-C"].into_iter().zip(generated) {
+            run.event(
+                "integrity-fault",
+                json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                    "camera_id": camera, "generated_frame_triggers": pulses,
+                    "delivered_frames": pulses - 1}),
+            );
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)]);
+        assert!(!report.text().contains("skipped Frame Triggers"), "{}", report.text());
+        assert!(!reason(&report, 0).contains("skipped 1"), "{}", report.text());
+    }
 }
 
 /// Another camera or fewer skips than were counted explain nothing.
