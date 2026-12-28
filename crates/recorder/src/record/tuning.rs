@@ -12,13 +12,12 @@ use crate::Controls;
 use cam_recorder_camera_supervisor::CameraProcess;
 use cam_recorder_config::{LoadedSession, RequestedSession};
 use cam_recorder_events::{EventBody, HostNanos, Notice, RejectionReason, TuningOperationFailed};
-use cam_recorder_preview::Services;
 use cam_recorder_session::{Admission, Disposition, Ended, RestartPurpose, Session};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraActionId, CameraTask, Committed, LastingActionId, Limits,
     NotStarted, Phase, RecoveryId, RunId, Trial, Tuning,
 };
-use cam_recorder_tuning_web::{Owner, Service, connect};
+use cam_recorder_tuning_web::{Owner, Routes, Service, connect};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -118,7 +117,7 @@ impl Controller {
         limits: Limits,
         pool: ActivePool,
         events: &mut Vec<EventBody>,
-    ) -> (Self, Services) {
+    ) -> Option<(Self, Routes)> {
         let start = || -> Result<_, String> {
             let (tuning, restart) = Tuning::new(run, loaded.session.clone(), trial, limits)
                 .map_err(|e| e.to_string())?;
@@ -149,16 +148,16 @@ impl Controller {
                     refused: None,
                     spare: None,
                 },
-                Services::default().settings(move |request| routes.answer(request)),
+                routes,
             ))
         };
         match start() {
-            Ok((active, services)) => (Self(Some(active)), services),
+            Ok((active, routes)) => Some((Self(Some(active)), routes)),
             Err(error) => {
                 events.push(EventBody::Notice(Notice {
                     message: format!("Camera tuning is unavailable: {error}"),
                 }));
-                (Self::default(), Services::default())
+                None
             }
         }
     }
