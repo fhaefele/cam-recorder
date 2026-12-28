@@ -93,6 +93,12 @@ impl Live {
         }
     }
 
+    pub fn without_controller(&mut self) {
+        if let Some(started) = &mut self.started {
+            started.preview.without_presentation();
+        }
+    }
+
     pub fn start(
         &mut self,
         settings: Settings,

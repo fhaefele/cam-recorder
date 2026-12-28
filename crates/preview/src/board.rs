@@ -9,6 +9,8 @@ use crate::{
     focus::live::{Comparisons, Report, Sample, Selection},
     limits::Counted,
     picture::{Analysis, Region},
+    presentation::{Edit, Viewport},
+    services::Presentation,
     status::{Outcome, Reports, Status},
 };
 use cam_recorder_display::Settings;
@@ -18,7 +20,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -71,6 +73,8 @@ pub(crate) struct Wish {
 }
 
 pub(crate) struct Board {
+    presentation: Option<Box<Presentation>>,
+    standalone: AtomicBool,
     generation: AtomicU64,
     state: Mutex<State>,
     changed: Condvar,
@@ -101,6 +105,7 @@ pub(crate) struct PageState {
     /// Frames encoded before this version may no longer be shown.
     pub(crate) encoding_version: u64,
     pub(crate) focus: Selection,
+    pub(crate) viewport: Option<Viewport>,
     pub(crate) end: Option<End>,
     settings: BTreeMap<CameraName, Settings>,
 }
@@ -160,13 +165,30 @@ pub(crate) struct Update {
     pub(crate) generation: Generation,
     /// If there are images that the page does not have.
     pub(crate) frame: Option<(u64, Arc<Frame>)>,
+    /// The exact region checked against the frame under the lock.
+    pub(crate) crop: Option<Crop>,
+    pub(crate) viewport: Option<Viewport>,
     pub(crate) focus: Option<Report>,
     pub(crate) waited: Duration,
 }
 
 impl Board {
+    #[cfg(test)]
     pub(crate) fn new(reports: Reports, config: Configuration) -> Self {
+        Self::with_presentation(reports, config, None)
+    }
+
+    pub(crate) fn with_presentation(
+        reports: Reports,
+        config: Configuration,
+        presentation: Option<Box<Presentation>>,
+    ) -> Self {
+        let viewport = presentation
+            .as_ref()
+            .and_then(|_| Viewport::initial(&config, None));
         Self {
+            presentation,
+            standalone: AtomicBool::new(false),
             generation: AtomicU64::new(Generation::INITIAL.0),
             state: Mutex::new(State {
                 number: 0,
@@ -183,6 +205,7 @@ impl Board {
                     low_bandwidth: false,
                     encoding_version: 1,
                     focus: Selection::default(),
+                    viewport,
                     end: None,
                     settings: BTreeMap::new(),
                 },
@@ -206,17 +229,31 @@ impl Board {
         Generation(self.generation.fetch_add(1, Ordering::Release) + 1)
     }
 
+    /// Only the recorder knows that startup will never install a controller.
+    /// Leave the change to the next preview turn, as for a camera restart.
+    pub(crate) fn without_presentation(&self) {
+        self.standalone.store(true, Ordering::Release);
+    }
+
     /// Keep client reservations until the last byte of each answer has gone,
     /// even if it belongs to the old acquisition.
     fn sync_generation(&self, state: &mut State) -> bool {
         let generation = Generation(self.generation.load(Ordering::Acquire));
-        if state.page.generation == generation {
+        let shared = self.shared();
+        let remove_viewport = !shared && state.page.viewport.is_some();
+        if state.page.generation == generation && !remove_viewport {
             return false;
         }
         state.page.generation = generation;
         state.page.version += 1;
         state.frame = None;
         state.page.focus = Selection::default();
+        state.page.viewport = if shared {
+            let selected = state.page.viewport.map(|view| view.camera);
+            Viewport::initial(&state.page.config, selected)
+        } else {
+            None
+        };
         state.focus = Comparisons::default();
         for client in &mut state.clients {
             client.crop = None;
@@ -399,27 +436,64 @@ impl Board {
         read(&state.page)
     }
 
-    /// A reporter can fail before the next page read sets the end state.
-    fn for_edit(&self) -> Result<MutexGuard<'_, State>, &'static str> {
-        let state = self.lock();
+    pub(crate) fn shared(&self) -> bool {
+        self.presentation().is_some()
+    }
+
+    fn presentation(&self) -> Option<&Presentation> {
+        self.presentation
+            .as_deref()
+            .filter(|_| !self.standalone.load(Ordering::Acquire))
+    }
+
+    fn for_edit(&self, edit: Edit<'_>) -> Result<MutexGuard<'_, State>, &'static str> {
+        let mut state = self.lock();
+        if let Some(check) = self.presentation()
+            && !edit
+                .credentials
+                .is_some_and(|credentials| credentials.accepted(check))
+        {
+            return Err("this page no longer controls the live view");
+        }
+        // The recorder can restart without the board lock, even during
+        // the authority check. Never apply the old page's edit afterwards.
+        self.sync_generation(&mut state);
+        if edit.generation != state.page.generation {
+            return Err("the cameras have changed");
+        }
         if state.page.end.is_some() || state.reports.failed() {
             return Err("the preview has stopped");
         }
         Ok(state)
     }
 
+    pub(crate) fn set_viewport(
+        &self,
+        edit: Edit<'_>,
+        requested: Viewport,
+    ) -> Result<(u64, Viewport), &'static str> {
+        let mut state = self.for_edit(edit)?;
+        let viewport = requested.changed(&state.page.config, state.page.viewport)?;
+        state.page.viewport = Some(viewport);
+        state.page.version += 1;
+        for client in &mut state.clients {
+            client.crop = viewport.crop().filter(|_| client.needs_images);
+        }
+        let version = state.page.version;
+        drop(state);
+        self.changed.notify_all();
+        Ok((version, viewport))
+    }
+
     /// Returns the version of the state that has these settings.
     pub(crate) fn set_display(
         &self,
-        generation: Generation,
+        edit: Edit<'_>,
         camera: CameraName,
         fields: Map<String, Value>,
         settings: Settings,
     ) -> Result<DisplayChange, &'static str> {
-        let mut state = self.for_edit()?;
-        if generation != state.page.generation {
-            return Err("the cameras have changed");
-        }
+        let mut state = self.for_edit(edit)?;
         if !state.page.config.cameras.contains_key(&camera) {
             return Err("unknown camera");
         }
@@ -435,12 +509,12 @@ impl Board {
 
     pub(crate) fn set_bandwidth(
         &self,
-        generation: Generation,
+        edit: Edit<'_>,
         revision: u64,
         enabled: bool,
     ) -> Result<DisplayChange, &'static str> {
-        let mut state = self.for_edit()?;
-        if generation != state.page.generation || revision != state.page.encoding_version {
+        let mut state = self.for_edit(edit)?;
+        if revision != state.page.encoding_version {
             return Err("the cameras or display mode have changed");
         }
         let change = state.page.low_bandwidth != enabled;
@@ -472,15 +546,15 @@ impl Board {
     /// cannot take it over, even when it still names the same camera.
     pub(crate) fn set_focus(
         &self,
-        generation: Generation,
+        edit: Edit<'_>,
         revision: u64,
         camera: CameraName,
         region: Option<Region>,
         reset: bool,
     ) -> Result<(u64, Selection), &'static str> {
-        let mut state = self.for_edit()?;
+        let mut state = self.for_edit(edit)?;
         let State { page, focus, .. } = &mut *state;
-        if generation != page.generation || revision != page.focus.revision {
+        if revision != page.focus.revision {
             return Err("the cameras or focus region have changed");
         }
         let shown = page.config.cameras.get(&camera).ok_or("unknown camera")?;
@@ -606,10 +680,12 @@ impl Visit {
                 && !state.is_stopping()
                 && state.number > wish.seen
                 && state.published.elapsed() <= LONGEST_SHELF_LIFE;
+            // A new shared selection can wake this request. Re-evaluate the
+            // crop each time, including a return to the whole image.
+            let viewport = state.page.viewport;
+            let crop = viewport.map_or(wish.crop, Viewport::crop);
             let frame = state.frame.as_ref();
-            let frame = frame
-                .filter(|frame| is_new && frame.has(wish.crop))
-                .cloned();
+            let frame = frame.filter(|frame| is_new && frame.has(crop)).cloned();
             // Also if the answer is only a new state.
             let needs_images = frame.is_none() && state.page.end.is_none();
             if let Some(client) = state.client(&self.id) {
@@ -617,7 +693,7 @@ impl Visit {
                     self.board.changed.notify_all();
                 }
                 client.needs_images = needs_images;
-                client.crop = wish.crop.filter(|_| current && needs_images);
+                client.crop = crop.filter(|_| current && needs_images);
             }
             let waited = start.elapsed();
             let changed = !current || state.page.version != wish.version;
@@ -635,6 +711,8 @@ impl Visit {
                 let page = changed.then(|| state.page.clone());
                 return Update {
                     generation,
+                    viewport,
+                    crop,
                     page,
                     focus: frame.as_ref().and(state.focus.latest),
                     frame,
@@ -670,6 +748,13 @@ mod tests {
     };
     use cam_recorder_model::PixelFormat;
     use std::thread;
+
+    fn edit(generation: Generation) -> Edit<'static> {
+        Edit {
+            generation,
+            credentials: None,
+        }
+    }
 
     fn crop(x: usize) -> Crop {
         Crop {
@@ -724,7 +809,7 @@ mod tests {
             let (reporter, reports) = status::channel();
             let board = Board::new(reports, config);
             let initial = Generation::INITIAL;
-            let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+            let jpeg = board.set_bandwidth(edit(initial), 1, true).unwrap();
             board.publish(Frame {
                 display_version: jpeg.version,
                 ..frame(vec![])
@@ -741,7 +826,7 @@ mod tests {
             assert!(select(&board, initial).is_err());
             assert!(
                 board
-                    .set_bandwidth(initial, jpeg.encoding_version, false)
+                    .set_bandwidth(edit(initial), jpeg.encoding_version, false)
                     .is_err()
             );
             for overlay in [r#"{"clipping":true}"#, r#"{"edges":true}"#] {
@@ -749,7 +834,7 @@ mod tests {
                 let settings = Settings::from_json(overlay).unwrap();
                 assert!(
                     board
-                        .set_display(initial, CameraName::Camera1, fields, settings)
+                        .set_display(edit(initial), CameraName::Camera1, fields, settings)
                         .is_err()
                 );
             }
@@ -768,14 +853,14 @@ mod tests {
         let initial = Generation::INITIAL;
         board.publish(frame(vec![]));
         assert!(board.lock().frame.is_some());
-        let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+        let jpeg = board.set_bandwidth(edit(initial), 1, true).unwrap();
         assert!(board.lock().frame.is_none());
         let encoding = Frame {
             display_version: jpeg.version,
             ..frame(vec![])
         };
         let png = board
-            .set_bandwidth(initial, jpeg.encoding_version, false)
+            .set_bandwidth(edit(initial), jpeg.encoding_version, false)
             .unwrap();
         board.publish(encoding);
         board.publish(frame(vec![])); // The original PNG is obsolete too.
@@ -788,12 +873,12 @@ mod tests {
         let next = board.replace(Configuration::default());
         assert!(
             board
-                .set_bandwidth(initial, png.encoding_version, true)
+                .set_bandwidth(edit(initial), png.encoding_version, true)
                 .is_err()
         );
         assert!(
             board
-                .set_bandwidth(next, png.encoding_version, true)
+                .set_bandwidth(edit(next), png.encoding_version, true)
                 .is_ok()
         );
     }
@@ -805,7 +890,7 @@ mod tests {
     fn select(board: &Board, generation: Generation) -> Result<Selection, &'static str> {
         board
             .set_focus(
-                generation,
+                edit(generation),
                 0,
                 CameraName::Camera1,
                 Some(Region::whole(16, 8)),
@@ -863,7 +948,7 @@ mod tests {
         for replace in [false, true] {
             let board = Board::new(status::channel().1, config());
             let initial = Generation::INITIAL;
-            let jpeg = board.set_bandwidth(initial, 1, true).unwrap();
+            let jpeg = board.set_bandwidth(edit(initial), 1, true).unwrap();
             let old_frame = || Frame {
                 capture_rate_hz: Some(200.0),
                 display_version: jpeg.version,
@@ -956,6 +1041,117 @@ mod tests {
         let state = board.lock();
         assert!(Arc::ptr_eq(&next, &state.page.config));
         assert!(state.frame.is_none());
+    }
+
+    fn controlled_edit() -> Edit<'static> {
+        Edit {
+            generation: Generation::INITIAL,
+            credentials: Some(crate::presentation::Credentials {
+                client: "operator",
+                run: "run",
+                lease: Some("current"),
+                unclaimed_epoch: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn standalone_startup_does_not_wait_for_a_suspended_browser() {
+        let settings = focus_settings();
+        let board = Board::with_presentation(
+            status::channel().1,
+            Configuration::new(&settings, &settings.preview),
+            Some(Box::new(|_, _, _, _| false)),
+        );
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        thread::scope(|scope| {
+            let browser = board.lock();
+            assert!(browser.page.viewport.is_some());
+            scope.spawn(|| {
+                board.without_presentation();
+                done.send(()).unwrap();
+            });
+            let result = completion.recv_timeout(Duration::from_secs(5));
+            drop(browser);
+            result.unwrap();
+        });
+        assert!(!board.shared());
+        let state = board.lock();
+        assert!(state.page.viewport.is_none());
+        assert_eq!(state.page.generation, Generation::INITIAL);
+        assert_eq!(state.page.version, 2);
+    }
+
+    #[test]
+    fn restart_during_the_presentation_check_refuses_an_old_edit() {
+        let board = Arc::new_cyclic(|weak: &std::sync::Weak<Board>| {
+            let weak = weak.clone();
+            let check = move |_: &str, _: &str, _: Option<&str>, _: Option<&str>| {
+                let board = weak.upgrade().unwrap();
+                assert!(board.state.try_lock().is_err());
+                board.restart();
+                true
+            };
+            let settings = focus_settings();
+            Board::with_presentation(
+                status::channel().1,
+                Configuration::new(&settings, &settings.preview),
+                Some(Box::new(check)),
+            )
+        });
+        assert!(board.set_bandwidth(controlled_edit(), 1, true).is_err());
+        let state = board.lock();
+        assert_eq!(state.page.generation, Generation(2));
+        assert!(!state.page.low_bandwidth);
+    }
+
+    #[test]
+    fn waiting_visits_follow_viewport_changes_and_ignore_earlier_crops() {
+        let settings = focus_settings();
+        let board = Arc::new(Board::with_presentation(
+            status::channel().1,
+            Configuration::new(&settings, &settings.preview),
+            Some(Box::new(|_, _, _, _| true)),
+        ));
+        let select = |revision, region| {
+            board
+                .set_viewport(
+                    controlled_edit(),
+                    Viewport {
+                        revision,
+                        camera: CameraName::Camera1,
+                        region,
+                        scale: 1.0,
+                    },
+                )
+                .unwrap()
+        };
+        let (version, _) = select(1, Some(crop(1).region));
+        let visit = board.enter("observer").unwrap();
+        let old = Wish {
+            version,
+            ..wish(0, 3)
+        };
+        let limit = Duration::from_secs(5);
+        let update = thread::scope(|scope| {
+            let waiting = scope.spawn(|| visit.wait(&old, limit));
+            assert!(board.wait_while(limit, |s| s.wanted_crops().is_empty()));
+            assert_eq!(board.lock().wanted_crops(), [crop(1)]);
+            select(2, Some(crop(2).region));
+            waiting.join().unwrap()
+        });
+        assert_eq!(update.crop, Some(crop(2)));
+        assert_eq!(update.viewport.unwrap().revision, 3);
+        assert!(update.frame.is_none());
+        assert_eq!(board.lock().wanted_crops(), [crop(2)]);
+        board.publish(frame(vec![(crop(1), sent()), (crop(3), sent())]));
+        assert!(visit.wait(&old, Duration::ZERO).frame.is_none());
+        board.publish(frame(vec![(crop(2), sent())]));
+        assert!(visit.wait(&old, Duration::ZERO).frame.is_some());
+
+        select(3, None);
+        let whole = visit.wait(&old, Duration::ZERO);
+        assert!(whole.crop.is_none() && whole.frame.is_some());
     }
 
     #[test]

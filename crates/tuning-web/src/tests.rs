@@ -32,11 +32,14 @@ fn request(method: Method, path: &str, body: Vec<u8>) -> Request {
 
 impl Recorder {
     fn new() -> Self {
+        Self::with_tuning(support::Rig::unlocked().tuning)
+    }
+
+    fn with_tuning(tuning: Tuning) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.toml");
         fs::write(&path, support::SESSION).unwrap();
         let file = cam_recorder_config::load(&path).unwrap();
-        let tuning = support::Rig::unlocked().tuning;
         let (routes, owner) = connect(&tuning, file).unwrap();
         Self {
             _directory: directory,
@@ -459,6 +462,116 @@ fn export_tracks_the_applied_revision_while_a_save_is_stuck() {
             },
         }]
     );
+}
+
+#[test]
+fn live_edits_require_the_current_tab_run_and_lease() {
+    let mut r = Recorder::new();
+    let run = support::RUN.to_string();
+    let routes = r.routes.clone();
+    assert!(r.status("")["unclaimed_epoch"].is_null());
+    assert!(routes.may_edit(support::TAB, &run, Some("1"), None));
+    assert!(!routes.may_edit("other", &run, Some("1"), None));
+    assert!(!routes.may_edit(support::TAB, &support::OLD_RUN.to_string(), Some("1"), None));
+    assert!(!routes.may_edit(support::TAB, &run, None, Some("1")));
+    assert!(!routes.may_edit(support::TAB, &run, None, None));
+    assert!(!routes.may_edit(support::TAB, &run, Some("1"), Some("1")));
+    for bad in ["", "+1", "1.0", "18446744073709551617"] {
+        assert!(!routes.may_edit(support::TAB, &run, Some(bad), None));
+    }
+    // Ordinary settings changes do not end control.
+    r.accept("edit", json!("discard"));
+    assert!(routes.may_edit(support::TAB, &run, Some("1"), None));
+    drop(r.owner);
+    assert!(!routes.may_edit(support::TAB, &run, Some("1"), None));
+}
+
+#[test]
+fn live_edits_cannot_use_an_old_snapshot_or_a_replayed_receipt() {
+    let mut r = Recorder::new();
+    let routes = r.routes.clone();
+    let run = support::RUN.to_string();
+    let allowed = |tab, lease| routes.may_edit(tab, &run, Some(lease), None);
+    let takeover = json!({
+        "client":support::TAB, "id":"renew", "version":r.status("")["version"], "request":"take-over"
+    });
+    let copy = r.tuning.clone();
+    let held = routes.published.lock().unwrap();
+    let receipt = r.send(&takeover);
+    assert_eq!(receipt["lease"]["number"], "2");
+    assert!(!allowed(support::TAB, "1"));
+    drop(held);
+    // The owner replied even though the old snapshot is still published.
+    assert_eq!(r.status("")["version"], takeover["version"]);
+    assert!(!allowed(support::TAB, "1"));
+    assert!(!allowed(support::TAB, "2"));
+    assert!(copy.live_control().lease().is_some());
+    r.turn();
+    assert!(allowed(support::TAB, "2"));
+    let other = json!({
+        "client":"other", "id":"claim", "version":receipt["version"], "request":"take-over"
+    });
+    assert_eq!(r.send(&other)["lease"]["number"], "3");
+    assert_eq!(r.send(&takeover), receipt);
+    assert!(!allowed(support::TAB, "2"));
+    assert!(allowed("other", "3"));
+
+    r.tuning.stop();
+    assert!(!allowed("other", "3"));
+    r.turn();
+    assert!(!allowed("other", "3"));
+}
+
+#[test]
+fn live_edits_cannot_cross_two_periods_without_a_controller() {
+    let (rig, _restart) = support::Rig::starting();
+    let mut r = Recorder::with_tuning(rig.tuning);
+    let routes = r.routes.clone();
+    let run = support::RUN.to_string();
+    let allowed = |epoch| routes.may_edit("viewer", &run, None, Some(epoch));
+    let before = r.status("");
+    assert_eq!(before["unclaimed_epoch"], "0");
+    assert!(allowed("0"));
+    assert!(!routes.may_edit("", &run, None, Some("0")));
+    assert!(!routes.may_edit("viewer", &support::OLD_RUN.to_string(), None, Some("0")));
+    let claim = json!({
+        "client":support::TAB, "id":"claim", "version":before["version"], "request":"claim"
+    });
+    let held = routes.published.lock().unwrap();
+    assert_eq!(r.send(&claim)["accepted"], true);
+    drop(held);
+    assert!(!allowed("0"));
+    r.turn();
+    let release = r.command("release", json!("release"));
+    let held = routes.published.lock().unwrap();
+    assert_eq!(r.send(&release)["accepted"], true);
+    drop(held);
+    assert!(!routes.may_edit(support::TAB, &run, Some("1"), None));
+    r.turn();
+    assert_eq!(r.status("")["unclaimed_epoch"], "1");
+    assert!(!allowed("0"));
+    assert!(allowed("1"));
+    assert!(!routes.may_edit(support::TAB, &run, Some("1"), None));
+
+    let reclaim = json!({
+        "client":support::TAB, "id":"again", "version":r.status("")["version"], "request":"claim"
+    });
+    let receipt = r.send(&reclaim);
+    assert_eq!(receipt["lease"]["number"], "2");
+    assert!(!allowed("1"));
+    assert!(!routes.may_edit(support::TAB, &run, Some("1"), None));
+    assert!(routes.may_edit(support::TAB, &run, Some("2"), None));
+    let mut release = r.command("again-release", json!("release"));
+    release["lease"] = receipt["lease"].clone();
+    assert_eq!(r.send(&release)["accepted"], true);
+    assert!(!allowed("1"));
+    assert!(allowed("2"));
+
+    r.tuning.stop();
+    assert!(!allowed("2"));
+    r.turn();
+    assert!(r.status("")["unclaimed_epoch"].is_null());
+    assert!(!allowed("2"));
 }
 
 #[test]

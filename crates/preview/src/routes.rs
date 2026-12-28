@@ -8,6 +8,13 @@
 //! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
 //! | `POST /api/bandwidth` | `session`, `generation`, `revision`, `enabled` | JPEG for reduced grayscale views on all pages |
 //! | `POST /api/focus` | `session`, `generation`, `revision`, `camera`, `enabled`, `region`, `reset` | One shared region and the new revision |
+//! | `POST /api/viewport` | `session`, `generation`, `revision`, `camera`, `mode`, `scale`, `region` | Shared viewport and the new revision |
+//!
+//! When the state includes a viewport, every POST here requires `client`,
+//! `run` and either `lease` or `unclaimed_epoch`. Each Live header includes
+//! the viewport used for that answer. Its mode is `fit` (scale 1) or
+//! `native` (scale 0.125 through 16). Only native takes a `region`, supplied
+//! as `x,y,width,height` in stored pixels. Live ignores per-page crops then.
 //!
 //! # Images
 //!
@@ -38,10 +45,11 @@ use crate::{
     board::{Board, Crop, End, MAX_CLIENTS, PageState, Refusal, Sent, Wish},
     configuration::{Configuration, Generation},
     handover::Handover,
-    image_thread::{ImageThread, MAX_CROP_PIXELS},
+    image_thread::ImageThread,
     limits::Memory,
     page,
     picture::{Clahe, Region},
+    presentation::{Credentials, Edit, Viewport},
 };
 use cam_recorder_display::Settings as Display;
 use cam_recorder_web::{Method, Piece, Query, Request, Response, packet};
@@ -107,6 +115,7 @@ impl Routes {
             "/api/display" => (Method::Post, Self::display),
             "/api/bandwidth" => (Method::Post, Self::bandwidth),
             "/api/focus" => (Method::Post, Self::focus),
+            "/api/viewport" if self.board.shared() => (Method::Post, Self::viewport),
             _ => return page::answer(request, player),
         };
         if request.method != method {
@@ -133,7 +142,9 @@ impl Routes {
         // that this is another session.
         let is_earlier = !session.is_empty() && session != self.session;
         let generation = generation(query)?;
-        let crop = query.get("crop").filter(|_| !is_earlier);
+        let crop = query
+            .get("crop")
+            .filter(|_| !is_earlier && !self.board.shared());
         let crop = self.board.page(|page| {
             crop.filter(|_| generation == page.generation)
                 .map(|text| Self::crop(&page.config, text))
@@ -166,7 +177,7 @@ impl Routes {
         let mut cameras = Vec::new();
         if let Some((_, frame)) = &update.frame {
             let age = frame.since.elapsed();
-            let crop = wish
+            let crop = update
                 .crop
                 .and_then(|crop| Some((crop.camera, frame.crop(crop)?)));
             for (&name, whole) in &frame.cameras {
@@ -196,6 +207,7 @@ impl Routes {
         let header = UpdateDocument {
             session: &self.session,
             generation: update.generation.0.to_string(),
+            viewport: update.viewport.map(Viewport::document),
             number: update.frame.as_ref().map(|(number, _)| *number),
             display_version: update
                 .frame
@@ -227,32 +239,50 @@ impl Routes {
         Ok(Response::json(&document))
     }
 
-    fn display(&self, query: &Query) -> Result<Response> {
+    fn edit<'a>(&self, query: &'a Query, legacy_display: bool) -> Result<Edit<'a>> {
         if query.get("session") != Some(&self.session) {
             return Err("the recorder was started again. Reload the page.".into());
         }
+        let shared = self.board.shared();
+        if (shared || !legacy_display) && query.get("generation").is_none() {
+            return Err("the camera generation is missing".into());
+        }
+        let credentials = if shared {
+            let client = query.get("client").unwrap_or_default();
+            let run = query.get("run").unwrap_or_default();
+            if client.is_empty() || client.len() > MAX_CLIENT_NAME || run.is_empty() {
+                return Err("the page and run must be identified".into());
+            }
+            Some(Credentials {
+                client,
+                run,
+                lease: query.get("lease"),
+                unclaimed_epoch: query.get("unclaimed_epoch"),
+            })
+        } else {
+            None
+        };
+        Ok(Edit {
+            generation: generation(query)?,
+            credentials,
+        })
+    }
+
+    fn display(&self, query: &Query) -> Result<Response> {
+        let edit = self.edit(query, true)?;
         let camera = query.get("camera").and_then(|name| name.parse().ok());
         let camera = camera.ok_or("unknown camera")?;
         let text = query.get("settings").ok_or("the request has no settings")?;
         let settings = Display::from_json(text);
         let settings = settings.map_err(|error| Problem::Refused(error.to_string()))?;
         let fields = serde_json::from_str(text).map_err(|_| "invalid display settings")?;
-        let change = self
-            .board
-            .set_display(generation(query)?, camera, fields, settings)?;
+        let change = self.board.set_display(edit, camera, fields, settings)?;
         Ok(Response::json(&change))
     }
 
     fn bandwidth(&self, query: &Query) -> Result<Response> {
-        if query.get("session") != Some(&self.session) {
-            return Err("the recorder was started again. Reload the page.".into());
-        }
+        let edit = self.edit(query, false)?;
         let field = |key| query.get(key).ok_or("incomplete bandwidth request");
-        let generation = Generation(
-            field("generation")?
-                .parse()
-                .map_err(|_| "invalid generation")?,
-        );
         let revision = field("revision")?
             .parse()
             .map_err(|_| "invalid bandwidth revision")?;
@@ -260,20 +290,13 @@ impl Routes {
             .parse()
             .map_err(|_| "invalid bandwidth option")?;
         Ok(Response::json(
-            &self.board.set_bandwidth(generation, revision, enabled)?,
+            &self.board.set_bandwidth(edit, revision, enabled)?,
         ))
     }
 
     fn focus(&self, query: &Query) -> Result<Response> {
-        if query.get("session") != Some(&self.session) {
-            return Err("the recorder was started again. Reload the page.".into());
-        }
+        let edit = self.edit(query, false)?;
         let field = |key| query.get(key).ok_or("incomplete focus request");
-        let generation = Generation(
-            field("generation")?
-                .parse()
-                .map_err(|_| "invalid generation")?,
-        );
         let revision = field("revision")?
             .parse()
             .map_err(|_| "invalid focus revision")?;
@@ -290,9 +313,34 @@ impl Routes {
         };
         let (version, selection) = self
             .board
-            .set_focus(generation, revision, camera, region, reset)?;
+            .set_focus(edit, revision, camera, region, reset)?;
         Ok(Response::json(
             &json!({"version": version, "focus": selection.document()}),
+        ))
+    }
+
+    fn viewport(&self, query: &Query) -> Result<Response> {
+        let edit = self.edit(query, false)?;
+        let field = |key| query.get(key).ok_or("incomplete viewport request");
+        let requested = Viewport {
+            revision: field("revision")?
+                .parse()
+                .map_err(|_| "invalid viewport revision")?,
+            camera: field("camera")?.parse().map_err(|_| "unknown camera")?,
+            scale: field("scale")?
+                .parse()
+                .map_err(|_| "invalid viewport scale")?,
+            region: match (field("mode")?, query.get("region")) {
+                ("fit", None) => None,
+                ("native", Some(text)) => {
+                    Some(region(text).ok_or("a viewport region is x,y,width,height")?)
+                }
+                _ => return Err("only a native viewport needs a region".into()),
+            },
+        };
+        let (version, viewport) = self.board.set_viewport(edit, requested)?;
+        Ok(Response::json(
+            &json!({"version": version, "viewport": viewport.document()}),
         ))
     }
 
@@ -301,11 +349,7 @@ impl Routes {
         let (camera, numbers) = text.split_once(':').ok_or(malformed)?;
         let region = region(numbers).ok_or(malformed)?;
         let camera = camera.parse().map_err(|_| "unknown camera")?;
-        let shown = config.cameras.get(&camera).ok_or("unknown camera")?;
-        if !region.is_within(shown.width, shown.height) || region.pixels() > MAX_CROP_PIXELS {
-            return Err("this part of the image cannot be shown".into());
-        }
-        Ok(Crop { camera, region })
+        Ok(Crop { camera, region }.checked(config)?)
     }
 
     /// Everything but the images. The description holds the fixed parts.
@@ -317,6 +361,9 @@ impl Routes {
         document["low_bandwidth"] = page.low_bandwidth.into();
         document["encoding_version"] = page.encoding_version.into();
         document["focus"] = page.focus.document();
+        if let Some(viewport) = page.viewport {
+            document["viewport"] = viewport.document();
+        }
         document["status"] = page.status.as_ref().map(|status| status.document()).into();
         let display = page.display.iter();
         document["display"] = display
@@ -343,6 +390,8 @@ impl Routes {
 struct UpdateDocument<'a> {
     session: &'a str,
     generation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewport: Option<Value>,
     /// Of these images. Nothing if there are no new ones.
     number: Option<u64>,
     /// The version of the state whose display settings the images have.

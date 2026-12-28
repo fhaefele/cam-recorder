@@ -31,6 +31,7 @@ mod image_thread;
 mod limits;
 mod page;
 mod picture;
+mod presentation;
 mod preview;
 mod routes;
 mod services;
