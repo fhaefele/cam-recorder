@@ -305,18 +305,17 @@ fn the_list_stays_short_however_many_cameras_a_log_names() {
 fn the_list_stays_small_however_long_its_texts_are() {
     let mut run = Run::start();
     let long = "ü".repeat(1500);
-    let mut skip = |group: u64, reason: u64| {
-        let late = (0..200).map(|camera| (format!("{group}-{camera}-{long}"), json!(20_000_000)));
-        let mut fault = correspondence(group);
-        fault["frame_intervals_ns"] = late.collect::<serde_json::Map<_, _>>().into();
-        fault["reason"] = json!(format!("{reason}-{}", "ü".repeat(20_000)));
+    let mut missing = |group: u64, reason: u64| {
+        let names = (0..200).map(|camera| format!("{group}-{camera}-{long}"));
+        let fault = json!({"kind": "missing-group-member", "expected": names.collect::<Vec<_>>(),
+            "observed": [], "reason": format!("{reason}-{}", "ü".repeat(20_000))});
         run.event("integrity-fault", fault);
     };
     for group in 0..70 {
-        skip(group, 0);
+        missing(group, 0);
     }
     for reason in 1..40 {
-        skip(1, reason);
+        missing(1, reason);
     }
     let report = run.report();
     let kept = of(&report, "integrity-fault");
