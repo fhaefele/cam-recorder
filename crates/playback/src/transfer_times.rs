@@ -5,7 +5,6 @@ use crate::{
     session_log,
 };
 use cam_recorder_recording::{Camera, Contents, ObservedFrame, Recording};
-use std::path::Path;
 
 const NO_CLOCK: &str = "recording has no compatible frame grabber timestamp evidence";
 
@@ -63,14 +62,17 @@ pub(crate) fn observed(recording: &Recording) -> Result<Observed, String> {
 pub(crate) fn comparable(
     recording: &Recording,
     observed: &Observed,
-    path: &Path,
+    evidence: session_log::Evidence<'_>,
 ) -> Result<Vec<CameraFrames>, String> {
     if let Some(finding) = recording.findings().against_frames() {
         return Err(finding.to_string());
     }
     let contents = recording.contents();
     let clock = common_clock(contents)?;
-    let delays = delays_ns(contents, &session_log::readout_times_us(path, contents)?)?;
+    let delays = delays_ns(
+        contents,
+        &session_log::readout_times_us(evidence, contents)?,
+    )?;
     if clock == Clock::GentlAcquisition && delays.iter().any(|&delay| delay != delays[0]) {
         return Err(
             "the exposure and readout times of the cameras differ, and their effect on GenTL \

@@ -215,7 +215,15 @@ fn nothing_but_the_link_happens_between_sync_and_finish() {
     let named = synced.give_final_name();
     let link = (Step::Link, "s.h5".to_owned());
     assert_eq!(steps.lock().unwrap()[before..], [link]);
-    let path = named.finish().unwrap();
+    let original = fs::metadata(scene.run().join("s.incomplete.h5")).unwrap();
+    assert_eq!(original.nlink(), 2);
+    let (path, metadata) = named.finish_with_metadata().unwrap();
+    let metadata = metadata.unwrap();
+    assert_eq!(
+        (metadata.dev(), metadata.ino()),
+        (original.dev(), original.ino())
+    );
+    assert_eq!(metadata.nlink(), 1);
     assert_eq!(path, scene.run().join("s.h5"));
     assert_eq!(fs::read(path).unwrap(), [FINISHED, b", changed"].concat());
     let steps = steps.lock().unwrap();
