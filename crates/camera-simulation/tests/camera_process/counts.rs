@@ -792,10 +792,11 @@ fn a_stop_while_waiting_for_the_previous_transfer_cancels_the_restart() {
 #[test]
 fn close_cancels_the_restart_before_a_new_link_reading() {
     let bench = Bench::new();
-    let (mut recorder, pool, _) = stop_with_a_missing_image(&bench);
+    let (mut recorder, pool, before_stop) = stop_with_a_missing_image(&bench);
     recorder.grant(&pool);
     recorder.begin_capture(START);
     close(recorder);
+    assert!(before_stop.elapsed() >= QuietBoundaries::LATEST_IMAGE);
     let board = bench.board();
     assert_eq!(board.calls(Step::StartAcquisition), 1);
     assert_eq!(board.calls(Step::ReadLinkErrors { camera: Camera1 }), 1);
