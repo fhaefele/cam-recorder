@@ -56,7 +56,11 @@ pub(super) enum Gate {
 
 impl Gate {
     pub(super) fn tuning(self) -> bool {
-        matches!(self, Self::Draining | Self::Unlocked | Self::Locking)
+        self.stays_unlocked() || self == Self::Locking
+    }
+
+    pub(super) fn stays_unlocked(self) -> bool {
+        matches!(self, Self::Draining | Self::Unlocked)
     }
 }
 
@@ -83,6 +87,10 @@ enum LockPhase {
 }
 
 impl Controller {
+    pub(super) fn waiting_for_input(&mut self) {
+        self.admission.waiting_for_input();
+    }
+
     pub(super) fn remember(&mut self, body: &EventBody) {
         match body {
             EventBody::Startup(startup) => {
