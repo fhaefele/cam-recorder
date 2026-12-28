@@ -435,6 +435,7 @@ impl Supervisor {
                 StartError::NoAnswer {
                     exit,
                     output: child.output(),
+                    timed_out: !closed,
                 }
             }
         };
@@ -655,6 +656,8 @@ pub enum StartError {
     NoAnswer {
         exit: Exit,
         output: Output,
+        /// The startup deadline had passed before the supervisor could confirm a version.
+        timed_out: bool,
     },
     /// An earlier process could not be ended, and it may still use the board.
     PreviousStillRuns {
@@ -664,16 +667,34 @@ pub enum StartError {
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const ADVICE: &str = ". Check the system load. Once the camera process has ended, run \
+                              `cam-recorder list` before trying to record";
         match self {
-            Self::Program(error) => write!(f, "cannot start the camera program: {error}"),
+            Self::Program(error) => {
+                write!(f, "cannot start the camera program: {error}")?;
+                if error.kind() == io::ErrorKind::TimedOut {
+                    f.write_str(ADVICE)?;
+                }
+                Ok(())
+            }
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
-            Self::NoAnswer { exit, output } => {
-                write!(f, "the camera program did not answer: {exit}")?;
+            Self::NoAnswer {
+                exit,
+                output,
+                timed_out,
+            } => {
+                if *timed_out {
+                    write!(f, "the camera program did not answer in time: {exit}")?;
+                } else {
+                    write!(f, "the camera program did not answer: {exit}")?;
+                }
                 if *exit == Exit::Code(LIBRARY_MISSING) {
                     f.write_str(
                         ", because a library is missing: install the version of the Framegrabber \
                          SDK that this release needs",
                     )?;
+                } else if *timed_out && *exit != Exit::StillRunning {
+                    f.write_str(ADVICE)?;
                 }
                 match output.text.trim() {
                     "" => Ok(()),
