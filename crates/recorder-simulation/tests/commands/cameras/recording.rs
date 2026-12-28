@@ -806,12 +806,14 @@ fn killing_the_recorder_stops_both_outputs_and_leaves_no_false_success() {
 fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     let mut rig = Rig::recording();
     rig.without_recovery();
-    rig.trigger();
-    // Hold the next group inside the simulated driver so the window cannot
-    // finish while the test waits to kill the camera process.
+    // Give the recorder time to arm. At 25 Hz the input rises near pulse 37.
+    // Block roughly halfway through the 32 post-trigger frames so that
+    // scheduling delays can move the boundary without losing the window.
+    rig.session.change("frame_rate_hz = 125", "frame_rate_hz = 25");
+    rig.script.front_input = vec![(Duration::from_millis(1500), true)];
     let blocked = Step::TakeImage {
         camera: CameraName::ALL[0],
-        pulse: 80,
+        pulse: 52,
     };
     rig.script
         .faults
