@@ -418,6 +418,27 @@ enabled = true
     }
 
     #[test]
+    fn rounded_rates_do_not_change_the_buffers_reserved_for_preview_or_return() {
+        use cam_recorder_session::RestartPurpose;
+        let mut job = fixture();
+        // Allocation at 200 Hz precedes readback. The rounded rate would
+        // cross the threshold from 30 buffers to 31 per camera.
+        job.opened.applied.frame_rate_hz = 200.01;
+        job.applied = job.requested.applied(&job.opened.applied).unwrap();
+        for purpose in [RestartPurpose::Preview(Camera1), RestartPurpose::Restore] {
+            job.usage = PoolUse::for_change(purpose, &job.requested, true).unwrap();
+            let (budget, layout) = job.budget().unwrap();
+            for (_, shape) in layout.shapes() {
+                assert_eq!(
+                    driver_buffers(shape, job.applied.settings().hardware.frame_rate_hz),
+                    31
+                );
+            }
+            assert_eq!(budget.acquisition_buffer_bytes, 2 * 30 * 80 * 60);
+        }
+    }
+
+    #[test]
     fn only_a_disarmed_sensor_preview_can_drop_the_segment_slots() {
         use cam_recorder_session::RestartPurpose;
         let mut job = fixture();
