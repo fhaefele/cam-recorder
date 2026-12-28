@@ -276,6 +276,26 @@ fn a_terminal_that_lost_its_shell_ends_the_session() {
     let job = terminal.kill_shell();
     job.wait_for_end();
     terminal.wait_for_normal_mode();
+    // The job can report its end after restoring the terminal. Either
+    // SIGHUP or the keyboard reader can report the loss first.
+    terminal.read_reports();
+    let reports: Vec<_> = terminal
+        .reported
+        .iter()
+        .map(String::as_str)
+        .filter(|text| !text.starts_with("job "))
+        .collect();
+    assert!(
+        matches!(
+            reports.as_slice(),
+            ["open", "stop by Sighup", "closed"]
+                | [
+                    "open",
+                    "could not read the keyboard: the terminal does not control the recorder any more"
+                ]
+        ),
+        "{reports:?}"
+    );
 }
 
 #[test]

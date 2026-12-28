@@ -423,7 +423,7 @@ impl Emulator {
         }
     }
 
-    fn read_reports(&mut self) {
+    pub fn read_reports(&mut self) {
         let mut buffer = [0; 4096];
         while let Ok(length @ 1..) = self.reports.read(&mut buffer) {
             self.unread.extend(&buffer[..length]);
