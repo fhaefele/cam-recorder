@@ -40,7 +40,9 @@ impl Computer {
             zsh: absolute("ZDOTDIR").unwrap_or_else(|| home.clone()),
             configuration: absolute("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
             search,
-            sdk: absolute("BASLER_FG_SDK_DIR"),
+            // Preserve a malformed override so camera builds cannot silently use
+            // another installation. SDK-free commands need no such check.
+            sdk: env::var_os("BASLER_FG_SDK_DIR").map(PathBuf::from),
             sdk_parent: "/opt/Basler".into(),
             api: env::var("CAM_RECORDER_GITHUB_API")
                 .unwrap_or_else(|_| "https://api.github.com".to_owned()),

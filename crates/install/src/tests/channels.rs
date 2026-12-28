@@ -1019,7 +1019,7 @@ fn a_repair_checks_a_kept_camera_program_before_starting_it() {
     let scene = Scene::new();
     let installation = scene.installation();
     let options = Options {
-        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11.10")),
         ..from(Channel::Stable)
     };
     installation.install(&scene.release(OLD), &options).unwrap();
@@ -1055,17 +1055,14 @@ fn a_repair_checks_a_kept_camera_program_before_starting_it() {
 fn a_repair_explains_how_to_keep_the_installed_sdk() {
     let scene = Scene::new();
     let options = Options {
-        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11.10")),
         ..Options::default()
     };
     scene
         .installation()
         .install(&scene.release(OLD), &options)
         .unwrap();
-    let sdk = scene.path("FramegrabberSDK5.12");
-    fs::create_dir_all(sdk.join("include")).unwrap();
-    fs::create_dir(sdk.join("lib64")).unwrap();
-    fs::write(sdk.join("include/basler_fg.h"), "").unwrap();
+    let sdk = cameras::sdk_in(&scene, "5.12.0");
     let computer = Computer {
         sdk: Some(sdk),
         ..Scene::computer(scene.home.path())

@@ -13,7 +13,8 @@ fn main() {
     if env::var_os("CARGO_FEATURE_SDK").is_some()
         && let Some(directory) = env::var_os("BASLER_FG_SDK_DIR")
     {
-        let version = sdk_version::sdk_version(Path::new(&directory));
+        let version =
+            sdk_version::sdk_version(Path::new(&directory)).unwrap_or_else(|| "unknown".into());
         println!("cargo::rustc-env=CAM_RECORDER_LINKED_SDK={version}");
     }
 }

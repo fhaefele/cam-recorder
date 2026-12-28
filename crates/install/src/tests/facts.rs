@@ -78,7 +78,7 @@ fn a_missing_link_to_the_active_version() {
     let scene = Scene::new();
     let installation = scene.installation();
     let with_cameras = Options {
-        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11.10")),
         ..default()
     };
     installation
@@ -139,7 +139,7 @@ fn a_version_that_is_gone_is_not_active_before_its_check() {
     let scene = Scene::new();
     let installation = scene.installation();
     let release = scene.release(OLD);
-    let program = scene.camera_program(OLD, "5.11");
+    let program = scene.camera_program(OLD, "5.11.10");
     let marker = scene.path("marker");
     let script = fs::read_to_string(&program).unwrap();
     let needs = format!(
@@ -627,7 +627,7 @@ fn a_missing_channel_and_missing_cameras() {
     let scene = Scene::new();
     let installation = scene.installation();
     let with_cameras = Options {
-        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11.10")),
         channel: Some(Channel::Stable),
         ..default()
     };
@@ -732,7 +732,7 @@ fn a_program_that_changes_while_it_is_copied() {
         } else {
             Scene::with_old()
         };
-        let program = scene.camera_program(NEW, "5.11");
+        let program = scene.camera_program(NEW, "5.11.10");
         let release = scene.release(NEW);
         for source in [program.clone(), release.join("cam-recorder")] {
             let intact = fs::read(&source).unwrap();

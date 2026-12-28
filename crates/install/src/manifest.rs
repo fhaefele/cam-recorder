@@ -23,6 +23,11 @@ pub const MANIFEST: &str = "manifest.json";
 /// cameras and added there, so a release never contains it.
 pub const CAMERA_PROGRAM: &str = "cam-recorder-framegrabber";
 
+/// Files the installer looks for on the camera computer. Keep this one
+/// complete list so archive checks can distinguish it from a library import.
+/// The independent check in scripts/check-archive.sh recognizes the same list.
+pub const SDK_FILES: &str = "include/basler_fg.h include/siso_genicam.h lib64/libfglib5.so lib64/libsiso_genicam.so bin/impl/gpioTool";
+
 /// The licences of cam-recorder itself.
 pub const OWN_LICENSES: [&str; 3] = ["LICENSE", "LICENSE-APACHE", "LICENSE-MIT"];
 
