@@ -64,6 +64,7 @@ pub struct Facts {
     pub(crate) detected_ns: Option<i128>,
     pub(crate) decided_ns: Option<i128>,
     pub(crate) committed_ns: Option<i128>,
+    pub(crate) last_received_ns: Option<u64>,
     pub(crate) acknowledgement: StoredAcknowledgement,
     /// Of all images with their evidence, as the writer counts them.
     pub(crate) uncompressed_bytes: Option<u128>,
@@ -200,6 +201,7 @@ impl Facts {
             detected_ns: trigger.integer("request_detected_ns"),
             decided_ns: trigger.integer("decision_timestamp_ns"),
             committed_ns: trigger.integer("boundary_committed_ns"),
+            last_received_ns: contents.last_received_ns(),
             acknowledgement: StoredAcknowledgement::of(trigger),
             uncompressed_bytes: uncompressed_bytes(contents),
         }

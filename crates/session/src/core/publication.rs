@@ -158,6 +158,7 @@ impl Core {
         let recording = &mut self.recordings[index];
         if !std::mem::replace(&mut recording.is_capture_logged, true) {
             let event = CaptureComplete {
+                last_received_ns: Some(recording.last_received),
                 segment: recording.segment.clone(),
                 frame_counts: self.cameras.by_id(images),
             };

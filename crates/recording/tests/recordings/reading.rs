@@ -53,6 +53,82 @@ fn every_image_of_a_valid_recording_is_at_its_position() {
     assert_is_valid(&Recording::open(&fixture("valid.h5")).unwrap());
 }
 
+/// In the older fixture the reported receipt is five nanoseconds later
+/// than the timestamp of the image. Both clocks are readable there.
+#[test]
+fn older_receipt_times_do_not_confirm_the_log_or_spoil_the_recording() {
+    let recording = Recording::open(&fixture("valid.h5")).unwrap();
+    assert_is_valid(&recording);
+    assert_eq!(recording.contents().last_received_ns(), None);
+}
+
+fn host_times(offset: i64) -> [i64; 5] {
+    [0, 1, 2, 3, 4].map(|frame| 7_000_000_000 + frame * 10_000_000 + offset)
+}
+
+fn matching_receipts() -> Copy {
+    Copy::of("valid.h5").edit(|root| {
+        for (camera, offset) in [(CAMERA_1, 0), (CAMERA_3, 300)] {
+            let observations = root.at(camera).at("observations");
+            observations.column("received_timestamp_ns", &host_times(offset));
+        }
+    })
+}
+
+#[test]
+fn the_last_receipt_can_be_from_either_camera() {
+    let copy = matching_receipts();
+    let recording = copy.open();
+    assert_is_valid(&recording);
+    assert_eq!(recording.contents().last_received_ns(), Some(7_040_000_300));
+
+    // Separate timestamp columns must agree just like the shared ones.
+    let copy = copy.edit(|root| {
+        let camera = root.at(CAMERA_1);
+        let observations = camera.at("observations");
+        let times = host_times(600);
+        camera.column("timestamp_ns", &times);
+        observations.column("timestamp_ns", &times);
+        observations.column("received_timestamp_ns", &times);
+    });
+    let recording = copy.open();
+    assert_is_valid(&recording);
+    assert_eq!(recording.contents().last_received_ns(), Some(7_040_000_600));
+}
+
+#[test]
+fn the_last_receipt_requires_every_host_timestamp() {
+    for problem in ["different", "missing", "other clock", "zero", "wrong image"] {
+        let copy = matching_receipts().edit(|root| {
+            let camera = root.at(CAMERA_1);
+            let observations = camera.at("observations");
+            let mut times = host_times(0);
+            match problem {
+                "different" => times[2] += 1,
+                "missing" => times[2] = -1,
+                "other clock" => observations.dictionary(
+                    "clock_source",
+                    &[0, 0, 1, 0, 0],
+                    &["host-monotonic", "device"],
+                ),
+                "zero" => {
+                    times[0] = 0;
+                    camera.column("timestamp_ns", &times);
+                    observations.column("timestamp_ns", &times);
+                }
+                "wrong image" => camera.column("timestamp_ns", &host_times(1)),
+                _ => unreachable!(),
+            }
+            observations.column("received_timestamp_ns", &times);
+        });
+        let recording = copy.open();
+        assert_eq!(recording.contents().last_received_ns(), None, "{problem}");
+        if problem != "wrong image" {
+            assert_is_valid(&recording);
+        }
+    }
+}
+
 /// The newest files have other headers, groups and indexes.
 #[test]
 fn files_in_the_latest_format_of_hdf5_read_the_same() {

@@ -901,22 +901,30 @@ fn killing_the_recorder_stops_both_outputs_and_leaves_no_false_success() {
 fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     let mut rig = Rig::recording();
     rig.without_recovery();
-    rig.trigger();
-    // Hold the next group inside the simulated driver so the window cannot
-    // finish while the test waits to kill the camera process.
+    // Give the recorder time to arm. At 25 Hz the input rises near pulse 37.
+    // Block roughly halfway through the 32 post-trigger frames so that
+    // scheduling delays can move the boundary without losing the window.
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 25");
+    rig.script.front_input = vec![(Duration::from_millis(1500), true)];
     let blocked = Step::TakeImage {
         camera: CameraName::ALL[0],
-        pulse: 80,
+        pulse: 52,
     };
     rig.script
         .faults
         .push(PlannedFault::new(blocked, Fault::Hang));
-    let child = rig.start();
+    let mut child = rig.start();
+    rig.wait_on_board(|board| board.has_begun(blocked));
     // The acquisition error is primary only once the acknowledgement is
     // complete. A request alone can still be waiting for either edge.
-    wait_for_all(&rig.session, "acknowledgement", 2);
+    rig.wait_for_log(
+        &mut child,
+        "\"event\":\"acknowledgement\"",
+        2,
+        Duration::from_secs(5),
+    );
     let camera = lifetime::watch(&child, CAMERAS).expect("camera process");
-    rig.wait_on_board(|board| board.has_begun(blocked));
     rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
     let last = rig.finish(child, 1);
     assert_eq!(last["code"], "acquisition_failed");
@@ -1214,7 +1222,14 @@ fn ctrl_c_during_a_failed_search_keeps_the_failure_after_cleanup() {
     let child = rig.start();
     rig.wait_on_board(|board| board.has_begun(Step::Discover));
     signal(&child, Signal::INT);
+    // The operator should see progress while the search is still running.
+    rig.wait_on_board(|board| {
+        board.has_begun(Step::CleanUp)
+            || rig.output("stderr").contains("Ending the hardware search")
+    });
+    let before_cleanup = !rig.board().has_begun(Step::CleanUp);
     let last = rig.finish(child, 3);
+    assert!(before_cleanup, "{}", rig.output("stderr"));
     assert_eq!(last["code"], "discovery_failed", "{last}");
     assert!(
         last["message"].as_str().unwrap().contains("signal 6"),
@@ -1380,14 +1395,25 @@ impl Rig {
 #[test]
 fn the_file_size_limit_refuses_the_recording_before_opening() {
     let rig = Rig::recording();
-    let last = rig.finish(rig.limited("--fsize=65536"), 1);
-    assert!(
-        last["message"]
-            .as_str()
-            .unwrap()
-            .contains("limit for the size of a file"),
-        "{last}"
+    refused_before_opening(&rig, "--fsize=65536", "record estimate exceeds the limit");
+}
+
+#[test]
+fn the_file_size_limit_refuses_the_image_pool_before_opening() {
+    let rig = Rig::recording();
+    rig.session
+        .change("recording_capacity = 1", "recording_capacity = 4");
+    // One recording and even the unpadded images fit in 1.5 MiB.
+    refused_before_opening(
+        &rig,
+        "--fsize=1572864",
+        "shared image pool exceeds the limit",
     );
+}
+
+fn refused_before_opening(rig: &Rig, limit: &str, reason: &str) {
+    let last = rig.finish(rig.limited(limit), 1);
+    assert!(last["message"].as_str().unwrap().contains(reason), "{last}");
     assert!(!rig.board().has_begun(Step::Open));
     assert!(!rig.session.directory.path().join("recordings").exists());
 }

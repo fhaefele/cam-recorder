@@ -643,6 +643,16 @@ impl<H> Selector<H> {
     ) -> Result<Option<Fault>, EndRefused> {
         let pairing = &mut self.acquisition.evidence.pairing;
         let fault = pairing.end(end, read, &self.camera_ids)?;
+        if fault.is_some() && pairing.frames_missing() {
+            // A late group can replace this finding with a stronger one.
+            // Keep it for each affected writer, even before its next clearance.
+            let evidence = &self.acquisition.evidence;
+            for pending in &mut self.handed_over {
+                if let Standing::Current(claim) = &mut pending.standing {
+                    claim.objections = evidence.objections_after_handoff(claim, &self.camera_ids);
+                }
+            }
+        }
         if let Some(mut capture) = self.capture.take() {
             capture.end("acquisition stopped before the segment was complete");
             self.captured.push_back(capture);

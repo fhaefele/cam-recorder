@@ -730,6 +730,7 @@ impl Core {
         self.free_slots();
         self.watch_writers();
         self.check_recovery();
+        self.arm_initial();
         self.watch_history();
         self.show_state();
         self.report_handoffs();
