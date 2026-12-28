@@ -427,19 +427,22 @@ fn a_board_in_use_is_not_a_missing_one() {
     assert!(!rig.board().is_safe());
 }
 
-#[test]
-fn a_search_that_exits_abnormally_after_its_answer_is_for_display_only() {
+fn force_abnormal_exit(rig: &mut Rig) {
     use std::os::unix::fs::PermissionsExt;
-    let mut rig = Rig::new();
     let wrapper = rig.session.directory.path().join("wrapper");
     fs::write(
         &wrapper,
-        "#!/bin/sh\n\"$SIMULATED_CAMERAS\" \"$@\" || exit $?\nexit 9\n",
+        "#!/bin/sh\n\"$SIMULATED_CAMERAS\" \"$@\"\nexit 9\n",
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     rig.program = wrapper.to_str().unwrap().to_owned();
+}
 
+#[test]
+fn a_search_that_exits_abnormally_after_its_answer_is_for_display_only() {
+    let mut rig = Rig::new();
+    force_abnormal_exit(&mut rig);
     let (code, document) = rig.json("list");
     assert_eq!(
         (code, &document["code"]),
@@ -475,6 +478,46 @@ fn a_search_that_exits_abnormally_after_its_answer_is_for_display_only() {
     rig.refused(3, "code 9");
 }
 
+#[test]
+fn a_search_that_exits_abnormally_keeps_both_the_failure_and_the_output_warning() {
+    let mut rig = Rig::failing(Step::MakeSafe, Fault::Fail("still high".into()));
+    force_abnormal_exit(&mut rig);
+    let warning = "Front GPO1) may still be on: still high. Switch off";
+    let failure = "code 9 after reporting the search result";
+    for command in ["list", "check"] {
+        let (code, document) = rig.json(command);
+        assert_eq!(
+            (code, &document["code"]),
+            (3, &json!("discovery_failed")),
+            "{document}"
+        );
+        let message = document["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(failure) && message.contains(warning),
+            "{message}"
+        );
+        if command == "list" {
+            assert_eq!(document["cameras"].as_array().unwrap().len(), 2);
+        } else {
+            assert!(
+                !document["hardware_comparisons"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            let record = &document["operations"]["record"];
+            assert_ne!(record["status"], "ready");
+            let reasons = record["reasons"].to_string();
+            assert!(
+                reasons.contains(failure) && reasons.contains(warning),
+                "{document}"
+            );
+        }
+    }
+    rig.refused(3, failure);
+    rig.refused(3, warning);
+}
+
 /// What was found is shown nevertheless.
 #[test]
 fn outputs_that_are_not_safe_are_a_problem_of_every_result() {
@@ -494,6 +537,11 @@ fn outputs_that_are_not_safe_are_a_problem_of_every_result() {
     assert_eq!(document["cameras"].as_array().unwrap().len(), 2);
     let message = document["error"]["message"].as_str().unwrap();
     assert!(message.contains(problem), "{message}");
+    let (code, document) = rig.json("check");
+    assert_eq!(
+        (code, &document["code"]),
+        (3, &json!("hardware_unavailable"))
+    );
     let (code, reasons, failed) = rig.check();
     assert_eq!((code, failed.len()), (3, 0));
     assert!(reasons.contains(problem), "{reasons}");
