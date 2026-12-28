@@ -46,6 +46,15 @@ impl Evidence {
         if objections.is_empty() {
             let now = self.objections(&claim.whole_groups, camera_ids);
             objections = now.unwrap_or_else(|| vec![self.pairing.never_proven()]);
+        } else if let Some(reason) = self.pairing.contradiction(camera_ids)
+            && !objections.contains(&reason)
+            && self
+                .objections(&claim.whole_groups, camera_ids)
+                .is_some_and(|now| now.contains(&reason))
+        {
+            // Keep the original reasons. Missing frames at the stop only
+            // contradict segments that were not already compared.
+            objections.push(reason);
         }
         let mut losses = claim.losses.clone();
         // A frame that was kept is listed with its position.
