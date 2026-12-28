@@ -237,6 +237,17 @@ mod tests {
     }
 
     #[test]
+    fn retiring_the_image_pool_does_not_extend_the_close_deadline() {
+        let mut clock = Clock::new();
+        clock
+            .expected
+            .expect_return_and_close(Duration::from_secs(5), clock.now);
+        assert!(clock.pass(4200).is_empty());
+        clock.answer(Operation::ReturnPool);
+        assert_eq!(clock.next(), (Operation::Close, 800));
+    }
+
+    #[test]
     fn the_time_of_a_request_begins_after_those_before_it() {
         let mut clock = Clock::new();
         clock.expect(Operation::Open, 8000);
