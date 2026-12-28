@@ -1,6 +1,13 @@
-//! Prepare a paced recording trial without starting it. Use the new
-//! directory's session.toml for --config, device for BOARD and stdout for
-//! CAMERA_SCRIPT. The caller stops the recorder after the selected duration.
+//! Prepare a paced trial for `cam-recorder-simulated record --config DIR/session.toml`.
+//! Set `CAMERA_PROGRAM` to the path of `cam-recorder-simulated-cameras`, `BOARD`
+//! to `DIR/device` and `CAMERA_SCRIPT` to this example’s stdout. Without
+//! `CAMERA_PROGRAM` the lightweight simulation ignores both other variables.
+//!
+//! Stop 20 or 600 seconds after Armed. Check `DIR/board` for `begin StartTriggers`,
+//! `pulses off`, `acknowledgement low` and `closed`. Verify one or six accepted
+//! requests respectively and a complete, valid HDF5 recording for each.
+//! `--preview` only enables the service. Images use a compressible pattern
+//! and there is no physical DMA.
 
 use cam_recorder_camera_simulation::{Pace, Script, inventory};
 use cam_recorder_config::DeclaredSession;
