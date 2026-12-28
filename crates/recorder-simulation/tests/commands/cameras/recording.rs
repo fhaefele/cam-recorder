@@ -811,12 +811,17 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     rig.script
         .faults
         .push(PlannedFault::new(blocked, Fault::Hang));
-    let child = rig.start();
+    let mut child = rig.start();
+    rig.wait_on_board(|board| board.has_begun(blocked));
     // The acquisition error is primary only once the acknowledgement is
     // complete. A request alone can still be waiting for either edge.
-    wait_for_all(&rig.session, "acknowledgement", 2);
+    rig.wait_for_log(
+        &mut child,
+        "\"event\":\"acknowledgement\"",
+        2,
+        Duration::from_secs(5),
+    );
     let camera = lifetime::watch(&child, CAMERAS).expect("camera process");
-    rig.wait_on_board(|board| board.has_begun(blocked));
     rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
     let last = rig.finish(child, 1);
     assert_eq!(last["code"], "acquisition_failed");
