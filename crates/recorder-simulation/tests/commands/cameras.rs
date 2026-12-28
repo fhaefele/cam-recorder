@@ -680,6 +680,31 @@ fn a_missing_camera_program_or_board_leaves_the_outputs_unknown() {
 }
 
 #[test]
+fn a_failed_discovery_shows_recent_camera_output_unless_verbose() {
+    let mut rig = Rig::new();
+    rig.script.faults = vec![
+        PlannedFault::new(Step::Discover, Fault::Print(50)),
+        PlannedFault::new(Step::Discover, Fault::Slow(Duration::from_secs(3))),
+        PlannedFault::new(Step::Discover, Fault::Print(200)),
+        PlannedFault::new(Step::Discover, Fault::Fail("search failed".into())),
+    ];
+    for (arguments, count) in [
+        (&["list"][..], 4),
+        (&["list", "--verbose"][..], 6),
+        (&["record", "--config", &rig.session.config][..], 4),
+    ] {
+        let (code, shown, errors) = rig.run(arguments);
+        assert_eq!(code, 3, "{shown}\n{errors}");
+        assert!(!shown.contains("vvvv"));
+        assert_eq!(
+            errors.matches("Camera program: vvv").count(),
+            count,
+            "{errors}"
+        );
+    }
+}
+
+#[test]
 fn what_the_library_prints_explains_a_failure() {
     let mut rig = Rig::failing(Step::Discover, Fault::Print(20));
     let printed = |rig: &Rig, arguments: &[&str]| rig.run(arguments).2.contains("Camera program: ");

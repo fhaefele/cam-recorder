@@ -300,6 +300,35 @@ fn a_crash_requires_cleanup_and_the_old_writer_keeps_its_slot_until_it_finishes(
 }
 
 #[test]
+fn a_failed_greeting_keeps_camera_output_off_the_status_and_log() {
+    for previous_opens in [0, 1] {
+        let rig = if previous_opens == 0 {
+            Rig::recording()
+        } else {
+            Rig::damaged_image()
+        };
+        let mut command = start("", &rig.session);
+        rig.configure(&mut command);
+        command.env("SIMULATED_NO_HELLO_AFTER_OPENS", previous_opens.to_string());
+        rig.finish(rig.spawn(command), 3);
+        assert_eq!(rig.board().calls(Step::Open), previous_opens);
+        let status = rig.output("stdout");
+        let errors = rig.output("stderr");
+        let log = fs::read_to_string(rig.session.run_directory().join("runtime.jsonl")).unwrap();
+        assert!(log.contains("camera program did not answer"), "{log}");
+        for source in ["stdout", "stderr"] {
+            let text = format!("synthetic {source} before greeting");
+            assert!(!log.contains(&text), "{log}");
+            assert!(!status.contains(&text), "{status}");
+            assert!(
+                errors.contains(&format!("Camera program: {text}")),
+                "{errors}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_replacement_reports_its_own_camera_diagnostics_after_a_crash() {
     let image = |pulse| Step::TakeImage {
         camera: CameraName::ALL[0],
