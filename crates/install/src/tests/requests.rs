@@ -265,7 +265,7 @@ fn another_camera_program_is_used_without_a_newer_version() {
     // Only who asks for it gets the newer one, because the old one still works.
     let new = add_sdk(&online, "5.12.0");
     call(&online, None, &Options::default(), &[]);
-    let step = "was built with SDK 5.11.5 and not with 5.12.0";
+    let step = "was built with SDK 5.11.10 and not with 5.12.0";
     call(&online, None, &options, &[step, "build the camera"]);
     assert_eq!(sdk_of_active(&online).as_deref(), Some("5.12.0"));
     assert_eq!(builds(), 2);
@@ -277,10 +277,10 @@ fn another_camera_program_is_used_without_a_newer_version() {
     call(
         &online,
         None,
-        &given("5.10.0"),
+        &given("5.11.11"),
         &["does not have the camera program"],
     );
-    assert_eq!(sdk_of_active(&online).as_deref(), Some("5.10.0"));
+    assert_eq!(sdk_of_active(&online).as_deref(), Some("5.11.11"));
     assert_eq!(builds(), 2);
 
     // Whoever names an SDK wants that one, also after a repair.
@@ -291,7 +291,7 @@ fn another_camera_program_is_used_without_a_newer_version() {
     let named = Scene::with_computer(computer, Arc::new(|_, _| Ok(())));
     let plan = named.plan_repair().unwrap();
     assert!(
-        plan[0].contains("SDK 5.10.0 and not with 5.12.0"),
+        plan[0].contains("SDK 5.11.11 and not with 5.12.0"),
         "{plan:?}"
     );
     named.repair().unwrap();
