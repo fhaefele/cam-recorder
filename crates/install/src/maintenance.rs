@@ -21,9 +21,9 @@ pub enum Maintenance {
     ///
     /// On a computer with cameras, the camera program is first built from the
     /// source of the new version. That can take some minutes and needs Rust, the
-    /// Framegrabber SDK and some hundred megabytes below ~/.local/share for as long
-    /// as it takes. It is refused while a program of cam-recorder runs, because it
-    /// could disturb a recording.
+    /// Framegrabber SDK 5.11.10 or later and a few hundred megabytes of temporary
+    /// space below ~/.local/share. A build could disturb a recording, so the
+    /// installer refuses to build while a program of cam-recorder runs.
     Update(UpdateArguments),
     /// Restore programs, commands and shell setup of the installed version
     ///
@@ -79,7 +79,8 @@ pub struct CameraArguments {
     /// This computer records with cameras, so build the camera program here
     ///
     /// Every later version gets one as well. Needs Rust from rustup.rs and
-    /// the Framegrabber SDK of the vendor.
+    /// Framegrabber SDK 5.11.10 or later. To choose a particular SDK, set
+    /// BASLER_FG_SDK_DIR to its absolute path.
     #[arg(long, conflicts_with = "no_cameras")]
     pub cameras: bool,
     /// This computer has no cameras. Recordings can still be inspected and played
@@ -118,7 +119,7 @@ mod linux {
     use super::{CameraArguments, Maintenance, UpdateArguments};
     use crate::{
         BlockState, Cameras, Change, Error, Installation, Options, Owner, Status, Update, Version,
-        commands::invocation, running,
+        camera, commands::invocation, running,
     };
 
     /// What the operator reads, and whether everything is in order.
@@ -347,7 +348,13 @@ mod linux {
                 Ok(manifest) => {
                     let camera = manifest.camera_program.map_or_else(
                         || "no camera program".to_owned(),
-                        |program| format!("camera program for SDK {}", program.sdk),
+                        |program| match camera::incompatible(&program.sdk) {
+                            Some(problem) => {
+                                is_good = false;
+                                problem
+                            }
+                            None => format!("camera program for SDK {}", program.sdk),
+                        },
                     );
                     let programs = if is_asked {
                         "and all programs are from this commit"
@@ -430,7 +437,10 @@ mod linux {
                 sdk.version.as_deref().unwrap_or("unknown"),
                 sdk.directory.display()
             ),
-            None => writeln!(text, "SDK: not found, only recording with cameras needs it"),
+            None => writeln!(
+                text,
+                "SDK: no suitable Framegrabber SDK found. Only camera use needs 5.11.10 or later. Check BASLER_FG_SDK_DIR"
+            ),
         };
         for running in running {
             let _ = writeln!(
