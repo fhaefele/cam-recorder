@@ -1014,6 +1014,8 @@ fn the_final_dma_numbers_must_allow_the_observed_images_on_both_sides_of_a_skip(
     for (last_a, last_c, state) in [
         (899, 899, Valid),
         (926, 926, Valid),
+        (899, 926, Doubtful),
+        (926, 899, Doubtful),
         (41, 41, Doubtful),
         (898, 899, Doubtful),
         (899, 898, Doubtful),
@@ -1040,6 +1042,21 @@ fn the_final_dma_numbers_must_allow_the_observed_images_on_both_sides_of_a_skip(
             );
         }
     }
+}
+
+#[test]
+fn different_initial_dma_numbers_can_locate_the_same_group() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = corroborated(41);
+    fault["frame_ids"]["SYN-C"] = json!(68);
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 926});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
 /// Nine settling groups and a valid five-frame window precede this
