@@ -281,10 +281,35 @@ fn a_failed_capture_is_logged_before_shutdown() {
     failed_capture(Fault::Fail("image unavailable".into()));
 }
 
+#[test]
+fn a_failed_camera_close_keeps_its_own_diagnostics_after_a_capture_fault() {
+    let mut rig = Rig::recording();
+    rig.without_recovery();
+    let image = Step::TakeImage {
+        camera: CameraName::ALL[0],
+        pulse: 30,
+    };
+    rig.script.faults = vec![
+        PlannedFault::new(image, Fault::Print(50)),
+        PlannedFault::new(image, Fault::Fail("image unavailable".into())),
+        PlannedFault::new(Step::Close, Fault::Slow(Duration::from_millis(600))),
+        PlannedFault::new(Step::Close, Fault::Print(50)),
+        PlannedFault::new(Step::Close, Fault::Fail("camera release failed".into())),
+    ];
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable");
+    let errors = rig.output("stderr");
+    // The two time windows overlap. Show each line once.
+    assert_eq!(errors.matches("Camera program: vvv").count(), 4, "{errors}");
+}
+
 /// Nobody should look for a problem with closing the cameras.
 #[test]
 fn a_failed_start_is_not_called_a_failed_shutdown() {
     let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, Fault::Print(50)));
     let fault = Fault::Fail("synthetic".into());
     rig.script
         .faults
@@ -292,6 +317,7 @@ fn a_failed_start_is_not_called_a_failed_shutdown() {
     let last = rig.finish(rig.start(), 3);
     assert_eq!(last["code"], "hardware_unavailable", "{last}");
     let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
     let told = "Hardware initialization failed: The cameras cannot be started";
     assert!(errors.contains(told), "{errors}");
 }
@@ -1337,6 +1363,39 @@ fn the_camera_program_only_explains_the_step_that_failed() {
             errors.matches("Camera program: vvv").count(),
             if fail { 2 } else { 0 },
             "{errors}"
+        );
+    }
+}
+
+#[test]
+fn only_recent_camera_output_explains_a_failure_unless_verbose() {
+    for verbose in [false, true] {
+        let mut rig = Rig::recording();
+        rig.script.faults = vec![
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Slow(Duration::from_secs(3))),
+            PlannedFault::new(Step::Open, Fault::Print(200)),
+            PlannedFault::new(Step::Open, Fault::Crash),
+        ];
+        let mut arguments = vec!["record", "--config", &rig.session.config];
+        if verbose {
+            arguments.push("--verbose");
+        }
+        let (code, shown, errors) = rig.run(&arguments);
+        assert_eq!(code, 3, "{shown}\n{errors}");
+        // One old and two recent lines on each of stdout and stderr.
+        let printed = "Camera program: vvv";
+        assert_eq!(
+            errors.matches(printed).count(),
+            if verbose { 6 } else { 4 },
+            "{errors}"
+        );
+        assert!(!shown.contains("vvvv"));
+        let log = rig.log();
+        assert!(!log.iter().any(|entry| entry.to_string().contains("vvvv")));
+        assert_eq!(
+            one(&log, "shutdown-complete")["acknowledgement_output"],
+            "low"
         );
     }
 }

@@ -113,9 +113,9 @@ pub struct CurrentSettings {
     pub reverse_vertical: Fact<bool>,
 }
 
-/// The ends of each setting, whatever the current region leaves. A value between them can
-/// still be refused: the offsets end at the last pixel of the sensor, but offset and size
-/// together must fit on it.
+/// The limits of each setting independent of the current region. Offsets end at the
+/// last available pixel after binning. Offset and size together must fit within
+/// the available image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingRanges {
     pub offset_x: Fact<SettingRange>,

@@ -207,7 +207,7 @@ impl Pairing {
             untimed: self.untimed(frames, name.numbers().start, camera_ids),
             contradiction: contradiction.map(|found| self.contradiction_fault(&found, camera_ids)),
             name,
-            end: fault.map(|fault| PairingEnd::of(&fault, camera_ids)),
+            end: fault.map(|fault| PairingEnd::of(&fault, camera_ids, self.run())),
         })
     }
 
@@ -269,7 +269,9 @@ impl Pairing {
             period_ns: self.period_ns,
             groups: vec![evidence.clone()],
         });
-        faults.map(|fault| to_fault(&fault, camera_ids)).collect()
+        faults
+            .map(|fault| to_fault(&fault, camera_ids, self.run()))
+            .collect()
     }
 
     /// Compares a reading of the pulse counter with the frames. Returns a
@@ -374,6 +376,7 @@ impl Pairing {
             reason: found.reason(camera_ids),
             // It is not about the frames of one group.
             evidence: FaultEvidence::FrameTriggerCorrespondence(CorrespondenceFault {
+                corroborated_skips: Vec::new(),
                 frame_intervals_ns: [].into(),
                 frame_period_ns: self.period_ns.unsigned_abs(),
                 frame_ids: [].into(),
@@ -455,7 +458,7 @@ fn unconfirmed(reason: &str) -> String {
 }
 
 impl PairingEnd {
-    fn of(fault: &PairingFault, camera_ids: &[String]) -> Self {
+    fn of(fault: &PairingFault, camera_ids: &[String], run: &PulseRun) -> Self {
         let is_explained = match &fault.cause {
             PairingFaultCause::DeliveryNumber { .. }
             | PairingFaultCause::MissingCamera { .. }
@@ -467,20 +470,52 @@ impl PairingEnd {
         };
         let on_time = |group: &GroupEvidence| group.frames.iter().map(|f| f.on_time).collect();
         Self {
-            fault: (!is_explained).then(|| to_fault(fault, camera_ids)),
+            fault: (!is_explained).then(|| to_fault(fault, camera_ids, run)),
             first_group: fault.first_group(),
             on_time: fault.groups.iter().map(on_time).collect(),
         }
     }
 }
 
+/// A fault can take several groups to recognise. The logged intervals are
+/// those of the first doubtful group, which need not be where every camera
+/// began to lag. A later count can only spare earlier recordings if the pulse
+/// comparison cleared the whole prefix and the lag started here.
+fn corroborated_skips(fault: &PairingFault, camera_ids: &[String], run: &PulseRun) -> Vec<String> {
+    let PairingFaultCause::DifferentFrameTriggers { cameras } = &fault.cause else {
+        return Vec::new();
+    };
+    let first = fault.first_group();
+    if first < run.confirmed().start
+        || run.compared_groups() != first
+        || run.contradiction().is_some()
+        || run.is_counter_lost()
+    {
+        return Vec::new();
+    }
+    let late = |camera: &usize| {
+        fault.groups.iter().all(|group| {
+            group.frames[*camera]
+                .lag_ns
+                .is_some_and(|lag| i128::from(lag) * 2 >= i128::from(fault.period_ns))
+        })
+    };
+    cameras
+        .iter()
+        .copied()
+        .filter(late)
+        .map(|camera| camera_ids[camera].clone())
+        .collect()
+}
+
 /// A camera without a value is left out, because these facts have no word for an
 /// unknown time.
-fn to_fault(fault: &PairingFault, camera_ids: &[String]) -> Fault {
+fn to_fault(fault: &PairingFault, camera_ids: &[String], run: &PulseRun) -> Fault {
     let frames = || camera_ids.iter().cloned().zip(&fault.groups[0].frames);
     Fault {
         reason: fault.reason(camera_ids),
         evidence: FaultEvidence::FrameTriggerCorrespondence(CorrespondenceFault {
+            corroborated_skips: corroborated_skips(fault, camera_ids, run),
             frame_intervals_ns: frames()
                 .filter_map(|(id, frame)| Some((id, frame.interval_ns?)))
                 .collect(),

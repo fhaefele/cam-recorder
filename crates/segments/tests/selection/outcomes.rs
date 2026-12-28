@@ -10,8 +10,8 @@ use cam_recorder_segments::*;
 use cam_recorder_timing::PulseReading;
 use std::time::{Duration, Instant};
 
-const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers: \
-                       frames of cam-green came too late for their group";
+const LATE: &str = "imaWorx cannot verify Frame Trigger correspondence: \
+                    frame times exceeded the tolerance for cam-green";
 
 fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
     match outcome {
@@ -161,8 +161,9 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
         assert_eq!(
             observed.faults,
             [Fault {
-                reason: SKIPPED.into(),
+                reason: LATE.into(),
                 evidence: FaultEvidence::FrameTriggerCorrespondence(CorrespondenceFault {
+                    corroborated_skips: vec![camera_id(1)],
                     frame_intervals_ns: cameras(period, 2 * period),
                     frame_period_ns: period as u64,
                     frame_ids: [(camera_id(0), Some(102)), (camera_id(1), Some(102))].into(),
@@ -179,13 +180,34 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
         assert_eq!(rig.observe(), Observed::default());
 
         let (segment, outcome) = rig.publish();
-        assert_eq!(incomplete_cause(&outcome), SKIPPED);
+        assert_eq!(incomplete_cause(&outcome), LATE);
         assert_eq!(frame_ids(&segment), [vec![1, 2], vec![1]]);
         assert!(segment.cameras()[0].accounting.missing_positions.is_empty());
         assert_eq!(segment.cameras()[1].accounting.missing_positions, [1]);
         drop(segment);
         assert_eq!(rig.ledger.groups(), 0);
     }
+}
+
+#[test]
+fn an_unexplained_interval_keeps_both_transfer_times_without_naming_a_skip() {
+    let mut rig = Rig::new(2, 1, 1, 2);
+    rig.groups(1);
+    rig.skipped.fill(1);
+    assert!(rig.observe().faults.is_empty());
+    let observed = rig.observe();
+    let FaultEvidence::FrameTriggerCorrespondence(facts) = &observed.faults[0].evidence else {
+        panic!("{observed:?}");
+    };
+    assert!(facts.corroborated_skips.is_empty());
+    assert_eq!(facts.frame_intervals_ns.len(), 2);
+    assert!(
+        facts
+            .frame_intervals_ns
+            .values()
+            .all(|&ns| ns == 40_000_000)
+    );
+    assert_eq!(facts.frame_timestamps_ns.len(), 2);
 }
 
 /// Positions count from the oldest pre-trigger frame.
