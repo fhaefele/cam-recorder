@@ -10,6 +10,7 @@ use cam_recorder_camera_protocol::{
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_tuning::{AFTER_EXPOSURE_US, estimated_readout_us};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -373,8 +374,8 @@ impl OneCamera<'_> {
         }
     }
 
-    /// Readout and exposure overlap. The measured cameras need the time of 268
-    /// extra rows for readout and a pause of 263 us between exposures.
+    /// Readout overlaps exposure, so the longer of readout and exposure
+    /// including its pause determines the shortest period.
     ///
     /// Only what was measured can refuse a session. The estimate is right to about a
     /// microsecond, and for a rate at the limit that is not enough.
@@ -386,7 +387,8 @@ impl OneCamera<'_> {
         link_hz: f64,
     ) -> Comparison {
         let format = self.settings.pixel_format;
-        let exposure_us = self.camera.settings.exposure_time_us + 263.0;
+        let settings = &self.camera.settings;
+        let exposure_us = settings.exposure_time_us + AFTER_EXPOSURE_US;
         let known_us = readout_us.or_else(|| measured_readout_us(shape, format));
         let highest_hz = |shortest_us: f64| link_hz.min(1e6 / shortest_us / (1.0 + RATE_MARGIN));
         // The pause was measured only with this format.
@@ -404,7 +406,8 @@ impl OneCamera<'_> {
                 self.name
             ));
         }
-        let readout_us = readout_us.unwrap_or_else(|| (shape.height() as f64 + 268.0) * 2.0205);
+        let readout_us =
+            readout_us.unwrap_or_else(|| estimated_readout_us(settings.readout_region));
         let estimated_hz = highest_hz(readout_us.max(exposure_us).max(certain_us));
         let mut note = format!(
             "{} has other settings now, so `record` checks its exact highest rate when it starts",
