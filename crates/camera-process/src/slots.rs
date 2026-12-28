@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -8,26 +8,48 @@ use cam_recorder_images::{BeginError, CameraPool, Grant, InvalidMessage, SlotWri
 /// How often a thread that waits for a grant looks whether it should stop.
 const CHECK_INTERVAL: Duration = Duration::from_millis(5);
 
+type Current = (u64, Arc<CameraPool>);
+
+/// A queued request must remember which pool it saw, even if the recorder
+/// reuses a number. A weak reference lets an earlier return unmap the slots.
+#[derive(Debug)]
+pub struct Handover {
+    pub number: u64,
+    pool: Weak<CameraPool>,
+}
+
+impl Handover {
+    fn matches(&self, (number, pool): &Current) -> bool {
+        self.number == *number && self.pool.ptr_eq(&Arc::downgrade(pool))
+    }
+}
+
 /// The image pool of the recorder while this process has it.
 #[derive(Debug, Default)]
 pub struct Slots {
     /// With the number of its handover.
-    pool: Mutex<Option<(u64, Arc<CameraPool>)>>,
+    pool: Mutex<Option<Current>>,
     granted: Condvar,
 }
 
 impl Slots {
-    fn lock(&self) -> MutexGuard<'_, Option<(u64, Arc<CameraPool>)>> {
+    fn lock(&self) -> MutexGuard<'_, Option<Current>> {
         // It only ever changes as a whole.
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn current(&self) -> Option<Arc<CameraPool>> {
-        self.lock().as_ref().map(|(_, pool)| Arc::clone(pool))
+    pub fn handover(&self) -> Option<Handover> {
+        self.lock().as_ref().map(|(number, pool)| Handover {
+            number: *number,
+            pool: Arc::downgrade(pool),
+        })
     }
 
-    pub fn handover(&self) -> Option<u64> {
-        self.lock().as_ref().map(|&(handover, _)| handover)
+    pub fn current(&self, expected: &Handover) -> Option<Arc<CameraPool>> {
+        self.lock()
+            .as_ref()
+            .filter(|pool| expected.matches(pool))
+            .map(|(_, pool)| Arc::clone(pool))
     }
 
     pub fn set(&self, handover: u64, pool: CameraPool) {
@@ -35,8 +57,8 @@ impl Slots {
     }
 
     /// Ends the access to the memory. No capture may run.
-    pub fn give_back(&self) {
-        *self.lock() = None;
+    pub fn give_back(&self, expected: &Handover) -> bool {
+        self.lock().take_if(|pool| expected.matches(pool)).is_some()
     }
 
     /// Without a pool the grants are discarded. They were sent before the
