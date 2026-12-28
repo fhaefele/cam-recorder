@@ -14,7 +14,7 @@
 //!
 //! | Exchange | Kind | Reason |
 //! | --- | --- | --- |
-//! | open, take the pool, start, stop, return the pool, close | request and answer | The recorder must know the result before it continues, and it limits the time. |
+//! | survey, open, take the pool, start, stop, return the pool, close | request and answer | The recorder must know the result before it continues, and it limits the time. |
 //! | acknowledgement high and low | request and answer | Whether and when the output changed belongs to the recording. |
 //! | grants | stream | A lost grant is impossible, and a wrong one ends the process. An answer would only add delay. |
 //! | groups, counters, pulses, front input, faults | stream | They come from the hardware, not from a question. Asking for each group would cost a round trip per frame. |
