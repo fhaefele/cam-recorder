@@ -1608,6 +1608,32 @@ fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
     }
 }
 
+/// At 200 Hz some readings repeat a count. At 700 Hz pulses come faster than readings.
+#[test]
+fn time_until_the_reading_queue_fills_without_groups() {
+    for (hz, expected_ms) in [(200, 5120), (700, 2367)] {
+        let rig = without_readings(Rig::at(hz as f64, vec![Camera::steady(6 * hz)]));
+        let shown = rig.shown_ns();
+        let interval = PulseRun::reading_interval(rig.rate()).as_nanos() as usize;
+        let mut run = rig.begin();
+        let mut readings = (0..=*shown.last().unwrap()).step_by(interval);
+        let (elapsed, error) = readings
+            .find_map(|ns| {
+                let count = shown.partition_point(|&at| at <= ns);
+                run.try_to_read(&Reading::at(ns), count)
+                    .err()
+                    .map(|error| (ns, error))
+            })
+            .expect("the counter should be lost within six seconds");
+        assert_eq!(
+            error,
+            PulseCountError::GroupsTooFarBehind { readings: 1024 }
+        );
+        assert_eq!((elapsed + MS / 2) / MS, expected_ms);
+        assert!(run.is_counter_lost());
+    }
+}
+
 /// The readings go on without the groups. The last one has no room any more, and it is the one
 /// that the last group would contradict.
 #[test]

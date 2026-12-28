@@ -1,7 +1,11 @@
 //! The guarantees stated on `PulseRun`, on simulated camera groups that
 //! use the documented bounds in full.
 
-use std::{collections::BTreeSet, ops::RangeInclusive, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ops::RangeInclusive,
+    time::Duration,
+};
 
 use cam_recorder_events::DeviceNanos;
 use cam_recorder_timing::{
@@ -685,7 +689,9 @@ proptest! {
         latency in part(),
     ) {
         let limits = limits(rate_hz);
-        let pulses = 8 * limits.start;
+        // Keep the readings and frames coming past the last segment's deadline.
+        let measured = 8 * limits.start;
+        let pulses = measured + 3 * limits.start;
         let quiet = |phase: usize| {
             let jitter = jitter.iter().cycle().skip(phase * 7);
             jitter.map(|&part| within(0..=limits.period / 5, part)).take(pulses)
@@ -694,12 +700,14 @@ proptest! {
         let mut from = 0;
         for (pause, length, last) in delays {
             from += pause;
+            // Finish any delay already under way, but start no new one in the tail.
+            if from >= measured {
+                break;
+            }
             let length = length.min(limits.longest_delay);
             let last = within(0..=limits.before_next, last);
             for n in (0..length as i64).rev() {
-                if let Some(deviation) = late.get_mut(from) {
-                    *deviation = last + n * limits.least_step;
-                }
+                late[from] = last + n * limits.least_step;
                 from += 1;
             }
             from += 1;
@@ -714,13 +722,33 @@ proptest! {
         let readings = (0..).map(|n| within(0..=interval, first) + n * (interval + 20_000));
         rig.host.readings = Some(readings.take_while(|&ns| ns < end).map(Reading::at).collect());
         rig.host.latencies_ns = vec![within(100_000..=500_000, latency)];
-        let wait = PulseRun::longest_wait(rig.rate()).as_secs_f64() * rate_hz;
+        let longest = PulseRun::longest_wait(rig.rate());
+        let wait = longest.as_secs_f64() * rate_hz;
+        let mut segments = VecDeque::new();
         let mut run = rig.begin();
         for (index, group) in rig.groups().iter().enumerate() {
             prop_assert!(run.observe(group).is_ok());
             let waiting = (index as u64 + 1).saturating_sub(run.compared_groups());
             prop_assert!(waiting as f64 <= wait, "{} groups wait after {}", waiting, index);
+
+            // Each recordable group ends a segment. Even if several are proven at
+            // once, each has waited since its own last frame reached the program.
+            let now = run.last_received();
+            if (limits.start..measured).contains(&index) {
+                segments.push_back((index as u64, now));
+            }
+            while let Some(&(last, received)) = segments.front() {
+                let elapsed = Duration::from_nanos(now.0 - received.0);
+                prop_assert!(elapsed <= longest, "segment ending at {} waited {:?}", last, elapsed);
+                let proof = run.judge(limits.start as u64..last + 1);
+                if proof == Ok(SegmentProof::Open) {
+                    break;
+                }
+                prop_assert_eq!(proof, Ok(SegmentProof::Proven));
+                segments.pop_front();
+            }
         }
+        prop_assert!(segments.is_empty());
     }
 
     /// Every regular frame is as early or as late as allowed, which moves the
