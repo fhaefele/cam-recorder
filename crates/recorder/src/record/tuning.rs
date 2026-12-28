@@ -12,16 +12,15 @@ use crate::Controls;
 use cam_recorder_camera_supervisor::CameraProcess;
 use cam_recorder_config::{LoadedSession, RequestedSession};
 use cam_recorder_events::{EventBody, HostNanos, Notice, RejectionReason, TuningOperationFailed};
-use cam_recorder_preview::Services;
 use cam_recorder_session::{Admission, Disposition, Ended, RestartPurpose, Session};
 use cam_recorder_tuning::{
     Action, CameraAction, CameraActionId, CameraTask, Committed, LastingActionId, Limits,
     NotStarted, Phase, RecoveryId, RunId, Trial, Tuning,
 };
-use cam_recorder_tuning_web::{Owner, Service, connect};
+use cam_recorder_tuning_web::{Owner, Routes, Service, connect};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Recording<'a, 'b> = Session<&'a mut Log<'b>>;
@@ -61,6 +60,13 @@ impl Admission for Gate {
                 state.tuning.status().cameras == cam_recorder_tuning::CameraState::Verified
             }
             _ => false,
+        }
+    }
+
+    fn waiting_for_input(&mut self) {
+        let mut state = self.state();
+        if let Some(id) = state.restart {
+            state.tuning.waiting_for_input(id);
         }
     }
 
@@ -111,7 +117,7 @@ impl Controller {
         limits: Limits,
         pool: ActivePool,
         events: &mut Vec<EventBody>,
-    ) -> (Self, Services) {
+    ) -> Option<(Self, Routes)> {
         let start = || -> Result<_, String> {
             let (tuning, restart) = Tuning::new(run, loaded.session.clone(), trial, limits)
                 .map_err(|e| e.to_string())?;
@@ -142,16 +148,16 @@ impl Controller {
                     refused: None,
                     spare: None,
                 },
-                Services::default().settings(move |request| routes.answer(request)),
+                routes,
             ))
         };
         match start() {
-            Ok((active, services)) => (Self(Some(active)), services),
+            Ok((active, routes)) => Some((Self(Some(active)), routes)),
             Err(error) => {
                 events.push(EventBody::Notice(Notice {
                     message: format!("Camera tuning is unavailable: {error}"),
                 }));
-                (Self::default(), Services::default())
+                None
             }
         }
     }
@@ -218,24 +224,52 @@ impl Controller {
     pub fn stop(&mut self, session: &mut Recording<'_, '_>) {
         if let Some(active) = &mut self.0 {
             active.check.cancel();
+            // Only called after camera cleanup. Refuse new commands before
+            // collecting any remaining file results.
             active.gate.state().tuning.stop();
-            let mut state = active.gate.state();
-            if let Some(Service::File(event)) =
-                active.owner.service(&mut state.tuning, Instant::now())
-            {
-                let current = state.tuning.current().number;
-                drop(state);
-                for body in file::events(event, current) {
-                    session.announce(body);
-                }
-            }
-            if active.owner.file_pending() {
-                session.announce(EventBody::Notice(Notice {
-                    message: "A settings file operation has not returned. Check the file before the next run.".into(),
-                }));
-            }
+            let current = active.gate.state().tuning.current().number;
+            finish_files(
+                current,
+                Instant::now() + Duration::from_millis(250),
+                || {
+                    let mut state = active.gate.state();
+                    let service = active.owner.service(&mut state.tuning, Instant::now());
+                    (service, active.owner.file_pending())
+                },
+                |body| session.announce(body),
+            );
         }
     }
+}
+
+/// Service once even when idle to publish the stopped state. An overdue
+/// notification may still be followed by the actual result.
+fn finish_files(
+    current: u32,
+    deadline: Instant,
+    mut poll: impl FnMut() -> (Option<Service>, bool),
+    mut announce: impl FnMut(EventBody),
+) {
+    loop {
+        let (service, pending) = poll();
+        if let Some(Service::File(event)) = service {
+            for body in file::events(event, current) {
+                announce(body);
+            }
+        }
+        if !pending {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    announce(EventBody::Notice(Notice {
+        message: "A settings file operation has not returned. Check the file before the next run."
+            .into(),
+    }));
 }
 
 impl Active {
@@ -357,5 +391,82 @@ impl Active {
                 "The session is still finishing previous work.".into(),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_tuning_web::{FileEvent, FileOutcome};
+
+    fn save(outcome: FileOutcome, late: bool) -> Option<Service> {
+        Some(Service::File(FileEvent {
+            operation: "save-at-stop".into(),
+            action: "save",
+            revision: 3,
+            late,
+            outcome,
+        }))
+    }
+
+    fn shutdown(
+        deadline: Instant,
+        polls: impl IntoIterator<Item = (Option<Service>, bool)>,
+    ) -> Vec<EventBody> {
+        let mut polls = polls.into_iter();
+        let mut events = Vec::new();
+        finish_files(
+            3,
+            deadline,
+            || polls.next().unwrap(),
+            |body| events.push(body),
+        );
+        assert!(polls.next().is_none(), "{events:?}");
+        events
+    }
+
+    #[test]
+    fn shutdown_logs_a_save_that_returns_after_the_first_poll() {
+        let saved = save(FileOutcome::Overwritten { not_synced: None }, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let events = shutdown(deadline, [(None, true), (saved, false)]);
+        assert!(
+            matches!(events.as_slice(), [EventBody::TuningOverwrite(_)]),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_reports_both_an_overdue_save_and_its_late_result() {
+        let overdue = save(FileOutcome::Overdue("still saving".into()), false);
+        let saved = save(FileOutcome::Overwritten { not_synced: None }, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let events = shutdown(deadline, [(overdue, true), (saved, false)]);
+        let [
+            EventBody::TuningOperationFailed(_),
+            EventBody::TuningOverwrite(_),
+            EventBody::Notice(notice),
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert!(
+            notice.message.contains("Late result for save"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_warns_only_for_work_still_pending_at_the_deadline() {
+        assert!(shutdown(Instant::now(), [(None, false)]).is_empty());
+        let events = shutdown(Instant::now(), [(None, true)]);
+        let [EventBody::Notice(notice)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert!(
+            notice
+                .message
+                .contains("Check the file before the next run")
+        );
     }
 }

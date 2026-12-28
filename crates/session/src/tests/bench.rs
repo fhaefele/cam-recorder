@@ -79,6 +79,7 @@ pub enum Command {
     RefuseCommit,
     ExpectDraining,
     ExpectUnlocked,
+    ExpectWaitingForInput(bool),
     /// Hand off a running session before the next trigger decision.
     ControlTurn,
 }
@@ -88,6 +89,7 @@ struct Controller {
     revision: u32,
     since: Option<HostNanos>,
     refuse: Arc<AtomicBool>,
+    waiting_for_input: Arc<AtomicBool>,
 }
 
 impl Admission for Controller {
@@ -105,7 +107,12 @@ impl Admission for Controller {
         true
     }
 
+    fn waiting_for_input(&mut self) {
+        assert!(!self.waiting_for_input.swap(true, Ordering::Relaxed));
+    }
+
     fn ready(&mut self, now: HostNanos) -> bool {
+        self.waiting_for_input.store(false, Ordering::Relaxed);
         self.since = Some(now);
         true
     }
@@ -278,6 +285,7 @@ struct Bench {
     next_turn: usize,
     names_released: usize,
     refuse: Arc<AtomicBool>,
+    waiting_for_input: Arc<AtomicBool>,
     hangs_from: u64,
     log: SessionLog,
     events: Vec<Event>,
@@ -396,6 +404,7 @@ fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfil
         next_turn: 0,
         names_released: 0,
         refuse: Arc::default(),
+        waiting_for_input: Arc::default(),
         hangs_from: story.disk_hangs_ms.map_or(u64::MAX, |ms| START + ms * MS),
         log,
         events: Vec::new(),
@@ -417,6 +426,7 @@ fn captured(story: &Story, managed: bool, with_signals: bool) -> (Bench, tempfil
                 revision: 0,
                 since: None,
                 refuse: Arc::clone(&bench.refuse),
+                waiting_for_input: Arc::clone(&bench.waiting_for_input),
             })
             .unwrap();
     }
@@ -522,6 +532,9 @@ impl Bench {
                     }
                     Command::ExpectDraining => assert!(!self.core.tuning_drained()),
                     Command::ExpectUnlocked => assert!(self.core.tuning_drained()),
+                    Command::ExpectWaitingForInput(expected) => {
+                        assert_eq!(self.waiting_for_input.load(Ordering::Relaxed), expected);
+                    }
                     Command::ControlTurn => return self,
                 }
             }
