@@ -7,8 +7,8 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, ReleaseReport, StartCapture, StopCapture, SwitchError,
-    ToCameras,
+    CameraError, ExitReason, FromCameras, QuietBoundaries, ReleaseReport, StartCapture,
+    StopCapture, SwitchError, ToCameras,
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
@@ -320,13 +320,19 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
             fail(Step::StopTriggers, "busy").times(2),
         ],
     );
+    let before_start = Instant::now();
     let _pool = recorder.default_capture(&request(2));
     assert_eq!(start_error(&mut recorder), "no readback");
     let board = bench.board();
     assert!(board.log.contains(&"pulses on".to_owned()));
     assert!(!board.pulses_running);
-    // Everything is known again, so the session goes on.
+    // The failed Start emitted pulses without final image counts. A
+    // fresh acquisition must wait for possible transfers to finish.
     recorder.begin_capture(START);
+    bench.wait_for_board("the next acquisition", |board| {
+        board.calls(Step::StartAcquisition) == 2
+    });
+    assert!(before_start.elapsed() >= QuietBoundaries::LATEST_IMAGE);
     recorder.wait_until_started();
     close(recorder);
 }
@@ -655,6 +661,36 @@ fn closing_lowers_the_acknowledgement_whatever_the_acquisition_does() {
         assert!(!bench.board().acknowledgement_high);
         assert!(recorder.process.try_wait().unwrap().is_none());
     }
+}
+
+#[test]
+fn closing_during_a_restart_prevents_new_frame_triggers() {
+    let bench = Bench::new();
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let restart = PlannedFault::new(Step::StartAcquisition, slow).after(1);
+    let mut recorder = with_faults(&bench, [restart]);
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    let (_, end) = crate::stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
+
+    // Close arrives after the restart has entered the driver, before it
+    // can finish its baseline and turn on the Frame Triggers.
+    bench.wait_for_board("the second acquisition", |board| {
+        board.calls(Step::StartAcquisition) == 2
+    });
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    assert_eq!(bench.board().calls(Step::StartTriggers), 1);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        FromCameras::Started(2, Err(CameraError::NotPossibleNow(_)))
+    )));
+    let report = closed(&messages);
+    assert!(report.outputs_are_safe() && report.released.is_ok());
+    assert_eq!(recorder.reason(), Some(ExitReason::Finished));
 }
 
 /// The request to close overtakes a pulse that waits because lowering the one before is slow.
