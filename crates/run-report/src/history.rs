@@ -7,7 +7,7 @@ use crate::{
     conflicts::{is_about_counts, is_about_one_recording, only_lacks_line},
     counters::{self, Moment, Named},
     excerpt::LoggedText,
-    faults::{self, Doubt, Faults, Place},
+    faults::{self, Doubt, Faults, Place, Receipt},
     harmless::Meaning,
     incidents::Described,
     logged_settings::LoggedSettings,
@@ -83,8 +83,13 @@ pub(crate) struct LoggedRequest {
     pub(crate) frame_counts: Option<PerCamera<u64>>,
     pub(crate) uncompressed_bytes: Option<u64>,
     pub(crate) pulse: LoggedPulse,
-    /// When the capture ended.
+    /// First indication that the capture ended, for cached snapshots.
     ended: Option<Moment>,
+    /// Nothing until capture-complete or segment-incomplete itself.
+    pub(crate) receipt: Option<Receipt>,
+    /// Other counters that were still pending at a rise caught up
+    /// before the writer reported success.
+    pub(crate) settled_by_publication: bool,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -388,6 +393,30 @@ impl History {
             EventBody::AcquisitionStopped(stopped) => {
                 self.named.add(stopped.observed_counts.keys());
             }
+            EventBody::WriterComplete(written) => {
+                let segment = &written.segment;
+                let acquisition = segment.capture_acquisition_index;
+                if let Some(&index) = self.by_id.get(&segment.event_id)
+                    && let request = &mut self.requests[index]
+                    && request.called_valid.is_none()
+                    && request.segment == *segment
+                    // A writer can outlive a recovery. Only counters of
+                    // the original capture may confirm its publication.
+                    && acquisition <= record.acquisition_index
+                    && segment.configuration_revision == record.configuration_revision
+                    && let Some(receipt @ Receipt::At(received)) = request.receipt
+                    && self
+                        .faults
+                        .unsettled(acquisition, receipt)
+                        .is_some()
+                    && let Some(cameras) = self.settings.cameras()
+                {
+                    request.settled_by_publication = self
+                        .faults
+                        .covered_until(acquisition, cameras, record.monotonic_ns)
+                        .is_some_and(|sample| received < sample);
+                }
+            }
             EventBody::CameraTiming(event) => {
                 let cameras = event.cameras.iter();
                 let totals = cameras.map(|(camera, timing)| (camera, Totals::of(timing)));
@@ -410,13 +439,22 @@ impl History {
             let end = recording.and_then(|&index| self.requests[index].ended);
             (segment.capture_acquisition_index, end.unwrap_or_default())
         });
+        let coverage = self
+            .settings
+            .cameras()
+            .filter(|_| is_fault)
+            .and_then(|cameras| {
+                self.faults
+                    .covered_until(record.acquisition_index, cameras, record.monotonic_ns)
+            });
         for told in counters::told_by(body) {
             if !is_fault {
                 self.named.add(told.whole_cameras());
             }
             for &(camera, values) in &told.cameras {
                 let faults = &mut self.faults;
-                let (unexplained, affected) = faults.tell(at, record, (camera, values), &told, end);
+                let (unexplained, affected) =
+                    faults.tell(at, record, (camera, values), &told, end, coverage);
                 for found in unexplained {
                     problems.warning(format!("Line {} of the log has {found}", at.line));
                 }
@@ -565,7 +603,8 @@ impl History {
         }
     }
 
-    /// Notes when a capture ended. The first of these lines tells it.
+    /// The summary and capture-complete can come in either order. The
+    /// first bounds snapshots, but only capture-complete dates the image.
     fn capture_ended(&mut self, record: &Record, segment: &SegmentRef, body: &EventBody) {
         let has_ended = matches!(
             body,
@@ -577,12 +616,40 @@ impl History {
         let index = self.by_id.get(&segment.event_id).filter(|_| has_ended);
         if let Some(&index) = index
             && let request = &mut self.requests[index]
-            && request.ended.is_none()
+            && request.receipt.is_none()
         {
-            // The one that it was accepted in, so that there is only one.
             let acquisition = request.segment.capture_acquisition_index;
-            let (end, doubt) = self.faults.ended(index, acquisition, record.monotonic_ns);
-            request.ended = Some(end);
+            request
+                .ended
+                .get_or_insert_with(|| self.faults.snapshot(acquisition, record.monotonic_ns));
+            if matches!(body, EventBody::FrameLoss(_)) {
+                return;
+            }
+            let receipt = if let EventBody::CaptureComplete(complete) = body
+                && let Some(received) = complete.last_received_ns
+            {
+                if complete.segment == request.segment
+                    && acquisition == record.acquisition_index
+                    && segment.configuration_revision == record.configuration_revision
+                    // Admission precedes the boundary search. The camera
+                    // can receive the next group before the session commits.
+                    && request
+                        .acceptance
+                        .as_ref()
+                        .is_some_and(|accepted| accepted.decided_ns < received)
+                    && received < record.monotonic_ns
+                {
+                    Receipt::At(received)
+                } else {
+                    Receipt::Invalid
+                }
+            } else {
+                Receipt::Legacy
+            };
+            let doubt = self
+                .faults
+                .ended(index, acquisition, record.monotonic_ns, receipt);
+            request.receipt = Some(receipt);
             request.doubt = request.doubt.or(doubt);
         }
     }
@@ -609,6 +676,8 @@ impl History {
             uncompressed_bytes: None,
             pulse: LoggedPulse::default(),
             ended: None,
+            receipt: None,
+            settled_by_publication: false,
             doubt: None,
             conflict: None,
         };

@@ -1,12 +1,12 @@
 //! From the objects of a file to [`Contents`], with every rule checked once.
 
 use crate::{
-    budget::MetadataUse,
+    budget::{MAX_METADATA_BYTES, MetadataUse},
     consistency::{self, DerivedCounts, Rows, slot},
     container::{Container, Element, Filter, Storage, Unreadable, product},
     contents::{
-        Camera, Compression, Configuration, Contents, Counts, Observations, Omitted, Rejections,
-        StoredImages, StoredJson, Trigger,
+        Camera, CompletionState, Compression, Configuration, Contents, Counts, Observations,
+        Omitted, Rejections, StoredImages, StoredJson, Trigger,
     },
     findings::Impact,
     images::{self, Images},
@@ -41,6 +41,13 @@ struct ImageColumns {
     frame_ids: Option<Vec<u64>>,
     /// The counter that the frame IDs come from.
     frame_id_source: Option<String>,
+    times: Option<Vec<i64>>,
+}
+
+/// Keep the timestamps already read until the required metadata of every
+/// camera has had its share of the inspection budget.
+struct CameraData {
+    images: Option<Images>,
     times: Option<Vec<i64>>,
 }
 
@@ -91,14 +98,42 @@ impl Loader<'_> {
         for problem in consistency::recording(&contents) {
             self.findings.add(Impact::Images, "recording", problem);
         }
-        let images = self.cameras(&mut contents);
+        let data = self.cameras(&mut contents);
         self.withhold_frame_ids(&mut contents.cameras, &disputed);
         for problem in consistency::evidence(&contents) {
             self.findings.add(Impact::Evidence, "recording", problem);
         }
         self.check_boundaries(&contents);
         self.check_order(&contents);
+        if contents.valid() == Some(true)
+            && contents.capture_complete() == Some(true)
+            && contents.completion_state() == Some(CompletionState::Complete)
+            && contents.camera_list_complete
+            && self.findings.errors().next().is_none()
+        {
+            for (camera, data) in contents.cameras.iter_mut().zip(&data) {
+                camera.observations.last_received_ns = self.last_receipt(camera, data);
+            }
+        }
+        let images = data.into_iter().map(|camera| camera.images).collect();
         (contents, images)
+    }
+
+    /// Older recorders can use different timestamps for receipts and images.
+    /// Only matching host times can confirm the end of a capture in its log.
+    fn last_receipt(&mut self, camera: &Camera, data: &CameraData) -> Option<u64> {
+        let times = data.times.as_deref()?;
+        let count = times.len() as u64;
+        let clocks = camera.observations.clock_sources.as_ref()?;
+        if *times.first()? <= 0
+            || clocks.get("host-monotonic") != Some(&count)
+            || std::mem::size_of_val(times) as u64 > MAX_METADATA_BYTES - self.used.bytes_read
+        {
+            return None;
+        }
+        let group = format!("{VIDEO}/{}/observations", camera.group);
+        let received = self.signed(&group, "received_timestamp_ns").ok()?;
+        (received == times).then_some(*times.last()? as u64)
     }
 
     /// Nobody knows which camera a column belongs to if several have it.
@@ -347,7 +382,7 @@ impl Loader<'_> {
         }
     }
 
-    fn cameras(&mut self, contents: &mut Contents) -> Vec<Option<Images>> {
+    fn cameras(&mut self, contents: &mut Contents) -> Vec<CameraData> {
         let mut slots = Vec::new();
         let mut complete = true;
         for name in self.container.members(VIDEO).unwrap_or_default() {
@@ -373,12 +408,12 @@ impl Loader<'_> {
             let problem = "recording must have 1..16 cameras";
             self.findings.add(Impact::Images, VIDEO, problem);
         }
-        let mut images = Vec::new();
+        let mut data = Vec::new();
         for (_, group) in slots {
             let (camera, of_camera) = self.camera(contents, group, &mut chunks_left);
-            self.check_camera(contents, &camera, of_camera.as_ref());
+            self.check_camera(contents, &camera, of_camera.images.as_ref());
             contents.cameras.push(camera);
-            images.push(of_camera);
+            data.push(of_camera);
         }
         let identities: Vec<_> = contents.cameras.iter().map(|c| &c.hardware_id).collect();
         if identities.iter().collect::<HashSet<_>>().len() != identities.len() {
@@ -391,7 +426,7 @@ impl Loader<'_> {
             complete = false;
             self.findings.add(Impact::Images, VIDEO, problem);
         }
-        let found = || images.iter().flatten();
+        let found = || data.iter().filter_map(|camera| camera.images.as_ref());
         let bytes = found().filter_map(Images::frame_bytes);
         if bytes.sum::<u64>() > MAX_GROUP_BYTES {
             let problem = "one image of every camera takes more than 64 MiB";
@@ -400,7 +435,7 @@ impl Loader<'_> {
         let result = images::check_separate(found(), self.container.parts());
         self.note(Impact::Images, VIDEO, result);
         contents.camera_list_complete = complete;
-        images
+        data
     }
 
     fn camera(
@@ -408,7 +443,7 @@ impl Loader<'_> {
         contents: &Contents,
         name: &str,
         chunks_left: &mut u64,
-    ) -> (Camera, Option<Images>) {
+    ) -> (Camera, CameraData) {
         let group = format!("{VIDEO}/{name}");
         let attributes = self.known_group(&group, &layout::CAMERA);
         let hardware_id = attributes
@@ -464,7 +499,11 @@ impl Loader<'_> {
             frame_ids: columns.frame_ids,
         };
         self.apply_configuration(&mut camera, &contents.configuration);
-        (camera, images)
+        let data = CameraData {
+            images,
+            times: columns.times,
+        };
+        (camera, data)
     }
 
     /// Attributes in a group of their own. `missing` says what it means if there
@@ -667,6 +706,7 @@ impl Loader<'_> {
             with_raw_ticks,
             frame_ids: known_ids(own_ids, available),
             last_before_trigger,
+            last_received_ns: None,
         }
     }
 

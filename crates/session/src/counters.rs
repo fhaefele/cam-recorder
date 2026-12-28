@@ -135,6 +135,7 @@ impl Counters {
             .iter()
             .map(|(values, _)| values.raw_diagnostics.clone());
         let event = IntegrityCounters {
+            sampled_at_ns: Some(HostNanos(report.at.0)),
             error: None,
             unavailable: cameras.by_id(last.iter().map(|(_, names)| names.clone())),
             unavailable_reasons: cameras.by_id(reasons),
