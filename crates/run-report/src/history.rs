@@ -87,6 +87,9 @@ pub(crate) struct LoggedRequest {
     ended: Option<Moment>,
     /// Receipt used for counter coverage, pending comparison with the file.
     pub(crate) receipt: Receipt,
+    /// Other counters that were still pending at a rise caught up
+    /// before the writer reported success.
+    pub(crate) settled_by_publication: bool,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -390,6 +393,25 @@ impl History {
             EventBody::AcquisitionStopped(stopped) => {
                 self.named.add(stopped.observed_counts.keys());
             }
+            EventBody::WriterComplete(written) => {
+                let segment = &written.segment;
+                let acquisition = segment.capture_acquisition_index;
+                if let Some(&index) = self.by_id.get(&segment.event_id)
+                    && let request = &mut self.requests[index]
+                    && request.called_valid.is_none()
+                    && request.segment == *segment
+                    && acquisition == record.acquisition_index
+                    && segment.configuration_revision == record.configuration_revision
+                    && let Receipt::At(received) = request.receipt
+                    && self.faults.unsettled(acquisition, received).is_some()
+                    && let Some(cameras) = self.settings.cameras()
+                {
+                    request.settled_by_publication = self
+                        .faults
+                        .covered_until(acquisition, cameras, record.monotonic_ns)
+                        .is_some_and(|sample| received < sample);
+                }
+            }
             EventBody::CameraTiming(event) => {
                 let cameras = event.cameras.iter();
                 let totals = cameras.map(|(camera, timing)| (camera, Totals::of(timing)));
@@ -643,6 +665,7 @@ impl History {
             pulse: LoggedPulse::default(),
             ended: None,
             receipt: Receipt::Legacy,
+            settled_by_publication: false,
             doubt: None,
             conflict: None,
         };

@@ -51,6 +51,9 @@ pub(crate) enum Doubt {
     /// A transport counter rose, and it was not read between the end of the
     /// recording and this line. The rise can be older than the recording.
     BeforeReading(Position),
+    /// One counter was covered before it rose, but another still
+    /// lacked a dated sample at publication.
+    MissingCoverage(Position),
     /// A counter rose, and no line tells when.
     Untold(Position),
     /// A fault was written after the recording ended, but has an earlier time.
@@ -70,6 +73,11 @@ impl fmt::Display for Doubt {
                 f,
                 "{at} tells of a transport fault. It can be older than the end of this recording, \
                  because the transport counters were not read in between"
+            ),
+            Self::MissingCoverage(at) => write!(
+                f,
+                "{at} tells of a transport fault and the log does not show that every counter \
+                 covered the last image before publication"
             ),
             Self::Untold(at) => write!(
                 f,
@@ -108,6 +116,8 @@ struct Acquisition {
     /// fault, so only recordings before a fault can be valid, but the line of
     /// this one can be missing.
     first: Option<Position>,
+    /// How far all counters had been checked before the first rise.
+    covered_before_rise: Option<HostNanos>,
     /// The cameras that its faults name.
     blamed: BTreeSet<Camera>,
     /// The groups of frames in which each camera skipped Frame Triggers.
@@ -285,6 +295,15 @@ impl Faults {
             }
         }
         through
+    }
+
+    /// A rise after the last image can be reported while the writer
+    /// still waits for an unrelated counter. Only that other counter may
+    /// catch up before publication. The risen one was checked in `rose`.
+    pub(crate) fn unsettled(&self, index: NonZeroU64, received: HostNanos) -> Option<Doubt> {
+        let acquisition = self.acquisitions.get(&index)?;
+        let at = acquisition.first?;
+        (Some(received) >= acquisition.covered_before_rise).then_some(Doubt::MissingCoverage(at))
     }
 
     /// Notes the end of a capture. The recording comes back from
@@ -714,11 +733,17 @@ impl Acquisition {
         doubt: Doubt,
         covered: Option<HostNanos>,
     ) -> impl Iterator<Item = (usize, Doubt)> {
-        self.first.get_or_insert(at);
+        if self.first.is_none() {
+            self.first = Some(at);
+            self.covered_before_rise = covered;
+        }
         let dated = self.has_sample_dates;
         self.take_ended(doubt, move |end| match end.receipt {
             Receipt::Legacy => !dated && Some(end.logged) <= last,
-            Receipt::At(received) => covered.min(last).is_some_and(|sample| received < sample),
+            // Every counter needs a dated baseline. The one that rose
+            // must itself have been read after the last image, before
+            // this fault. A later report can never change that decision.
+            Receipt::At(received) => covered.is_some() && Some(received) < last,
             Receipt::Invalid => false,
         })
     }
