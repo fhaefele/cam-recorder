@@ -82,6 +82,7 @@ fn pulse_readings(recorder: &mut Recorder, pool: &ImagePool, wanted: usize) -> V
                 recorder.grant(pool);
             }
             FromCameras::Started(_, Ok(_))
+            | FromCameras::SlotWait(_)
             | FromCameras::Counters(..)
             | FromCameras::LinkErrors(..) => {}
             other => panic!("unexpected {other:?}"),
@@ -209,6 +210,7 @@ fn stopped(recorder: &mut Recorder, pool: &ImagePool) -> CaptureEnd {
                 recorder.grant(pool);
             }
             FromCameras::Started(_, Ok(_))
+            | FromCameras::SlotWait(_)
             | FromCameras::Counters(..)
             | FromCameras::Pulses(..) => {}
             other => panic!("unexpected {other:?}"),
