@@ -67,6 +67,21 @@ pub struct Shared {
     pub acknowledgement: Sender<Command>,
 }
 
+impl Shared {
+    /// Stop or Close can arrive while a restart waits, or during a driver
+    /// call. Never hold the contact lock across a call to the cameras.
+    fn check_start(&self) -> Result<(), CameraError> {
+        if self.alarm.raised().is_some() {
+            return Err(not_now("the camera process is ending"));
+        }
+        let contact = self.out.contact();
+        if contact.is_stopping() || contact.is_closing() {
+            return Err(not_now("the capture was stopped before the first pulse"));
+        }
+        Ok(())
+    }
+}
+
 /// What no driver has to check. It divides by the frame rate. It reserves memory for the images before it knows whether
 /// it gets them. And two names for one camera would share its settings.
 fn check(request: &OpenRequest) -> Result<(), CameraError> {
@@ -269,16 +284,10 @@ impl Restart {
             Self::After(until) => until,
         };
         loop {
-            if shared.alarm.raised().is_some() {
-                return Err(not_now("the camera process is ending"));
-            }
-            {
-                let contact = shared.out.contact();
-                if contact.is_stopping() || contact.is_closing() {
-                    return Err(not_now("the capture was stopped before the first pulse"));
-                }
-            }
+            // Even if this thread slept across the deadline, check for
+            // cancellation after observing that it has elapsed.
             let rest = until.saturating_duration_since(Instant::now());
+            shared.check_start()?;
             if rest.is_zero() {
                 *self = Self::Ready;
                 return Ok(());
@@ -596,11 +605,7 @@ impl<C: Cameras> Open<C> {
             .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
             .collect();
         let boundaries = capture.baseline(BASELINE_LIMIT)?;
-        // The reader can have queued Stop while acquisition or its baseline
-        // was in progress. Never hold the contact lock across a driver call.
-        if shared.out.contact().is_stopping() {
-            return Err(not_now("the capture was stopped before the first pulse"));
-        }
+        shared.check_start()?;
         match shared.outputs.turn_on(Output::Pulses) {
             Ok(_) => {}
             Err(NotOn::Refused(error)) => {
