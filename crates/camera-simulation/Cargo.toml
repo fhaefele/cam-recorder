@@ -26,7 +26,7 @@ cam-recorder-requests.workspace = true
 cam-recorder-run-report.workspace = true
 cam-recorder-session.workspace = true
 proptest.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "pipe"] }
 serde_json.workspace = true
 tempfile.workspace = true
 
