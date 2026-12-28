@@ -453,15 +453,31 @@ impl<C: Cameras> Capture<C> {
         }
         // An empty queue does not rule out a reader that failed and exited.
         self.check()?;
-        for &camera in &self.context.names {
-            if self.context.cameras.waiting_images(camera)? > 0 {
-                return Ok(true);
+        if self.context.has_taken_image() {
+            return Ok(true);
+        }
+        // A queue can fill after the driver sampled it, even while the reader
+        // is paused. Trust empty queues only if the entire survey fits in one
+        // normal polling interval. Retries share the original deadline.
+        loop {
+            let began = Instant::now();
+            for &camera in &self.context.names {
+                self.context.shared.check_start()?;
+                if Instant::now() >= give_up {
+                    return Err(CameraError::failed(IMAGES_UNKNOWN));
+                }
+                if self.context.cameras.waiting_images(camera)? > 0 {
+                    return Ok(true);
+                }
+            }
+            let finished = Instant::now();
+            if finished >= give_up {
+                return Err(CameraError::failed(IMAGES_UNKNOWN));
+            }
+            if finished.duration_since(began) <= CHECK_INTERVAL {
+                return Ok(false);
             }
         }
-        if Instant::now() >= give_up {
-            return Err(CameraError::failed(IMAGES_UNKNOWN));
-        }
-        Ok(self.context.has_taken_image())
     }
 
     /// Waits until the call that was looking for an image has returned, but not for long.
