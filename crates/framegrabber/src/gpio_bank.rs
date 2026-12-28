@@ -455,7 +455,7 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
             }
         }
         if let Some((bank, rest)) = named_bank(&line) {
-            is_front = bank == "0";
+            is_front = bank.bytes().all(|b| b == b'0');
             let short: Vec<_> = rest.split(',').map(str::trim).collect();
             if let (true, [a @ ("se" | "ds"), b @ ("pu" | "pd"), c @ ("ni" | "in")]) =
                 (is_front, &short[..])
@@ -514,6 +514,7 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
 /// line begins with `Bank 0`, `Board 0, bank 0` or `0:`.
 fn named_bank(line: &str) -> Option<(&str, &str)> {
     let (name, rest) = line.split_once(':').unwrap_or((line, ""));
+    let name = name.trim_end();
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     if is_number(name) {
         return Some((name, rest));
@@ -650,6 +651,8 @@ mod tests {
     #[test]
     fn retries_cannot_erase_an_unsafe_or_untrustworthy_reading() {
         for first in [
+            "echo '0: se,pu,ni'; echo '0 : se,pu,in'",
+            "echo '0: se,pu,ni'; echo 'Bank 00: se,pu,in'",
             "echo '0: se,pu,ni'; echo 'Board 0 , bank 0: se,pu,in'",
             "echo '0: se,pu,ni'; echo 'Bank 0:'; echo 'Outputs are unknown'",
             "echo '0: ds,pu'",
