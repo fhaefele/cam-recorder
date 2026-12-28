@@ -47,8 +47,20 @@ find_text() {
 }
 printf 'program\000 /home/somebody/\n' >"$work/sample"
 find_text /home/ "$work/sample" >/dev/null || fail "grep cannot search programs here"
-if find_text -i -e fglib5 -e siso_genicam "$work/old" "$work/new" ||
-    find_text Fg_Init "$work/old" "$work/new"; then
+# The installer checks these paths on the target. Remove only that exact
+# list before looking for separate imports, even on the same line.
+sdk_files='include/basler_fg[.]h include/siso_genicam[.]h lib64/libfglib5[.]so lib64/libsiso_genicam[.]so bin/impl/gpioTool'
+if find_text -i -e fglib5 -e siso_genicam "$work/old" "$work/new" >"$work/matches"; then
+    while IFS= read -r program; do
+        # BusyBox sed needs text without embedded zero bytes.
+        tr '\000' '\n' <"$program" >"$work/strings"
+        LC_ALL=C sed "s|$sdk_files||" "$work/strings" >"$work/checked"
+        if grep -i -e fglib5 -e siso_genicam "$work/checked" >/dev/null; then
+            fail "these files use the camera SDK"
+        fi
+    done <"$work/matches"
+fi
+if find_text Fg_Init "$work/old" "$work/new"; then
     fail "these files use the camera SDK"
 fi
 # The home directory of this computer, and those of the usual build computers. In

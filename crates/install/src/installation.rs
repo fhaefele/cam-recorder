@@ -1407,6 +1407,9 @@ fn add_camera_program(program: &Path, manifest: &mut Manifest) -> Result<(), Err
     let record = FileRecord::of(program).map_err(unreadable)?;
     let program = std::path::absolute(program).map_err(unreadable)?;
     let built = probe::check_camera_program(&program, &manifest.version, &manifest.commit)?;
+    if let Some(problem) = camera::incompatible(&built.sdk) {
+        return Err(refuse(problem));
+    }
     manifest.camera_program = Some(built);
     manifest.files.insert(CAMERA_PROGRAM.to_owned(), record);
     Ok(())

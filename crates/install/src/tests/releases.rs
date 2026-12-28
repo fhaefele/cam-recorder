@@ -337,32 +337,35 @@ fn a_camera_program_must_fit_the_recorder() {
         assert_refused(&scene, &release, options, problem);
     };
     refuse(
-        &with(scene.camera_program(OLD, "5.11")),
+        &with(scene.camera_program(OLD, "5.11.10")),
         "it has version 1.0.0",
     );
     refuse(
         &with(scene.camera_program(NEW, "")),
         "without the Framegrabber SDK",
     );
+    for sdk in ["5.11.9.99", "5.11.10-rc1"] {
+        refuse(&with(scene.camera_program(NEW, sdk)), "5.11.10 or later");
+    }
     refuse(
         &with(release.join("cam-recorder")),
         "it is not cam-recorder-framegrabber",
     );
     refuse(&with(scene.path("nowhere")), "cannot be read");
-    let other = scene.camera_program(NEW, "5.12");
+    let other = scene.camera_program(NEW, "5.12.0");
     let script = fs::read_to_string(&other).unwrap();
     write_program(&other, script.replace(&commit(NEW), &commit("other")));
     refuse(&with(other), "it was built from commit");
 
     let viewer = scene.release_with("2.0.0", &["cam-recorder-viewer"]);
-    let options = with(scene.camera_program("2.0.0", "5.11"));
+    let options = with(scene.camera_program("2.0.0", "5.11.10"));
     assert_refused(&scene, &viewer, &options, "has no cam-recorder");
 
     // Nobody may pass a camera program on.
     let mut manifest = write_manifest(&release, NEW, &["cam-recorder"]);
     let record = manifest.files["cam-recorder"].clone();
     manifest.files.insert(CAMERA_PROGRAM.to_owned(), record);
-    let sdk = "5.11".to_owned();
+    let sdk = "5.11.10".to_owned();
     manifest.camera_program = Some(manifest::CameraProgram { sdk });
     fs::write(release.join(MANIFEST), manifest.to_bytes()).unwrap();
     refuse(&Options::default(), "must be built on the computer");
@@ -372,7 +375,7 @@ fn a_camera_program_must_fit_the_recorder() {
 #[test]
 fn a_camera_program_that_needs_files_beside_it_is_refused() {
     let scene = Scene::with_old();
-    let program = scene.camera_program(NEW, "5.11");
+    let program = scene.camera_program(NEW, "5.11.10");
     let script = fs::read_to_string(&program).unwrap();
     let needs = "#!/bin/sh\n. \"$(dirname \"$0\")/beside\" || exit 1\n";
     write_program(&program, script.replacen("#!/bin/sh\n", needs, 1));

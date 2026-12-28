@@ -3,7 +3,7 @@
 //! ```text
 //! cam-recorder-framegrabber 1.0.0
 //! commit 0123456789abcdef0123456789abcdef01234567
-//! sdk 5.11.5
+//! sdk 5.11.10
 //! ```
 //!
 //! Only the camera program has the last line. The commit is that of the source which
