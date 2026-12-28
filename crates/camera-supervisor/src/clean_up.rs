@@ -155,21 +155,18 @@ fn retry_after_spawn(
     // The spawn worker kills and reaps any late, ungreeted helper. Only
     // afterwards can another helper open the same board. Try exactly once.
     if spawn.join().is_err() || check_access(device, path).is_err() {
-        if let Some(keeper) = keeper {
-            keeper.retired(false);
-        }
         return;
     }
+    // Only run can confirm a greeting and retire the keeper. Even a running
+    // helper may have been killed before its greeting after a failed access
+    // check. Reaping it proves exit alone.
     let (_, stuck) = run(program, limits, device, path, keeper);
     match stuck {
         Some(Stuck::Starting(worker)) => {
             let _ = worker.join();
         }
         Some(Stuck::Running(child)) => child.reap(),
-        None => return,
-    }
-    if let Some(keeper) = keeper {
-        keeper.retired(false);
+        None => (),
     }
 }
 
