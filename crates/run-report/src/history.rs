@@ -400,7 +400,9 @@ impl History {
                     && let request = &mut self.requests[index]
                     && request.called_valid.is_none()
                     && request.segment == *segment
-                    && acquisition == record.acquisition_index
+                    // A writer can outlive a recovery. Only counters of
+                    // the original capture may confirm its publication.
+                    && acquisition <= record.acquisition_index
                     && segment.configuration_revision == record.configuration_revision
                     && let Receipt::At(received) = request.receipt
                     && self
