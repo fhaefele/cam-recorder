@@ -12,7 +12,7 @@ use cam_recorder_camera_protocol::{
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::CameraName::{Camera1, Camera2};
+use cam_recorder_model::CameraName::{self, Camera1, Camera2};
 
 use crate::{
     recorder::{Recorder, accept},
@@ -493,6 +493,59 @@ fn a_capture_that_fails_while_the_pulses_start_is_an_error_of_the_start() {
     let board = bench.board();
     assert!(board.log.contains(&"pulses on".to_owned()));
     assert!(!board.pulses_running);
+    close(recorder);
+}
+
+/// A slow readback keeps Start pending while the first groups arrive.
+/// With every camera affected there is no Group to tell of these images.
+#[test]
+fn a_failed_start_names_every_damaged_image() {
+    for pulse in 1..=3 {
+        let bench = Bench::new();
+        let slow = Fault::Slow(Duration::from_millis(200));
+        let started = PlannedFault::new(Step::StartTriggers, slow).after_effect();
+        let corrupt = [Camera1, Camera2].map(|camera| Incident::CorruptImage { camera, pulse });
+        let mut recorder = Recorder::start(Script {
+            faults: vec![started],
+            incidents: corrupt.into(),
+            ..bench.script()
+        });
+        let _pool = recorder.default_capture(&request(2));
+        for _ in 1..pulse {
+            assert!(matches!(recorder.next(), FromCameras::Group(..)));
+        }
+        let answer = recorder.next();
+        let FromCameras::Started(1, Err(CameraError::Failed(text))) = answer else {
+            panic!("unexpected {answer:?}");
+        };
+        for camera in [Camera1, Camera2] {
+            assert!(text.contains(&format!("{camera} image {pulse}")), "{text}");
+        }
+        assert!(!bench.board().pulses_running);
+        close(recorder);
+    }
+}
+
+#[test]
+fn a_failed_start_leaves_room_for_the_last_camera_after_a_long_error() {
+    let bench = Bench::new();
+    let faults = CameraName::ALL.map(|camera| {
+        let first = Step::TakeImage { camera, pulse: 1 };
+        let reason = format!("buffer {camera} {}", "—".repeat(700));
+        fail(first, &reason)
+    });
+    let mut recorder = with_faults(&bench, faults);
+    let _pool = recorder.default_capture(&request(4));
+    let text = start_error(&mut recorder);
+    assert!(text.len() <= 2000);
+    for camera in CameraName::ALL {
+        assert!(
+            text.contains(&format!("{camera} image number unknown")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("buffer {camera}")), "{text}");
+    }
+    assert!(!bench.board().pulses_running);
     close(recorder);
 }
 
