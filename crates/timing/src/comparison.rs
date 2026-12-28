@@ -501,8 +501,13 @@ impl RunningComparison {
                 // A repeat needs only the earliest missing pulse, already
                 // kept with the reading. A rise can count that pulse but
                 // still miss any later one. Keep those groups for it.
+                // Only receipts before this reading can already be ranked
+                // together at 7/8. Keep overlapping ones until the lower
+                // time bound catches up. Unknown receipts never set a bound.
                 let is_done = |group: &mut Transfers| {
-                    group.times.group < last.after_group && group.times.group <= pulses
+                    group.times.group < last.after_group
+                        && group.times.group <= pulses
+                        && !group.times.received_since(began)
                 };
                 while let Some(group) = self.groups.pop_front_if(is_done) {
                     group.times.keep_for_later(&mut self.retired);
