@@ -1942,6 +1942,39 @@ fn a_rising_count_must_still_explain_the_next_uncounted_group() {
     }
 }
 
+/// The readings reach us in order after the last group, but only their
+/// lower time bounds constrain the pulses they missed. At 7 ms the count
+/// must include pulse 3 (shown by 6.2 ms), even with no pairing fault.
+#[test]
+fn a_rising_count_can_contradict_steady_groups() {
+    let mut camera = Camera::steady(5);
+    (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
+    let rig = without_readings(Rig::at(500.0, vec![camera]));
+    for began in [6_100_000, 7_000_000] {
+        let mut run = rig.begin();
+        for group in rig.groups() {
+            run.observe(&group).unwrap();
+        }
+        let reading = |began, ended| Reading {
+            began,
+            ..Reading::at(ended)
+        };
+        run.read(&reading(1_000_000, 8_110_000), 1);
+        run.read(&reading(3_900_000, 8_120_000), 2);
+        assert_eq!(run.contradiction(), None);
+        run.read(&reading(began, 8_130_000), 3);
+        if began == 6_100_000 {
+            assert_eq!(run.contradiction(), None);
+        } else {
+            let fewer = Contradiction::FewerPulsesThanGroups {
+                group: 3,
+                pulses: 3,
+            };
+            assert_eq!(run.contradictions(), [fewer]);
+        }
+    }
+}
+
 /// The first reading found 30 pulses after 162 ms on the transfer clock. The next one
 /// reached the program after a delayed group. Even if it counted one more pulse, it
 /// still had to count the pulse of group 31, shown by 155.2 ms.
