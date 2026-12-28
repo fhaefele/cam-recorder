@@ -64,7 +64,7 @@ struct State {
     pulses: Line,
     exported_pulses: Line,
     acknowledgement: Line,
-    /// The recorder has asked to close, so the acknowledgement is not raised any more.
+    /// Close prevents further Frame Triggers and acknowledgements.
     is_closing: bool,
 }
 
@@ -218,8 +218,8 @@ impl Outputs {
         state.board == Board::Untouched || state.lines().iter().all(|line| line.switch.is_off())
     }
 
-    /// From now on the acknowledgement is not raised any more, also not for a request that
-    /// arrived before and still waits.
+    /// Refuse new attempts to raise an output, including requests already
+    /// waiting. Switching outputs off remains possible throughout Close.
     pub fn closing(&self) {
         self.state().is_closing = true;
     }
@@ -235,7 +235,7 @@ impl Outputs {
             if self.alarm.raised().is_some() {
                 return refused("the camera process is ending");
             }
-            if state.is_closing && matches!(output, Output::Acknowledgement) {
+            if state.is_closing {
                 return refused("the camera process is closing");
             }
             if !state.line(output).switch.begin_raising() {
