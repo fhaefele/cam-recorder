@@ -3,6 +3,7 @@
 use crate::{
     Condition, Excerpt, Facts,
     acknowledgement::StoredAcknowledgement,
+    faults::Receipt,
     history::{History, LoggedConflict, LoggedRequest},
     logged_settings::SettingsRevision,
     problems::{Problems, Severity, shortened},
@@ -531,11 +532,11 @@ impl Judge<'_> {
             return (RequestState::Renamed, Some(reason));
         }
         let state = match result {
-            Some(Valid) => return self.valid(),
+            Some(Valid) => return self.valid(facts),
             Some(Unproven | Invalid) if self.request.called_valid == Some(true) => {
                 // What is missing or wrong is in another line.
                 let reason = "the log calls it valid, but does not prove it";
-                return match self.valid() {
+                return match self.valid(facts) {
                     (RequestState::Valid, _) => (RequestState::Unconfirmed, Some(reason.into())),
                     doubtful => doubtful,
                 };
@@ -559,7 +560,7 @@ impl Judge<'_> {
     }
 
     /// The state if the log and the file call the recording valid.
-    fn valid(&self) -> (RequestState, Option<String>) {
+    fn valid(&self, facts: &Facts) -> (RequestState, Option<String>) {
         let segment = &self.request.segment;
         let everywhere = self.history.faults.doubt(segment.capture_acquisition_index);
         let revision = segment.configuration_revision;
@@ -575,7 +576,21 @@ impl Judge<'_> {
         let doubt = everywhere
             .map(str::to_owned)
             .or_else(|| self.request.doubt.map(|doubt| doubt.to_string()))
-            .or_else(other_settings);
+            .or_else(other_settings)
+            .or_else(|| match self.request.receipt? {
+                Receipt::Invalid => Some(
+                    "the logged receipt time of the last image is invalid for this capture".into(),
+                ),
+                Receipt::At(received) if facts.last_received_ns != Some(received.0) => Some(
+                    "the file does not confirm the logged receipt time of the last image".into(),
+                ),
+                Receipt::At(_) if self.request.settled_by_publication => None,
+                receipt => self
+                    .history
+                    .faults
+                    .unsettled(segment.capture_acquisition_index, receipt)
+                    .map(|doubt| doubt.to_string()),
+            });
         match doubt {
             Some(doubt) => (RequestState::Doubtful, Some(doubt)),
             None => (RequestState::Valid, None),

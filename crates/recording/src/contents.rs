@@ -60,6 +60,18 @@ impl Contents {
     pub fn valid(&self) -> Option<bool> {
         self.recording.boolean("valid")
     }
+
+    /// Host monotonic time of the last image across all cameras. A valid,
+    /// complete recording only supplies this evidence when every observation
+    /// has a receipt time that agrees with its image timestamp.
+    pub fn last_received_ns(&self) -> Option<u64> {
+        let mut latest = None;
+        for camera in &self.cameras {
+            let received = camera.observations.last_received_ns?;
+            latest = latest.max(Some(received));
+        }
+        latest
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -215,4 +227,6 @@ pub struct Observations {
     pub(crate) frame_ids: Vec<u64>,
     /// The ID of the last frame that was counted before the trigger.
     pub(crate) last_before_trigger: Option<u64>,
+    /// Available only when all receipt times of this camera were verified.
+    pub(crate) last_received_ns: Option<u64>,
 }

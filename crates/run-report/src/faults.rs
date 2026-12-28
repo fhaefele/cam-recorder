@@ -5,7 +5,7 @@
 
 use crate::{
     clock::Position,
-    counters::{self, Counter, Level, Moment, Told},
+    counters::{self, Counter, Level, Moment, Reading, Told},
     history::MAX_ID_BYTES,
     problems::{plural, shortened},
     timing::Totals,
@@ -51,6 +51,9 @@ pub(crate) enum Doubt {
     /// A transport counter rose, and it was not read between the end of the
     /// recording and this line. The rise can be older than the recording.
     BeforeReading(Position),
+    /// One counter was covered before it rose, but another still
+    /// lacked a dated sample at publication.
+    MissingCoverage(Position),
     /// A counter rose, and no line tells when.
     Untold(Position),
     /// A fault was written after the recording ended, but has an earlier time.
@@ -70,6 +73,11 @@ impl fmt::Display for Doubt {
                 f,
                 "{at} tells of a transport fault. It can be older than the end of this recording, \
                  because the transport counters were not read in between"
+            ),
+            Self::MissingCoverage(at) => write!(
+                f,
+                "{at} tells of a transport fault and the log does not show that every counter \
+                 covered the last image before publication"
             ),
             Self::Untold(at) => write!(
                 f,
@@ -108,6 +116,8 @@ struct Acquisition {
     /// fault, so only recordings before a fault can be valid, but the line of
     /// this one can be missing.
     first: Option<Position>,
+    /// How far all counters had been checked before the first rise.
+    covered_before_rise: Option<HostNanos>,
     /// The cameras that its faults name.
     blamed: BTreeSet<Camera>,
     /// The groups of frames in which each camera skipped Frame Triggers.
@@ -117,11 +127,14 @@ struct Acquisition {
     /// The recordings without a doubt that ended before the first rise. Each has
     /// the latest end up to it, because two threads can write lines in another
     /// order than their times.
-    ended: Vec<(usize, HostNanos)>,
+    ended: Vec<Ended>,
     // Keep the large histories out of the unused slots of the tree.
     levels: BTreeMap<(Camera, Counter), Box<Level>>,
     /// The last successful reading of the counters.
-    reading: Option<HostNanos>,
+    reading: Option<Reading>,
+    /// Explicit sample times in the order the camera process took them.
+    last_sample: Option<HostNanos>,
+    invalid_sample_times: bool,
     /// A line tells of a fault or a lost frame itself.
     has_fault: bool,
     /// The session was stopped for a fault.
@@ -134,6 +147,34 @@ struct Acquisition {
     gappy: BTreeSet<Camera>,
     /// At least so much was counted since the cameras were started.
     totals: BTreeMap<Camera, Totals>,
+}
+
+/// The receipt of the last image or why it cannot be used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Receipt {
+    Legacy,
+    At(HostNanos),
+    Invalid,
+}
+
+impl Receipt {
+    /// A prefix must be covered by one kind of evidence. A mixture
+    /// cannot become provable by adding another recording.
+    fn together(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Legacy, Self::Legacy) => Self::Legacy,
+            (Self::At(one), Self::At(two)) => Self::At(one.max(two)),
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// The latest end and receipt up to and including this recording.
+#[derive(Debug)]
+struct Ended {
+    recording: usize,
+    logged: HostNanos,
+    receipt: Receipt,
 }
 
 /// Where a camera skipped Frame Triggers, up to a line of the log.
@@ -232,6 +273,62 @@ impl Faults {
         ));
     }
 
+    /// A report can arrive after capture-complete. At the fault, check
+    /// how far every loss counter was covered by preceding reports. The
+    /// report in which the fault was found comes after the fault itself.
+    pub(crate) fn covered_until(
+        &self,
+        acquisition: NonZeroU64,
+        cameras: &BTreeSet<String>,
+        before: HostNanos,
+    ) -> Option<HostNanos> {
+        let acquisition = self.acquisitions.get(&acquisition)?;
+        let mut through = None;
+        for name in cameras {
+            let camera = self.cameras.iter().position(|known| known == name)?;
+            for counter in Counter::all().filter(|one| one.proves_loss()) {
+                let level = acquisition.levels.get(&(camera, counter))?;
+                let sample = level.covered?;
+                if sample >= before || level.read.is_some_and(|reading| reading.logged >= before) {
+                    return None;
+                }
+                through = Some(sample.min(through.unwrap_or(sample)));
+            }
+        }
+        through
+    }
+
+    /// A rise after the last image can be reported while the writer
+    /// still waits for an unrelated counter. Only that other counter may
+    /// catch up before publication. The risen one was checked in `rose`.
+    pub(crate) fn unsettled(&self, index: NonZeroU64, receipt: Receipt) -> Option<Doubt> {
+        let acquisition = self.acquisitions.get(&index)?;
+        let at = acquisition.first?;
+        let missing = match receipt {
+            // The very first dated report can follow its own fault. Only
+            // the complete acquisition tells whether it was an old log.
+            Receipt::Legacy => acquisition.last_sample.is_some(),
+            Receipt::At(received) => Some(received) >= acquisition.covered_before_rise,
+            Receipt::Invalid => true,
+        };
+        missing.then_some(Doubt::MissingCoverage(at))
+    }
+
+    /// A summary can give an earlier upper bound for the counter
+    /// snapshots than the capture-complete line that follows it.
+    pub(crate) fn snapshot(&self, index: NonZeroU64, time: HostNanos) -> Moment {
+        let reading = self
+            .acquisitions
+            .get(&index)
+            .and_then(|acquisition| acquisition.reading)
+            .filter(|reading| reading.logged < time);
+        Moment {
+            time: Some(time),
+            reading,
+            latest: Some(time),
+        }
+    }
+
     /// Notes the end of a capture. The recording comes back from
     /// [`tell`](Self::tell) or [`happened`](Self::happened) if a later line raises
     /// doubt.
@@ -240,37 +337,58 @@ impl Faults {
         recording: usize,
         acquisition: NonZeroU64,
         time: HostNanos,
-    ) -> (Moment, Option<Doubt>) {
-        let Some(acquisition) = self.acquisition(acquisition) else {
-            return (Moment::default(), None);
-        };
-        let reading = acquisition.reading.filter(|reading| *reading < time);
-        let end = Moment {
-            time: Some(time),
-            reading,
-            latest: Some(time),
-        };
+        receipt: Receipt,
+    ) -> Option<Doubt> {
+        let acquisition = self.acquisition(acquisition)?;
         if let Some(first) = acquisition.first {
-            return (end, Some(Doubt::AfterRise(first)));
+            return Some(Doubt::AfterRise(first));
         }
         let before = acquisition.ended.last();
-        let latest = before.map_or(time, |(_, before)| time.max(*before));
-        acquisition.ended.push((recording, latest));
-        self.latest_end = self.latest_end.max(Some(latest));
-        (end, None)
+        let logged = before.map_or(time, |end| time.max(end.logged));
+        let receipt = before.map_or(receipt, |end| end.receipt.together(receipt));
+        acquisition.ended.push(Ended {
+            recording,
+            logged,
+            receipt,
+        });
+        self.latest_end = self.latest_end.max(Some(logged));
+        None
     }
 
     /// Notes which counters were read. The recorder tells of a fault that it
     /// finds in them before.
     pub(crate) fn read(&mut self, record: &Record, reading: &IntegrityCounters) {
-        let time = Some(record.monotonic_ns);
-        for (camera, counter) in counters::read(reading) {
+        // Older logs use the event time only for the historical comparison
+        // against capture-complete. A bad date cannot fall back to that time.
+        let time = record.monotonic_ns;
+        let valid = if let Some(sample) = reading.sampled_at_ns {
+            let Some(acquisition) = self.acquisition(record.acquisition_index) else {
+                return;
+            };
+            // One observer serializes samples after the initial reading.
+            // Delivery may lag, but a sample cannot predate its predecessor.
+            let previous = acquisition.last_sample.replace(sample);
+            let valid = sample.0 != 0 && sample <= time && previous <= Some(sample);
+            acquisition.invalid_sample_times |= !valid;
+            valid
+        } else {
+            true
+        };
+        for (camera, counter, has_value) in counters::read(reading) {
             if let Some(camera) = self.camera(camera)
                 && let Some(acquisition) = self.acquisition(record.acquisition_index)
             {
                 let level = acquisition.levels.entry((camera, counter)).or_default();
-                level.read = time;
-                acquisition.reading = time;
+                if has_value {
+                    level.read = valid.then_some(Reading {
+                        logged: time,
+                        through: reading.sampled_at_ns.unwrap_or(time),
+                    });
+                    acquisition.reading = level.read;
+                }
+                if has_value || level.read.is_none() {
+                    level.covered = reading.sampled_at_ns.filter(|_| valid);
+                }
             }
         }
     }
@@ -300,7 +418,8 @@ impl Faults {
         // The line can have been written after the cameras were started again.
         let mut affected = Vec::new();
         for acquisition in self.acquisitions.values_mut() {
-            affected.extend(acquisition.take_ended(time, Doubt::Earlier(at)));
+            affected
+                .extend(acquisition.take_ended(Doubt::Earlier(at), |end| Some(end.logged) <= time));
         }
         self.latest_end = time;
         affected
@@ -310,6 +429,15 @@ impl Faults {
     /// tells that the session stops for it.
     pub(crate) fn finish(&mut self) {
         for acquisition in self.acquisitions.values_mut() {
+            // The first contradictory date can come in the report of
+            // the rise itself, after its effect was provisionally judged.
+            if let Some(at) = acquisition.first
+                && acquisition.invalid_sample_times
+            {
+                acquisition.everywhere.get_or_insert_with(|| format!(
+                    "the transport counter sample times are inconsistent, so the rise at {at} may concern this recording"
+                ));
+            }
             if !acquisition.gaps_explained() {
                 acquisition.everywhere.get_or_insert_with(|| {
                     "the camera timing counts gaps in the frame IDs, but no line tells of the lost frames".into()
@@ -347,6 +475,7 @@ impl Faults {
         (name, values): (&str, &TransportCounters),
         told: &Told,
         end: Option<(NonZeroU64, Moment)>,
+        coverage: Option<HostNanos>,
     ) -> (Vec<String>, Vec<(usize, Doubt)>) {
         let (mut unexplained, mut affected) = (Vec::new(), Vec::new());
         let (now, time) = (record.acquisition_index, Some(record.monotonic_ns));
@@ -354,7 +483,7 @@ impl Faults {
         let Some(camera) = self.camera(name) else {
             return (unexplained, affected);
         };
-        let is_earlier = |reading: &HostNanos| Some(*reading) < time;
+        let is_earlier = |reading: &Reading| Some(reading.logged) < time;
         if let Some(acquisition) = self.acquisition(index) {
             let reading = acquisition.reading.filter(is_earlier);
             let latest = time;
@@ -376,9 +505,20 @@ impl Faults {
                 let found = value.and_then(|value| level.take(counter, value, from));
                 // Even an overflow with no numeric value can invalidate a recording.
                 if told.rose(counter) {
-                    affected.extend(acquisition.rose(at, read, Doubt::BeforeReading(at)));
+                    // Preserve the line ordering, even if a late line gives
+                    // a sample from before the fault. The sample, not the
+                    // time the event was logged, limits what was checked.
+                    let dated = level.covered.is_some() && told.increased(counter);
+                    let through = read.map(|reading| reading.through);
+                    let covered = coverage.filter(|_| dated);
+                    affected.extend(acquisition.rose(
+                        at,
+                        through,
+                        Doubt::BeforeReading(at),
+                        covered,
+                    ));
                 } else if let Some((known, reading)) = found.filter(|_| counter.proves_loss()) {
-                    affected.extend(acquisition.rose(at, reading, Doubt::Untold(at)));
+                    affected.extend(acquisition.rose(at, reading, Doubt::Untold(at), None));
                     unexplained.push(format!(
                         "the value {} for {} of camera {name}, but no line before it tells of a \
                          change from {known}",
@@ -395,7 +535,7 @@ impl Faults {
             }
             // The cameras can have been started again before the line was written.
             if is_unknown || index != now && !unexplained.is_empty() {
-                affected.extend(acquisition.rose(at, None, Doubt::Untold(at)));
+                affected.extend(acquisition.rose(at, None, Doubt::Untold(at), None));
             }
         }
         (unexplained, affected)
@@ -620,21 +760,34 @@ impl Acquisition {
         at: Position,
         last: Option<HostNanos>,
         doubt: Doubt,
+        covered: Option<HostNanos>,
     ) -> impl Iterator<Item = (usize, Doubt)> {
-        self.first.get_or_insert(at);
-        self.take_ended(last, doubt)
+        if self.first.is_none() {
+            self.first = Some(at);
+            self.covered_before_rise = covered;
+        }
+        self.take_ended(doubt, move |end| match end.receipt {
+            // Provisional until the last report of this acquisition.
+            Receipt::Legacy => Some(end.logged) <= last,
+            // Every counter needs a dated baseline. The one that rose
+            // must itself have been read after the last image, before
+            // this fault. A later report can never change that decision.
+            Receipt::At(received) => covered.is_some() && Some(received) < last,
+            Receipt::Invalid => false,
+        })
     }
 
-    /// The recordings that ended after this time. They need no further doubt.
+    /// Remove the doubtful suffix. Each entry describes its entire prefix,
+    /// so even out-of-order lines cannot give a second run of true values.
     fn take_ended(
         &mut self,
-        time: Option<HostNanos>,
         doubt: Doubt,
+        covered: impl Fn(&Ended) -> bool,
     ) -> impl Iterator<Item = (usize, Doubt)> {
-        let is_before = |(_, end): &(usize, HostNanos)| time.is_some_and(|time| *end <= time);
-        let from = self.ended.partition_point(is_before);
-        let taken = self.ended.drain(from..);
-        taken.map(move |(recording, _)| (recording, doubt))
+        let from = self.ended.partition_point(covered);
+        self.ended
+            .drain(from..)
+            .map(move |end| (end.recording, doubt))
     }
 }
 
@@ -714,15 +867,25 @@ mod tests {
         };
         let captures = |faults: &mut Faults, count| {
             for number in 1..=count {
-                faults.ended(0, NonZeroU64::new(number).unwrap(), HostNanos(7));
+                faults.ended(
+                    0,
+                    NonZeroU64::new(number).unwrap(),
+                    HostNanos(7),
+                    Receipt::Legacy,
+                );
             }
         };
         let mut faults = Faults::default();
         cameras(&mut faults);
         captures(&mut faults, 1500);
-        faults.ended(1, NonZeroU64::MIN, HostNanos(8));
+        faults.ended(1, NonZeroU64::MIN, HostNanos(8), Receipt::Legacy);
         assert_eq!(faults.doubt(NonZeroU64::MIN), None);
-        faults.ended(2, NonZeroU64::new(1501).unwrap(), HostNanos(9));
+        faults.ended(
+            2,
+            NonZeroU64::new(1501).unwrap(),
+            HostNanos(9),
+            Receipt::Legacy,
+        );
         assert!(faults.doubt(NonZeroU64::MIN).is_some());
         assert_eq!(faults.acquisitions.len(), 1500);
 
