@@ -64,6 +64,13 @@ impl Admission for Gate {
         }
     }
 
+    fn waiting_for_input(&mut self) {
+        let mut state = self.state();
+        if let Some(id) = state.restart {
+            state.tuning.waiting_for_input(id);
+        }
+    }
+
     fn ready(&mut self, now: HostNanos) -> bool {
         let mut state = self.state();
         state
