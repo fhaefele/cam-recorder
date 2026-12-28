@@ -784,6 +784,29 @@ fn incomplete_or_inconsistent_evidence_cannot_locate_a_skip() {
     }
 }
 
+/// A transfer delayed beyond the pairing monitor's model can mimic a
+/// skip. The camera belongs in the timing incident either way.
+#[test]
+fn a_located_skip_without_a_count_is_only_a_timing_incident() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid)]);
+    let timing = report
+        .incidents()
+        .iter()
+        .find(|incident| incident.event == "integrity-fault")
+        .unwrap();
+    assert_eq!(timing.cameras, ["SYN-C"]);
+    assert!(
+        !report.text().contains("skipped Frame Triggers"),
+        "{}",
+        report.text()
+    );
+}
+
 /// The pulse comparison and transfer times show which recording has the gap.
 #[test]
 fn a_located_skip_does_not_affect_the_recordings_before_it() {
@@ -1032,7 +1055,7 @@ fn a_located_skip_needs_a_missing_image_in_the_shared_pulse_total() {
         );
         if consistent {
             assert!(
-                text.contains("cameras SYN-A, SYN-C skipped Frame Triggers"),
+                text.contains("camera SYN-A skipped Frame Triggers"),
                 "{text}"
             );
         } else {
