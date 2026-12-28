@@ -6,7 +6,7 @@ use std::{
 };
 
 use cam_recorder_camera_process::READING_LIMIT;
-use cam_recorder_camera_protocol::{CameraError, Frame, StartCapture, StopCapture};
+use cam_recorder_camera_protocol::{CameraError, ExitReason, Frame, StartCapture, StopCapture};
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_camera_supervisor::{
     CameraProcess, End, Event, Exit, Failure, Limits, Operation, Outputs, Supervisor,
@@ -14,7 +14,6 @@ use cam_recorder_camera_supervisor::{
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
-    assert_cleaned_up,
     session::{capture, group, long_limits, next, short_limits, simulated, started},
     support::{Bench, PATIENCE, START, STOP, request},
 };
@@ -467,7 +466,12 @@ fn cameras_that_are_slow_to_give_their_errors_do_not_end_the_process() {
     capture(&mut process, &request(1), 6, START).unwrap();
     let limit = Duration::from_millis(300);
     stop_before_late_link_read(&mut process, StopCapture { limit });
-    assert_ends_well(process);
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+    assert_eq!(end.exit, Exit::Reason(ExitReason::Finished));
+    assert_eq!(end.release.unwrap().released, Ok(()));
+    let board = bench.board();
+    assert!(board.is_safe() && board.closed);
 }
 
 /// A slow diagnostic must not cost the final counts, even if the process
@@ -513,7 +517,9 @@ fn check_timeout(bench: &Bench, supervisor: &mut Supervisor, end: End, operation
     assert_eq!(end.exit, Exit::Signal(9));
     assert_eq!(end.outputs, Outputs::Unknown);
     assert_eq!(end.release, None);
-    assert_cleaned_up(bench, supervisor);
+    let cleanup = supervisor.settle().unwrap();
+    assert_eq!(cleanup.launch.as_ref(), Some(&end.launch));
+    assert!(cleanup.is_complete(), "{cleanup:?}");
     assert!(bench.board().is_safe());
 }
 
@@ -555,6 +561,7 @@ fn a_link_read_after_stop_can_exhaust_the_close_or_restart_limit() {
         check_timeout(&bench, &mut supervisor, end, operation);
         let board = bench.board();
         assert_eq!(board.calls(LINK_READ), 2);
+        assert!(!board.has_begun(Step::Close));
         assert_eq!(board.calls(Step::StartAcquisition), 1);
         assert_eq!(board.calls(Step::StartTriggers), 1);
     }
