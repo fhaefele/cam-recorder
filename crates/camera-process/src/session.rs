@@ -131,6 +131,11 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
         let message = reader.read(socket);
         let mut is_stopping = false;
         if let Ok(Some(message)) = &message {
+            // Close the output gate before registering Close. A concurrent
+            // Start may already have passed its last contact check.
+            if matches!(message, ToCameras::Close) {
+                shared.outputs.closing();
+            }
             // The lock is not held while the text is written, which can block. The watch
             // needs this lock.
             let accepted = {
@@ -160,8 +165,6 @@ pub fn read(socket: &UnixStream, shared: &Shared, work: &Sender<Work>) {
             Ok(Some(ToCameras::Stop(request))) => Work::Stop(latest, request),
             Ok(Some(ToCameras::ReturnPool)) => Work::ReturnPool,
             Ok(Some(ToCameras::Close)) => {
-                // At once, whatever the main thread still has to do before.
-                shared.outputs.closing();
                 let _ = shared.acknowledgement.send(Command::End);
                 Work::Close
             }
