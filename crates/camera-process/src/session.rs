@@ -280,6 +280,18 @@ impl Restart {
         }
     }
 
+    /// Close may be the only stop. Once pulses are off, a replacement
+    /// process must observe the same quiet interval as a local restart.
+    fn release_after(&self, capturing: bool) -> Option<Instant> {
+        match *self {
+            Self::Ready if !capturing => None,
+            Self::After(until) => Some(until),
+            Self::Ready | Self::PulsesUnknown => {
+                Some(Instant::now() + QuietBoundaries::LATEST_IMAGE)
+            }
+        }
+    }
+
     fn wait(&mut self, shared: &Shared) -> Result<(), CameraError> {
         let until = match *self {
             Self::Ready => return Ok(()),
@@ -552,6 +564,9 @@ impl<D: CameraDriver> Session<D> {
             capture.expect_silence();
         }
         let triggers_stopped = untimed(outputs.turn_off(Output::Pulses));
+        let release_after = open
+            .restart
+            .release_after(matches!(open.acquisition, Acquisition::Captured(_)));
         let grounded = untimed(outputs.turn_off(Output::ExportedPulses));
         let acquisition = open.abandon_capture();
         if let Some(thread) = self.acknowledgement.take() {
@@ -572,6 +587,15 @@ impl<D: CameraDriver> Session<D> {
             }
         };
         let released = cameras.close();
+        // Never delay output shutdown or returning the board. The recorder
+        // may open another process as soon as it receives a clean release.
+        if let Some(until) = release_after
+            && triggers_stopped.is_ok()
+            && grounded.is_ok()
+            && acknowledgement_low.is_ok()
+        {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
         Some(ReleaseReport {
             triggers_stopped: triggers_stopped.and(grounded),
             acknowledgement_low,

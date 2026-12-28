@@ -337,6 +337,22 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
     close(recorder);
 }
 
+#[test]
+fn closing_an_active_capture_leaves_the_link_quiet_for_the_next_process() {
+    let bench = Bench::new();
+    let mut recorder = with_faults(&bench, []);
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    let before_close = Instant::now();
+    recorder.send(ToCameras::Close);
+    let messages = recorder.until_end();
+    let report = closed(&messages);
+    assert!(report.outputs_are_safe() && report.released.is_ok());
+    assert!(before_close.elapsed() >= QuietBoundaries::LATEST_IMAGE);
+    assert!(bench.board().is_safe());
+    assert_eq!(recorder.reason(), Some(ExitReason::Finished));
+}
+
 /// A new process can take over as soon as Close has succeeded. It has
 /// no access to the transfer deadline of the failed capture.
 #[test]
