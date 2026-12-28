@@ -229,6 +229,17 @@ fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
 /// the last look before the pulses waits for such a call.
 #[test]
 fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start() {
+    other_camera_arrives_during_wait(Duration::from_millis(890));
+}
+
+/// The first camera's next call is still running after the queues were
+/// checked a second time. An empty answer says nothing about camera 2.
+#[test]
+fn an_image_queued_during_the_second_wait_refuses_the_start() {
+    other_camera_arrives_during_wait(Duration::from_millis(1100));
+}
+
+fn other_camera_arrives_during_wait(after: Duration) {
     let ms = Duration::from_millis;
     let step = Step::WaitImage {
         camera: Camera1,
@@ -236,11 +247,11 @@ fn an_image_that_comes_during_a_late_call_for_another_camera_refuses_the_start()
     };
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
-        // The last look begins with the fourth call and ends with it. On a busy computer it is
-        // later, and then the image has come before.
+        // After the quiet readings, the fourth wait ends at about 1000 ms
+        // and the fifth at 1250 ms. On a busy computer the image may arrive earlier.
         incidents: vec![Incident::StrayImage {
             camera: Camera2,
-            after: ms(890),
+            after,
         }],
         faults: vec![PlannedFault::new(step, Fault::Slow(ms(250)))],
         ..bench.script()
