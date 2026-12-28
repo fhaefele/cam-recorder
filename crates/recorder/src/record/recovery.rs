@@ -205,6 +205,7 @@ impl Recovery {
             let mut process = match supervisor.start() {
                 Ok(process) => process,
                 Err(error) => {
+                    session.sink_mut().launch_failed(&error);
                     fail(session, ErrorType::Hardware, error);
                     break;
                 }

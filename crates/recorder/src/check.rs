@@ -126,7 +126,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     let ColorArgument { color } = arguments.color;
     let mut camera_output = String::new();
     let checked = load_session(&arguments.config).and_then(|session| {
-        let report = check(&session, cameras, &mut camera_output)?;
+        let report = check(&session, cameras, &mut camera_output, arguments.verbose)?;
         let text = if arguments.json {
             report.json()
         } else {
@@ -152,11 +152,14 @@ fn check<'a>(
     session: &'a LoadedSession,
     cameras: &mut impl Cameras,
     camera_output: &mut String,
+    verbose: bool,
 ) -> Result<Report<'a>, Failure> {
     const INTERRUPTED: &str = "Configuration check interrupted before startup";
     // A disk can take long, so it comes before anything that has to be told about the outputs.
     let (output, disk) = try_output(session.session.directory());
-    let compared = Searched::wait_for(INTERRUPTED, || cameras.compare(session, camera_output));
+    let compared = Searched::wait_for(INTERRUPTED, || {
+        cameras.compare(session, camera_output, verbose)
+    });
     let (hardware, outputs, search_failure) = match compared {
         Ok(report) => (report.data, report.outputs, report.failure),
         Err(failure) if failure.outcome == Outcome::Interrupted => return Err(failure),

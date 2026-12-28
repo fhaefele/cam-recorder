@@ -15,7 +15,7 @@ use std::{
 /// The camera process prints lines of the vendor library. An implementation
 /// adds them to `camera_output` or passes them to
 /// [`RecordStatus::camera_output`]. The commands show them on stderr and never
-/// on stdout.
+/// on stdout. Unless verbose, include only recent diagnostics from each process.
 pub trait Cameras {
     /// Finds the frame grabber and its cameras. A frame grabber without cameras is
     /// a success.
@@ -26,7 +26,7 @@ pub trait Cameras {
     ///
     /// Signals do not end the process meanwhile, so that it can give the frame
     /// grabber back. The caller notices them afterwards.
-    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory>;
+    fn inventory(&mut self, camera_output: &mut String, verbose: bool) -> Searched<Inventory>;
 
     /// Compares the connected hardware with the session, after a search like that
     /// of [`Self::inventory`]. A difference is a part of the findings, not an error.
@@ -34,6 +34,7 @@ pub trait Cameras {
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
+        verbose: bool,
     ) -> Searched<HardwareFindings>;
 
     /// Records until the operator or a failure ends the session, and passes the

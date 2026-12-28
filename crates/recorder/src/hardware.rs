@@ -6,7 +6,7 @@ use crate::{
 };
 use cam_recorder_camera_protocol as protocol;
 use cam_recorder_camera_supervisor::{
-    CameraProgram, CleanUpEnd, DiscoverError, Limits, Search, Supervisor,
+    CameraProgram, CleanUpEnd, DiscoverError, Limits, Output, Search, Supervisor,
 };
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{RecordStatus, error_text};
@@ -108,7 +108,7 @@ impl ConnectedCameras {
             .map_err(|error| error_text(&error))
     }
 
-    fn search(&self, camera_output: &mut String) -> Searched<protocol::Inventory> {
+    fn search(&self, camera_output: &mut String, verbose: bool) -> Searched<protocol::Inventory> {
         let mut supervisor = match self.supervisor() {
             Ok(supervisor) => supervisor,
             Err(reason) => {
@@ -119,19 +119,31 @@ impl ConnectedCameras {
                 };
             }
         };
-        Self::discover(&mut supervisor, camera_output)
+        Self::discover(&mut supervisor, camera_output, verbose)
     }
 
     pub(crate) fn discover(
         supervisor: &mut Supervisor,
         camera_output: &mut String,
+        verbose: bool,
     ) -> Searched<protocol::Inventory> {
+        // Each process has its own end time, even when cleanup takes
+        // longer than the window for explaining a failed search.
+        let mut append = |output: &Output| {
+            if !camera_output.is_empty() && !camera_output.ends_with('\n') {
+                camera_output.push('\n');
+            }
+            if verbose {
+                camera_output.push_str(&output.text);
+            } else {
+                camera_output.push_str(&output.recent(None, false));
+            }
+        };
         let search = supervisor.discover();
-        camera_output.push_str(&search.output.text);
+        append(&search.output);
         let cleanup = supervisor.settle();
         if let Some(end) = cleanup {
-            camera_output.push('\n');
-            camera_output.push_str(&end.output.text);
+            append(&end.output);
         }
         checked_search(search, cleanup)
     }
@@ -305,8 +317,8 @@ pub(crate) fn problem(end: &CleanUpEnd) -> Option<String> {
 }
 
 impl Cameras for ConnectedCameras {
-    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory> {
-        self.search(camera_output).map(|inventory| {
+    fn inventory(&mut self, camera_output: &mut String, verbose: bool) -> Searched<Inventory> {
+        self.search(camera_output, verbose).map(|inventory| {
             for camera in &inventory.cameras {
                 if let Err(error) = &camera.state {
                     camera_output.push_str(&format!("\n{}: {error}", camera.serial));
@@ -320,8 +332,9 @@ impl Cameras for ConnectedCameras {
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
+        verbose: bool,
     ) -> Searched<HardwareFindings> {
-        self.search(camera_output)
+        self.search(camera_output, verbose)
             .map(|found| compare(session.session.settings(), &found))
     }
 

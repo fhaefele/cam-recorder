@@ -100,6 +100,7 @@ fn search(
     controls: &Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<(Supervisor, Preflight)> {
+    let verbose = status.is_verbose();
     let search = Step::start("camera-search", move || {
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
@@ -108,7 +109,7 @@ fn search(
             )
         })?;
         let mut output = String::new();
-        let searched = ConnectedCameras::discover(&mut supervisor, &mut output);
+        let searched = ConnectedCameras::discover(&mut supervisor, &mut output, verbose);
         Ok((supervisor, searched, output))
     })
     .map_err(resources)?;
@@ -414,7 +415,10 @@ fn capture(
     outputs: &mut Outputs,
 ) -> Result<Report> {
     controls.check()?;
-    let mut process = supervisor.start().map_err(hardware)?;
+    let mut process = supervisor
+        .start()
+        .inspect_err(|error| log.launch_failed(error))
+        .map_err(hardware)?;
     controls.check()?;
     let request = OpenRequest::from(loaded.session.settings());
     let budget = RecoveryBudget::new(MonotonicNanos::now().0);

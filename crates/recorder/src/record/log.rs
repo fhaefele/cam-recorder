@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{CameraError, ExitReason, MonotonicNanos, ReleaseReport};
-use cam_recorder_camera_supervisor::{End, Exit, Output, Outputs};
+use cam_recorder_camera_supervisor::{End, Exit, Output, Outputs, StartError};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
     HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SegmentRef, SessionFailure,
@@ -268,6 +268,13 @@ impl<'a> Log<'a> {
         // The session sees a failure immediately. Closing checks the last writes too.
         let _ = self.log.append(event);
         self.status.event(event);
+    }
+
+    /// A process that never greeted the recorder has no end report.
+    pub fn launch_failed(&mut self, error: &StartError) {
+        if let StartError::NoAnswer { output, .. } = error {
+            self.camera_output(output, true, None, false);
+        }
     }
 
     /// An opening failure can also precede a slow close.

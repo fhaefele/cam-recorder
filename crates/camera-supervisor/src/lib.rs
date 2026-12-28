@@ -655,6 +655,7 @@ pub enum StartError {
     /// The program did not send its version.
     NoAnswer {
         exit: Exit,
+        /// For stderr only. The error itself can enter a session log.
         output: Output,
         /// The startup deadline had passed before the supervisor could confirm a version.
         timed_out: bool,
@@ -679,9 +680,7 @@ impl fmt::Display for StartError {
             }
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
             Self::NoAnswer {
-                exit,
-                output,
-                timed_out,
+                exit, timed_out, ..
             } => {
                 if *timed_out {
                     write!(f, "the camera program did not answer in time: {exit}")?;
@@ -696,10 +695,7 @@ impl fmt::Display for StartError {
                 } else if *timed_out && *exit != Exit::StillRunning {
                     f.write_str(ADVICE)?;
                 }
-                match output.text.trim() {
-                    "" => Ok(()),
-                    text => write!(f, "\n{text}"),
-                }
+                Ok(())
             }
             Self::PreviousStillRuns { id } => write!(
                 f,
