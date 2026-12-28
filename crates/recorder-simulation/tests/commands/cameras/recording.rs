@@ -1292,14 +1292,25 @@ impl Rig {
 #[test]
 fn the_file_size_limit_refuses_the_recording_before_opening() {
     let rig = Rig::recording();
-    let last = rig.finish(rig.limited("--fsize=65536"), 1);
-    assert!(
-        last["message"]
-            .as_str()
-            .unwrap()
-            .contains("limit for the size of a file"),
-        "{last}"
+    refused_before_opening(&rig, "--fsize=65536", "record estimate exceeds the limit");
+}
+
+#[test]
+fn the_file_size_limit_refuses_the_image_pool_before_opening() {
+    let rig = Rig::recording();
+    rig.session
+        .change("recording_capacity = 1", "recording_capacity = 4");
+    // One recording and even the unpadded images fit in 1.5 MiB.
+    refused_before_opening(
+        &rig,
+        "--fsize=1572864",
+        "shared image pool exceeds the limit",
     );
+}
+
+fn refused_before_opening(rig: &Rig, limit: &str, reason: &str) {
+    let last = rig.finish(rig.limited(limit), 1);
+    assert!(last["message"].as_str().unwrap().contains(reason), "{last}");
     assert!(!rig.board().has_begun(Step::Open));
     assert!(!rig.session.directory.path().join("recordings").exists());
 }
