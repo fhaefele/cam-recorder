@@ -136,7 +136,7 @@ pub struct Limits {
     pub hello: Duration,
     /// For each survey or open, including the front output bank check.
     pub open: Duration,
-    /// Taking or returning the image pool.
+    /// Taking or returning the image pool separately from closing the cameras.
     pub pool: Duration,
     pub start: Duration,
     /// For each camera of the pool, in addition to `start`.
@@ -148,7 +148,8 @@ pub struct Limits {
     pub stop: Duration,
     /// In addition to the length of a pulse.
     pub acknowledgement: Duration,
-    /// After everything that was asked before is done.
+    /// After earlier requests finish. If an unused pool is returned as part
+    /// of terminal shutdown, that return shares this same close deadline.
     pub close: Duration,
     /// From the last message or the closed connection to the end of the process.
     pub exit: Duration,
