@@ -16,7 +16,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -94,6 +94,15 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
 }
 
 impl Routes {
+    /// Live can accept requests before the recorder has finished connecting
+    /// tuning. The recorder publishes None if tuning cannot start.
+    pub fn answer_during_startup(
+        routes: &OnceLock<Option<Self>>,
+        request: &Request,
+    ) -> Option<Response> {
+        routes.get()?.as_ref()?.answer(request)
+    }
+
     /// None leaves the request for another route.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         let response = match (request.path.as_str(), request.method) {
