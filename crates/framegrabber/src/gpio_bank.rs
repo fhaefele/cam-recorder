@@ -192,6 +192,8 @@ struct Limits {
 enum Failure {
     /// A signal ended the tool before it had shown all settings.
     Crash(ExitStatus),
+    /// A retry must never override conflicting evidence.
+    Invalid(&'static str),
     Other(String),
 }
 
@@ -201,6 +203,7 @@ impl fmt::Display for Failure {
             Self::Crash(status) => {
                 write!(f, "it crashed and showed no settings of bank 0, {status}")
             }
+            Self::Invalid(reason) => f.write_str(reason),
             Self::Other(text) => f.write_str(text),
         }
     }
@@ -223,6 +226,10 @@ fn read_for_board(
             Err(failed) => failed,
         };
         let pause = match failure {
+            Failure::Invalid(_) => {
+                failures.push(failure.to_string());
+                return Err(summary(&failures));
+            }
             Failure::Crash(_) => {
                 let number = failures.len() + 1;
                 let _ = writeln!(
@@ -255,7 +262,9 @@ fn attempt(
         let failure = Failure::Other(format!("cannot run it: {error}"));
         (failure, String::new())
     })?;
-    let failure = match (run.end, parse_bank(board_index, &run.output)) {
+    let bank = parse_bank(board_index, &run.output)
+        .map_err(|reason| (Failure::Invalid(reason), String::new()))?;
+    let failure = match (run.end, bank) {
         // It also crashes when it ends, after its work is done. So the output counts.
         (Some(status), Some(bank)) => {
             if !status.success() {
@@ -359,20 +368,20 @@ fn last_lines(text: &str) -> String {
 ///
 /// Only what follows the name of this bank counts, because the tool also prints examples and
 /// the settings of other banks.
-fn parse_bank(board_index: u64, output: &str) -> Option<GpioBank> {
+fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'static str> {
     // All settings must come from the requested board. The short form
     // names just the bank, while long output can have a separate heading.
     if output.len() as u64 > LONGEST_OUTPUT {
-        return None;
+        return Err("the GPIO bank reply is too long");
     }
     let mut is_front = false;
     let (mut inputs, mut bias, mut outputs) = (Once::Unseen, Once::Unseen, Once::Unseen);
     for line in output.lines() {
         let line = line.trim().to_ascii_lowercase();
-        if let Some(board) = line.strip_prefix("board ") {
-            let number = board.split([',', ':', ' ']).next()?;
-            if number.parse::<u64>().ok()? != board_index {
-                return None;
+        if let Some(board) = line.strip_prefix("board") {
+            let number = board.trim_start().split([',', ':', ' ']).next();
+            if !board.starts_with(' ') || number.and_then(|n| n.parse().ok()) != Some(board_index) {
+                return Err("the GPIO reply does not identify the requested board");
             }
         }
         if let Some((bank, rest)) = named_bank(&line) {
@@ -406,11 +415,23 @@ fn parse_bank(board_index: u64, output: &str) -> Option<GpioBank> {
             _ => {}
         }
     }
-    Some(GpioBank {
-        inputs: inputs.value()?,
-        bias: bias.value()?,
-        outputs: outputs.value()?,
-    })
+    if [&inputs, &bias, &outputs]
+        .iter()
+        .any(|v| matches!(v, Once::Contradicted))
+    {
+        return Err("the GPIO reply gives conflicting settings");
+    }
+    match (inputs.value(), bias.value(), outputs.value()) {
+        (Some(inputs), Some(bias), Some(outputs)) => Ok(Some(GpioBank {
+            inputs,
+            bias,
+            outputs,
+        })),
+        (Some("ds"), _, _) | (_, Some("pd"), _) | (_, _, Some("in")) => {
+            Err("the incomplete GPIO reply already shows incompatible settings")
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The number of the bank whose settings begin in this line, and what follows the colon. The
@@ -487,7 +508,7 @@ mod tests {
     }
 
     fn parse(output: &str) -> Option<GpioBank> {
-        parse_bank(0, output)
+        parse_bank(0, output).ok().flatten()
     }
 
     fn bank(inputs: &'static str, bias: &'static str, outputs: &'static str) -> Option<GpioBank> {
@@ -512,7 +533,7 @@ mod tests {
     fn both_forms_of_the_settings_are_understood() {
         assert_eq!(parse("0: se,pu,ni\n"), Some(GpioBank::REQUIRED));
         assert_eq!(
-            parse_bank(3, "Board 3, bank 0: DS, pd, in"),
+            parse_bank(3, "Board 3, bank 0: DS, pd, in").unwrap(),
             bank("ds", "pd", "in")
         );
         // The tool of SDK 5.11.5 shows them like this. What they were set to does not count.
@@ -531,6 +552,8 @@ mod tests {
             "Board 3, bank 0: se,pu,ni",
             "Board 3 is a frame grabber\nBank 0: se,pu,ni",
             "Board 0, bank 0: se,pu,ni\nBoard 3: something else",
+            "Board\\t3\\nBank 0: se,pu,ni",
+            "Board3\\nBank 0: se,pu,ni",
             "Board 0x3\n0: se,pu,ni",
         ] {
             assert_eq!(parse(text), None, "{text}");
@@ -546,6 +569,24 @@ mod tests {
             Path::new(""),
         );
         assert!(read_with(noisy, QUICK).is_err());
+    }
+
+    #[test]
+    fn retries_cannot_erase_an_unsafe_or_untrustworthy_reading() {
+        for first in [
+            "echo 'Board 4, bank 0: se,pu,ni'",
+            "echo 'Board 0, bank 0: se,pu,in'; echo 'Board 4'",
+            "echo '0: se,pu,in'; yes extra | head -c 70000",
+            "echo '0: se,pu,in'; echo '0: se,pu,ni'",
+            "echo 'Bank 0:'; echo 'Outputs are inverted'; kill -KILL $$",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let runs = directory.path().join("runs");
+            let reply = format!(
+                r#"if test -f "$1"; then echo '0: se,pu,ni'; else touch "$1"; {first}; fi"#
+            );
+            assert!(read_with(script(&reply, &runs), QUICK).is_err(), "{first}");
+        }
     }
 
     #[test]
