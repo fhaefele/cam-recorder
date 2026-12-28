@@ -57,6 +57,10 @@ pub trait CameraDriver: Send + 'static {
     /// pulses, lowers the outputs and resets the trigger settings of the board. A board
     /// without cameras is no error.
     fn discover(self) -> Discovery;
+
+    /// A search for identities alone can skip connecting and querying each camera.
+    /// The same grounding, release and reporting obligations apply.
+    fn identities(self) -> Discovery;
 }
 
 /// The cameras could not be set up, and the board was given back.

@@ -89,7 +89,8 @@ pub const SHORT_RUN_LIMIT: Duration = Duration::from_secs(10);
 /// The recorder starts the program with the socket as standard input. This is the
 /// first thing that `main` calls, and it never returns.
 pub fn run(driver: impl CameraDriver) -> ! {
-    let role = env::args().next_back();
+    let mut arguments = env::args().skip(1);
+    let role = arguments.next_back();
     let role = role.and_then(|argument| Role::from_argument(&argument));
     // Before any thread and before anything that must not be left half done.
     let signals = alarm::keep_files().and_then(|()| signals::block());
@@ -103,7 +104,10 @@ pub fn run(driver: impl CameraDriver) -> ! {
             (report.outputs_are_safe(), FromCameras::CleanedUp(report))
         }),
         (Some(Role::Discover), Ok(socket), Ok(_)) => report(&socket, || {
-            let discovery = driver.discover();
+            let discovery = match arguments.next_back().as_deref() {
+                Some(cam_recorder_camera_protocol::IDENTITIES_ARGUMENT) => driver.identities(),
+                _ => driver.discover(),
+            };
             let released = discovery.released.as_ref();
             let safe = released.is_none_or(ReleaseReport::outputs_are_safe);
             (safe, FromCameras::Found(discovery))

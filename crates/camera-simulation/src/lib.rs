@@ -33,8 +33,15 @@ pub use script::{
 /// The first argument is a script. Without one the cameras have no fault.
 pub fn run() -> ! {
     let arguments: Vec<_> = env::args().skip(1).collect();
-    let script = match &arguments[..] {
-        [script, _role] => Script::from_argument(script).unwrap_or_else(|error| {
+    let arguments = match &arguments[..] {
+        [rest @ .., option, _] if option == cam_recorder_camera_protocol::IDENTITIES_ARGUMENT => {
+            rest
+        }
+        [rest @ .., _] => rest,
+        [] => &[],
+    };
+    let script = match arguments {
+        [script] => Script::from_argument(script).unwrap_or_else(|error| {
             eprintln!("the script is wrong: {error}");
             std::process::exit(2)
         }),

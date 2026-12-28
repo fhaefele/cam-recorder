@@ -359,6 +359,13 @@ impl Installation for Fake {
         Ok(self.clone())
     }
 
+    fn scan(&self) -> std::result::Result<(Self, Vec<Camera>), OpenFailure> {
+        let board = self.open(None, &[])?;
+        // No camera settings or generators are accessible through the returned board.
+        let cameras = std::mem::take(&mut self.state().cameras);
+        Ok((board, cameras))
+    }
+
     fn front_gpio_bank(
         &self,
         board_index: u64,

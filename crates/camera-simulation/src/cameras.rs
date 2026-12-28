@@ -59,6 +59,23 @@ impl SimulatedDriver {
     pub fn new(script: Script) -> Self {
         Self { script }
     }
+
+    fn search(self, step: Step) -> Discovery {
+        let hardware = match Hardware::connect(self.script) {
+            Ok(hardware) => hardware,
+            Err(error) => {
+                return Discovery {
+                    found: Err(error),
+                    released: None,
+                };
+            }
+        };
+        let (safe, found) = hardware.search(step);
+        Discovery {
+            found,
+            released: Some(safe),
+        }
+    }
 }
 
 pub struct SimulatedSurvey {
@@ -87,7 +104,7 @@ impl CameraDriver for SimulatedDriver {
 
     fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure> {
         let hardware = Hardware::connect(self.script).map_err(untouched)?;
-        let (safe, found) = hardware.search();
+        let (safe, found) = hardware.search(Step::Discover);
         let board = SimulatedSurvey { hardware, safe };
         match found.and_then(|inventory| {
             board.safe.triggers_stopped.clone()?;
@@ -118,20 +135,11 @@ impl CameraDriver for SimulatedDriver {
     }
 
     fn discover(self) -> Discovery {
-        let hardware = match Hardware::connect(self.script) {
-            Ok(hardware) => hardware,
-            Err(error) => {
-                return Discovery {
-                    found: Err(error),
-                    released: None,
-                };
-            }
-        };
-        let (safe, found) = hardware.search();
-        Discovery {
-            found,
-            released: Some(safe),
-        }
+        self.search(Step::Discover)
+    }
+
+    fn identities(self) -> Discovery {
+        self.search(Step::Identify)
     }
 
     fn clean_up(self) -> ReleaseReport {
@@ -182,10 +190,10 @@ impl Hardware {
         })
     }
 
-    fn search(&self) -> (ReleaseReport, Result<Inventory, CameraError>) {
+    fn search(&self, step: Step) -> (ReleaseReport, Result<Inventory, CameraError>) {
         // As on a real board, before the search can fail.
         let safe = self.make_safe();
-        let found = self.call(Step::Discover, || {
+        let found = self.call(step, || {
             let planned = self.script.inventory.clone();
             Ok(planned.unwrap_or_else(inventory))
         });

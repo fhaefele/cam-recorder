@@ -129,24 +129,19 @@ impl<I: Installation> CameraDriver for Driver<I> {
     fn discover(self) -> Discovery {
         // Not knowing it is no reason to hide the cameras.
         let connection = self.installation.connection().ok();
-        let begin = Instant::now();
-        match self.installation.open(None, &[]) {
-            Ok(grabber) => {
-                let found = Ok(discovery::inventory(&grabber, connection));
-                let report = give_back(grabber, &Channels::default());
-                Discovery {
-                    found,
-                    released: Some(judged(report, self.bank_after(begin))),
-                }
-            }
-            Err(failure) => {
-                let failure = not_opened(failure, || self.bank_after(begin));
-                Discovery {
-                    found: Err(failure.error),
-                    released: failure.released.map(|report| *report),
-                }
-            }
-        }
+        self.search(|installation| {
+            let grabber = installation.open(None, &[])?;
+            let found = discovery::inventory(&grabber, connection);
+            Ok((grabber, found))
+        })
+    }
+
+    fn identities(self) -> Discovery {
+        self.search(|installation| {
+            let (grabber, cameras) = installation.scan()?;
+            let found = discovery::identities(&grabber, cameras);
+            Ok((grabber, found))
+        })
     }
 
     fn clean_up(self) -> ReleaseReport {
@@ -174,6 +169,29 @@ impl<I: Installation> CameraDriver for Driver<I> {
 }
 
 impl<I: Installation> Driver<I> {
+    fn search(
+        self,
+        look: impl FnOnce(&I) -> Result<(I::Grabber, Inventory), NotOpened>,
+    ) -> Discovery {
+        let begin = Instant::now();
+        match look(&self.installation) {
+            Ok((grabber, inventory)) => {
+                let report = give_back(grabber, &Channels::default());
+                Discovery {
+                    found: Ok(inventory),
+                    released: Some(judged(report, self.bank_after(begin))),
+                }
+            }
+            Err(failure) => {
+                let failure = not_opened(failure, || self.bank_after(begin));
+                Discovery {
+                    found: Err(failure.error),
+                    released: failure.released.map(|report| *report),
+                }
+            }
+        }
+    }
+
     fn connect(
         self,
         expected: Option<&str>,
