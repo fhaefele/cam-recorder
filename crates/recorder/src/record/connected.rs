@@ -23,8 +23,10 @@ use cam_recorder_events::{
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
+use cam_recorder_preview::Services;
 use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
 use cam_recorder_session::{Outcome, Plan, Report, Session};
+use cam_recorder_tuning_web::Routes;
 use std::{
     io,
     sync::{Arc, OnceLock},
@@ -488,8 +490,20 @@ fn capture(
     let run_id = plan.run_id;
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     session.enable_recovery();
-    let (mut tuning, services) = if settings.preview.enabled && preview_warning.is_none() {
-        Controller::connect(
+    // A failed or timed-out server must never own tuning workers or gate
+    // recording. Publish the routes only after startup, before announcing Live.
+    let routes = Arc::new(OnceLock::<Routes>::new());
+    let handler = routes.clone();
+    let live = session.sink_mut().live.start(
+        settings,
+        &directory,
+        preview_warning,
+        player_enabled,
+        &mut events,
+        Services::default().settings(move |request| handler.get()?.answer(request)),
+    );
+    let mut tuning = if live
+        && let Some((controller, connected)) = Controller::connect(
             &mut session,
             run_id,
             &loaded,
@@ -497,18 +511,12 @@ fn capture(
             verified.limits,
             pool,
             &mut events,
-        )
+        ) {
+        let _ = routes.set(connected);
+        controller
     } else {
-        Default::default()
+        Controller::default()
     };
-    session.sink_mut().live.start(
-        settings,
-        &directory,
-        preview_warning,
-        player_enabled,
-        &mut events,
-        services,
-    );
     for event in events {
         session.announce(event);
     }

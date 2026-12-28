@@ -37,16 +37,21 @@ pub(crate) fn check_file_descriptors(writers: u64, player: bool) -> Result<(), S
     Ok(())
 }
 
+// The recorder starts file access, Apply checks and pool allocation only
+// once Live is serving, so none of them count towards current usage yet.
+const TUNING_THREADS: u64 = 3;
+
 /// At this point the writer threads exist, but each writer still has to spawn
 /// compression and verification helpers. They run in separate stages. The
 /// recorder assigns at most eight helpers total, or one per writer if more.
 /// Reserve another 32 tasks for capture (four readers and three copy helpers),
 /// the keyboard, replacement and cleanup processes, their guards and supervision.
-pub(crate) fn check_tasks(writers: u64, player: bool) -> Result<(), String> {
+pub(crate) fn check_tasks(writers: u64, player: bool, tuning: bool) -> Result<(), String> {
     // The Player renders on a web worker. Opening one recording also
     // starts one reader with a larger stack and needs one file descriptor.
     let preview = cam_recorder_web::Server::MAX_THREADS as u64 + 1 + u64::from(player);
-    let needed = writers.max(8).saturating_add(preview + 32);
+    let tuning = if tuning { TUNING_THREADS } else { 0 };
+    let needed = writers.max(8).saturating_add(preview + tuning + 32);
     cam_recorder_budget::require_free_tasks(needed)
         .map_err(|error| format!("cannot ensure enough tasks for preview and recording: {error}"))
 }
@@ -69,10 +74,11 @@ pub fn memory_headroom() -> io::Result<u64> {
 }
 
 fn with_preview_threads(available: u64, stack: u64) -> u64 {
-    // A listener, its clients, the image worker and both startup threads.
+    // A listener, its clients, the image worker, both startup threads and
+    // tuning. Stacks and arenas can remain mapped after a thread exits.
     // Besides the stack allow for thread-local data, guard pages and an
     // allocator arena, including temporary space to align its mapping.
-    let threads = cam_recorder_web::Server::MAX_THREADS as u64 + 3;
+    let threads = cam_recorder_web::Server::MAX_THREADS as u64 + 3 + TUNING_THREADS;
     let per_thread = stack.max(8 << 20).saturating_add(128 << 20);
     available.saturating_sub(threads.saturating_mul(per_thread))
 }
