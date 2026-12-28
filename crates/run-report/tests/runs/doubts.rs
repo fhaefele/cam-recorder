@@ -890,6 +890,77 @@ pub fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
     }
 }
 
+#[test]
+fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
+    for case in [
+        "covered",
+        "legacy",
+        "no receipt",
+        "no sample",
+        "equal",
+        "stale",
+        "future",
+        "unread",
+        "missing camera",
+        "other acquisition",
+        "reset",
+        "early fault",
+        "late stale sample",
+    ] {
+        let mut run = Run::start();
+        run.wait(time_of("one"));
+        run.accept("one");
+        let sample = run.read_counters();
+        let logged = sample["monotonic_ns"].as_u64().unwrap();
+        let received = logged - 5;
+        if !matches!(case, "legacy" | "no sample") {
+            sample["sampled_at_ns"] = json!(match case {
+                "equal" => received,
+                "stale" | "late stale sample" => received - 1,
+                "future" => logged + 1,
+                _ => logged - 1,
+            });
+        }
+        match case {
+            "unread" => sample["unavailable"]["SYN-A"] = json!(["overflow_count"]),
+            "missing camera" => sample["unavailable"] = json!({"SYN-A": []}),
+            "other acquisition" => sample["acquisition_index"] = json!(2),
+            _ => {}
+        }
+        run.finish("one", End::Valid);
+        let completion = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        if !matches!(case, "legacy" | "no receipt") {
+            completion["last_received_ns"] = json!(received);
+        }
+        if case == "late stale sample" {
+            run.read_counters()["sampled_at_ns"] = json!(received);
+        }
+        let mut fault = transport(2);
+        if case == "reset" {
+            fault["before"]["overflow_count"] = json!(42);
+            fault["increments"] = json!({});
+            fault["unknown_increments"] = json!(["overflow_count"]);
+        }
+        let line = run.event("integrity-fault", fault);
+        if case == "early fault" {
+            line["monotonic_ns"] = json!(received - 1);
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if case == "covered" { Valid } else { Doubtful };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
+    }
+}
+
 /// The recorder compares a counter with its last known value, however old that
 /// is. A rise can be about every recording since then.
 #[test]

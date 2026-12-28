@@ -353,6 +353,58 @@ fn a_request_is_refused_if_nobody_knows_its_boundary() {
     assert_eq!(done.outcome.problem, None);
 }
 
+/// A report at 480 ms covers the last image. The acknowledgement or the
+/// comparison with the pulse counter delays handover past that report.
+#[test]
+fn counter_coverage_survives_delayed_acknowledgement_and_pairing() {
+    for delayed_ack in [true, false] {
+        let mut troubles = vec![Trouble::BoardLoss { camera: 1, ms: 600 }];
+        if !delayed_ack {
+            // The camera process keeps sending transport counters, but skips
+            // pulse readings until the recorder catches up.
+            troubles.push(Trouble::Away {
+                ms: 425,
+                until_ms: 515,
+            });
+        }
+        let story = Story {
+            requests_ms: vec![410],
+            acknowledgement_ms: if delayed_ack { 125 } else { 8 },
+            report_every_us: 240_000,
+            troubles,
+            auto_recovery: false,
+            ..Story::default()
+        };
+        let done = play(&story);
+        assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+        let complete = time_of(&done, "capture-complete");
+        let fault = time_of(&done, "integrity-fault");
+        let received =
+            done.first_pulse.unwrap() + Done::received(done.accepted[0].boundary + story.post);
+        let reports = done
+            .events
+            .iter()
+            .filter(|e| e.body.name() == "integrity-counters");
+        let mut times = reports
+            .map(|event| event.monotonic_ns.0)
+            .filter(|&time| received < time && time < fault);
+        assert!(
+            times.next().is_some_and(|time| time < complete),
+            "{}",
+            done.log()
+        );
+        assert_eq!(times.next(), None);
+        assert!(complete < fault);
+        assert_eq!(
+            done.report.count(RequestState::Valid),
+            1,
+            "{}",
+            done.report.text()
+        );
+        assert_eq!(done.report.outcome(), RunOutcome::Explained);
+    }
+}
+
 /// Nobody knows of a loss that the board counts before it is asked again.
 #[test]
 fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {
