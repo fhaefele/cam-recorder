@@ -1242,6 +1242,39 @@ fn the_camera_program_only_explains_the_step_that_failed() {
 }
 
 #[test]
+fn only_recent_camera_output_explains_a_failure_unless_verbose() {
+    for verbose in [false, true] {
+        let mut rig = Rig::recording();
+        rig.script.faults = vec![
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Slow(Duration::from_secs(3))),
+            PlannedFault::new(Step::Open, Fault::Print(200)),
+            PlannedFault::new(Step::Open, Fault::Crash),
+        ];
+        let mut arguments = vec!["record", "--config", &rig.session.config];
+        if verbose {
+            arguments.push("--verbose");
+        }
+        let (code, shown, errors) = rig.run(&arguments);
+        assert_eq!(code, 3, "{shown}\n{errors}");
+        // One old and two recent lines on each of stdout and stderr.
+        let printed = "Camera program: vvv";
+        assert_eq!(
+            errors.matches(printed).count(),
+            if verbose { 6 } else { 4 },
+            "{errors}"
+        );
+        assert!(!shown.contains("vvvv"));
+        let log = rig.log();
+        assert!(!log.iter().any(|entry| entry.to_string().contains("vvvv")));
+        assert_eq!(
+            one(&log, "shutdown-complete")["acknowledgement_output"],
+            "low"
+        );
+    }
+}
+
+#[test]
 fn the_exact_rate_after_opening_can_refuse_a_different_region() {
     let mut rig = Rig::recording();
     rig.session.change(
