@@ -72,7 +72,7 @@ fn an_installed_recorder_looks_after_itself() {
         return;
     }
     let directory = tempfile::tempdir().unwrap();
-    let home = directory.path().join("home");
+    let home = directory.path().join("operator's home");
     fs::create_dir(&home).unwrap();
     let recording = home.join("recording.h5");
     fs::write(&recording, "precious").unwrap();
@@ -110,7 +110,15 @@ fn an_installed_recorder_looks_after_itself() {
     // It says how to get cameras, and uses no program that is not its own.
     // The unpacked release can shadow the installed recorder.
     let bin = command.parent().unwrap();
-    let absolute = format!("'{}'", command.canonicalize().unwrap().display());
+    // Quote each piece separately, including any apostrophes from TMPDIR.
+    let absolute = command
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .split('\'')
+        .map(|piece| format!("'{piece}'"))
+        .collect::<Vec<_>>()
+        .join(r"\'");
     for (search, hint) in [
         ([bin, release.as_path()], "cam-recorder"),
         ([release.as_path(), bin], absolute.as_str()),
