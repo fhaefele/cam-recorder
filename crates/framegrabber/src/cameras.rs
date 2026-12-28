@@ -1,6 +1,6 @@
 //! Open cameras while they are used.
 
-use std::{collections::BTreeMap, thread, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
 use basler_framegrabber::{
     Count, Counter, Error, ImageLayout,
@@ -16,7 +16,7 @@ use cam_recorder_model::CameraName;
 use crate::{
     driver::{HIGH_REFERENCE, ground_trigger_output, stop_generators},
     error::Channels,
-    grabber::{FRONT_CONNECTOR, FrameGrabber, GrabbedImage},
+    grabber::{FRONT_CONNECTOR, FrameGrabber, GrabbedImage, on_channels},
 };
 
 /// Front input 0 receives the recording requests.
@@ -73,57 +73,21 @@ impl<G: FrameGrabber> RealCameras<G> {
     }
 }
 
-/// Each DMA channel has its own camera and stream locks. Checked starts
-/// can share the hold on the stopped generator. Only the caller starts
-/// pulses, after all channels have succeeded and the baseline is known.
-fn on_channels<T: Copy + Send>(
-    mut channels: impl Iterator<Item = T>,
-    call: impl Fn(T) -> Result<(), Error> + Sync,
-) -> Result<(), Error> {
-    let Some(first) = channels.next() else {
-        return Ok(());
-    };
-    let call = &call;
-    thread::scope(|scope| {
-        // At most three helpers on the quad board. None run during capture.
-        let helpers: Vec<_> = channels
-            .map(|channel| {
-                thread::Builder::new()
-                    .name("camera acquisition".into())
-                    .spawn_scoped(scope, move || call(channel))
-                    .map_err(|_| channel)
-            })
-            .collect();
-        let mut result = call(first);
-        // Keep the first error in DMA order. A failed start still needs a
-        // stop on every channel, so finish even the calls we could not spawn.
-        for helper in helpers {
-            let next = match helper {
-                Ok(thread) => thread
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(channel) => call(channel),
-            };
-            result = result.and(next);
-        }
-        result
-    })
-}
-
 impl<G: FrameGrabber> Cameras for RealCameras<G> {
     type Image<'a> = RealImage<'a, G>;
 
     fn start_acquisition(&self) -> Result<(), CameraError> {
-        self.named(on_channels(
-            self.buffers.iter(),
-            |(&channel, &(count, layout))| self.grabber.start_checked(channel, count, layout),
-        ))
+        // Checked starts can share the hold on the stopped generator. Only
+        // the caller starts pulses after all channels pass the baseline.
+        let results = on_channels(self.buffers.iter(), |(&channel, &(count, layout))| {
+            self.grabber.start_checked(channel, count, layout)
+        });
+        self.named(results.into_iter().collect())
     }
 
     fn stop_acquisition(&self) -> Result<(), CameraError> {
-        self.named(on_channels(self.channels.all(), |channel| {
-            self.grabber.stop(channel)
-        }))
+        let results = on_channels(self.channels.all(), |channel| self.grabber.stop(channel));
+        self.named(results.into_iter().collect())
     }
 
     fn start_triggers(&self) -> Result<(), CameraError> {
