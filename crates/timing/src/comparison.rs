@@ -130,7 +130,8 @@ struct EarlierReading {
     began: HostNanos,
     /// Earliest time on the shared transfer clock, if any group has placed the reading on it.
     not_before_ns: Option<i128>,
-    /// A group received before this reading, until receipts catch up with it.
+    /// The earliest pulse this count missed. Keep it until both the receipts catch
+    /// up and the count rises, because a repeated count can still refute its group.
     pending: Option<MissingPulse>,
 }
 
@@ -167,11 +168,12 @@ impl MissingPulse {
 }
 
 impl EarlierReading {
-    fn compare(
-        &mut self,
-        times: GroupTimes,
-        strongest: &mut Option<MissingPulse>,
-    ) -> Option<Contradiction> {
+    fn contradiction(&self) -> Option<Contradiction> {
+        let pulse = self.pending?;
+        (pulse.shown_ns <= self.not_before_ns?).then(|| pulse.contradiction())
+    }
+
+    fn compare(&mut self, times: GroupTimes) -> Option<Contradiction> {
         // The counter shows the first pulse late, maybe only after its frames have ended.
         if times.group == 0 || self.pulses > times.group {
             return None;
@@ -182,20 +184,13 @@ impl EarlierReading {
             pulses: self.pulses,
             began: self.began,
         };
-        if self.not_before_ns.is_some_and(|ns| missing.shown_ns <= ns) {
-            return Some(missing.contradiction());
-        }
-        // With a receipt before the reading, the tolerance uses 7/8.
-        // Only merge candidates once receipts have caught up.
-        if times.received_since(self.began) {
-            missing.keep(strongest);
-        } else if self
+        if self
             .pending
             .is_none_or(|old| missing.shown_ns < old.shown_ns)
         {
             self.pending = Some(missing);
         }
-        None
+        self.contradiction()
     }
 }
 
@@ -232,8 +227,14 @@ impl EarlierReadings {
                 readings: MOST_WAITING,
             });
         }
-        let mut groups = groups.iter().rev();
-        let found = groups.find_map(|group| reading.compare(group.times, &mut self.strongest));
+        // A repeated count can place the reading after a pulse whose group has
+        // already left the queue of transfers.
+        let found = reading.contradiction().or_else(|| {
+            groups
+                .iter()
+                .rev()
+                .find_map(|group| reading.compare(group.times))
+        });
         self.waiting.push_back(reading);
         Ok(found)
     }
@@ -254,18 +255,21 @@ impl EarlierReadings {
     fn observe(&mut self, times: GroupTimes) -> Option<Contradiction> {
         // A queued group can place the reading more precisely than the groups before it.
         // Normally only a few readings still wait for their groups.
+        let newest = self.waiting.back()?.pulses;
         let mut latest = None;
         for reading in &mut self.waiting {
             let earliest = times.at_least_ns(reading.began);
             reading.not_before_ns = reading.not_before_ns.max(Some(earliest));
-            if let Some(pulse) = reading.pending {
-                if reading.not_before_ns.is_some_and(|ns| pulse.shown_ns <= ns) {
-                    return Some(pulse.contradiction());
-                }
-                if times.received_since(reading.began) {
-                    pulse.keep(&mut self.strongest);
-                    reading.pending = None;
-                }
+            if let Some(found) = reading.contradiction() {
+                return Some(found);
+            }
+            // Before the reading the tolerance uses 7/8. Only merge candidates
+            // once receipts have caught up and a repeat of this count is impossible.
+            if reading.pulses < newest
+                && times.received_since(reading.began)
+                && let Some(pulse) = reading.pending.take()
+            {
+                pulse.keep(&mut self.strongest);
             }
             if reading.pulses <= times.group {
                 latest = Some(reading);
@@ -276,7 +280,7 @@ impl EarlierReadings {
         {
             return Some(missing.contradiction());
         }
-        latest?.compare(times, &mut self.strongest)
+        latest?.compare(times)
     }
 
     /// Whether the last reading counted at least the pulse this group needs.
@@ -381,12 +385,12 @@ impl RunningComparison {
     /// Adds the next group, also after a fault. Frames that say nothing about their pulse are
     /// left out.
     pub fn observe(&mut self, group: u64, deliveries: &[Option<Delivery>], received: HostNanos) {
-        self.readings.advance(group);
         let cameras = self.cameras.iter_mut().zip(deliveries);
         let ended_ns: Vec<_> = cameras
             .map(|(camera, &delivery)| camera.end_ns(delivery))
             .collect();
         let Some(&last_end_ns) = ended_ns.iter().flatten().max() else {
+            self.readings.advance(group);
             return;
         };
         let pulses = ended_ns.iter().zip(&self.cameras);
@@ -400,6 +404,7 @@ impl RunningComparison {
             received,
         };
         let fewer = self.readings.observe(times);
+        self.readings.advance(group);
         // Even after a restart the old count had to include pulses already shown at the
         // time of the reading. Only the pulses it actually counted still follow the old rate.
         if self.counter_lost && !self.readings.counted(group) {
