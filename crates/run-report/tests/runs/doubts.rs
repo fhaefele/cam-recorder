@@ -938,19 +938,34 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
     }
 }
 
+/// Nine settling groups and a valid five-frame window precede this
+/// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
-fn a_skip_after_settling_allows_delivery_numbers_starting_at_zero() {
-    let mut run = Run::start();
-    run.record("one", End::Valid);
-    run.event("integrity-fault", corroborated(9));
-    run.event(
-        "integrity-fault",
-        json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
-            "camera_id": "SYN-C", "generated_frame_triggers": 11, "delivered_frames": 10}),
-    );
-    run.stop_acquisition()["observed_counts"] = json!({"SYN-A": 11, "SYN-C": 10});
-    run.shut_down();
-    assert_eq!(states(&run.report()), [("one", Valid)]);
+fn a_skip_after_settling_must_leave_room_for_the_prior_recording() {
+    for (number, delivered, state) in [
+        (9, 10, Doubtful),
+        (13, 15, Doubtful),
+        (14, 14, Doubtful),
+        (14, 15, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(number));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        run.stop_acquisition()["observed_counts"] =
+            json!({"SYN-A": delivered + 1, "SYN-C": delivered});
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{number} {delivered}"
+        );
+    }
 }
 
 #[test]
