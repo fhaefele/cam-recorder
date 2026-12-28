@@ -219,22 +219,37 @@ impl Controller {
         if let Some(active) = &mut self.0 {
             active.check.cancel();
             active.gate.state().tuning.stop();
-            let mut state = active.gate.state();
-            if let Some(Service::File(event)) =
-                active.owner.service(&mut state.tuning, Instant::now())
-            {
-                let current = state.tuning.current().number;
-                drop(state);
-                for body in file::events(event, current) {
-                    session.announce(body);
-                }
-            }
-            if active.owner.file_pending() {
-                session.announce(EventBody::Notice(Notice {
-                    message: "A settings file operation has not returned. Check the file before the next run.".into(),
-                }));
-            }
+            let current = active.gate.state().tuning.current().number;
+            finish_files(
+                current,
+                || {
+                    let mut state = active.gate.state();
+                    let service = active.owner.service(&mut state.tuning, Instant::now());
+                    (service, active.owner.file_pending())
+                },
+                |body| session.announce(body),
+            );
         }
+    }
+}
+
+fn finish_files(
+    current: u32,
+    mut poll: impl FnMut() -> (Option<Service>, bool),
+    mut announce: impl FnMut(EventBody),
+) {
+    let (service, pending) = poll();
+    if let Some(Service::File(event)) = service {
+        for body in file::events(event, current) {
+            announce(body);
+        }
+    }
+    if pending {
+        announce(EventBody::Notice(Notice {
+            message:
+                "A settings file operation has not returned. Check the file before the next run."
+                    .into(),
+        }));
     }
 }
 
@@ -357,5 +372,29 @@ impl Active {
                 "The session is still finishing previous work.".into(),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cam_recorder_tuning_web::{FileEvent, FileOutcome};
+
+    #[test]
+    fn shutdown_logs_a_save_that_returns_after_the_first_poll() {
+        let saved = FileEvent {
+            operation: "save-at-stop".into(),
+            action: "save",
+            revision: 3,
+            late: false,
+            outcome: FileOutcome::Overwritten { not_synced: None },
+        };
+        let mut polls = [(None, true), (Some(Service::File(saved)), false)].into_iter();
+        let mut events = Vec::new();
+        finish_files(3, || polls.next().unwrap(), |body| events.push(body));
+        assert!(
+            matches!(events.as_slice(), [EventBody::TuningOverwrite(_)]),
+            "{events:?}"
+        );
     }
 }
