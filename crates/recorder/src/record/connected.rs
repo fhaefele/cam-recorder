@@ -412,7 +412,10 @@ fn capture(
     outputs: &mut Outputs,
 ) -> Result<Report> {
     controls.check()?;
-    let mut process = supervisor.start().map_err(hardware)?;
+    let mut process = supervisor
+        .start()
+        .inspect_err(|error| log.launch_failed(error))
+        .map_err(hardware)?;
     controls.check()?;
     let request = OpenRequest::from(loaded.session.settings());
     let budget = RecoveryBudget::new(MonotonicNanos::now().0);
