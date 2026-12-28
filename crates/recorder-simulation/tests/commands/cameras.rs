@@ -63,6 +63,7 @@ impl Rig {
 
     fn configure(&self, command: &mut Command) {
         command
+            .env("SIMULATED_CAMERAS", CAMERAS)
             .env("CAMERA_PROGRAM", &self.program)
             .env("CAMERA_SCRIPT", self.script.clone().into_argument())
             .env("BOARD", &self.device);
@@ -424,6 +425,54 @@ fn a_board_in_use_is_not_a_missing_one() {
     );
     // Nobody has touched it.
     assert!(!rig.board().is_safe());
+}
+
+#[test]
+fn a_search_that_exits_abnormally_after_its_answer_is_for_display_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = Rig::new();
+    let wrapper = rig.session.directory.path().join("wrapper");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\n\"$SIMULATED_CAMERAS\" \"$@\" || exit $?\nexit 9\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    rig.program = wrapper.to_str().unwrap().to_owned();
+
+    let (code, document) = rig.json("list");
+    assert_eq!(
+        (code, &document["code"]),
+        (3, &json!("discovery_failed")),
+        "{document}"
+    );
+    assert_eq!(document["cameras"].as_array().unwrap().len(), 2);
+    let message = document["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("code 9") && !message.contains(UNCHECKED),
+        "{message}"
+    );
+    assert!(rig.board().is_safe());
+
+    let (code, document) = rig.json("check");
+    assert_eq!(
+        (code, &document["code"]),
+        (3, &json!("discovery_failed")),
+        "{document}"
+    );
+    assert!(
+        !document["hardware_comparisons"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let record = &document["operations"]["record"];
+    assert_ne!(record["status"], "ready");
+    assert!(
+        record["reasons"].to_string().contains("code 9"),
+        "{document}"
+    );
+    rig.refused(3, "code 9");
 }
 
 /// What was found is shown nevertheless.

@@ -789,6 +789,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launch_timeout_suggests_how_to_check_before_recording() {
+        let error = StartError::Program(io::Error::from(io::ErrorKind::TimedOut)).to_string();
+        assert!(error.contains("cam-recorder list"), "{error}");
+    }
+
+    #[test]
     fn a_crash_after_a_complete_search_answer_is_reported() {
         let inventory = Inventory {
             board: cam_recorder_camera_protocol::BoardFacts {
@@ -802,17 +808,17 @@ mod tests {
         };
         let crash = Exit::Signal(libc::SIGSEGV);
         let discovery = Discovery {
-            found: Ok(inventory),
+            found: Ok(inventory.clone()),
             released: None,
         };
-        let error = search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("did not end in time"), "{error}");
-        let error = search_result(discovery, crash, false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&crash.to_string()), "{error}");
+        let error =
+            search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true).unwrap_err();
+        assert!(error.to_string().contains("did not end in time"), "{error}");
+        let displays_inventory = |error: &DiscoverError| matches!(error, DiscoverError::Incomplete { inventory: shown, .. } if **shown == inventory);
+        assert!(displays_inventory(&error));
+        let error = search_result(discovery, crash, false).unwrap_err();
+        assert!(error.to_string().contains(&crash.to_string()), "{error}");
+        assert!(displays_inventory(&error));
         let failure = CameraError::failed("no board");
         let discovery = Discovery {
             found: Err(failure),
