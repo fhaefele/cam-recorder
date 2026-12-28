@@ -410,13 +410,22 @@ impl History {
             let end = recording.and_then(|&index| self.requests[index].ended);
             (segment.capture_acquisition_index, end.unwrap_or_default())
         });
+        let coverage = self
+            .settings
+            .cameras()
+            .filter(|_| is_fault)
+            .and_then(|cameras| {
+                self.faults
+                    .covered_until(record.acquisition_index, cameras, record.monotonic_ns)
+            });
         for told in counters::told_by(body) {
             if !is_fault {
                 self.named.add(told.whole_cameras());
             }
             for &(camera, values) in &told.cameras {
                 let faults = &mut self.faults;
-                let (unexplained, affected) = faults.tell(at, record, (camera, values), &told, end);
+                let (unexplained, affected) =
+                    faults.tell(at, record, (camera, values), &told, end, coverage);
                 for found in unexplained {
                     problems.warning(format!("Line {} of the log has {found}", at.line));
                 }
@@ -581,7 +590,7 @@ impl History {
         {
             // The one that it was accepted in, so that there is only one.
             let acquisition = request.segment.capture_acquisition_index;
-            let covered = match body {
+            let received = match body {
                 EventBody::CaptureComplete(complete)
                     if complete.segment == request.segment
                         && acquisition == record.acquisition_index
@@ -592,21 +601,14 @@ impl History {
                             .acceptance
                             .as_ref()
                             .is_some_and(|accepted| accepted.committed_ns < received)
-                            && self.settings.cameras().is_some_and(|cameras| {
-                                self.faults.covered(
-                                    acquisition,
-                                    cameras,
-                                    received,
-                                    record.monotonic_ns,
-                                )
-                            })
+                            && received < record.monotonic_ns
                     })
                 }
                 _ => None,
             };
             let (end, doubt) = self
                 .faults
-                .ended(index, acquisition, record.monotonic_ns, covered);
+                .ended(index, acquisition, record.monotonic_ns, received);
             request.ended = Some(end);
             request.doubt = request.doubt.or(doubt);
         }

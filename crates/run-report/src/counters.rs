@@ -202,6 +202,14 @@ pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
     Counter::all().find(is_wrong).map(Counter::name)
 }
 
+/// Keep the order of the messages separate from what the counter
+/// reading proves. Older logs only give the message time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reading {
+    pub(crate) logged: HostNanos,
+    pub(crate) through: HostNanos,
+}
+
 /// When the recorder read a value that a line tells.
 ///
 /// It can be as old as the last reading before the moment that the value is
@@ -210,7 +218,7 @@ pub(crate) fn wrong_increment(fault: &TransportFault) -> Option<&'static str> {
 pub(crate) struct Moment {
     pub(crate) time: Option<HostNanos>,
     /// That reading.
-    pub(crate) reading: Option<HostNanos>,
+    pub(crate) reading: Option<Reading>,
     /// The recorder read it before this.
     pub(crate) latest: Option<HostNanos>,
 }
@@ -310,7 +318,7 @@ pub(crate) fn told_by(body: &EventBody) -> Vec<Told<'_>> {
 pub(crate) struct Level {
     known: Option<Known>,
     /// The last reading that found no fault in it.
-    pub(crate) read: Option<HostNanos>,
+    pub(crate) read: Option<Reading>,
     /// Coverage with an explicit date, including an excused counter on a
     /// follower. Only a real reading can also update `read`.
     pub(crate) covered: Option<HostNanos>,
@@ -324,7 +332,8 @@ pub(crate) struct Level {
 struct Known {
     value: u64,
     /// When the recorder read it first.
-    since: Moment,
+    since: Option<HostNanos>,
+    logged: Option<HostNanos>,
     /// All values were in here.
     lowest: u64,
     highest: u64,
@@ -346,8 +355,9 @@ impl Level {
         from: Moment,
     ) -> Option<(u64, Option<HostNanos>)> {
         // The last reading can have been one without this counter.
-        let reading = from.reading.min(self.read);
-        let from = Moment { reading, ..from };
+        let both = from.reading.zip(self.read);
+        let logged = both.map(|(at_end, now)| at_end.logged.min(now.logged));
+        let reading = both.map(|(at_end, now)| at_end.through.min(now.through));
         let level = if from.time < self.restarted {
             &mut self.before
         } else {
@@ -355,15 +365,16 @@ impl Level {
         };
         let known = level.get_or_insert(Known {
             value: found,
-            since: from,
+            since: from.time,
+            logged,
             lowest: found,
             highest: found,
             reading,
         });
         let unexplained = (known.value, known.reading.min(reading));
         let was_known = (known.lowest..=known.highest).contains(&found);
-        let is_older = from.latest < known.since.reading
-            || !counter.can_fall() && was_known && reading < known.since.time;
+        let is_older =
+            from.latest < known.logged || !counter.can_fall() && was_known && logged < known.since;
         let is_known = found == known.value
             || if is_older {
                 found >= known.lowest && (found <= known.highest || counter.can_fall())
@@ -375,7 +386,8 @@ impl Level {
         if found == known.value {
             known.reading = known.reading.max(reading);
         } else if !is_older {
-            (known.value, known.since, known.reading) = (found, from, reading);
+            (known.value, known.since, known.logged, known.reading) =
+                (found, from.time, logged, reading);
         }
         (!is_known).then_some(unexplained)
     }
@@ -451,18 +463,25 @@ mod tests {
     const OVERFLOWS: &str = "overflow_count";
     const VIOLATIONS: &str = "period_limit_violations";
 
+    fn read_at(time: u64) -> Reading {
+        Reading {
+            logged: HostNanos(time),
+            through: HostNanos(time),
+        }
+    }
+
     fn between(reading: u64, time: u64) -> Moment {
         let time = Some(HostNanos(time));
         Moment {
             time,
-            reading: Some(HostNanos(reading)),
+            reading: Some(read_at(reading)),
             latest: time,
         }
     }
 
     fn level() -> Level {
         Level {
-            read: Some(HostNanos(1000)),
+            read: Some(read_at(1000)),
             ..Level::default()
         }
     }
@@ -507,7 +526,7 @@ mod tests {
     #[test]
     fn a_reading_without_the_counter_proves_no_value() {
         let mut level = Level {
-            read: Some(HostNanos(3)),
+            read: Some(read_at(3)),
             ..Level::default()
         };
         let counter = Counter::named(OVERFLOWS).unwrap();
