@@ -162,6 +162,63 @@ Frame Trigger support in cam-recorder: internal generator only.
 }
 
 #[test]
+fn listing_identities_shows_only_the_board_and_camera_addresses() {
+    let mut found = inventory();
+    found.cameras[0].connector = 4;
+    let rig = Rig::with(found);
+    let (code, shown, errors) = rig.run(&["list", "--identities"]);
+    assert_eq!((code, &*errors), (0, ""));
+    assert!(shown.contains("synthetic-board") && shown.contains("synthetic-1"));
+    assert!(!shown.contains("Trigger"), "{shown}");
+    assert!(rig.board().is_safe());
+
+    let (code, output, _) = rig.run(&["list", "--identities", "--json"]);
+    let document: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(code, 0, "{document}");
+    assert_eq!(document["boards"][0]["serial"], "synthetic-board");
+    assert_eq!(
+        document["cameras"][1],
+        json!({
+            "serial": "synthetic-1", "model": "a2A2448-210cm",
+            "board_interface_id": "iW-CXP12-Q SN_synthetic-board",
+            "port": "0", "cxp_port": 4
+        })
+    );
+    assert!(document.get("supported_frame_trigger_sources").is_none());
+    assert_eq!(rig.run(&["list", "--identities", "-v"]).0, 2);
+
+    assert_eq!(rig.board().calls(Step::Identify), 2);
+    assert_eq!(rig.board().calls(Step::Discover), 0);
+    let (_, full) = rig.json("list");
+    assert_eq!(rig.board().calls(Step::Discover), 1);
+    assert_eq!(full["cameras"][1]["exposure_us"], 1000.0);
+    assert_eq!(full["supported_frame_trigger_sources"], json!(["internal"]));
+}
+
+#[test]
+fn listing_identities_reports_unsafe_outputs_and_respects_the_lock() {
+    let rig = Rig::failing(Step::MakeSafe, Fault::Fail("still high".into()));
+    let (code, output, _) = rig.run(&["list", "--identities", "--json"]);
+    let document: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(code, 3, "{document}");
+    assert_eq!(document["code"], "hardware_unavailable");
+    assert_eq!(document["cameras"][0]["serial"], "synthetic-1");
+    assert!(
+        document["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("still high")
+    );
+    assert!(!rig.board().is_safe());
+
+    let other = File::open(&rig.device).unwrap();
+    other.try_lock().unwrap();
+    let (code, output, errors) = rig.run(&["list", "--identities"]);
+    assert_eq!((code, &*output), (3, ""));
+    assert!(errors.contains(UNCHECKED), "{errors}");
+}
+
+#[test]
 fn a_session_that_fits_is_ready_and_its_exact_rate_is_left_to_the_start() {
     let rig = Rig::new();
     let (code, document) = rig.json("check");

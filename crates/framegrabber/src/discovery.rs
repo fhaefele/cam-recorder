@@ -23,6 +23,27 @@ use crate::{
 // An SDK call already in progress cannot be interrupted here.
 const PER_CAMERA: Duration = Duration::from_secs(2);
 
+/// The port scan precedes GenICam connection. Leave unrequested facts unavailable.
+pub fn identities(grabber: &impl FrameGrabber, mut cameras: Vec<Camera>) -> Inventory {
+    cameras.sort_by_key(|camera| camera.port);
+    let unread = || CameraError::NotPossibleNow("only camera identities requested".into());
+    Inventory {
+        board: grabber.board(),
+        connection: None,
+        cameras: cameras
+            .into_iter()
+            .map(|camera| FoundCamera {
+                connector: driver::connector(camera.port),
+                channel: camera.dma as u8,
+                link: Err(unread()),
+                state: Err(unread()),
+                serial: camera.serial,
+                model: camera.model,
+            })
+            .collect(),
+    }
+}
+
 pub fn inventory(grabber: &impl FrameGrabber, connection: Option<BoardConnection>) -> Inventory {
     inventory_at(grabber, connection, |_| Instant::now())
 }

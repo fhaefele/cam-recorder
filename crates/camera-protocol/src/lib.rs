@@ -63,6 +63,6 @@ pub use messages::{
     RejectedSettings, ReleaseReport, RequestedCamera, StartCapture, StopCapture, SwitchError,
     Switched, ToCameras,
 };
-pub use program::{ExitReason, Role};
+pub use program::{ExitReason, IDENTITIES_ARGUMENT, Role};
 pub use time::MonotonicNanos;
 pub use wire::{Input, Malformed, Schema, Wire};

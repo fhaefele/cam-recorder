@@ -693,6 +693,54 @@ fn a_search_leaves_time_for_the_other_three_cameras() {
 }
 
 #[test]
+fn identity_scan_skips_settings_but_grounds_and_checks_both_outputs() {
+    let fake = installed();
+    let discovery = Driver::new(fake.clone()).identities();
+    let report = discovery.released.unwrap();
+    assert!(report.outputs_are_safe() && report.released.is_ok());
+    assert!(fake.is_given_back());
+    assert_eq!(
+        fake.state().calls,
+        [
+            "open None []",
+            "write 0 TriggerOutSelectFrontGPO0 GND",
+            "write 0 TriggerOutSelectFrontGPO1 GND",
+            "close 0",
+            "front GPIO bank 0",
+        ]
+    );
+    let inventory = discovery.found.unwrap();
+    let cameras = inventory.cameras.iter().map(|camera| {
+        assert!(camera.link.is_err() && camera.state.is_err());
+        (camera.serial.as_str(), camera.connector, camera.channel)
+    });
+    assert_eq!(cameras.collect::<Vec<_>>(), [("32", 2, 2), ("31", 4, 0)]);
+}
+
+#[test]
+fn identity_scan_keeps_the_release_report_even_on_failure() {
+    let fake = installed();
+    fake.state().bank.outputs = "in";
+    let search = Driver::new(fake).identities();
+    assert!(search.found.is_ok());
+    let report = search.released.unwrap();
+    assert!(report.triggers_stopped.is_err() && report.acknowledgement_low.is_err());
+
+    let fake = installed();
+    fake.state().open_error = Some((Error::AmbiguousCameras, OutputState::Grounded));
+    fake.state().bank.outputs = "in";
+    let search = Driver::new(fake).identities();
+    assert!(search.found.is_err());
+    assert!(!search.released.unwrap().outputs_are_safe());
+
+    let fake = installed();
+    fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
+    let search = Driver::new(fake.clone()).identities();
+    assert!(search.found.is_err() && search.released.is_none());
+    assert_eq!(fake.state().calls, ["open None []"]);
+}
+
+#[test]
 fn a_search_reads_all_cameras_and_changes_none() {
     let fake = installed();
     // Another program left 2 by 2 binning on. The region starts at (16, 32).

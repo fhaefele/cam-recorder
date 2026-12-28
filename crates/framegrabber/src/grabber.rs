@@ -65,6 +65,9 @@ pub trait Installation: Send + 'static {
         cameras: &[String],
     ) -> std::result::Result<Self::Grabber, OpenFailure>;
 
+    /// [`Board::scan`] returns the identities separately from the unconnected board.
+    fn scan(&self) -> std::result::Result<(Self::Grabber, Vec<Camera>), OpenFailure>;
+
     /// The electrical settings of the front connector. The board keeps them, and only
     /// a tool of the vendor can read them. After `longest` they are unknown.
     fn front_gpio_bank(
@@ -133,6 +136,10 @@ impl Installation for InstalledBoard {
         cameras: &[String],
     ) -> std::result::Result<Board, OpenFailure> {
         Board::open(board_serial, cameras)
+    }
+
+    fn scan(&self) -> std::result::Result<(Board, Vec<Camera>), OpenFailure> {
+        Board::scan(None)
     }
 
     fn front_gpio_bank(

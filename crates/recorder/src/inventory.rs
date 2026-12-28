@@ -168,10 +168,10 @@ impl Inventory {
         });
     }
 
-    pub(crate) fn text(&self, verbose: bool, style: Style) -> String {
+    pub(crate) fn text(&self, verbose: bool, identities: bool, style: Style) -> String {
         let mut lines = self.board_lines(verbose, style);
         lines.push(String::new());
-        lines.extend(self.camera_lines(verbose, style));
+        lines.extend(self.camera_lines(verbose, identities, style));
         lines.join("\n") + "\n"
     }
 
@@ -195,7 +195,7 @@ impl Inventory {
         lines
     }
 
-    fn camera_lines(&self, verbose: bool, style: Style) -> Vec<String> {
+    fn camera_lines(&self, verbose: bool, identities: bool, style: Style) -> Vec<String> {
         if self.cameras.is_empty() {
             return vec!["No cameras found.".into()];
         }
@@ -234,6 +234,9 @@ impl Inventory {
             if verbose {
                 lines.extend(camera.details());
             }
+        }
+        if identities {
+            return lines;
         }
         lines.push(String::new());
         lines.push("Frame Trigger support in cam-recorder: internal generator only.".into());

@@ -154,6 +154,7 @@ pub enum Step {
     Close,
     CleanUp,
     Discover,
+    Identify,
     /// Setting all outputs to ground, right after the board was opened.
     MakeSafe,
 }
@@ -297,6 +298,7 @@ wire_enum!(Step {
     19 => Discover,
     20 => MakeSafe,
     21 => ReadWaitingImages { camera },
+    22 => Identify,
 });
 wire_struct!(PlannedFault {
     step,
