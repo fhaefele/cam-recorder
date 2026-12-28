@@ -1645,14 +1645,15 @@ fn groups_that_are_too_far_behind_end_all_proofs() {
     assert_eq!(judge(31..32, &run), SegmentProof::Open);
 }
 
-/// Group 30 comes too early, and nobody remembers it when the reading before it is confirmed.
-/// So that reading does not count, and the next two do again.
+/// Group 30 can contradict the count immediately. For group 31 the next
+/// reading must first confirm that the generator kept running. That comparison
+/// needs all groups since the reading and is lost when the queue overflows.
 #[test]
 fn a_reading_with_too_many_groups_after_it_proves_nothing() {
-    for groups_after in [1024, 1025] {
+    for (early, groups_after) in [(30, 1024), (30, 1025), (31, 1024), (31, 1025)] {
         let mut rig = Rig::at(200.0, vec![Camera::steady(1100); 2]);
         rig.early_ns = vec![0; 1100];
-        rig.early_ns[30] = 1_000_000;
+        rig.early_ns[early] = 1_000_000;
         rig = without_readings(rig);
         let groups = rig.groups();
         let last = 30 + groups_after;
@@ -1667,9 +1668,10 @@ fn a_reading_with_too_many_groups_after_it_proves_nothing() {
         let read = |run: &mut Run, pulse: usize| {
             run.read(&Reading::at(pulse as i64 * 5 * MS - 1000), pulse);
         };
+        assert_eq!(run.has_contradiction(), early == 30);
         read(&mut run, last);
-        assert_eq!(run.has_contradiction(), groups_after == 1024);
-        if groups_after > 1024 {
+        assert_eq!(run.has_contradiction(), early == 30 || groups_after == 1024);
+        if early == 31 && groups_after > 1024 {
             assert_eq!(run.compared_groups(), 0);
             run.observe(&groups[last]).unwrap();
             read(&mut run, last + 1);
