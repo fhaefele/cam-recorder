@@ -162,8 +162,8 @@ mod tests {
                 let input = &source[1..=length];
                 let mut expected = input.to_vec();
                 if shift != 0 {
-                    for sample in expected.chunks_exact_mut(2) {
-                        let value = u16::from_le_bytes([sample[0], sample[1]]);
+                    for sample in expected.as_chunks_mut::<2>().0 {
+                        let value = u16::from_le_bytes(*sample);
                         sample.copy_from_slice(&(value >> shift).to_le_bytes());
                     }
                 }
