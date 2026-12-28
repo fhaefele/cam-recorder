@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -1192,9 +1193,61 @@ fn ground_proves_nothing_with_another_front_gpio_bank() {
 }
 
 #[test]
+fn channels_overlap_during_both_start_and_stop() {
+    // Neither call can complete before the other starts. A serial loop
+    // fails at the deadline instead of hanging the test.
+    let together = || {
+        let arrived = Mutex::new([false; 2]);
+        let changed = Condvar::new();
+        Arc::new(move |channel: u32| {
+            let mut here = arrived.lock().unwrap();
+            assert!(!here[channel as usize]);
+            here[channel as usize] = true;
+            changed.notify_all();
+            let (here, _) = changed
+                .wait_timeout_while(here, Duration::from_secs(3), |here| {
+                    !here.iter().all(|v| *v)
+                })
+                .unwrap();
+            assert_eq!(*here, [true; 2]);
+        })
+    };
+    let fake = Fake::new(&SERIALS);
+    let cameras = cameras(&fake);
+    fake.state().on_acquisition = Some(together());
+    cameras.start_acquisition().unwrap();
+    assert_eq!(fake.state().acquiring.len(), 2);
+    fake.state().on_acquisition = Some(together());
+    cameras.stop_acquisition().unwrap();
+    assert!(fake.state().acquiring.is_empty());
+    cameras.close().unwrap();
+    assert!(fake.is_given_back());
+}
+
+#[test]
+fn simultaneous_layout_errors_report_the_first_dma_channel() {
+    let fake = Fake::new(&[SERIALS[1], SERIALS[0]]);
+    let cameras = cameras(&fake);
+    for channel in [0, 1] {
+        fake.put(channel, p::WIDTH, 8192);
+    }
+    assert!(matches!(
+        cameras.start_acquisition(),
+        Err(CameraError::SettingDiffers {
+            camera: Some(Camera2),
+            ..
+        })
+    ));
+    assert!(fake.state().acquiring.is_empty());
+    cameras.stop_acquisition().unwrap();
+    cameras.close().unwrap();
+    assert!(fake.is_given_back());
+}
+
+#[test]
 fn each_start_requires_the_layout_approved_for_that_camera() {
-    // Camera 1 is on the second DMA channel. The first can already be listening
-    // when the second refuses to start.
+    // Camera 1 is on the second DMA channel. Either camera can already
+    // be listening when the other refuses to start.
     for (camera, expected, actual) in [
         (Camera1, "1024 x 768 Mono12", "1024 x 768 Mono10"),
         (Camera2, "1280 x 512 Mono12", "8192 x 4096 Mono12"),
@@ -1220,11 +1273,8 @@ fn each_start_requires_the_layout_approved_for_that_camera() {
                 actual: actual.into(),
             })
         );
-        if camera == Camera1 {
-            assert_eq!(fake.state().acquiring, [(0, 32)].into());
-        } else {
-            assert!(fake.state().acquiring.is_empty());
-        }
+        let other_channel = if camera == Camera1 { 0 } else { 1 };
+        assert_eq!(fake.state().acquiring, [(other_channel, 32)].into());
         for channel in [0, 1] {
             assert_eq!(
                 fake.get(channel, p::TRIGGER_STATE),
@@ -1269,9 +1319,20 @@ fn a_stop_reaches_every_camera_although_one_fails() {
     fail_after(1);
     assert!(cameras.stop_triggers().is_err());
     assert_eq!(state(1), Some(Reading::Known(TriggerState::SyncStop)));
+    let before = fake.state().calls.len();
     fail_after(0);
     assert!(cameras.stop_acquisition().is_err());
-    assert!(fake.state().acquiring.keys().eq([&0]));
+    {
+        let state = fake.state();
+        let calls = &state.calls[before..];
+        let failed = match calls[0].as_str() {
+            "stop 0" => 0,
+            "stop 1" => 1,
+            other => panic!("unexpected call {other}"),
+        };
+        assert_eq!(calls[1], format!("stop {}", 1 - failed));
+        assert_eq!(state.acquiring, [(failed, 32)].into());
+    }
     cameras.stop_acquisition().unwrap();
     cameras.close().unwrap();
     assert!(fake.state().closed);
