@@ -228,7 +228,9 @@ function headline(link) {
   }
   const {status, failure} = state;
   const items = [plain('Mode: Record')];
-  if (state.viewport && !authority) {
+  if (settingsProblem) {
+    items.push(strong(settingsProblem));
+  } else if (state.viewport && !authority) {
     items.push(plain(settings?.commands.status?.controller && !settings.commands.mine
       ? 'Following the controlling tab' : 'Checking view control…'));
   }
@@ -243,7 +245,7 @@ function headline(link) {
     );
     if (status.last_decline) items.push(plain(`Last decline: ${status.last_decline}`));
   }
-  return {items, isProblem: Boolean(failure || stage.zoomProblem)};
+  return {items, isProblem: Boolean(failure || stage.zoomProblem || settingsProblem)};
 }
 
 function counts({accepted, saved_valid, saved_invalid, incomplete, publication_failures, rejected}) {
@@ -256,6 +258,7 @@ function counts({accepted, saved_valid, saved_invalid, incomplete, publication_f
 
 // The sidebar is optional. A failed Settings load must leave Live usable.
 let settings = null;
+let settingsProblem = '';
 const updateSettings = () => settings?.update(
   connectionState() === 'connected' ? connection.session : null, connection.generation, Boolean(state?.viewport));
 const linked = location.hash === '#settings';
@@ -290,5 +293,7 @@ import('./settings.js').then(({SettingsPanel}) => {
   setInterval(updateSettings, 200);
   updateSettings();
 }).catch(() => {
-  $('settings-link').textContent = 'Settings could not be loaded. Reload the page.';
+  settingsProblem = 'Settings could not be loaded. Reload the page.';
+  $('settings-link').textContent = settingsProblem;
+  showState();
 });
