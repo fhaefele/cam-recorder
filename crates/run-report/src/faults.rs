@@ -167,23 +167,40 @@ struct Located {
 }
 
 impl Located {
-    /// Fewest losses that can reconcile this camera's final number and count.
-    /// Missing measurements impose no additional bound.
-    fn minimum_losses(&self, number: u64, last: Option<u64>, observed: Option<u64>) -> Option<u64> {
-        if last.is_some_and(|id| id < number) || observed.is_some_and(|n| n < self.minimum_frames) {
+    /// The first doubtful group follows the same complete groups on all cameras.
+    /// Each camera may start numbering at a different nonnegative value.
+    fn minimum_losses(
+        &self,
+        images: impl Iterator<Item = (u64, Option<u64>, Option<u64>)>,
+    ) -> Option<u128> {
+        let mut most = u64::MAX;
+        let mut positions = Vec::new();
+        for (number, last, observed) in images {
+            // Even without a final number, the prefix through this image
+            // must fit both the observed total and the numbers up to it.
+            most = most.min(number.saturating_add(1));
+            if let Some(n) = observed {
+                most = most.min(n);
+            }
+            if let Some(last) = last {
+                let span = last.checked_sub(number)?;
+                if let Some(n) = observed {
+                    positions.push(i128::from(n) - i128::from(span));
+                }
+            }
+        }
+        if most < self.minimum_frames {
             return None;
         }
-        let (Some(last), Some(observed)) = (last, observed) else {
+        if positions.is_empty() {
             return Some(0);
-        };
-        let span = last - number;
-        let after = observed - self.minimum_frames;
-        // At best numbering started at zero. Extra observations require failed
-        // images without a number. Conversely, an excess of numbers after the
-        // first doubtful group requires images missing from the observations.
-        let unnumbered = observed.saturating_sub(1).saturating_sub(last);
-        let gaps = span.saturating_sub(after);
-        Some(unnumbered.max(gaps))
+        }
+        // Each missing number or unnumbered failure can move one camera's
+        // inferred position by one. A median minimizes the total discrepancy.
+        positions.sort_unstable();
+        let middle = positions[positions.len() / 2];
+        let common = middle.clamp(i128::from(self.minimum_frames), i128::from(most));
+        Some(positions.iter().map(|p| common.abs_diff(*p)).sum())
     }
 }
 
@@ -601,10 +618,7 @@ impl Faults {
         let Some(located) = &acquisition.located else {
             return;
         };
-        // Losses cover all cameras together. A lost image cannot explain
-        // a gap or a missing number on more than one camera.
-        let mut remaining = stopped.observation_losses;
-        for &(camera, number) in &located.group {
+        let images = located.group.iter().map(|&(camera, number)| {
             let name = &self.cameras[camera];
             let last = stopped.frame_ids.get(name).copied().filter(|_| {
                 matches!(
@@ -612,14 +626,13 @@ impl Faults {
                     Some(FrameIdSource::SdkDmaNumber)
                 )
             });
-            let observed = stopped.observed_counts.get(name).copied();
-            let needed = located.minimum_losses(number, last, observed);
-            let Some(left) = needed.and_then(|n| remaining.checked_sub(n)) else {
-                acquisition.conflicting_counts = true;
-                break;
-            };
-            remaining = left;
-        }
+            (number, last, stopped.observed_counts.get(name).copied())
+        });
+        // Losses cover all cameras together. A lost image cannot explain a
+        // gap or a missing number on more than one camera.
+        acquisition.conflicting_counts |= located
+            .minimum_losses(images)
+            .is_none_or(|needed| needed > u128::from(stopped.observation_losses));
     }
 
     /// Takes what was counted of a camera since its start. Returns whether nothing
@@ -956,18 +969,26 @@ mod tests {
             minimum_frames: 15,
             ..Located::default()
         };
-        let required = |last| located.minimum_losses(41, Some(last), Some(900));
+        let one =
+            |number, last, observed| located.minimum_losses([(number, last, observed)].into_iter());
+        let required = |last| one(41, Some(last), Some(900));
         assert_eq!(required(40), None);
         assert_eq!(required(898), Some(1));
         assert_eq!(required(899), Some(0));
         assert_eq!(required(926), Some(0));
         assert_eq!(required(928), Some(2));
-        assert_eq!(located.minimum_losses(41, None, Some(14)), None);
-        assert_eq!(located.minimum_losses(41, Some(40), None), None);
-        assert_eq!(located.minimum_losses(41, None, None), Some(0));
+        assert_eq!(one(41, None, Some(14)), None);
+        assert_eq!(one(41, Some(40), None), None);
+        assert_eq!(one(41, None, None), Some(0));
+        assert_eq!(one(u64::MAX, Some(u64::MAX), Some(15)), Some(0));
+        let images = [(41, Some(899), Some(900)), (41, Some(926), Some(900))];
+        assert_eq!(located.minimum_losses(images.into_iter()), Some(27));
+        let images = [(41, Some(899), Some(900)), (17, None, None)];
+        assert_eq!(located.minimum_losses(images.into_iter()), Some(24));
+        let extreme = [(41, Some(u64::MAX), Some(15)); 4];
         assert_eq!(
-            located.minimum_losses(u64::MAX, Some(u64::MAX), Some(15)),
-            Some(0)
+            located.minimum_losses(extreme.into_iter()),
+            Some(4 * u128::from(u64::MAX - 41))
         );
     }
 
