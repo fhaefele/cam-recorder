@@ -823,7 +823,7 @@ impl<C: Cameras> Context<C> {
     fn report(&self, fault: CaptureFault) -> bool {
         let mut phase = self.phase();
         if matches!(*phase, Phase::Starting) {
-            *phase = Phase::Failed(fault.error().clone());
+            *phase = Phase::Failed(start_error(&fault));
             return false;
         }
         // The last counts have an image of the fault only if the fault is not sent, so
@@ -1175,6 +1175,23 @@ impl Failures {
         }
         self.other.map_or(Ok(()), |error| Err(boxed(error)))
     }
+}
+
+/// A refused Start has only one error and no separate fault message.
+/// Keep single errors and errors with a special meaning unchanged.
+fn start_error(fault: &CaptureFault) -> CameraError {
+    if !matches!(fault.error(), CameraError::Failed(_)) || fault.images().nth(1).is_none() {
+        return fault.error().clone();
+    }
+    let images = fault.images().map(|(camera, image)| {
+        let number = image
+            .number
+            .map_or_else(|| "number unknown".to_owned(), |n| n.to_string());
+        // Leave room for all four cameras and a possible failure to stop pulses.
+        let reason = image.error.to_string();
+        format!("{camera} image {number} ({reason:.80})")
+    });
+    CameraError::failed(images.collect::<Vec<_>>().join(", "))
 }
 
 fn boxed(error: CameraError) -> Box<CaptureFault> {
