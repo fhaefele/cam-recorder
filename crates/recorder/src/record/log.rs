@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{CameraError, ExitReason, MonotonicNanos, ReleaseReport};
-use cam_recorder_camera_supervisor::{End, Exit, Outputs};
+use cam_recorder_camera_supervisor::{End, Exit, Output, Outputs};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
     HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SegmentRef, SessionFailure,
@@ -161,6 +161,7 @@ pub(super) struct Log<'a> {
     acquisition_index: NonZeroU64,
     configuration_revision: u64,
     shutdown: Option<ShutdownComplete>,
+    camera_fault: Option<MonotonicNanos>,
     pub armed: bool,
     routine: bool,
 }
@@ -182,6 +183,7 @@ impl<'a> Log<'a> {
             acquisition_index: NonZeroU64::MIN,
             configuration_revision: 0,
             shutdown: None,
+            camera_fault: None,
             armed: false,
             routine: true,
         })
@@ -204,6 +206,12 @@ impl<'a> Log<'a> {
 
     fn write(&mut self, event: &Event) {
         self.live.observe(event);
+        if matches!(&event.body, EventBody::IntegrityFault(_)) {
+            // Stopping the cameras can take longer than the diagnostics
+            // window. The first fault is the one that prompted the stop.
+            self.camera_fault
+                .get_or_insert(MonotonicNanos(event.monotonic_ns.0));
+        }
         match &event.body {
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
@@ -251,14 +259,34 @@ impl<'a> Log<'a> {
         self.status.event(event);
     }
 
+    /// An opening failure can also precede a slow close.
+    pub fn opening_failed(&mut self) {
+        self.camera_fault = Some(MonotonicNanos::now());
+    }
+
+    fn camera_output(&mut self, output: &Output, failed: bool, fault: Option<MonotonicNanos>) {
+        let text = if self.status.is_verbose() {
+            &output.text
+        } else {
+            output.recent(fault)
+        };
+        self.status.camera_output(text, failed);
+    }
+
+    /// Cleanup runs in a different process with its own output.
+    pub fn cleanup_output(&mut self, output: &Output, failed: bool) {
+        self.camera_output(output, failed, None);
+    }
+
     pub fn end(&mut self, end: &End, failed: bool) {
+        let fault = self.camera_fault.take();
         let close = end.release.as_ref().and_then(close_failure);
         let failed = failed
             || end.failure.is_some()
             || end.exit != Exit::Reason(ExitReason::Finished)
             || close.is_some();
         self.routine &= !failed;
-        self.status.camera_output(&end.output.text, failed);
+        self.camera_output(&end.output, failed || fault.is_some(), fault);
         if let Some(failure) = close {
             self.emit(failure);
         }

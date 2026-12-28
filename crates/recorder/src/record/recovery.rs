@@ -128,8 +128,7 @@ impl Recovery {
             if let Some(end) = cleanup {
                 session
                     .sink_mut()
-                    .status
-                    .camera_output(&end.output.text, !end.is_complete());
+                    .cleanup_output(&end.output, !end.is_complete());
             }
             let retired = session.retire(&mut ended, cleanup);
             let retry = match opening {
@@ -199,6 +198,7 @@ impl Recovery {
             }
             if let Err(error) = process.open(request) {
                 opening = Opening::Failed;
+                session.sink_mut().opening_failed();
                 fail(session, ErrorType::Hardware, error);
                 ended = Ended {
                     process: process.finish(),
@@ -230,6 +230,9 @@ impl Recovery {
                 Ok(opened) => self.prepare(session, controls, &mut process, opened, images),
             };
             if !matches!(opening, Opening::Ready) {
+                if !matches!(opening, Opening::Cancelled) {
+                    session.sink_mut().opening_failed();
+                }
                 ended = Ended {
                     process: process.finish(),
                 };
