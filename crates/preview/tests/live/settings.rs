@@ -8,13 +8,31 @@ use crate::{
 use cam_recorder_model::PixelFormat;
 use serde_json::json;
 
-fn open() -> (Recorder, Chromium) {
+fn page(setup: &str) -> (Recorder, Chromium) {
     let cameras = [(1, 120, 80, 90), (2, 120, 80, 0)];
     let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
     let mut tab = Chromium::start();
-    tab.prepare(include_str!("settings.js"));
+    tab.prepare(&format!("{}\n{setup}", include_str!("settings.js")));
     tab.open(&format!("{}#settings", recorder.preview.url()));
     wait_for_images(&mut tab);
+    (recorder, tab)
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_early_page_can_use_settings_after_the_controller_starts() {
+    let (_recorder, mut tab) = page("window.starting = true;");
+    tab.wait_for("window.probed === true");
+    assert_eq!(tab.run("sent.length"), 0);
+    tab.run("window.starting = false");
+    tab.wait_for("!byId('settings').hidden && !byId('settings-content').hidden");
+    click(&mut tab, "claim");
+    tab.wait_for("byId('controller').textContent.includes('This tab')");
+    assert_eq!(tab.run("sent.length"), 1);
+}
+
+fn open() -> (Recorder, Chromium) {
+    let (recorder, mut tab) = page("");
     tab.wait_for("!byId('settings').hidden && !byId('settings-content').hidden");
     assert_eq!(tab.run("sent.length"), 0, "opening is read-only");
     click(&mut tab, "claim");
