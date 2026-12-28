@@ -381,19 +381,38 @@ fn counter_coverage_survives_delayed_acknowledgement_and_pairing() {
         let fault = time_of(&done, "integrity-fault");
         let received =
             done.first_pulse.unwrap() + Done::received(done.accepted[0].boundary + story.post);
-        let reports = done
+        let capture = done
             .events
             .iter()
-            .filter(|e| e.body.name() == "integrity-counters");
-        let mut times = reports
-            .map(|event| event.monotonic_ns.0)
-            .filter(|&time| received < time && time < fault);
+            .position(|event| event.body.name() == "capture-complete")
+            .unwrap();
+        let EventBody::CaptureComplete(captured) = &done.events[capture].body else {
+            unreachable!()
+        };
+        let receipt = captured.last_received_ns.unwrap().0;
+        assert!(receipt <= received && received - receipt < MS);
+        let mut reports = done.events.iter().enumerate().filter_map(|(line, event)| {
+            let EventBody::IntegrityCounters(report) = &event.body else {
+                return None;
+            };
+            let sampled = report.sampled_at_ns.unwrap().0;
+            let logged = event.monotonic_ns.0;
+            (receipt < sampled && logged < fault).then_some((line, sampled, logged))
+        });
+        let (line, sampled, logged) = reports.next().unwrap();
         assert!(
-            times.next().is_some_and(|time| time < complete),
+            received < sampled && sampled < complete && sampled <= logged,
             "{}",
             done.log()
         );
-        assert_eq!(times.next(), None);
+        // When the pulse readings resume, the recorder processes the last
+        // group and the queued report on the same turn, in that order.
+        if delayed_ack {
+            assert!(line < capture && logged < complete, "{}", done.log());
+        } else {
+            assert!(line > capture && logged == complete, "{}", done.log());
+        }
+        assert_eq!(reports.next(), None);
         assert!(complete < fault);
         assert_eq!(
             done.report.count(RequestState::Valid),
