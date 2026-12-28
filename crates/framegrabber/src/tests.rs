@@ -996,10 +996,10 @@ fn an_error_of_the_library_says_what_to_do() {
         ),
         (
             search(Error::UnsupportedSdk {
-                version: "5.9".into(),
+                version: "5.11.9".into(),
             }),
-            "unsupported Framegrabber SDK 5.9",
-            "install Framegrabber SDK 5.11",
+            "unsupported Framegrabber SDK 5.11.9",
+            "install Framegrabber SDK 5.11.10 or later",
         ),
         (
             search(Error::AmbiguousCameras),
