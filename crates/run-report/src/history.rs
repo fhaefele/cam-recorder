@@ -403,7 +403,10 @@ impl History {
                     && acquisition == record.acquisition_index
                     && segment.configuration_revision == record.configuration_revision
                     && let Receipt::At(received) = request.receipt
-                    && self.faults.unsettled(acquisition, received).is_some()
+                    && self
+                        .faults
+                        .unsettled(acquisition, request.receipt)
+                        .is_some()
                     && let Some(cameras) = self.settings.cameras()
                 {
                     request.settled_by_publication = self

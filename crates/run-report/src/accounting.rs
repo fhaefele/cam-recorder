@@ -578,7 +578,6 @@ impl Judge<'_> {
             .or_else(|| self.request.doubt.map(|doubt| doubt.to_string()))
             .or_else(other_settings)
             .or_else(|| match self.request.receipt {
-                Receipt::Legacy => None,
                 Receipt::Invalid => Some(
                     "the logged receipt time of the last image is invalid for this capture".into(),
                 ),
@@ -586,10 +585,10 @@ impl Judge<'_> {
                     "the file does not confirm the logged receipt time of the last image".into(),
                 ),
                 Receipt::At(_) if self.request.settled_by_publication => None,
-                Receipt::At(received) => self
+                receipt => self
                     .history
                     .faults
-                    .unsettled(segment.capture_acquisition_index, received)
+                    .unsettled(segment.capture_acquisition_index, receipt)
                     .map(|doubt| doubt.to_string()),
             });
         match doubt {

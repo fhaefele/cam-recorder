@@ -300,10 +300,17 @@ impl Faults {
     /// A rise after the last image can be reported while the writer
     /// still waits for an unrelated counter. Only that other counter may
     /// catch up before publication. The risen one was checked in `rose`.
-    pub(crate) fn unsettled(&self, index: NonZeroU64, received: HostNanos) -> Option<Doubt> {
+    pub(crate) fn unsettled(&self, index: NonZeroU64, receipt: Receipt) -> Option<Doubt> {
         let acquisition = self.acquisitions.get(&index)?;
         let at = acquisition.first?;
-        (Some(received) >= acquisition.covered_before_rise).then_some(Doubt::MissingCoverage(at))
+        let missing = match receipt {
+            // The very first dated report can follow its own fault. Only
+            // the complete acquisition tells whether it was an old log.
+            Receipt::Legacy => acquisition.has_sample_dates,
+            Receipt::At(received) => Some(received) >= acquisition.covered_before_rise,
+            Receipt::Invalid => true,
+        };
+        missing.then_some(Doubt::MissingCoverage(at))
     }
 
     /// Notes the end of a capture. The recording comes back from
@@ -737,9 +744,9 @@ impl Acquisition {
             self.first = Some(at);
             self.covered_before_rise = covered;
         }
-        let dated = self.has_sample_dates;
         self.take_ended(doubt, move |end| match end.receipt {
-            Receipt::Legacy => !dated && Some(end.logged) <= last,
+            // Provisional until the last report of this acquisition.
+            Receipt::Legacy => Some(end.logged) <= last,
             // Every counter needs a dated baseline. The one that rose
             // must itself have been read after the last image, before
             // this fault. A later report can never change that decision.
