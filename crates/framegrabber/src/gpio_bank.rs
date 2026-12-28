@@ -276,6 +276,9 @@ fn attempt(
         (Some(status), None) => {
             Failure::Other(format!("it showed no settings of bank 0, {status}"))
         }
+        (None, Some(bank)) if bank != GpioBank::REQUIRED => {
+            Failure::Invalid("gpioTool timed out after reporting incompatible settings")
+        }
         // What it had still to say is unknown.
         (None, _) => {
             let limit = Duration::from_millis(limit.as_millis() as u64);
@@ -364,7 +367,8 @@ fn last_lines(text: &str) -> String {
 }
 
 /// The settings of bank 0, which is the front connector, in the short or the long
-/// form of the tool. `None` if one is missing or shown with two values.
+/// form of the tool. A missing reply allows a retry. Conflicting or unsafe
+/// evidence must never be replaced by another attempt.
 ///
 /// Only what follows the name of this bank counts, because the tool also prints examples and
 /// the settings of other banks.
@@ -393,6 +397,8 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
                 inputs.see(if *a == "se" { "se" } else { "ds" });
                 bias.see(if *b == "pu" { "pu" } else { "pd" });
                 outputs.see(if *c == "ni" { "ni" } else { "in" });
+            } else if is_front && !rest.trim().is_empty() {
+                return Err("unrecognized front bank settings");
             }
             continue;
         }
@@ -574,6 +580,7 @@ mod tests {
     #[test]
     fn retries_cannot_erase_an_unsafe_or_untrustworthy_reading() {
         for first in [
+            "echo '0: ds,pu'",
             "echo 'Board 4, bank 0: se,pu,ni'",
             "echo 'Board 0, bank 0: se,pu,in'; echo 'Board 4'",
             "echo '0: se,pu,in'; yes extra | head -c 70000",
@@ -587,6 +594,22 @@ mod tests {
             );
             assert!(read_with(script(&reply, &runs), QUICK).is_err(), "{first}");
         }
+    }
+
+    #[test]
+    fn a_timeout_cannot_erase_an_incompatible_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let runs = directory.path().join("runs");
+        let reply = script(
+            r#"if test -f "$1"; then echo '0: se,pu,ni'; else touch "$1"; echo '0: se,pu,in'; exec sleep 60; fi"#,
+            &runs,
+        );
+        let limits = Limits {
+            run: Duration::from_secs(1),
+            ..QUICK
+        };
+        let error = read_with(reply, limits).unwrap_err();
+        assert!(error.contains("incompatible"), "{error}");
     }
 
     #[test]
