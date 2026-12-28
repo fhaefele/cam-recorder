@@ -10,7 +10,7 @@ use cam_recorder_camera_protocol::{
     CameraError, ExitReason, FromCameras, QuietBoundaries, ReleaseReport, StartCapture,
     StopCapture, SwitchError, ToCameras,
 };
-use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
+use cam_recorder_camera_simulation::{Board, Fault, Incident, Pace, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
 use cam_recorder_model::CameraName::{self, Camera1, Camera2};
 
@@ -171,7 +171,7 @@ fn an_image_before_the_pulses_that_is_being_taken_is_an_error_of_the_start() {
 fn a_call_that_returns_late_refuses_a_start_only_with_an_image() {
     let ms = Duration::from_millis;
     let camera = Camera1;
-    // The fourth reading is the last one before the pulses.
+    // The fourth reading ends the pair of quiet readings.
     let slow_count = PlannedFault::new(Step::ReadPulseCount, Fault::Slow(ms(500)));
     let slow_count = slow_count.after(3).times(1);
     // Each of these calls takes 5 ms.
@@ -338,6 +338,64 @@ fn an_image_still_being_taken_after_the_last_question_refuses_the_start() {
 #[test]
 fn a_stale_queue_reading_while_the_receiver_is_paused_cannot_start_pulses() {
     stray_during_last_question(4, Vec::new());
+}
+
+/// At 2 Hz the first foreign pulse arrives at 1 s, after the quiet readings.
+/// The slow survey returns around 1.22 s. Until 1.35 s only the pulse
+/// counter can show that the queued image count of zero is misleading.
+#[test]
+fn a_foreign_pulse_during_the_final_survey_refuses_start_before_its_image_arrives() {
+    let ms = Duration::from_millis;
+    let mut request = request(1);
+    request.hardware.frame_rate_hz = 2.0;
+    let start = StartCapture {
+        quiet: ms(550),
+        group_limit: ms(1100),
+        ..START
+    };
+    let queue = Step::ReadWaitingImages { camera: Camera1 };
+    for (step, before) in [(queue, 4), (Step::ReadPulseCount, 3)] {
+        let bench = Bench::new();
+        let stale = PlannedFault::new(step, Fault::Slow(ms(650)))
+            .after_effect()
+            .after(before)
+            .times(1);
+        let mut recorder = Recorder::start(Script {
+            pace: Pace::RealTime,
+            incidents: vec![
+                Incident::DelayedForeignPulses { by: ms(500) },
+                Incident::LateImage {
+                    camera: Camera1,
+                    pulse: 1,
+                    by: ms(350),
+                },
+            ],
+            faults: vec![stale],
+            ..bench.script()
+        });
+        let _pool = recorder.capture(&request, 4, start);
+        assert_eq!(
+            start_error(&mut recorder),
+            "images or pulses arrive although the generator is stopped"
+        );
+        close(recorder);
+        assert!(!bench.board().has_begun(Step::StartTriggers));
+    }
+}
+
+#[test]
+fn a_permanently_slow_pulse_counter_cannot_keep_start_waiting_or_allow_pulses() {
+    let bench = Bench::new();
+    let step = Step::ReadPulseCount;
+    let slow = PlannedFault::new(step, Fault::Slow(Duration::from_millis(25)));
+    let mut recorder = with_faults(&bench, [slow]);
+    let began = Instant::now();
+    let _pool = recorder.default_capture(&request(1));
+    let error = start_error(&mut recorder);
+    assert!(error.contains("did not return in time"), "{error}");
+    assert!(began.elapsed() < Duration::from_secs(5));
+    close(recorder);
+    assert!(!bench.board().has_begun(Step::StartTriggers));
 }
 
 fn stray_during_last_question(before: u32, mut faults: Vec<PlannedFault>) {

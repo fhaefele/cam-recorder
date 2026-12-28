@@ -343,9 +343,10 @@ struct Generator {
 }
 
 impl Generator {
-    fn start_clock(&mut self) {
+    fn start_clock(&mut self, delay: Duration) {
         self.base = self.sent;
-        self.started_ns = MonotonicNanos::now().0;
+        let delay = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        self.started_ns = MonotonicNanos::now().0.saturating_add(delay);
     }
 }
 
@@ -511,12 +512,20 @@ impl SimulatedCameras {
         self.hardware.script.incidents.contains(incident)
     }
 
-    fn foreign_clock(&self) -> bool {
-        self.hardware.script.pace == Pace::RealTime && self.has(&Incident::ForeignPulses)
+    fn foreign_clock_delay(&self) -> Option<Duration> {
+        let script = &self.hardware.script;
+        if script.pace != Pace::RealTime {
+            return None;
+        }
+        script.incidents.iter().find_map(|incident| match incident {
+            Incident::ForeignPulses => Some(Duration::ZERO),
+            Incident::DelayedForeignPulses { by } => Some(*by),
+            _ => None,
+        })
     }
 
     fn pulses_running(&self, state: &State) -> bool {
-        state.generator.running || (state.acquiring && self.foreign_clock())
+        state.generator.running || (state.acquiring && self.foreign_clock_delay().is_some())
     }
 
     /// Moves the images that have arrived into the buffers of the driver.
@@ -564,6 +573,7 @@ impl SimulatedCameras {
                     Incident::LateImage { .. }
                     | Incident::StrayImage { .. }
                     | Incident::ForeignPulses
+                    | Incident::DelayedForeignPulses { .. }
                     | Incident::LostAfterStop { .. }
                     | Incident::ShortImage { .. }
                     | Incident::CorruptImage { .. }
@@ -675,8 +685,8 @@ impl Cameras for SimulatedCameras {
             }
             state.acquiring = true;
             state.capture_began = Some(Instant::now());
-            if self.foreign_clock() {
-                state.generator.start_clock();
+            if let Some(delay) = self.foreign_clock_delay() {
+                state.generator.start_clock(delay);
             }
             let sent = state.generator.sent;
             for (&camera, stream) in &mut state.streams {
@@ -719,8 +729,8 @@ impl Cameras for SimulatedCameras {
             }
             state.stopped_at = None;
             // Foreign pulses keep their own schedule, including any image in flight.
-            if !self.foreign_clock() {
-                state.generator.start_clock();
+            if self.foreign_clock_delay().is_none() {
+                state.generator.start_clock(Duration::ZERO);
             }
             state.generator.running = true;
             self.hardware.board.note(PULSES_ON);

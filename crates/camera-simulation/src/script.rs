@@ -91,6 +91,9 @@ pub enum Incident {
     /// Something else sends pulses during every acquisition, whatever the generator
     /// was asked to do.
     ForeignPulses,
+    /// With real-time pacing, the foreign clock starts this long after
+    /// acquisition. Its first pulse follows one period later.
+    DelayedForeignPulses { by: Duration },
     /// The driver loses one more image of the camera, 5 ms after the pulses were
     /// stopped.
     LostAfterStop { camera: CameraName },
@@ -269,6 +272,7 @@ wire_enum!(Incident {
     11 => NoPulseCount,
     12 => LinkErrors { camera, per_pulse },
     13 => SlowPulseCount { by },
+    14 => DelayedForeignPulses { by },
 });
 wire_enum!(Step {
     1 => Open,

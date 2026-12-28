@@ -355,8 +355,7 @@ impl<C: Cameras> Capture<C> {
         let unexpected =
             || CameraError::failed("images or pulses arrive although the generator is stopped");
         if boundaries.settled() {
-            // An image may have come while the pulses were counted.
-            if self.has_image(limit)? {
+            if self.has_activity(&boundaries.later, limit)? {
                 return Err(unexpected());
             }
             return Ok(boundaries);
@@ -383,9 +382,7 @@ impl<C: Cameras> Capture<C> {
             .turn_off(Output::Pulses)
             .map_err(|failure| failure.error)?;
         self.end_delivery();
-        if self.has_image(Duration::ZERO)?
-            || earlier.pulse_count != Ok(self.context.cameras.pulse_count()?)
-        {
+        if self.has_activity(earlier, Duration::ZERO)? {
             return Err(unexpected());
         }
         for &camera in &self.context.names {
@@ -396,12 +393,11 @@ impl<C: Cameras> Capture<C> {
         Err(CameraError::UnsettledBaseline)
     }
 
-    /// Whether an image has come. The boundaries read the pulses last, which can take long, and
-    /// do not have an image that comes meanwhile.
+    /// Whether an image or pulse has come since the quiet readings.
     ///
     /// A call that has not returned yet may have one. That proves nothing on a busy computer,
     /// so this asks again until it is known, and fails only after `limit`.
-    fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
+    fn has_activity(&self, before: &BoundaryReading, limit: Duration) -> Result<bool, CameraError> {
         let give_up = Instant::now() + limit;
         let returned = || self.call_returned_by(give_up.min(Instant::now() + self.context.quiet));
         loop {
@@ -420,7 +416,7 @@ impl<C: Cameras> Capture<C> {
             }
             if self.delivery.is_none() {
                 // Already joined after an unsettled baseline.
-                return Ok(false);
+                return Ok(before.pulse_count != Ok(self.context.cameras.pulse_count()?));
             }
             if images.has_all {
                 break;
@@ -435,20 +431,28 @@ impl<C: Cameras> Capture<C> {
         // with the reader paused between calls, then let it run before the
         // generator starts (the call that starts it can itself be slow).
         self.context.pause_reader.store(true, SeqCst);
-        let result = self.check_paused_reader(give_up);
+        let result = self.check_paused_reader(before, give_up);
         self.context.pause_reader.store(false, SeqCst);
         result
     }
 
-    fn check_paused_reader(&self, give_up: Instant) -> Result<bool, CameraError> {
-        while !self.context.reader_paused.load(SeqCst) && !self.has_delivered() {
-            if self.context.has_taken_image() {
-                return Ok(true);
-            }
+    fn check_paused_reader(
+        &self,
+        before: &BoundaryReading,
+        give_up: Instant,
+    ) -> Result<bool, CameraError> {
+        let check_time = || {
             self.context.shared.check_start()?;
             if Instant::now() >= give_up {
                 return Err(CameraError::failed(IMAGES_UNKNOWN));
             }
+            Ok(())
+        };
+        while !self.context.reader_paused.load(SeqCst) && !self.has_delivered() {
+            if self.context.has_taken_image() {
+                return Ok(true);
+            }
+            check_time()?;
             thread::sleep(Duration::from_millis(1));
         }
         // An empty queue does not rule out a reader that failed and exited.
@@ -456,25 +460,23 @@ impl<C: Cameras> Capture<C> {
         if self.context.has_taken_image() {
             return Ok(true);
         }
-        // A queue can fill after the driver sampled it, even while the reader
-        // is paused. Trust empty queues only if the entire survey fits in one
-        // normal polling interval. Retries share the original deadline.
+        // A pulse may still have an image in flight. Count it before reading
+        // the queues, which can fill during that call. Repeat both checks if
+        // the whole survey took longer than a normal polling interval.
         loop {
+            check_time()?;
             let began = Instant::now();
+            if before.pulse_count != Ok(self.context.cameras.pulse_count()?) {
+                return Ok(true);
+            }
             for &camera in &self.context.names {
-                self.context.shared.check_start()?;
-                if Instant::now() >= give_up {
-                    return Err(CameraError::failed(IMAGES_UNKNOWN));
-                }
+                check_time()?;
                 if self.context.cameras.waiting_images(camera)? > 0 {
                     return Ok(true);
                 }
             }
-            let finished = Instant::now();
-            if finished >= give_up {
-                return Err(CameraError::failed(IMAGES_UNKNOWN));
-            }
-            if finished.duration_since(began) <= CHECK_INTERVAL {
+            check_time()?;
+            if began.elapsed() <= CHECK_INTERVAL {
                 return Ok(false);
             }
         }
