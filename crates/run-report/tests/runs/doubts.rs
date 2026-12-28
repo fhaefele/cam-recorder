@@ -898,6 +898,33 @@ fn a_skip_that_is_located_later_does_not_explain_an_earlier_count() {
     }
 }
 
+/// A located skip has an image after it and at least one before it.
+/// There is only one final pulse count, however often the log repeats it.
+#[test]
+fn a_located_skip_needs_possible_and_consistent_final_counts() {
+    for (delivered, state) in [
+        (&[900, 900][..], Valid),
+        (&[0], Doubtful),
+        (&[1], Doubtful),
+        (&[900, 901], Doubtful),
+        (&[901, 900], Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        for &frames in delivered {
+            run.event(
+                "integrity-fault",
+                json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                    "camera_id": "SYN-C", "generated_frame_triggers": frames + 1,
+                    "delivered_frames": frames}),
+            );
+        }
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{delivered:?}");
+    }
+}
+
 /// Another camera or fewer skips than were counted explain nothing.
 #[test]
 fn a_count_needs_every_skip_of_its_camera() {
