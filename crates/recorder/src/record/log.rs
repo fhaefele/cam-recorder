@@ -10,7 +10,7 @@ use cam_recorder_camera_supervisor::{End, Exit, Output, Outputs};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
     HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SegmentRef, SessionFailure,
-    SessionLog, ShutdownComplete,
+    SessionLog, ShutdownComplete, StopReason,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
@@ -206,13 +206,23 @@ impl<'a> Log<'a> {
 
     fn write(&mut self, event: &Event) {
         self.live.observe(event);
-        if matches!(&event.body, EventBody::IntegrityFault(_)) {
+        // A failed start can request shutdown before there is a capture
+        // to report an integrity fault against.
+        if matches!(&event.body, EventBody::IntegrityFault(_))
+            || matches!(&event.body, EventBody::ShutdownRequested(stop)
+                if stop.reason == StopReason::IntegrityFault)
+        {
             // Stopping the cameras can take longer than the diagnostics
             // window. The first fault is the one that prompted the stop.
             self.camera_fault
                 .get_or_insert(MonotonicNanos(event.monotonic_ns.0));
         }
         match &event.body {
+            // Retiring a dead process can first reveal its fault after end()
+            // has already reported that process's diagnostics.
+            EventBody::RecoveryRestarting(_) | EventBody::TuningRestarting(_) => {
+                self.camera_fault = None;
+            }
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
             }
