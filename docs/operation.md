@@ -69,10 +69,15 @@ Check the recording result for evidence of frame loss.
 
 ## Tune cameras in Live
 
+**Unlock settings** pauses new recordings. Frame Triggers can continue.
+With `hardware.frame_trigger_output_enabled = true`, Front GPO0 carries those
+pulses. Before tuning, make sure connected equipment can tolerate pulses
+stopping, restarting or changing rate. Full-sensor preview can lower the rate.
+
 Open **Settings** and choose **Take control**. To hand control to another
-tab, choose **Release control** and let that tab claim it. **Take over**
-transfers control directly. Check the current draft and camera state after
-a handover.
+tab, stage or undo local edits, choose **Release control** and let that tab
+claim it. **Take over** transfers control directly. Check the current draft
+and camera state after a handover.
 
 While one tab has control, other viewers follow its camera selection, zoom,
 pan, **Display** adjustments, **Focus** region and **Low bandwidth** setting.
@@ -85,8 +90,10 @@ These affect Live only. With no controlling tab, viewers can adjust the view.
    **Stage edits** moves local changes into the shared draft. **Undo local
    edits** drops changes in this tab. **Discard draft** returns the draft to
    the applied values.
-3. For a readout region (ROI), use **Fit** and **Show full sensor**. This
-   restarts the cameras for framing. Wait for the selected camera's full
+3. To frame a readout region (ROI), stage or undo local edits. Apply or
+   undo any axis reversal. Choose **Fit** and wait for a fresh image with
+   verified settings. Choose **Show full sensor** to restart the cameras
+   for framing. Wait for the selected camera's full
    image, then drag the region or enter sensor pixels. Stage or undo local
    edits and choose **Restore applied view** before applying or locking.
    The draft survives the restore. Preview images never enter recordings.
