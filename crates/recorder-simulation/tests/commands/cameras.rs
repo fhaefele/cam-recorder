@@ -317,6 +317,47 @@ fn a_rate_above_what_a_link_carries_is_refused_with_the_highest_one() {
     }
 }
 
+fn slow_camera_on_another_board() -> Rig {
+    let mut found = changed(|camera| camera.link = Ok("CXP6_X1".into()));
+    found.board.serial = "other".into();
+    Rig::with(found)
+}
+
+#[test]
+fn check_separates_a_slow_camera_link_from_the_wrong_board() {
+    let rig = slow_camera_on_another_board();
+    let (code, reasons, failed) = rig.check();
+    assert_eq!(code, 3);
+    assert!(failed.iter().any(|name| name == "camera1.board"));
+    assert!(reasons.contains("only other"), "{reasons}");
+    assert!(!reasons.contains("CXP6_X1"), "{reasons}");
+    let (_, shown, _) = rig.check_text();
+    assert!(
+        shown.contains("Note: camera1 is connected with CXP6_X1"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn record_separates_a_slow_camera_link_from_the_wrong_board() {
+    let rig = slow_camera_on_another_board();
+    let output = rig.record().output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let events = lines(&output.stdout);
+    let error = events.last().unwrap();
+    assert_eq!(error["event"], "error");
+    let reason = error["message"].as_str().unwrap();
+    assert!(reason.contains("only other"), "{reason}");
+    assert!(reason.contains("camera1.board"), "{reason}");
+    assert!(!reason.contains("CXP6_X1"), "{reason}");
+    let warnings = text(&output.stderr);
+    assert!(
+        warnings.contains("camera1 is connected with CXP6_X1"),
+        "{warnings}"
+    );
+    assert!(!rig.board().has_begun(Step::Open));
+}
+
 #[test]
 fn an_unknown_pcie_connection_leaves_the_session_ready_with_a_warning() {
     let rig = Rig::with(Inventory {
