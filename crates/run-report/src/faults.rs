@@ -233,16 +233,13 @@ impl Faults {
         self.everywhere.as_deref().or_else(of_acquisition)
     }
 
-    /// The cameras that skipped Frame Triggers, in one acquisition or in all.
+    /// Only a consistent count establishes a skip. Timing can locate it,
+    /// but a delayed transfer alone can give the same timing incident.
     pub(crate) fn skipping_cameras(&self, acquisition: Option<NonZeroU64>) -> BTreeSet<&str> {
         let first = acquisition.unwrap_or(NonZeroU64::MIN);
         let last = acquisition.unwrap_or(NonZeroU64::MAX);
         let meant = self.acquisitions.range(first..=last);
-        let cameras = meant.flat_map(|(_, one)| {
-            let located = one.located.iter().flat_map(|group| &group.cameras);
-            one.counted.keys().chain(located)
-        });
-        self.names(cameras)
+        self.names(meant.flat_map(|(_, one)| one.counted.keys()))
     }
 
     /// The cameras of the faults that can concern an acquisition.
