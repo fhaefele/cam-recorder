@@ -132,8 +132,9 @@ struct Acquisition {
     levels: BTreeMap<(Camera, Counter), Box<Level>>,
     /// The last successful reading of the counters.
     reading: Option<Reading>,
-    /// An undated reading can only be used with an entirely undated history.
-    has_sample_dates: bool,
+    /// Explicit sample times in the order the camera process took them.
+    last_sample: Option<HostNanos>,
+    invalid_sample_times: bool,
     /// A line tells of a fault or a lost frame itself.
     has_fault: bool,
     /// The session was stopped for a fault.
@@ -306,7 +307,7 @@ impl Faults {
         let missing = match receipt {
             // The very first dated report can follow its own fault. Only
             // the complete acquisition tells whether it was an old log.
-            Receipt::Legacy => acquisition.has_sample_dates,
+            Receipt::Legacy => acquisition.last_sample.is_some(),
             Receipt::At(received) => Some(received) >= acquisition.covered_before_rise,
             Receipt::Invalid => true,
         };
@@ -360,14 +361,19 @@ impl Faults {
         // Older logs use the event time only for the historical comparison
         // against capture-complete. A bad date cannot fall back to that time.
         let time = record.monotonic_ns;
-        let valid = reading
-            .sampled_at_ns
-            .is_none_or(|sample| sample.0 != 0 && sample <= time);
-        if reading.sampled_at_ns.is_some()
-            && let Some(acquisition) = self.acquisition(record.acquisition_index)
-        {
-            acquisition.has_sample_dates = true;
-        }
+        let valid = if let Some(sample) = reading.sampled_at_ns {
+            let Some(acquisition) = self.acquisition(record.acquisition_index) else {
+                return;
+            };
+            // One observer serializes samples after the initial reading.
+            // Delivery may lag, but a sample cannot predate its predecessor.
+            let previous = acquisition.last_sample.replace(sample);
+            let valid = sample.0 != 0 && sample <= time && previous <= Some(sample);
+            acquisition.invalid_sample_times |= !valid;
+            valid
+        } else {
+            true
+        };
         for (camera, counter, has_value) in counters::read(reading) {
             if let Some(camera) = self.camera(camera)
                 && let Some(acquisition) = self.acquisition(record.acquisition_index)
@@ -423,6 +429,15 @@ impl Faults {
     /// tells that the session stops for it.
     pub(crate) fn finish(&mut self) {
         for acquisition in self.acquisitions.values_mut() {
+            // The first contradictory date can come in the report of
+            // the rise itself, after its effect was provisionally judged.
+            if let Some(at) = acquisition.first
+                && acquisition.invalid_sample_times
+            {
+                acquisition.everywhere.get_or_insert_with(|| format!(
+                    "the transport counter sample times are inconsistent, so the rise at {at} may concern this recording"
+                ));
+            }
             if !acquisition.gaps_explained() {
                 acquisition.everywhere.get_or_insert_with(|| {
                     "the camera timing counts gaps in the frame IDs, but no line tells of the lost frames".into()
