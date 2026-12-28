@@ -1336,6 +1336,33 @@ fn a_transport_fault_affects_the_recordings_since_the_last_reading() {
             assert!(reason(&report, 1).contains("the transport counters were not read in between"));
         }
     }
+    // The report that first reveals a dated sample follows its own fault.
+    // Only dates from the same acquisition rule out the legacy comparison.
+    for (dated_acquisition, expected) in [(None, Valid), (Some(1), Doubtful), (Some(2), Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        read_counters(&mut run, Value::Null, &[]);
+        let fault = run.event("integrity-fault", transport(2));
+        let at = fault["monotonic_ns"].as_u64().unwrap();
+        let report = run.read_counters();
+        if dated_acquisition == Some(1) {
+            report["sampled_at_ns"] = json!(at - 1);
+        }
+        run.recover();
+        let next = run.read_counters();
+        if dated_acquisition == Some(2) {
+            next["sampled_at_ns"] = next["monotonic_ns"].clone();
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{dated_acquisition:?}: {}",
+            report.text()
+        );
+    }
+
     // Without any reading each recording of the acquisition can be affected.
     let mut run = Run::start();
     run.record("one", End::Valid);
