@@ -37,6 +37,7 @@ enum Phase {
 struct Installation {
     revision: Revision,
     number: u32,
+    previous_pool_bytes: u64,
     opened: Opened,
     events: Vec<EventBody>,
 }
@@ -52,10 +53,11 @@ impl Change {
     fn failure(&self, purpose: RestartPurpose, message: String) -> EventBody {
         EventBody::TuningOperationFailed(TuningOperationFailed {
             operation: self.operation.clone(),
-            action: if purpose == RestartPurpose::Restore {
-                "restore"
-            } else {
-                "apply"
+            action: match purpose {
+                RestartPurpose::Apply => "apply",
+                RestartPurpose::Preview(_) => "roi-context",
+                RestartPurpose::Restore => "restore",
+                RestartPurpose::Lock => unreachable!("Lock does not replace the camera process"),
             }
             .into(),
             message,
@@ -94,10 +96,46 @@ impl Core {
         }
     }
 
+    pub(crate) fn previewing(&self) -> bool {
+        self.tuning
+            .as_ref()
+            .is_some_and(|controller| controller.recording_pool_bytes.is_some())
+    }
+
+    /// Only loss of a confirmed preview permits recovery with another
+    /// mapping. The old layout may represent a much larger sensor area.
+    pub(in crate::core) fn recover_pool(
+        &mut self,
+        pool: Option<&ImagePool>,
+        request: &OpenRequest,
+        opened: &Opened,
+    ) -> Result<(), PlanError> {
+        let Some(pool) = pool else {
+            return if self.previewing() {
+                Err(PlanError::OtherSettings)
+            } else {
+                Ok(())
+            };
+        };
+        let controller = self.tuning.as_mut().ok_or(PlanError::NotRecovering)?;
+        if controller.recording_pool_bytes != Some(pool.bytes())
+            || self.gate != Gate::Unlocked
+            || request.slot_layout(&opened.applied).as_ref() != Some(pool.layout())
+            || pool.usage().free != pool.slots()
+        {
+            return Err(PlanError::OtherSettings);
+        }
+        self.pool_bytes = pool.bytes();
+        controller.recording_pool_bytes = None;
+        Ok(())
+    }
+
     fn ready_for_change(&self) -> bool {
         matches!(
             self.disposition,
-            Disposition::Replacing(RestartPurpose::Apply | RestartPurpose::Restore)
+            Disposition::Replacing(
+                RestartPurpose::Apply | RestartPurpose::Preview(_) | RestartPurpose::Restore
+            )
         ) && self.gate == Gate::Unlocked
             && self.recovery.is_none()
             && self.closed.as_ref().is_some_and(|closed| closed.is_safe())
@@ -122,15 +160,15 @@ impl Core {
         now: HostNanos,
     ) -> Result<(), PlanError> {
         self.advance(now);
-        if !self.can_open_for_change()
-            || self.disposition != Disposition::Replacing(RestartPurpose::Apply)
-        {
+        let Disposition::Replacing(purpose @ (RestartPurpose::Apply | RestartPurpose::Preview(_))) =
+            self.disposition
+        else {
+            return Err(PlanError::NotRecovering);
+        };
+        if !self.can_open_for_change() {
             return Err(PlanError::NotRecovering);
         }
-        let failure = self
-            .change()
-            .unwrap()
-            .failure(RestartPurpose::Apply, message);
+        let failure = self.change().unwrap().failure(purpose, message);
         self.log(failure);
         self.disposition = Disposition::Replacing(RestartPurpose::Restore);
         Ok(())
@@ -148,13 +186,19 @@ impl Core {
         if !next.route.validated || next.route != &self.plan.route {
             return Err(PlanError::ChangedHardware);
         }
-        let applying = self.disposition == Disposition::Replacing(RestartPurpose::Apply);
-        let revision = match (applying, next.revision) {
-            (true, Some(revision)) => {
+        let Disposition::Replacing(purpose) = self.disposition else {
+            return Err(PlanError::NotRecovering);
+        };
+        let revision = match (purpose, next.revision) {
+            (RestartPurpose::Apply, Some(revision)) => {
                 revision.check_tuning(&self.plan.revision)?;
                 revision
             }
-            (false, None) => self.plan.revision.clone(),
+            (RestartPurpose::Preview(camera), Some(revision)) => {
+                revision.check_preview(&self.plan.revision, camera)?;
+                revision
+            }
+            (RestartPurpose::Restore, None) => self.plan.revision.clone(),
             _ => return Err(PlanError::OtherSettings),
         };
         let number = u32::try_from(revision.number).map_err(|_| PlanError::OtherSettings)?;
@@ -162,7 +206,12 @@ impl Core {
         if next.request.slot_layout(&next.opened.applied).as_ref() != Some(next.pool.layout()) {
             return Err(PlanError::OtherSettings);
         }
-        let cameras = Cameras::replacement(&revision, &self.plan.opened, next.opened, applying)?;
+        let cameras = Cameras::replacement(
+            &revision,
+            &self.plan.opened,
+            next.opened,
+            purpose != RestartPurpose::Restore,
+        )?;
         let controller = self.tuning.as_mut().unwrap();
         let previous = controller
             .startup
@@ -170,7 +219,7 @@ impl Core {
             .ok_or(PlanError::NotRecovering)?;
         check_events(
             &next.events,
-            applying,
+            purpose,
             previous,
             next.route,
             &revision,
@@ -179,6 +228,7 @@ impl Core {
         controller.change.as_mut().unwrap().phase = Phase::Starting(Box::new(Installation {
             revision,
             number,
+            previous_pool_bytes: self.pool_bytes,
             opened: next.opened.clone(),
             events: next.events,
         }));
@@ -215,18 +265,29 @@ impl Core {
         let Phase::Starting(proposal) = controller.change.take().unwrap().phase else {
             unreachable!()
         };
-        self.plan.revision = proposal.revision;
-        self.plan.opened = proposal.opened;
         self.disposition = Disposition::Recording;
-        for body in proposal.events {
-            self.announce(body, self.now);
+        if matches!(purpose, RestartPurpose::Preview(_)) {
+            controller.recording_pool_bytes = Some(proposal.previous_pool_bytes);
+            // Keep the committed revision, hardware identity and Lock evidence.
+            for body in proposal.events {
+                self.log(body);
+            }
+        } else {
+            controller.recording_pool_bytes = None;
+            self.plan.revision = proposal.revision;
+            self.plan.opened = proposal.opened;
+            for body in proposal.events {
+                self.announce(body, self.now);
+            }
         }
         true
     }
 
     pub(in crate::core) fn refused_change_start(&mut self, message: String) -> bool {
-        if self.disposition != Disposition::Replacing(RestartPurpose::Apply)
-            || !self.awaiting_change_start()
+        if !matches!(
+            self.disposition,
+            Disposition::Replacing(RestartPurpose::Apply | RestartPurpose::Preview(_))
+        ) || !self.awaiting_change_start()
         {
             return false;
         }
@@ -241,7 +302,10 @@ impl Core {
         // A failed Start has its own acquisition and shutdown evidence. Log
         // the failure after that evidence, before opening a fresh acquisition.
         if let Phase::Refused(message) = std::mem::replace(&mut change.phase, Phase::Ready) {
-            let failure = change.failure(RestartPurpose::Apply, message);
+            let Disposition::Replacing(purpose) = self.disposition else {
+                unreachable!("only a planned replacement retires a refused start");
+            };
+            let failure = change.failure(purpose, message);
             self.log(failure);
             self.disposition = Disposition::Replacing(RestartPurpose::Restore);
         }
@@ -265,7 +329,7 @@ impl Core {
 
 fn check_events(
     events: &[EventBody],
-    applying: bool,
+    purpose: RestartPurpose,
     previous: &Startup,
     route: &AcknowledgementRoute,
     revision: &Revision,
@@ -274,7 +338,7 @@ fn check_events(
     let [
         prefix @ ..,
         EventBody::FrontGpioStartup(gpio),
-        EventBody::Startup(startup),
+        description,
         EventBody::HardwareConfiguration(hardware),
         EventBody::AcknowledgementStartup(ack),
     ] = events
@@ -284,8 +348,28 @@ fn check_events(
     if gpio != &route.details.gpio || ack != route || hardware.camera_ids != cameras.ids {
         return Err(PlanError::ChangedHardware);
     }
-    let snapshot_matches = match (applying, prefix) {
-        (true, [EventBody::ConfigurationApplied(change)]) => {
+    if let RestartPurpose::Preview(camera) = purpose {
+        let EventBody::TuningRoiContext(context) = description else {
+            return Err(PlanError::OtherSettings);
+        };
+        if !prefix.is_empty()
+            || context.camera_id != revision.settings().cameras[&camera].hardware_id
+            || serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                revision.applied.canonical_json(),
+            )
+            .as_ref()
+            .ok()
+                != Some(&context.temporary_configuration)
+        {
+            return Err(PlanError::OtherSettings);
+        }
+        return Ok(());
+    }
+    let EventBody::Startup(startup) = description else {
+        return Err(PlanError::OtherSettings);
+    };
+    let snapshot_matches = match (purpose, prefix) {
+        (RestartPurpose::Apply, [EventBody::ConfigurationApplied(change)]) => {
             change.snapshot == startup.effective_configuration_path
                 && change.configuration_sha256 == startup.configuration_sha256
                 && change.resolved_configuration == startup.resolved_configuration
@@ -296,7 +380,7 @@ fn check_events(
                         previous.run_directory, revision.number
                     )
         }
-        (false, []) => {
+        (RestartPurpose::Restore, []) => {
             previous.effective_configuration_path == startup.effective_configuration_path
         }
         _ => false,

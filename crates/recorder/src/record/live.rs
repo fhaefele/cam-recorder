@@ -31,13 +31,21 @@ enum Phase {
     Stopping(StopReason),
 }
 
+/// Only the event for this transition may install a new image geometry.
+enum Confirmation {
+    Apply(String),
+    Preview(serde_json::Map<String, serde_json::Value>),
+    Restore(String),
+}
+
 pub(super) struct Live {
     started: Option<Started>,
     publications: Option<Publications>,
     generation: Generation,
     // A failed attempt can discard its own proposal but cannot undo a
     // preceding commit that a slow browser has not picked up yet.
-    staged: Option<(String, PreparedChange)>,
+    staged: Option<(Confirmation, PreparedChange)>,
+    temporary: bool,
     committed: Option<PreparedChange>,
     unlocked: bool,
     status: Status,
@@ -59,6 +67,7 @@ impl Live {
             publications: None,
             generation: Generation::INITIAL,
             staged: None,
+            temporary: false,
             committed: None,
             unlocked: false,
             status: Status {
@@ -179,10 +188,32 @@ impl Live {
     /// Stage only verified readback, before the candidate starts. Session
     /// checks the snapshot and announces its hash after a proven baseline.
     pub fn prepare_change(&mut self, applied: &AppliedSession) {
+        self.stage(applied, || Confirmation::Apply(applied.sha256().to_owned()));
+    }
+
+    pub fn prepare_preview(&mut self, applied: &AppliedSession) {
+        self.stage(applied, || {
+            Confirmation::Preview(
+                serde_json::from_str(applied.canonical_json()).expect("canonical session object"),
+            )
+        });
+    }
+
+    pub fn prepare_return(&mut self, applied: &AppliedSession) {
+        // A refused Apply has not changed the visible geometry. Only a
+        // confirmed sensor preview requires a switch back to recording.
+        if self.temporary {
+            self.stage(applied, || {
+                Confirmation::Restore(applied.sha256().to_owned())
+            });
+        }
+    }
+
+    fn stage(&mut self, applied: &AppliedSession, expected: impl FnOnce() -> Confirmation) {
         self.guard(|live| {
             if let Some(started) = &live.started {
                 let change = started.preview.prepare_change(applied.settings());
-                live.staged = Some((applied.sha256().to_owned(), change));
+                live.staged = Some((expected(), change));
             }
         });
     }
@@ -252,16 +283,35 @@ impl Live {
     }
 
     fn apply(&mut self, event: &EventBody) {
-        if let EventBody::ConfigurationApplied(change) = event
-            && self.started.is_some()
+        if matches!(
+            event,
+            EventBody::ConfigurationApplied(_) | EventBody::TuningRoiContext(_)
+        ) || (self.temporary && matches!(event, EventBody::Startup(_)))
         {
-            let Some((_, prepared)) = self
-                .staged
-                .take()
-                .filter(|(hash, _)| *hash == change.configuration_sha256)
-            else {
+            let Some((expected, prepared)) = self.staged.take() else {
                 self.fail("the applied settings differ from the prepared preview");
                 return;
+            };
+            self.temporary = match (expected, event) {
+                (Confirmation::Preview(config), EventBody::TuningRoiContext(context))
+                    if config == context.temporary_configuration =>
+                {
+                    true
+                }
+                (Confirmation::Apply(hash), EventBody::ConfigurationApplied(change))
+                    if hash == change.configuration_sha256 =>
+                {
+                    false
+                }
+                (Confirmation::Restore(hash), EventBody::Startup(start))
+                    if hash == start.configuration_sha256 =>
+                {
+                    false
+                }
+                _ => {
+                    self.fail("the applied settings differ from the prepared preview");
+                    return;
+                }
             };
             self.committed = Some(prepared);
             self.install_change();
@@ -346,6 +396,11 @@ impl Live {
                 self.staged = None;
                 self.phase = Phase::Recovering;
             }
+            EventBody::TuningRoiContext(_) => {
+                self.retiring = false;
+                self.unlocked = true;
+                status.state = "tuning";
+            }
             EventBody::TuningUnlocked(_) | EventBody::ConfigurationApplied(_) => {
                 self.unlocked = true;
                 status.state = "tuning";
@@ -356,7 +411,7 @@ impl Live {
                 status.state = "arming";
             }
             EventBody::TuningOperationFailed(failed)
-                if matches!(failed.action.as_str(), "apply" | "restore") =>
+                if matches!(failed.action.as_str(), "apply" | "restore" | "roi-context") =>
             {
                 self.staged = None;
                 status.state = "tuning";
@@ -415,6 +470,7 @@ impl Live {
             EventBody::ShutdownRequested(_)
                 | EventBody::TuningUnlocked(_)
                 | EventBody::ConfigurationApplied(_)
+                | EventBody::TuningRoiContext(_)
                 | EventBody::TuningRestarting(_)
                 | EventBody::Lifecycle(cam_recorder_events::Lifecycle {
                     state: LifecycleState::TuningDraining,
@@ -643,9 +699,13 @@ mod tests {
     }
 
     fn candidate() -> AppliedSession {
+        geometry("320, 240")
+    }
+
+    fn geometry(size: &str) -> AppliedSession {
         use cam_recorder_config::{CameraReadback, DeclaredSession, Readback};
         let data = include_str!("../../../session-file/tests/data/session.toml");
-        let text = data.replace("800, 600", "320, 240");
+        let text = data.replace("800, 600", size);
         let session = DeclaredSession::parse(text.as_bytes())
             .unwrap()
             .with_directory(Path::new("/recordings"))
@@ -667,6 +727,53 @@ mod tests {
                 cameras: cameras.collect(),
             })
             .unwrap()
+    }
+
+    fn installed(live: &mut Live) {
+        let started = Instant::now();
+        while live.committed.is_some() {
+            assert!(started.elapsed() < LIMIT);
+            assert!(live.update().is_none());
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_temporary_sensor_view_ends_only_on_the_matching_startup() {
+        let (mut live, mut page) = watching();
+        page.ask();
+        let recording = geometry("800, 600");
+        let preview = candidate();
+        live.observe(&event("tuning-unlocked"));
+        live.prepare_preview(&preview);
+        live.observe(&Event {
+            body: EventBody::TuningRoiContext(cam_recorder_events::TuningRoiContext {
+                camera_id: "camera".into(),
+                temporary_configuration: serde_json::from_str(preview.canonical_json()).unwrap(),
+            }),
+            ..event("configuration-applied")
+        });
+        installed(&mut live);
+        page.ask();
+        assert_eq!(page.state["cameras"][0]["width"], 320);
+        assert!(live.temporary);
+        let generation = page.state["generation"].clone();
+        live.retiring(Disposition::Recovering);
+        live.prepare_return(&recording);
+        page.ask();
+        assert_eq!(page.state["generation"], generation);
+        let mut restored = event("startup");
+        let EventBody::Startup(startup) = &mut restored.body else {
+            unreachable!()
+        };
+        startup.configuration_sha256 = recording.sha256().to_owned();
+        live.observe(&restored);
+        installed(&mut live);
+        page.ask();
+        assert_ne!(page.state["generation"], generation);
+        assert_eq!(page.state["cameras"][0]["width"], 800);
+        assert!(!live.temporary);
+        assert!(!live.failed);
     }
 
     #[test]
@@ -704,12 +811,7 @@ mod tests {
             }),
             ..event("configuration-applied")
         });
-        let started = Instant::now();
-        while live.committed.is_some() {
-            assert!(started.elapsed() < LIMIT);
-            assert!(live.update().is_none());
-            std::thread::yield_now();
-        }
+        installed(&mut live);
         page.ask();
         assert_ne!(page.state["generation"], initial);
         assert_eq!(page.state["cameras"][0]["width"], 320);

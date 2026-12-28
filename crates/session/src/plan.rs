@@ -87,6 +87,58 @@ impl Revision {
         Ok(())
     }
 
+    /// The controller checks the discovered sensor maximum. An Opened reply
+    /// only lets us check that the new area contains the original crop.
+    pub(crate) fn check_preview(
+        &self,
+        current: &Self,
+        target: CameraName,
+    ) -> Result<(), PlanError> {
+        let mut allowed = current.applied.tuned_values();
+        let wanted = self.requested.settings();
+        let Some(camera) = wanted.cameras.get(&target) else {
+            return Err(PlanError::OtherCameras(target));
+        };
+        let crop = current
+            .settings()
+            .cameras
+            .get(&target)
+            .ok_or(PlanError::OtherCameras(target))?
+            .settings
+            .readout_region;
+        let region = camera.settings.readout_region;
+        if self.number != current.number
+            || region.x() != 0
+            || region.y() != 0
+            || region.width() < crop.x() + crop.width()
+            || region.height() < crop.y() + crop.height()
+            || wanted.hardware.frame_rate_hz > allowed.frame_rate_hz
+        {
+            return Err(PlanError::OtherSettings);
+        }
+        allowed.cameras.get_mut(&target).unwrap().readout_region =
+            region.to_array().map(|pixels| pixels as f64);
+        allowed.frame_rate_hz = wanted.hardware.frame_rate_hz;
+        // Rebuild from committed settings to exclude draft edits, including
+        // changes to the recording window that would prevent recovery.
+        if !current
+            .applied
+            .with_tuned_values(&allowed)
+            .is_ok_and(|request| request == *self.requested)
+            || self.settings().pixel_format != wanted.pixel_format
+            || wanted.cameras.iter().any(|(name, camera)| {
+                self.settings().cameras.get(name).is_none_or(|actual| {
+                    actual.settings.readout_region != camera.settings.readout_region
+                        || actual.settings.reverse_horizontal != camera.settings.reverse_horizontal
+                        || actual.settings.reverse_vertical != camera.settings.reverse_vertical
+                })
+            })
+        {
+            return Err(PlanError::OtherSettings);
+        }
+        Ok(())
+    }
+
     pub(crate) fn matches_startup(&self, startup: &Startup) -> bool {
         let settings = self.settings();
         let recording = &settings.recording;

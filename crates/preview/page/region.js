@@ -26,19 +26,21 @@ function fit([x, y, w, h], limits) {
   return [left, top, width, height];
 }
 
-function matches(camera, applied) {
+function matches(camera, applied, roi) {
   return camera.turn_clockwise === applied.orientation_degrees
     && camera.settings.reverse_horizontal === applied.reverse_horizontal
     && camera.settings.reverse_vertical === applied.reverse_vertical
-    && camera.settings.roi.every((value, i) => value === applied.roi[i]);
+    && camera.width === roi[2] && camera.height === roi[3]
+    && roi.every((value, i) => value === camera.settings.roi[i]);
 }
 
 export class Region {
-  constructor(canvas, hint, edit) {
+  constructor(canvas, hint, edit, refresh) {
     this.canvas = canvas;
     this.hint = hint;
     this.edit = edit;
     canvas.addEventListener('pointerdown', event => {
+      refresh();
       if (!this.enabled || event.button !== 0 || !event.isPrimary) return;
       canvas.setPointerCapture(event.pointerId);
       this.drag = {id: event.pointerId, start: this.point(event)};
@@ -49,6 +51,8 @@ export class Region {
       this.paint();
     });
     canvas.addEventListener('pointerup', event => {
+      // The selected card, generation, lease or view can change mid-drag.
+      refresh();
       if (this.drag?.id !== event.pointerId) return;
       const rect = this.rectangle(event);
       this.drag = null;
@@ -78,7 +82,7 @@ export class Region {
     return rect.every(Number.isFinite) ? rect : null;
   }
 
-  update(card, status, fields, editable) {
+  update(card, status, fields, editable, confirmedAt) {
     const {canvas} = this;
     const name = fields.selected;
     const limits = status.limits.cameras[name];
@@ -91,14 +95,21 @@ export class Region {
     // A changed reversal moves the sensor coordinates with the image.
     // Old pixels can no longer locate a draft in that coordinate system.
     const changed = fields.reversalChanged(applied);
-    const known = limits && !changed && status.cameras.state === 'Verified' && card?.camera.name === name
-      && matches(card.camera, applied) && !card.isNative && card.showsWholeImage && !card.canvas.hidden
-      && !card.element.hasAttribute('data-stale');
+    const previewing = status.cameras.state === 'Previewing';
+    const target = status.cameras.camera;
+    const available = previewing ? target === name && editable : status.cameras.state === 'Verified';
+    const roi = previewing && limits ? [0, 0, limits.width.highest, limits.height.highest] : applied.roi;
+    const known = limits && !changed && available && card?.camera.name === name
+      && matches(card.camera, applied, roi) && !card.isNative && card.showsWholeImage && !card.canvas.hidden
+      && card.taken > confirmedAt && card.isFresh;
     canvas.hidden = !known;
     if (!known) {
       this.enabled = false;
+      canvas.removeAttribute('data-editable');
       this.drag = null;
-      const reason = changed ? 'Apply or undo the reversal before drawing.'
+      const reason = previewing && target !== name ? `Select ${target} to frame the full sensor.`
+        : previewing && !editable ? 'Full sensor editing requires control and current settings.'
+        : changed ? 'Apply or undo the reversal before drawing.'
         : !limits ? 'Sensor size unknown.' : card?.isNative
         ? 'Use Fit to draw a region.' : 'Waiting for a live image with verified settings.';
       this.note(reason + ' You can enter the region in sensor pixels.');
@@ -108,7 +119,7 @@ export class Region {
     const height = limits.height.highest;
     const turn = applied.orientation_degrees;
     const [columns, rows] = turn % 180 ? [height, width] : [width, height];
-    Object.assign(this, {width, height, turn, columns, rows, applied, draft: fields.region});
+    Object.assign(this, {width, height, turn, columns, rows, roi, draft: fields.region});
     const scale = Math.min(640 / columns, 400 / rows);
     const w = Math.max(1, Math.round(columns * scale));
     const h = Math.max(1, Math.round(rows * scale));
@@ -119,7 +130,8 @@ export class Region {
     this.enabled = editable;
     canvas.toggleAttribute('data-editable', this.enabled);
     this.note(`Sensor ${width} × ${height} · current view ${turn}° clockwise. `
-      + 'Hatching is outside the live image. Yellow marks the edit in the current camera coordinates.'
+      + (previewing ? '' : 'Hatching is outside the live image. ')
+      + 'Yellow marks the edit in the current camera coordinates.'
       + (editable ? ' Drag to fit the nearest camera steps.' : ''));
     this.paint();
   }
@@ -143,7 +155,7 @@ export class Region {
       ctx.lineTo(x + canvas.height, 0);
     }
     ctx.stroke();
-    ctx.drawImage(this.card.canvas, ...onScreen(this.applied.roi));
+    ctx.drawImage(this.card.canvas, ...onScreen(this.roi));
     const region = this.drag?.rect ?? this.draft;
     if (!region.every(Number.isFinite) || region[2] <= 0 || region[3] <= 0) return;
     const box = onScreen(region);

@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf, thread};
 
-use cam_recorder_tuning::{CameraTask, Committed, FileProblem, NotStarted};
+use cam_recorder_tuning::{CameraAction, CameraTask, Committed, FileProblem, NotStarted};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -111,7 +111,7 @@ impl Recorder {
         self.status(id)
     }
 
-    fn configure(&mut self, refusal: Option<&str>) {
+    fn configure(&mut self, refusal: Option<&str>) -> Option<CameraAction> {
         let Some(Action::Cameras(action)) = self.action.take() else {
             panic!()
         };
@@ -122,7 +122,11 @@ impl Recorder {
             Some(reason) => Err(NotStarted(reason.into())),
             None => Ok(support::trial(&values)),
         };
-        if let Some(commit) = self.tuning.configured(action.id, result) {
+        self.tuning.configured(action.id, result)
+    }
+
+    fn finish_apply(&mut self, refusal: Option<&str>) {
+        if let Some(commit) = self.configure(refusal) {
             assert!(matches!(commit.task, CameraTask::Commit(_)));
             assert_eq!(self.tuning.committed(commit.id, Ok(7)), Committed::InEffect);
         }
@@ -173,7 +177,7 @@ fn a_retry_after_takeover_finds_both_the_receipt_and_the_result() {
     let takeover =
         json!({"client":"b","id":"claim","version":first["version"],"request":"take-over"});
     let lease = r.send(&takeover)["lease"].take();
-    r.configure(None);
+    r.finish_apply(None);
     let status = r.status("apply");
     assert_eq!(status["revision"], 7);
     assert_eq!(
@@ -193,6 +197,79 @@ fn a_retry_after_takeover_finds_both_the_receipt_and_the_result() {
         r.send(&r.command("apply", json!("lock")))["reason"],
         "ReusedOperation"
     );
+    assert!(r.action.is_none());
+}
+
+#[test]
+fn region_preview_identifies_the_camera_only_while_the_full_sensor_is_live() {
+    let mut r = Recorder::new();
+    let before = r.status("");
+    r.accept("start", json!({"edit-region": "camera2"}));
+    let starting = r.status("start");
+    assert_eq!(starting["phase"], "ChangingPreview");
+    assert_eq!(starting["cameras"], json!({"state": "Changing"}));
+    assert_eq!(starting["outcome"]["state"], "running");
+    let start = r.configure(None).unwrap();
+    assert!(matches!(start.task, CameraTask::Preview { .. }));
+    r.turn();
+    assert_eq!(r.status("start")["cameras"]["state"], "Changing");
+    assert!(r.tuning.preview_started(start.id, Ok(())).is_none());
+    r.turn();
+    let live = r.status("start");
+    assert_eq!(live["phase"], "Unlocked");
+    assert_eq!(
+        live["cameras"],
+        json!({"state": "Previewing", "camera": "camera2"})
+    );
+    assert_eq!(live["outcome"]["state"], "complete");
+    assert_eq!(live["applied"], before["applied"]);
+
+    let mut draft = live["draft"].clone();
+    draft["cameras"]["camera2"]["roi"][0] = json!(64.0);
+    r.accept("move", json!({"stage": draft}));
+    r.accept("end", json!("end-region-edit"));
+    let ending = r.status("end");
+    assert_eq!(ending["phase"], "ChangingPreview");
+    assert_eq!(ending["cameras"], json!({"state": "Changing"}));
+    let resume = r.configure(None).unwrap();
+    assert_eq!(resume.task, CameraTask::Resume);
+    r.tuning.resumed(resume.id, Ok(()));
+    r.turn();
+    let after = r.status("end");
+    assert_eq!(after["outcome"]["state"], "complete");
+    assert_eq!(after["cameras"], json!({"state": "Verified"}));
+    assert_eq!(after["revision"], before["revision"]);
+    assert_eq!(after["draft"], draft);
+}
+
+#[test]
+fn region_commands_require_the_current_lease_and_a_camera_in_the_session() {
+    let mut r = Recorder::new();
+    let start = json!({"edit-region": "camera1"});
+    let end = json!("end-region-edit");
+    let absent = r.command("absent", json!({"edit-region": "camera3"}));
+    assert_eq!(r.send(&absent)["reason"], "UnknownCamera");
+    assert_eq!(
+        r.send(&r.command("early", end.clone()))["reason"],
+        "NoPreview"
+    );
+
+    let renew = json!({
+        "client": support::TAB, "id": "renew", "version": r.status("")["version"], "request": "claim"
+    });
+    assert_eq!(r.send(&renew)["accepted"], true);
+    for (id, edit) in [("start", start), ("end", end)] {
+        let stale = r.command(id, edit);
+        assert_eq!(r.send(&stale)["reason"], "NotInControl");
+        let mut missing = stale;
+        missing.as_object_mut().unwrap().remove("lease");
+        let post = request(
+            Method::Post,
+            "/api/tuning",
+            missing.to_string().into_bytes(),
+        );
+        assert_eq!(r.routes.answer(&post).unwrap().status(), 400);
+    }
     assert!(r.action.is_none());
 }
 
@@ -228,7 +305,7 @@ fn an_invalid_draft_or_conflict_never_reaches_a_camera() {
     assert!(r.status("")["conflict"]["suggestions"][0]["lower-rate"].is_number());
     r.accept("fix", json!({"use-suggestion":"lower-rate"}));
     r.accept("apply", json!("apply"));
-    r.configure(Some("no memory"));
+    r.finish_apply(Some("no memory"));
     assert_eq!(r.status("apply")["outcome"]["state"], "failed");
     r.accept("retry", json!("apply"));
     r.tuning.cameras_lost("cable").unwrap();
@@ -334,7 +411,7 @@ fn export_tracks_the_applied_revision_while_a_save_is_stuck() {
     r.accept("edit", json!({"stage":draft}));
     assert!(Arc::ptr_eq(&initial, &r.owner.latest.export));
     r.accept("apply", json!("apply"));
-    r.configure(None);
+    r.finish_apply(None);
     assert_eq!(r.status("")["revision"], 7);
     for command in ["save", "reload"] {
         assert_eq!(
@@ -453,6 +530,10 @@ fn malformed_commands_do_not_enter_the_mailbox() {
         valid.replace("\"1\"", "1"),
         valid.replace("\"1\"", "\"18446744073709551616\""),
         valid.replace("apply", "edit-region"),
+        r.command("id", json!({"edit-region": "camera5"}))
+            .to_string(),
+        r.command("id", json!({"end-region-edit": "camera1"}))
+            .to_string(),
         valid.replace("apply", "unknown"),
         draft.replace("camera1", "camera2"),
         draft.replace("3000.0", "1e9999"),

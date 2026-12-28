@@ -159,6 +159,11 @@
       <label class="camera-choice">Camera <select id="settings-camera"></select></label>
       <div id="camera-fields"></div>
       <h3>Readout region</h3>
+      <div class="row">
+        <button id="edit-region" disabled>Show full sensor</button>
+        <button id="end-region-edit" hidden disabled>Restore applied view</button>
+      </div>
+      <p class="note" id="region-status" role="status"></p>
       <canvas id="region" width="560" height="360" role="img" aria-label="Sensor and selected readout region" hidden></canvas>
       <p class="note" id="region-hint"></p>
       <div id="region-fields"></div>

@@ -22,6 +22,7 @@ use cam_recorder_events::{
     Lifecycle, LifecycleState, Notice, PublicationMonitor, RecordingSummary, RequestGate,
     SessionFailure, ShutdownComplete, ShutdownRequested, StopReason, Stopped, TriggerEligibility,
 };
+use cam_recorder_images::ImagePool;
 use cam_recorder_requests::{Input, StopCause};
 use cam_recorder_segments::{Selector, State};
 use cam_recorder_timing::CaptureId;
@@ -337,6 +338,7 @@ impl Core {
         process: u32,
         request: Option<&cam_recorder_camera_protocol::OpenRequest>,
         route: &cam_recorder_events::AcknowledgementRoute,
+        replacement_pool: Option<&ImagePool>,
         now: HostNanos,
     ) -> Result<(), PlanError> {
         self.advance(now);
@@ -347,7 +349,13 @@ impl Core {
             return Err(PlanError::ChangedHardware);
         }
         self.plan.revision.check_request(request)?;
-        self.cameras = Cameras::reopened(&self.plan.revision, &self.plan.opened, opened)?;
+        let cameras = Cameras::reopened(&self.plan.revision, &self.plan.opened, opened)?;
+        self.recover_pool(
+            replacement_pool,
+            request.ok_or(PlanError::OtherSettings)?,
+            opened,
+        )?;
+        self.cameras = cameras;
         self.processes[1] = process;
         self.reset_capture();
         Ok(())

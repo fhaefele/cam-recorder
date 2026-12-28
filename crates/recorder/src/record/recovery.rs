@@ -1,4 +1,5 @@
-//! Replace an acquisition without replacing the session, its writers or its image pool.
+//! Replace an acquisition without replacing the session or its writers.
+//! Only a temporary sensor view needs a different image pool on return.
 
 use super::{
     budget::RecoveryBudget, connected::unsafe_outputs, log::Log, readback, startup,
@@ -272,6 +273,52 @@ impl Recovery {
         }
     }
 
+    fn return_from_preview(
+        &mut self,
+        session: &mut Recording<'_, '_>,
+        controls: &Controls<'_>,
+        opened: &Opened,
+        applied: &cam_recorder_config::AppliedSession,
+        retired: ImagePool,
+    ) -> Result<ImagePool, Opening> {
+        let began = Instant::now();
+        while !session.sink_mut().live.withdrawn() {
+            if !continuing(session, controls, &mut self.tuning) {
+                return Err(Opening::Cancelled);
+            }
+            if began.elapsed() > Duration::from_secs(2) {
+                fail(
+                    session,
+                    ErrorType::Resources,
+                    "Live did not return the sensor preview pool.",
+                );
+                return Err(Opening::Failed);
+            }
+            thread::sleep(TURN);
+        }
+        let player = session.sink_mut().live.player_running();
+        if let Err(reason) =
+            self.tuning
+                .begin_return(&self.loaded.session, applied, opened, retired, player)
+        {
+            fail(session, ErrorType::Resources, reason);
+            return Err(Opening::Failed);
+        }
+        loop {
+            if !continuing(session, controls, &mut self.tuning) {
+                return Err(Opening::Cancelled);
+            }
+            match self.tuning.poll_return() {
+                Some(Ok(images)) => return Ok(images),
+                Some(Err(reason)) => {
+                    fail(session, ErrorType::Resources, reason);
+                    return Err(Opening::Failed);
+                }
+                None => thread::sleep(TURN),
+            }
+        }
+    }
+
     fn prepare(
         &mut self,
         session: &mut Recording<'_, '_>,
@@ -285,11 +332,44 @@ impl Recovery {
         if !continuing(session, controls, &mut self.tuning) {
             return Opening::Cancelled;
         }
-        let verified = startup::read_back(&self.loaded, &opened, &images).and_then(|applied| {
-            self.facts
+        let preview = session.previewing();
+        let verified = if preview {
+            startup::checked_readback(&self.loaded.session, &opened)
+        } else {
+            startup::read_back(&self.loaded, &opened, &images)
+        };
+        let applied = match verified {
+            Ok(applied) => applied,
+            Err(error) => {
+                fail(session, ErrorType::Hardware, error.reason);
+                return Opening::Failed;
+            }
+        };
+        let images = if preview {
+            if let Err(error) = session.check_tuning_identity(process) {
+                fail(session, ErrorType::Hardware, error);
+                return Opening::Failed;
+            }
+            if let Err(error) = self
+                .facts
                 .replacement(&applied, &opened, session.capacity())
-        });
-        let (route, events) = match verified {
+            {
+                fail(session, ErrorType::Hardware, error.reason);
+                return Opening::Failed;
+            }
+            match self.return_from_preview(session, controls, &opened, &applied, images) {
+                Ok(images) => images,
+                Err(reason) => return reason,
+            }
+        } else {
+            images
+        };
+        // Servicing the allocator can change capacity. Refresh startup
+        // evidence after the last service turn.
+        let (route, events) = match self
+            .facts
+            .replacement(&applied, &opened, session.capacity())
+        {
             Ok(result) => result,
             Err(error) => {
                 fail(session, ErrorType::Hardware, error.reason);
@@ -305,7 +385,13 @@ impl Recovery {
             );
             return Opening::Failed;
         }
-        if session.restart(&opened, process, &route).is_err() {
+        let restarted = if preview {
+            session.sink_mut().live.prepare_return(&applied);
+            session.restart_after_preview(&opened, process, &route, &images)
+        } else {
+            session.restart(&opened, process, &route)
+        };
+        if restarted.is_err() {
             return Opening::Failed;
         }
         for event in events {

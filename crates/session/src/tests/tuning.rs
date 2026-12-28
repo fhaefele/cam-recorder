@@ -4,7 +4,10 @@ use cam_recorder_events::{
     AcknowledgementPhase, Decision, DrainReason, EventBody, LifecycleState, RejectionReason,
     RequestGate,
 };
+use cam_recorder_model::CameraName;
 use cam_recorder_run_report::Outcome;
+
+use crate::RestartPurpose;
 
 use super::{
     bench::{Command::*, DiskTurn, Done, Story, play, pulses},
@@ -423,7 +426,11 @@ fn recovery_during_lock_requires_another_explicit_lock() {
 
 #[test]
 fn a_contradiction_in_the_final_counts_overrides_a_planned_restart() {
-    for command in [Apply, Lock] {
+    for command in [
+        Replace(RestartPurpose::Apply),
+        Replace(RestartPurpose::Preview(CameraName::Camera1)),
+        Lock,
+    ] {
         let done = play(&Story {
             tuning: vec![(300, Unlock), (350, command), (780, ExpectUnlocked)],
             requests_ms: vec![810],
@@ -468,7 +475,11 @@ fn stop_during_lock_never_rearms_or_starts_a_second_replacement() {
 
 #[test]
 fn missing_final_counts_require_recovery_without_refuting_a_verified_file() {
-    for command in [Apply, Lock] {
+    for command in [
+        Replace(RestartPurpose::Apply),
+        Replace(RestartPurpose::Preview(CameraName::Camera1)),
+        Lock,
+    ] {
         for trouble in [Trouble::ImageInTransit, Trouble::NoFinalPulseCount] {
             let done = play(&Story {
                 tuning: vec![(650, Unlock), (690, command), (1130, ExpectUnlocked)],

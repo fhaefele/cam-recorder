@@ -472,7 +472,10 @@ impl<S: EventSink> Session<S> {
     }
 
     fn control_turn(&mut self, inputs: &Inputs<'_>, control: &mut dyn FnMut(&mut Self)) -> bool {
+        // The controller still sees the preview until the process retires.
+        // Do not let a queued EndRegionEdit compete with automatic recovery.
         if inputs.stop_pending()
+            || (self.disposition() == Disposition::Recovering && self.previewing())
             || self.disposition() == Disposition::Stopping
             || self.core.camera_lost()
         {
@@ -732,10 +735,16 @@ impl<S: EventSink> Session<S> {
         Ok(())
     }
 
+    /// A confirmed temporary acquisition still needs its recording settings
+    /// back, including after camera loss and unsuccessful recovery attempts.
+    pub fn previewing(&self) -> bool {
+        self.core.previewing()
+    }
+
     /// After handing the pool to the announced process, prepare its first
-    /// start. Supply the new revision and configuration event for Apply, or
-    /// neither for Restore. Both need the four startup events. Only a usable
-    /// baseline and [`Admission::started`] make them visible.
+    /// start. Supply a new revision for Apply, temporary settings numbered
+    /// like the current revision for Preview, and neither for Restore.
+    /// Only a usable baseline and [`Admission::started`] publish the events.
     pub fn replace_for_tuning(
         &mut self,
         process: &CameraProcess<'_>,
@@ -788,6 +797,28 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         route: &AcknowledgementRoute,
     ) -> Result<(), PlanError> {
+        self.restart_with_pool(opened, process, route, None)
+    }
+
+    /// After losing a temporary full-sensor acquisition, bind a fresh pool
+    /// for the committed settings. Hand it over only after this succeeds.
+    pub fn restart_after_preview(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+        images: &ImagePool,
+    ) -> Result<(), PlanError> {
+        self.restart_with_pool(opened, process, route, Some(images))
+    }
+
+    fn restart_with_pool(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+        images: Option<&ImagePool>,
+    ) -> Result<(), PlanError> {
         if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
             self.reject_process("This replacement process was not announced");
             return Err(PlanError::NotRecovering);
@@ -796,8 +827,21 @@ impl<S: EventSink> Session<S> {
             return Err(PlanError::NotRecovering);
         }
         let result = check_opened(process, opened).and_then(|actual| {
-            self.core
-                .restart(actual, process.id(), process.open_request(), route, now())
+            if images.is_some_and(|pool| Some(pool.id()) == self.pool || process.pool().is_some()) {
+                return Err(PlanError::OtherSettings);
+            }
+            self.core.restart(
+                actual,
+                process.id(),
+                process.open_request(),
+                route,
+                images,
+                now(),
+            )?;
+            if let Some(pool) = images {
+                self.pool = Some(pool.id());
+            }
+            Ok(())
         });
         if let Err(error) = &result {
             self.fail(Problem {
@@ -1189,6 +1233,26 @@ mod control_tests {
             assert!(effects.any(|effect| matches!(effect, Effect::Cameras(CameraOrder::Stop(_)))));
             assert!(effects.any(|effect| matches!(effect, Effect::Log(event, _) if matches!(event.body, EventBody::TuningReload(_)))));
         });
+    }
+
+    #[test]
+    fn a_preview_fault_takes_precedence_over_a_queued_return_before_stop() {
+        use cam_recorder_camera_protocol::{CameraError, CaptureFault};
+
+        let (core, run, log, _root) = crate::tests::preview_for_control_turn();
+        let mut session = Session::with_core(core, run, LaunchId::default(), None, &log).unwrap();
+        let (_sender, queue) = mpsc::channel();
+        let inputs = Inputs::new(&queue, None);
+        let fault = CaptureFault::Other(CameraError::failed("sensor preview interrupted"));
+        session.core.camera(CameraEvent::Fault(fault), now());
+        assert_eq!(session.disposition(), Disposition::Recovering);
+        assert!(session.previewing());
+        assert!(!session.core.camera_lost());
+        assert!(!session.control_turn(&inputs, &mut |_| panic!("queued EndRegionEdit")));
+        assert_eq!(session.disposition(), Disposition::Recovering);
+        let limit = Duration::from_secs(20);
+        assert!(session.files.close(limit).is_some());
+        assert!(log.close(limit).failure.is_none());
     }
 
     #[test]

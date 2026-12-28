@@ -8,6 +8,7 @@ use cam_recorder_events::{
     AcknowledgementOutput, ErrorType, EventBody, HardwareConfiguration, HostNanos, RejectionReason,
     Startup, TuningLocked, TuningOperationFailed, TuningRestarting, TuningUnlocked,
 };
+use cam_recorder_model::CameraName;
 use cam_recorder_segments::State;
 use change::Change;
 pub(crate) use change::TuningStart;
@@ -17,7 +18,7 @@ use super::{Closed, Core, Disposition, PlanError, since};
 /// The optional tuning controller. Calls run on the session owner and
 /// must not block. No controller is consulted on the per-image path.
 pub trait Admission: Send {
-    /// Confirm Apply or Restore once the new start has a usable baseline.
+    /// Confirm Apply, Preview or Restore once the new start has a usable baseline.
     /// A refusal stops capture without installing or announcing the revision.
     fn started(&mut self, _purpose: RestartPurpose, _number: u32) -> bool {
         false
@@ -39,6 +40,8 @@ pub trait Admission: Send {
 pub enum RestartPurpose {
     Lock,
     Apply,
+    /// Temporary full-sensor acquisition. Only Restore may follow it.
+    Preview(CameraName),
     Restore,
 }
 
@@ -70,6 +73,8 @@ pub(super) struct Controller {
     /// with the new acquisition number, even after several Locks.
     startup: Option<Box<Startup>>,
     hardware: Option<HardwareConfiguration>,
+    /// During preview keep the committed pool size for a possible recovery.
+    recording_pool_bytes: Option<u64>,
     lock: Option<Lock>,
     change: Option<Change>,
 }
@@ -118,6 +123,7 @@ impl Core {
             admission: Box::new(admission),
             startup: None,
             hardware: None,
+            recording_pool_bytes: None,
             lock: None,
             change: None,
         }));
@@ -236,7 +242,11 @@ impl Core {
         let Some(tuning) = &self.tuning else {
             return false;
         };
-        if !self.tuning_drained() || tuning.startup.is_none() || tuning.hardware.is_none() {
+        if !self.tuning_drained()
+            || tuning.startup.is_none()
+            || tuning.hardware.is_none()
+            || self.previewing() != (purpose == RestartPurpose::Restore)
+        {
             return false;
         }
         if purpose == RestartPurpose::Lock {

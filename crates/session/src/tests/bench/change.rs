@@ -1,9 +1,11 @@
-//! The same session, selector, writer and independent log reader across Apply.
+//! The same session, selector, writer and independent log reader across tuning.
 
 use super::*;
 use crate::{Disposition, core::TuningStart};
 use cam_recorder_camera_protocol::driver_buffers;
-use cam_recorder_events::ConfigurationApplied;
+use cam_recorder_events::{ConfigurationApplied, TuningRoiContext};
+
+const PREVIEW: RestartPurpose = RestartPurpose::Preview(CameraName::Camera1);
 
 fn closed() -> Closed {
     Closed {
@@ -13,9 +15,13 @@ fn closed() -> Closed {
 }
 
 fn retired(troubles: Vec<Trouble>) -> (Bench, tempfile::TempDir) {
+    retiring(RestartPurpose::Apply, troubles)
+}
+
+fn retiring(purpose: RestartPurpose, troubles: Vec<Trouble>) -> (Bench, tempfile::TempDir) {
     let (mut bench, root) = captured(
         &Story {
-            tuning: vec![(300, Command::Unlock), (350, Command::Apply)],
+            tuning: vec![(300, Command::Unlock), (350, Command::Replace(purpose))],
             troubles,
             ..Story::default()
         },
@@ -24,19 +30,31 @@ fn retired(troubles: Vec<Trouble>) -> (Bench, tempfile::TempDir) {
     );
     bench.core.cameras_closed(closed(), HostNanos(bench.now));
     bench.perform(false);
-    assert_eq!(
-        bench.core.disposition,
-        Disposition::Replacing(RestartPurpose::Apply)
-    );
+    assert_eq!(bench.core.disposition, Disposition::Replacing(purpose));
     (bench, root)
 }
 
-fn stage(bench: &mut Bench, apply: bool) {
+fn stage(bench: &mut Bench) {
+    let Disposition::Replacing(purpose) = bench.core.disposition else {
+        panic!("no replacement")
+    };
+    let apply = purpose == RestartPurpose::Apply;
     let story = Story {
         pre: if apply { 7 } else { 3 },
         ..Story::default()
     };
-    let (requested, readback) = settings(&story, bench.run.path().parent().unwrap());
+    let (mut requested, mut readback) = settings(&story, bench.run.path().parent().unwrap());
+    if let RestartPurpose::Preview(camera) = purpose {
+        let mut values = requested.tuned_values();
+        values.cameras.get_mut(&camera).unwrap().readout_region = [0.0, 0.0, 64.0, 32.0];
+        requested = requested.with_tuned_values(&values).unwrap();
+        let wanted = &requested.settings().cameras[&camera];
+        readback
+            .cameras
+            .get_mut(&wanted.hardware_id)
+            .unwrap()
+            .settings = wanted.settings.clone();
+    }
     let applied = requested.applied(&readback).unwrap();
     let request = OpenRequest::from(requested.settings());
     let layout = request.slot_layout(&readback).unwrap();
@@ -48,10 +66,12 @@ fn stage(bench: &mut Bench, apply: bool) {
         .collect::<Vec<_>>();
     let mut next = opened(&names, readback);
     let route = &bench.core.plan.route;
-    let path = if apply {
+    if purpose != RestartPurpose::Restore {
         for (name, shape) in layout.shapes() {
             next.cameras.get_mut(&name).unwrap().driver_buffers = driver_buffers(shape, 200.0);
         }
+    }
+    let path = if apply {
         bench
             .run
             .save_settings(3, applied.effective_toml())
@@ -81,7 +101,14 @@ fn stage(bench: &mut Bench, apply: bool) {
         };
         events.insert(0, EventBody::ConfigurationApplied(change));
     }
-    let revision = apply.then(|| Revision::new(3, requested, applied).unwrap());
+    if let RestartPurpose::Preview(camera) = purpose {
+        events[1] = EventBody::TuningRoiContext(TuningRoiContext {
+            camera_id: next.cameras[&camera].serial.clone(),
+            temporary_configuration: serde_json::from_str(applied.canonical_json()).unwrap(),
+        });
+    }
+    let revision = (purpose != RestartPurpose::Restore)
+        .then(|| Revision::new(if apply { 3 } else { 0 }, requested, applied).unwrap());
     let pool = ImagePool::allocate(layout, 512u32.try_into().unwrap(), 1 << 30).unwrap();
     let route = route.clone();
     bench.core.opening().unwrap();
@@ -121,7 +148,7 @@ fn run(bench: Bench, story: &Story) -> Bench {
     bench.capture(story, &plan, &[], false)
 }
 
-fn record_after_lock(bench: Bench, root: tempfile::TempDir, revision: u64) -> Done {
+fn record_after_lock(bench: Bench, root: tempfile::TempDir, revision: u64, rejected: u64) -> Done {
     let directory = bench.run.path().to_owned();
     let bench = run(
         bench,
@@ -134,7 +161,7 @@ fn record_after_lock(bench: Bench, root: tempfile::TempDir, revision: u64) -> Do
     );
     let done = bench.finish(directory, root);
     assert_eq!(done.outcome.problem, None, "{}", done.log());
-    assert_eq!(done.outcome.summary.rejected, 1);
+    assert_eq!(done.outcome.summary.rejected, rejected);
     assert_eq!(done.outcome.summary.saved_valid, 1);
     let writer = done
         .events
@@ -156,11 +183,172 @@ fn record_after_lock(bench: Bench, root: tempfile::TempDir, revision: u64) -> Do
     done
 }
 
+pub(super) fn preview() -> (Bench, tempfile::TempDir) {
+    let (mut bench, root) = retiring(PREVIEW, vec![]);
+    let committed = bench.core.plan.clone();
+    stage(&mut bench);
+    assert!(!bench.core.previewing());
+    let mut bench = run(
+        bench,
+        &Story {
+            requests_ms: vec![430],
+            tuning: vec![(480, Command::ControlTurn)],
+            ..Story::default()
+        },
+    );
+    assert!(bench.core.previewing());
+    assert_eq!(bench.core.plan.opened, committed.opened);
+    assert_eq!(bench.core.plan.revision.applied, committed.revision.applied);
+    assert!(bench.core.tuning_drained());
+    for purpose in [RestartPurpose::Lock, RestartPurpose::Apply, PREVIEW] {
+        assert!(
+            !bench
+                .core
+                .retire_for_tuning(purpose, "too early".into(), HostNanos(bench.now))
+        );
+    }
+    let names: Vec<_> = bench
+        .events
+        .iter()
+        .filter(|e| e.acquisition_index.get() == 2)
+        .map(|e| e.body.name())
+        .collect();
+    assert!(
+        names.windows(4).any(|events| events
+            == [
+                "front-gpio-startup",
+                "tuning-roi-context",
+                "hardware-configuration",
+                "acknowledgement-startup",
+            ]),
+        "{names:?}"
+    );
+    assert!(names.contains(&"request"));
+    assert!(!names.contains(&"acknowledgement"));
+    assert!(!names.contains(&"startup"));
+    (bench, root)
+}
+
+#[test]
+fn preview_requires_restore_and_a_separate_lock_with_the_recording_crop() {
+    let (mut bench, root) = preview();
+    assert!(bench.core.retire_for_tuning(
+        RestartPurpose::Restore,
+        "return".into(),
+        HostNanos(bench.now)
+    ));
+    bench.perform(true);
+    bench = run(bench, &Story::default());
+    bench.core.cameras_closed(closed(), HostNanos(bench.now));
+    bench.perform(false);
+    assert!(bench.core.previewing());
+    stage(&mut bench);
+    let done = record_after_lock(bench, root, 0, 2);
+    assert!(done.events.iter().all(|e| e.configuration_revision == 0));
+    assert_eq!(done.count("configuration-applied"), 0);
+    assert_eq!(done.accepted[0].acquisition, 4);
+    assert_eq!(done.count("tuning-roi-context"), 1);
+    let (_, frames) = pulses(done.accepted[0].path.as_ref(), &done.accepted[0]);
+    assert!(frames.iter().all(|camera| camera.len() == 9));
+}
+
+#[test]
+fn preview_loss_requires_the_original_identity_and_a_fresh_recording_pool() {
+    let (mut bench, _root) = preview();
+    let now = HostNanos(bench.now);
+    bench.core.camera_failed("lost preview", true, now);
+    bench.core.cameras_closed(closed(), now);
+    assert_eq!(bench.core.disposition, Disposition::Recovering);
+    bench.core.opening().unwrap();
+    let plan = bench.core.plan.clone();
+    let request = OpenRequest::from(plan.revision.settings());
+    let layout = request.slot_layout(&plan.opened.applied).unwrap();
+    let story = Story::default();
+    let slots = u32::try_from(story.capacity * (story.pre + story.post) + 400).unwrap();
+    let pool = ImagePool::allocate(layout, slots.try_into().unwrap(), 1 << 30).unwrap();
+    let restart = |core: &mut Core, opened: &Opened, pool: Option<&ImagePool>| {
+        core.restart(
+            opened,
+            std::process::id(),
+            Some(&request),
+            &plan.route,
+            pool,
+            now,
+        )
+    };
+    let mut other = plan.opened.clone();
+    other
+        .cameras
+        .get_mut(&CameraName::Camera1)
+        .unwrap()
+        .connector += 1;
+    assert!(restart(&mut bench.core, &other, Some(&pool)).is_err());
+    assert!(restart(&mut bench.core, &plan.opened, None).is_err());
+    assert!(restart(&mut bench.core, &plan.opened, Some(&bench.cameras.pool)).is_err());
+    assert!(bench.core.previewing());
+    restart(&mut bench.core, &plan.opened, Some(&pool)).unwrap();
+    assert!(!bench.core.previewing());
+    assert_eq!(bench.core.disposition, Disposition::Recovering);
+}
+
+#[test]
+fn preview_cannot_change_a_window_use_a_different_crop_or_bump_the_revision() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let applied = requested.applied(&readback).unwrap();
+    let current = Revision::new(0, requested, applied.clone()).unwrap();
+    let mut values = applied.tuned_values();
+    let camera = CameraName::Camera1;
+    let check = |values: &cam_recorder_config::TunedValues, number| {
+        let request = applied.with_tuned_values(values).unwrap();
+        let wanted = &request.settings().cameras[&camera];
+        let mut readback = readback.clone();
+        readback.frame_rate_hz = values.frame_rate_hz;
+        readback
+            .cameras
+            .get_mut(&wanted.hardware_id)
+            .unwrap()
+            .settings = wanted.settings.clone();
+        let actual = request.applied(&readback).unwrap();
+        Revision::new(number, request, actual)
+            .unwrap()
+            .check_preview(&current, camera)
+    };
+    values.frame_rate_hz = 20.0;
+    assert!(check(&values, 0).is_err());
+    values.cameras.get_mut(&camera).unwrap().readout_region = [0.0, 0.0, 16.0, 4.0];
+    assert!(check(&values, 0).is_err());
+    values.cameras.get_mut(&camera).unwrap().readout_region = [0.0, 0.0, 64.0, 32.0];
+    check(&values, 0).unwrap();
+    assert!(check(&values, 1).is_err());
+    values.pre_trigger_frames += 1.0;
+    assert!(check(&values, 0).is_err());
+}
+
+#[test]
+fn refused_preview_start_never_publishes_context_or_allows_lock() {
+    let (mut bench, root) = retiring(PREVIEW, vec![Trouble::RefuseSecondStart]);
+    stage(&mut bench);
+    bench = run(bench, &Story::default());
+    bench.core.cameras_closed(closed(), HostNanos(bench.now));
+    bench.perform(false);
+    assert!(!bench.core.previewing());
+    assert_eq!(
+        bench.core.disposition,
+        Disposition::Replacing(RestartPurpose::Restore)
+    );
+    stage(&mut bench);
+    let done = record_after_lock(bench, root, 0, 1);
+    assert_eq!(done.count("tuning-roi-context"), 0);
+    assert!(done.events.iter().any(
+        |e| matches!(&e.body, EventBody::TuningOperationFailed(f) if f.action == "roi-context")
+    ));
+}
+
 #[test]
 fn apply_switches_the_window_and_revision_only_on_a_confirmed_start() {
     let (mut bench, root) = retired(vec![]);
-    stage(&mut bench, true);
-    let done = record_after_lock(bench, root, 3);
+    stage(&mut bench);
+    let done = record_after_lock(bench, root, 3, 1);
     let after = done
         .events
         .iter()
@@ -192,7 +380,7 @@ fn a_refused_open_or_start_restores_only_the_previous_revision() {
     for started in [false, true] {
         let (mut bench, root) = retired(vec![Trouble::RefuseSecondStart; usize::from(started)]);
         if started {
-            stage(&mut bench, true);
+            stage(&mut bench);
             bench = run(bench, &Story::default());
             assert!(!bench.core.images_started());
             bench.core.cameras_closed(closed(), HostNanos(bench.now));
@@ -215,8 +403,8 @@ fn a_refused_open_or_start_restores_only_the_previous_revision() {
             bench.core.disposition,
             Disposition::Replacing(RestartPurpose::Restore)
         );
-        stage(&mut bench, false);
-        let done = record_after_lock(bench, root, 0);
+        stage(&mut bench);
+        let done = record_after_lock(bench, root, 0, 1);
         assert_eq!(done.count("configuration-applied"), 0);
         assert_eq!(done.count("tuning-operation-failed"), 1);
         assert_eq!(done.accepted[0].acquisition, if started { 4 } else { 3 });
@@ -227,7 +415,7 @@ fn a_refused_open_or_start_restores_only_the_previous_revision() {
 fn the_controller_can_refuse_a_confirmed_camera_start_without_installing_it() {
     let (mut bench, root) = retired(vec![]);
     bench.refuse.store(true, Ordering::Relaxed);
-    stage(&mut bench, true);
+    stage(&mut bench);
     let directory = bench.run.path().to_owned();
     let done = run(bench, &Story::default()).finish(directory, root);
     assert!(done.outcome.problem.is_some());
@@ -245,7 +433,7 @@ fn the_controller_can_refuse_a_confirmed_camera_start_without_installing_it() {
 #[test]
 fn a_stop_flag_during_apply_waits_for_the_queued_stop_reason() {
     let (mut bench, root) = retired(vec![]);
-    stage(&mut bench, true);
+    stage(&mut bench);
     bench.core.cancel_pending_start();
     bench.perform(true);
     let story = Story::default();
@@ -271,7 +459,7 @@ fn a_stop_before_the_first_counter_discards_the_unconfirmed_restart() {
         ..Story::default()
     };
     let (mut bench, root) = retired(story.troubles.clone());
-    stage(&mut bench, true);
+    stage(&mut bench);
     let directory = bench.run.path().to_owned();
     let applied = run(bench, &story).finish(directory, root);
     let locked = play(&Story {
