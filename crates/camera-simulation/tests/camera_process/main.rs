@@ -80,6 +80,47 @@ fn close(mut recorder: Recorder) {
 }
 
 #[test]
+fn real_time_foreign_pulses_prevent_starting_the_generator() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: vec![Incident::ForeignPulses],
+        ..bench.script()
+    });
+    let before = MonotonicNanos::now().0;
+    let pool = recorder.default_capture(&request(2));
+    let mut received = false;
+    let error = loop {
+        match recorder.next() {
+            FromCameras::Group(_, group) => {
+                let (group, images) = accept(&pool, group);
+                let first = facts(&group.frames[&Camera1]);
+                // At 200 Hz each pulse takes 5 ms, then at least 300 µs for exposure.
+                assert!(first.transferred_ns >= before + first.number * 5_000_000 + 300_000);
+                assert!(first.transferred_ns <= first.received.0);
+                if !received {
+                    assert_images(&images, &[(Camera1, 1), (Camera2, 1)].into());
+                    received = true;
+                }
+                drop(images);
+                recorder.grant(&pool);
+            }
+            FromCameras::Started(_, Err(error)) => break error,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(received);
+    assert_eq!(
+        error.to_string(),
+        "images or pulses arrive although the generator is stopped"
+    );
+    close(recorder);
+    let board = bench.board();
+    assert_eq!(board.calls(Step::StartTriggers), 0);
+    assert!(board.is_safe() && board.closed);
+}
+
+#[test]
 fn two_captures_deliver_every_image_and_count_every_pulse() {
     let bench = Bench::new();
     let mut recorder = Recorder::start(bench.script());

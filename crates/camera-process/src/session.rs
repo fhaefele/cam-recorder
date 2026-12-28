@@ -97,7 +97,7 @@ pub struct Shared {
 impl Shared {
     /// Stop or Close can arrive while a restart waits, or during a driver
     /// call. Never hold the contact lock across a call to the cameras.
-    fn check_start(&self) -> Result<(), CameraError> {
+    pub(super) fn check_start(&self) -> Result<(), CameraError> {
         if self.alarm.raised().is_some() {
             return Err(not_now("the camera process is ending"));
         }

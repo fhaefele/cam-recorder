@@ -273,6 +273,37 @@ fn a_slow_camera_connection_warns_even_when_the_rate_fits() {
 }
 
 #[test]
+fn a_low_reported_rate_suggests_checking_for_a_camera_limit() {
+    let settings = session();
+    let mut found = inventory();
+    let name = "camera1.data_rate_hz";
+    let state = found.cameras[0].state.as_mut().unwrap();
+    let limits = state.limits.as_mut().unwrap();
+    limits.sensor_hz = 100.0;
+    limits.link_hz = 100.0;
+    let rate = comparison(&settings, &found, name);
+    assert!(!rate.passed && !rate.estimated, "{rate:?}");
+    assert_eq!(rate.actual["maximum"], 99.5);
+    let note = rate.note.unwrap();
+    for part in [
+        "reports at most 100.00 Hz",
+        "AcquisitionFrameRateEnable",
+        "run `check` again",
+    ] {
+        assert!(note.contains(part), "{note}");
+    }
+
+    // An unusable reading is a different failure.
+    let state = found.cameras[0].state.as_mut().unwrap();
+    state.limits.as_mut().unwrap().sensor_hz = 0.0;
+    let rate = comparison(&settings, &found, name);
+    assert!(!rate.passed, "{rate:?}");
+    let note = rate.note.unwrap();
+    assert!(note.contains("unusable"), "{note}");
+    assert!(!note.contains("AcquisitionFrameRateEnable"), "{note}");
+}
+
+#[test]
 fn the_highest_rate_shown_is_never_below_a_rate_that_passed() {
     let mut settings = session();
     let found = inventory();

@@ -4,7 +4,7 @@ use super::{
     AcknowledgementOutput, ErrorType, FrameIdSource, FrameSource, FrameStatus, PerCamera,
     SegmentRef, StopReason,
 };
-use crate::{DeviceNanos, Diagnostic, Event, clock::seconds, json::Fields};
+use crate::{DeviceNanos, Diagnostic, Event, HostNanos, clock::seconds, json::Fields};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, Error},
@@ -49,6 +49,10 @@ impl TransportCounters {
 /// A reading of the transport counters, at most once per second.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegrityCounters {
+    /// Host time just before reading the first camera. The event itself can
+    /// arrive later, after more images. Older logs have only the event time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at_ns: Option<HostNanos>,
     pub error: Option<String>,
     /// The keys of the counters without a value.
     pub unavailable: PerCamera<Vec<String>>,

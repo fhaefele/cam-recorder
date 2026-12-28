@@ -3,9 +3,9 @@
 use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
-    BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US, Fact, FoundCamera,
-    Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
-    check_camera_model, driver_buffers,
+    BLACK_LEVEL_STEP, BOARD_MODELS, BoardConnection, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US,
+    Fact, FoundCamera, Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz,
+    check_camera_link, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
@@ -129,11 +129,7 @@ fn board_rate(
     };
     let Some(connection) = &found.connection else {
         return Comparison {
-            note: Some(
-                "the PCIe connection of the frame grabber is unknown. Check the slot speed and \
-                 lane count before recording to make sure it can carry all images"
-                    .into(),
-            ),
+            note: Some(BoardConnection::UNKNOWN_WARNING.into()),
             ..Comparison::new(name, rate_hz, (), true)
         };
     };
@@ -337,6 +333,13 @@ impl OneCamera<'_> {
                 let reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
                 match limits.check(self.name, rate_hz) {
                     Ok(()) => reported,
+                    // `record` disables the camera's rate limit only after this check passes.
+                    Err(error) if limits.check_readings(self.name).is_ok() => {
+                        reported.refused(format!(
+                            "{error}. If another program left the camera's frame rate limit on, \
+                             disable AcquisitionFrameRateEnable and run `check` again"
+                        ))
+                    }
                     Err(error) => reported.refused(error),
                 }
             }

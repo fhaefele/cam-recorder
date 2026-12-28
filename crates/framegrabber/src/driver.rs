@@ -12,8 +12,9 @@ use basler_framegrabber::{
 };
 use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, CameraFacts, CameraLimits, Discovery, Fact, OpenRefusal, OpenRequest, Opened,
-    ReleaseReport, RequestedCamera, board_serial, check_camera_model, driver_buffers,
+    BoardConnection, CameraError, CameraFacts, CameraLimits, Discovery, Fact, OpenRefusal,
+    OpenRequest, Opened, ReleaseReport, RequestedCamera, board_serial, check_camera_model,
+    driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
@@ -248,9 +249,9 @@ impl<I: Installation> Driver<I> {
                 opened.warnings.extend(connection.warning());
             }
             Err(error) => {
-                let text = "the PCIe connection of the frame grabber is unknown, so nothing \
-                            has checked whether it can carry all images";
-                opened.warnings.push(format!("{text}: {error}"));
+                opened
+                    .warnings
+                    .push(format!("{} ({error})", BoardConnection::UNKNOWN_WARNING));
             }
         }
         Ok(())

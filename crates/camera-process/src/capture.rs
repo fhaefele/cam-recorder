@@ -121,6 +121,9 @@ struct Context<C: Cameras> {
     /// How many calls that wait for an image have returned. What they brought is counted
     /// already then.
     calls: AtomicU64,
+    /// Once per start, leave the queues alone for the final look before pulses.
+    pause_reader: AtomicBool,
+    reader_paused: AtomicBool,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
     frame_rate_hz: f64,
@@ -238,6 +241,8 @@ impl<C: Cameras> Capture<C> {
             ending: AtomicBool::new(false),
             has_first_images: AtomicBool::new(false),
             calls: AtomicU64::new(0),
+            pause_reader: AtomicBool::new(false),
+            reader_paused: AtomicBool::new(false),
             pulses_since: Mutex::new(None),
             frame_rate_hz,
             count_before: OnceLock::new(),
@@ -337,7 +342,9 @@ impl<C: Cameras> Capture<C> {
     }
 
     fn read_counts(&self) -> Counts {
-        self.context.read_counts(false, || self.has_call_returned())
+        self.context.read_counts(false, || {
+            self.call_returned_by(Instant::now() + self.context.quiet)
+        })
     }
 
     /// Only an image call that returned late and empty permits a fresh start. The
@@ -348,8 +355,7 @@ impl<C: Cameras> Capture<C> {
         let unexpected =
             || CameraError::failed("images or pulses arrive although the generator is stopped");
         if boundaries.settled() {
-            // An image may have come while the pulses were counted.
-            if self.has_image(limit)? {
+            if self.has_activity(&boundaries.later, limit)? {
                 return Err(unexpected());
             }
             return Ok(boundaries);
@@ -376,9 +382,7 @@ impl<C: Cameras> Capture<C> {
             .turn_off(Output::Pulses)
             .map_err(|failure| failure.error)?;
         self.end_delivery();
-        if self.has_image(Duration::ZERO)?
-            || earlier.pulse_count != Ok(self.context.cameras.pulse_count()?)
-        {
+        if self.has_activity(earlier, Duration::ZERO)? {
             return Err(unexpected());
         }
         for &camera in &self.context.names {
@@ -389,16 +393,16 @@ impl<C: Cameras> Capture<C> {
         Err(CameraError::UnsettledBaseline)
     }
 
-    /// Whether an image has come. The boundaries read the pulses last, which can take long, and
-    /// do not have an image that comes meanwhile.
+    /// Whether an image or pulse has come since the quiet readings.
     ///
     /// A call that has not returned yet may have one. That proves nothing on a busy computer,
     /// so this asks again until it is known, and fails only after `limit`.
-    fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
+    fn has_activity(&self, before: &BoundaryReading, limit: Duration) -> Result<bool, CameraError> {
         let give_up = Instant::now() + limit;
+        let returned = || self.call_returned_by(give_up.min(Instant::now() + self.context.quiet));
         loop {
             self.check()?;
-            let images = self.context.read_images(false, || self.has_call_returned());
+            let images = self.context.read_images(false, returned);
             let mut has_come = false;
             // The late call can be for one camera while the image is from another. It can have
             // come after the driver was asked, so this asks once more.
@@ -407,15 +411,73 @@ impl<C: Cameras> Capture<C> {
             for waiting in images.waiting.into_values().chain(now) {
                 has_come |= waiting? > 0;
             }
-            // While the driver answers for one camera, an image of another can come and be taken.
-            // So the numbers from before the last question do not count.
-            let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
-            has_come |= self.context.sent().images.values().any(is_taken);
-            if has_come || images.has_all {
-                return Ok(has_come);
+            if has_come || self.context.has_taken_image() {
+                return Ok(true);
+            }
+            if self.delivery.is_none() {
+                // Already joined after an unsettled baseline.
+                return Ok(before.pulse_count != Ok(self.context.cameras.pulse_count()?));
+            }
+            if images.has_all {
+                break;
             }
             if self.context.ending() || Instant::now() >= give_up {
                 return Err(CameraError::failed(IMAGES_UNKNOWN));
+            }
+        }
+
+        // A new call could have taken an image during the second round.
+        // Another camera's queue can fill while that call returns. Check both
+        // with the reader paused between calls, then let it run before the
+        // generator starts (the call that starts it can itself be slow).
+        self.context.pause_reader.store(true, SeqCst);
+        let result = self.check_paused_reader(before, give_up);
+        self.context.pause_reader.store(false, SeqCst);
+        result
+    }
+
+    fn check_paused_reader(
+        &self,
+        before: &BoundaryReading,
+        give_up: Instant,
+    ) -> Result<bool, CameraError> {
+        let check_time = || {
+            self.context.shared.check_start()?;
+            if Instant::now() >= give_up {
+                return Err(CameraError::failed(IMAGES_UNKNOWN));
+            }
+            Ok(())
+        };
+        while !self.context.reader_paused.load(SeqCst) && !self.has_delivered() {
+            if self.context.has_taken_image() {
+                return Ok(true);
+            }
+            check_time()?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        // An empty queue does not rule out a reader that failed and exited.
+        self.check()?;
+        if self.context.has_taken_image() {
+            return Ok(true);
+        }
+        // A pulse may still have an image in flight. Count it before reading
+        // the queues, which can fill during that call. Repeat both checks if
+        // the whole survey took longer than a normal polling interval.
+        loop {
+            check_time()?;
+            let began = Instant::now();
+            if before.pulse_count != Ok(self.context.cameras.pulse_count()?) {
+                return Ok(true);
+            }
+            for &camera in &self.context.names {
+                check_time()?;
+                if self.context.cameras.waiting_images(camera)? > 0 {
+                    return Ok(true);
+                }
+            }
+            check_time()?;
+            if began.elapsed() <= CHECK_INTERVAL {
+                return Ok(false);
             }
         }
     }
@@ -423,9 +485,9 @@ impl<C: Cameras> Capture<C> {
     /// Waits until the call that was looking for an image has returned, but not for long.
     ///
     /// Until then it can have an image that is neither in the driver nor in a count.
-    fn has_call_returned(&self) -> bool {
+    fn call_returned_by(&self, deadline: Instant) -> bool {
         let calls = self.context.calls.load(SeqCst);
-        wait_until(Instant::now() + self.context.quiet, || {
+        wait_until(deadline, || {
             self.context.calls.load(SeqCst) != calls || self.has_delivered()
         })
     }
@@ -604,6 +666,13 @@ impl<C: Cameras> Drop for Capture<C> {
 }
 
 impl<C: Cameras> Context<C> {
+    fn has_taken_image(&self) -> bool {
+        self.sent()
+            .images
+            .values()
+            .any(|image| image.reported > 0 || image.in_hand > 0)
+    }
+
     fn ending(&self) -> bool {
         self.ending.load(SeqCst) || self.shared.alarm.raised().is_some()
     }
@@ -756,7 +825,7 @@ impl<C: Cameras> Context<C> {
     fn report(&self, fault: CaptureFault) -> bool {
         let mut phase = self.phase();
         if matches!(*phase, Phase::Starting) {
-            *phase = Phase::Failed(fault.error().clone());
+            *phase = Phase::Failed(start_error(&fault));
             return false;
         }
         // The last counts have an image of the fault only if the fault is not sent, so
@@ -877,6 +946,13 @@ impl<C: Cameras> Context<C> {
         for &camera in &self.names {
             let asked = MonotonicNanos::now();
             let image = loop {
+                if self.pause_reader.load(SeqCst) {
+                    self.reader_paused.store(true, SeqCst);
+                    while self.pause_reader.load(SeqCst) && !self.ending() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    self.reader_paused.store(false, SeqCst);
+                }
                 if self.ending() {
                     group.has_ended = true;
                     return Ok(group);
@@ -1101,6 +1177,23 @@ impl Failures {
         }
         self.other.map_or(Ok(()), |error| Err(boxed(error)))
     }
+}
+
+/// A refused Start has only one error and no separate fault message.
+/// Keep single errors and errors with a special meaning unchanged.
+fn start_error(fault: &CaptureFault) -> CameraError {
+    if !matches!(fault.error(), CameraError::Failed(_)) || fault.images().nth(1).is_none() {
+        return fault.error().clone();
+    }
+    let images = fault.images().map(|(camera, image)| {
+        let number = image
+            .number
+            .map_or_else(|| "number unknown".to_owned(), |n| n.to_string());
+        // Leave room for all four cameras and a possible failure to stop pulses.
+        let reason = image.error.to_string();
+        format!("{camera} image {number} ({reason:.80})")
+    });
+    CameraError::failed(images.collect::<Vec<_>>().join(", "))
 }
 
 fn boxed(error: CameraError) -> Box<CaptureFault> {

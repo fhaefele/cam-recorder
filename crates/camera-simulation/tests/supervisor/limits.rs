@@ -6,13 +6,15 @@ use std::{
 };
 
 use cam_recorder_camera_process::READING_LIMIT;
-use cam_recorder_camera_protocol::{Frame, StartCapture, StopCapture};
+use cam_recorder_camera_protocol::{CameraError, ExitReason, Frame, StartCapture, StopCapture};
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Script, Step};
-use cam_recorder_camera_supervisor::{CameraProcess, Event, Failure, Limits, Operation, Outputs};
+use cam_recorder_camera_supervisor::{
+    CameraProcess, End, Event, Exit, Failure, Limits, Operation, Outputs, Supervisor,
+};
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 
 use crate::{
-    session::{capture, group, long_limits, next, simulated, started},
+    session::{capture, group, long_limits, next, short_limits, simulated, started},
     support::{Bench, PATIENCE, START, STOP, request},
 };
 
@@ -462,17 +464,33 @@ fn cameras_that_are_slow_to_give_their_errors_do_not_end_the_process() {
     let mut supervisor = bench.supervisor(simulated(script), limits);
     let mut process = supervisor.start().unwrap();
     capture(&mut process, &request(1), 6, START).unwrap();
-    group(&mut process).unwrap();
     let limit = Duration::from_millis(300);
-    process.stop_capture(StopCapture { limit }).unwrap();
+    stop_before_late_link_read(&mut process, StopCapture { limit });
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+    assert_eq!(end.exit, Exit::Reason(ExitReason::Finished));
+    assert_eq!(end.release.unwrap().released, Ok(()));
+    let board = bench.board();
+    assert!(board.is_safe() && board.closed);
+}
+
+/// A slow diagnostic must not cost the final counts, even if the process
+/// cannot be closed afterwards.
+fn stop_before_late_link_read(process: &mut CameraProcess<'_>, stop: StopCapture) {
+    group(process).unwrap();
+    let mut groups = 1;
+    process.stop_capture(stop).unwrap();
     let end = loop {
-        match next(&mut process).unwrap() {
+        match next(process).unwrap() {
             Event::Stopped(end) => break end.unwrap(),
-            Event::Group(_) | Event::Started(Ok(_)) => {}
+            Event::Group(_) => groups += 1,
+            Event::Started(Ok(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
     };
-    assert!(end.boundaries.settled());
+    assert!(end.triggers_stopped.is_ok() && end.acquisition_stopped.is_ok());
+    assert!(end.has_last_counters && end.boundaries.settled());
+    assert_eq!(end.boundaries.later.cameras[&Camera1].received, groups);
     let errors = loop {
         match process.next(Instant::now() + PATIENCE).unwrap() {
             Some(Event::LinkErrors(errors)) => break errors,
@@ -480,6 +498,71 @@ fn cameras_that_are_slow_to_give_their_errors_do_not_end_the_process() {
             other => panic!("unexpected {other:?}"),
         }
     };
-    assert!(errors[&Camera1].is_err());
-    assert_ends_well(process);
+    let timeout = CameraError::Failed("the camera did not give its counters in time".into());
+    assert_eq!(errors[&Camera1], Err(timeout));
+}
+
+const LINK_READ: Step = Step::ReadLinkErrors { camera: Camera1 };
+
+fn slow_link_read(bench: &Bench, after: u32) -> Supervisor {
+    let script = Script {
+        faults: vec![PlannedFault::new(LINK_READ, Fault::Slow(PATIENCE)).after(after)],
+        ..bench.script()
+    };
+    bench.supervisor(simulated(script), short_limits())
+}
+
+fn check_timeout(bench: &Bench, supervisor: &mut Supervisor, end: End, operation: Operation) {
+    assert_eq!(end.failure, Some(Failure::TimedOut(operation)));
+    assert_eq!(end.exit, Exit::Signal(9));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    assert_eq!(end.release, None);
+    let cleanup = supervisor.settle().unwrap();
+    assert_eq!(cleanup.launch.as_ref(), Some(&end.launch));
+    assert!(cleanup.is_complete(), "{cleanup:?}");
+    assert!(bench.board().is_safe());
+}
+
+#[test]
+fn the_first_link_read_can_exhaust_the_start_limit_before_any_pulse() {
+    let bench = Bench::new();
+    let mut supervisor = slow_link_read(&bench, 0);
+    let mut process = supervisor.start().unwrap();
+    capture(&mut process, &request(1), 6, START).unwrap();
+    assert_eq!(
+        next(&mut process).unwrap_err(),
+        Failure::TimedOut(Operation::Start)
+    );
+    let end = process.finish();
+    check_timeout(&bench, &mut supervisor, end, Operation::Start);
+    let board = bench.board();
+    assert_eq!(board.calls(LINK_READ), 1);
+    assert!(!board.has_begun(Step::StartTriggers));
+}
+
+/// The link report has a limit, but the camera call itself cannot be
+/// interrupted. Neither a new acquisition nor release can overtake it.
+#[test]
+fn a_link_read_after_stop_can_exhaust_the_close_or_restart_limit() {
+    for operation in [Operation::Close, Operation::Start] {
+        let bench = Bench::new();
+        let mut supervisor = slow_link_read(&bench, 1);
+        let mut process = supervisor.start().unwrap();
+        capture(&mut process, &request(1), 6, START).unwrap();
+        stop_before_late_link_read(&mut process, STOP);
+        if operation == Operation::Start {
+            process.start_capture(START).unwrap();
+            assert_eq!(
+                next(&mut process).unwrap_err(),
+                Failure::TimedOut(operation)
+            );
+        }
+        let end = process.finish();
+        check_timeout(&bench, &mut supervisor, end, operation);
+        let board = bench.board();
+        assert_eq!(board.calls(LINK_READ), 2);
+        assert!(!board.has_begun(Step::Close));
+        assert_eq!(board.calls(Step::StartAcquisition), 1);
+        assert_eq!(board.calls(Step::StartTriggers), 1);
+    }
 }

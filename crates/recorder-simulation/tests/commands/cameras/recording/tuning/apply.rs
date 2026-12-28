@@ -141,7 +141,7 @@ fn record_and_verify(rig: &Rig, screen: &mut File, mut recorder: Recorder, origi
     if let Some(path) = listed {
         assert_eq!(path, one(&log, "writer-complete")["path"]);
     }
-    check_applied_recording(&rig, &log, 2, "complete");
+    check_applied_recording(rig, &log, 2, "complete");
 }
 
 #[test]
