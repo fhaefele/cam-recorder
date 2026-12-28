@@ -62,6 +62,25 @@ impl Expectations {
         waiting.any(|expected| expected.operation == operation)
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// The final return and close are sent together after a clean stop.
+    /// Both must finish within the original close budget.
+    pub fn expect_return_and_close(&mut self, limit: Duration, now: Instant) {
+        debug_assert!(self.is_idle());
+        for operation in [Operation::Close, Operation::ReturnPool] {
+            self.waiting.push(Expectation {
+                operation,
+                limit,
+                requested: now,
+                begun: Some(now),
+                noticed: None,
+            });
+        }
+    }
+
     /// Call this before the request is sent.
     pub fn expect(&mut self, operation: Operation, limit: Duration, now: Instant) {
         self.waiting.push(Expectation {

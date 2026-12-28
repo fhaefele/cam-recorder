@@ -381,7 +381,15 @@ impl<S: EventSink> Session<S> {
             self.core.camera_failed(&reason, false, now());
         }
         self.sink.retiring(self.core.disposition);
-        let mut end = process.finish();
+        let mut end = if self.disposition() == Disposition::Stopping
+            && self.core.is_drained()
+            && !self.core.camera_lost()
+        {
+            process.finish_retiring_pool()
+        } else {
+            // Writers and replacement processes still need the original slots.
+            process.finish()
+        };
         if let Some(failure) = &end.failure
             && !self.core.camera_lost()
         {
