@@ -57,17 +57,29 @@ jobs:
           # Keep the original target and job key for both jobs.
           shared-key: ${{ matrix.target }}-archive
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Exercise both paths through the writer's native build. Use the same
+      # tree and target for both versions so the second build can reuse the first.
+      - name: Try checkout and target paths with spaces
+        if: runner.os == 'Linux'
+        run: |
+          git worktree add --quiet --detach "../archive source" HEAD
+          echo "CARGO_TARGET_DIR=$PWD/target/archive build" >> "$GITHUB_ENV"
       # Beside the checkout, because the cache restores old files in target/.
       - name: Build the archive
         run: |
+          if [[ $RUNNER_OS == Linux ]]; then cd "../archive source"; fi
           read -ra programs <<< "$PROGRAMS"
           scripts/build-archive.sh "$TARGET" ../archive/new "${programs[@]}"
-      - name: Start the viewer from the archive
+      - name: Start the programs from the archive
         run: |
           mkdir ../archive/unpacked
           tar -xzf ../archive/new/*.tar.gz -C ../archive/unpacked
           cd ../archive/unpacked/*/
           ./cam-recorder-viewer --version
+          if [[ $RUNNER_OS == Linux ]]; then
+            ./cam-recorder --version
+            ./cam-recorder record --help
+          fi
       # The container has nothing but busybox, so the programs must bring
       # everything themselves. An empty commit makes it another version, which only
       # this computer has.
@@ -75,6 +87,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           read -ra programs <<< "$PROGRAMS"
+          cd "../archive source"
           git -c user.name=CI -c user.email=ci@example.invalid \
             commit --quiet --allow-empty --message "Another version"
           scripts/build-archive.sh "$TARGET" ../archive/old "${programs[@]}"
