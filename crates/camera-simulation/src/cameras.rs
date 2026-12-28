@@ -47,6 +47,21 @@ const LOST_AFTER_STOP: Duration = Duration::from_millis(5);
 
 const POLL_INTERVAL: Duration = Duration::from_micros(250);
 
+/// Use only past local observations. Real transfer timestamps may be on
+/// a different clock. Bound the extra polling even when an image is missing.
+fn cadence_sleep(elapsed: Duration, period: Duration) -> Duration {
+    let early = Duration::from_micros(350);
+    let late = Duration::from_micros(200);
+    let short = Duration::from_micros(10);
+    if elapsed > period.saturating_add(late) {
+        return POLL_INTERVAL;
+    }
+    period
+        .saturating_sub(elapsed)
+        .saturating_sub(early)
+        .clamp(short, POLL_INTERVAL)
+}
+
 /// Sensor readout time of an image with this many rows.
 pub fn readout_us(height: u64) -> f64 {
     height as f64 * 4680.0 / 2048.0
@@ -479,6 +494,7 @@ struct Stream {
     stray_at: Option<u64>,
     waiting: VecDeque<Arrived>,
     empty_polls: u64,
+    last_receipt: Option<Instant>,
     held: usize,
     /// Those that no held image occupies, so an image waits in some of them.
     free_buffers: Vec<Vec<u8>>,
@@ -586,8 +602,11 @@ impl SimulatedCameras {
                 streams: streams.collect(),
                 ..State::default()
             }),
-            timings: matches!(hardware.script.pace, Pace::Measured | Pace::Measured150)
-                .then(|| Mutex::new(Timings::new(cameras.len()))),
+            timings: matches!(
+                hardware.script.pace,
+                Pace::Measured | Pace::Measured150 | Pace::MeasuredCadence
+            )
+            .then(|| Mutex::new(Timings::new(cameras.len()))),
             cameras,
             hardware,
         }
@@ -901,6 +920,7 @@ impl Cameras for SimulatedCameras {
             }
             let mut arrived = None;
             let mut requested = false;
+            let mut last_receipt = None;
             if let Some(stream) = state.streams.get_mut(&camera)
                 && let Some(image) = stream.waiting.pop_front()
             {
@@ -914,6 +934,9 @@ impl Cameras for SimulatedCameras {
                             std::mem::take(&mut stream.empty_polls),
                         );
                 }
+                if self.hardware.script.pace == Pace::MeasuredCadence {
+                    stream.last_receipt = Some(Instant::now());
+                }
                 stream.held += 1;
                 let missing_before = image.number - stream.taken - 1;
                 stream.taken = image.number;
@@ -926,11 +949,9 @@ impl Cameras for SimulatedCameras {
                 arrived = Some((image.pulse, facts, stream.free_buffers.pop()));
             } else {
                 if self.timings.is_some() {
-                    state
-                        .streams
-                        .get_mut(&camera)
-                        .expect("known camera")
-                        .empty_polls += 1;
+                    let stream = state.streams.get_mut(&camera).expect("known camera");
+                    stream.empty_polls += 1;
+                    last_receipt = stream.last_receipt;
                 }
                 requested = self.request_pulse(&mut state);
             }
@@ -967,10 +988,13 @@ impl Cameras for SimulatedCameras {
                 return Ok(None);
             }
             if !requested {
-                let interval = if self.hardware.script.pace == Pace::Measured150 {
-                    Duration::from_micros(150)
-                } else {
-                    POLL_INTERVAL
+                let interval = match (self.hardware.script.pace, last_receipt) {
+                    (Pace::Measured150, _) => Duration::from_micros(150),
+                    (Pace::MeasuredCadence, Some(previous)) => cadence_sleep(
+                        now.duration_since(previous),
+                        Duration::from_nanos(self.period_ns as u64),
+                    ),
+                    _ => POLL_INTERVAL,
                 };
                 thread::sleep(interval.min(deadline - now));
             }
@@ -1155,5 +1179,22 @@ impl Drop for SimulatedImage<'_> {
             stream.held -= 1;
             stream.free_buffers.push(std::mem::take(&mut self.pixels));
         }
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+
+    #[test]
+    fn cadence_sleep_is_short_only_near_the_expected_image() {
+        let sleep = |us| cadence_sleep(Duration::from_micros(us), Duration::from_millis(5));
+        assert_eq!(sleep(0), POLL_INTERVAL);
+        assert_eq!(sleep(4500), Duration::from_micros(150));
+        for us in [4650, 5000, 5200] {
+            assert_eq!(sleep(us), Duration::from_micros(10));
+        }
+        assert_eq!(sleep(5201), POLL_INTERVAL);
+        assert_eq!(sleep(u64::MAX), POLL_INTERVAL);
     }
 }

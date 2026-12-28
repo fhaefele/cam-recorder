@@ -52,6 +52,8 @@ pub enum Pace {
     Measured,
     /// Same measurement with a shorter sleep in the simulator's empty poll loop.
     Measured150,
+    /// Poll more often only near the next expected image.
+    MeasuredCadence,
 }
 
 impl Pace {
@@ -256,7 +258,7 @@ wire_struct!(Script {
     board_is_shared,
     later_opens,
 });
-wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime, 3 => Measured, 4 => Measured150 });
+wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime, 3 => Measured, 4 => Measured150, 5 => MeasuredCadence });
 wire_struct!(DifferentSetting {
     camera,
     setting,

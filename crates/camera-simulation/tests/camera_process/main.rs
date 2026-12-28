@@ -81,7 +81,12 @@ fn close(mut recorder: Recorder) {
 
 #[test]
 fn copy_timings_match_the_received_groups_and_wait_for_close() {
-    for pace in [Pace::RealTime, Pace::Measured, Pace::Measured150] {
+    for pace in [
+        Pace::RealTime,
+        Pace::Measured,
+        Pace::Measured150,
+        Pace::MeasuredCadence,
+    ] {
         let bench = Bench::new();
         let script = Script {
             pace,

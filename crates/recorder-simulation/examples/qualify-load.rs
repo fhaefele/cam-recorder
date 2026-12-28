@@ -17,6 +17,7 @@
 //! proves a missing grant. Finish covers revoking write access and building
 //! the grant reply. Finished minus transfer ends before IPC to the recorder.
 //! --poll-150 uses 150 us sleeps on empty simulated polls, instead of 250 us.
+//! --cadence shortens empty polls near the next estimated receipt.
 //! `--preview` only enables the service. Images use a compressible pattern
 //! and there is no physical DMA.
 
@@ -33,7 +34,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "qualify-load NEW_DIRECTORY 2|4 20|600 [--preview] [--poll-150]";
+const USAGE: &str = "qualify-load NEW_DIRECTORY 2|4 20|600 [--preview] [--poll-150|--cadence]";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -42,6 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let (extra, pace) = match extra {
         [rest @ .., flag] if flag == "--poll-150" => (rest, Pace::Measured150),
+        [rest @ .., flag] if flag == "--cadence" => (rest, Pace::MeasuredCadence),
         _ => (extra, Pace::Measured),
     };
     let preview = match extra {
