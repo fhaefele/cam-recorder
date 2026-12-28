@@ -21,8 +21,20 @@ pub struct Contact {
     unread_since: Instant,
     /// Requests without an answer, at most one of each kind.
     open: Vec<Request>,
+    startup: Startup,
     /// Whether a request to lower the acknowledgement can have an effect.
     may_lower: bool,
+}
+
+/// A survey has to be the first request. No work on the board is allowed
+/// between the survey and the recorder's decision.
+#[derive(Debug)]
+enum Startup {
+    Initial,
+    WaitingForSurvey,
+    Surveyed,
+    Refused,
+    Ordinary,
 }
 
 /// A kind of request that another thread answers.
@@ -39,6 +51,8 @@ enum Request {
 impl Request {
     const fn of(message: &ToCameras) -> Option<Self> {
         match message {
+            // The startup state tracks the only possible survey.
+            ToCameras::Survey(_) => None,
             ToCameras::Open(_) => Some(Self::Open),
             ToCameras::Start(..) => Some(Self::Start),
             ToCameras::Stop(_) => Some(Self::Stop),
@@ -75,6 +89,7 @@ impl Contact {
             read: 0,
             unread_since: now,
             open: Vec::new(),
+            startup: Startup::Initial,
             may_lower: false,
         }
     }
@@ -94,6 +109,13 @@ impl Contact {
             self.unread_since = now;
         }
         self.sent += 1;
+        if let FromCameras::Surveyed(result) = message {
+            self.startup = if result.is_ok() {
+                Startup::Surveyed
+            } else {
+                Startup::Refused
+            };
+        }
         let answered = Request::answered_by(message);
         self.open.retain(|&request| Some(request) != answered);
     }
@@ -102,6 +124,16 @@ impl Contact {
     /// is wrong with it.
     pub fn received(&mut self, message: &ToCameras, now: Instant) -> Result<bool, &'static str> {
         self.heard = now;
+        match (&self.startup, message) {
+            (_, ToCameras::Alive { .. } | ToCameras::Close) => {}
+            (Startup::Initial, ToCameras::Survey(_)) => self.startup = Startup::WaitingForSurvey,
+            (_, ToCameras::Survey(_)) => return Err("a survey must be the first request"),
+            (Startup::Initial, _) | (Startup::Surveyed, ToCameras::Open(_)) => {
+                self.startup = Startup::Ordinary;
+            }
+            (Startup::Ordinary, _) => {}
+            _ => return Err("only a successful survey can be followed by Open"),
+        }
         if let Some(request) = Request::of(message) {
             // Otherwise the requests that wait could fill the memory.
             if self.open.contains(&request) {

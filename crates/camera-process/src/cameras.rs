@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, MonotonicNanos, OpenRequest,
-    Opened, RejectedSettings, ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, Inventory, MonotonicNanos,
+    OpenRequest, Opened, RejectedSettings, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -13,6 +13,22 @@ use crate::link_errors::LinkErrorCounts;
 /// Each method uses it up, because a process can open the board only once.
 pub trait CameraDriver: Send + 'static {
     type Cameras: Cameras;
+    /// A grounded board held while the recorder checks its inventory.
+    type Survey;
+
+    /// Opens the requested board and reads its inventory without applying any
+    /// settings to the cameras. The outputs must be known to be low on success.
+    fn survey(self, request: &OpenRequest) -> Result<(Self::Survey, Inventory), OpenFailure>;
+
+    /// Completes an opening after the recorder approved the original request.
+    /// On failure, returns the release report for the board that was held.
+    fn configure(
+        survey: Self::Survey,
+        request: &OpenRequest,
+    ) -> Result<(Self::Cameras, Opened), OpenFailure>;
+
+    /// Gives back a surveyed board without applying settings.
+    fn close_survey(survey: Self::Survey) -> ReleaseReport;
 
     /// How long [`open`](Self::open) can take if it still comes to an end, also when parts
     /// of it have to be repeated. After this time it counts as hanging.
