@@ -31,7 +31,7 @@ const LONGEST_OUTPUT: u64 = 64 * 1024;
 const LAST_LINES: usize = 5;
 const LAST_BYTES: u64 = 500;
 
-/// An attempt that failed in any other way than a crash is repeated once.
+/// Retry an ordinary failure once. An invalid reply stops the read immediately.
 ///
 /// After crashes only the time ends the attempts. With SDK 5.11.5 and the board open, the
 /// tool crashed in 40 to 60 % of its runs, and 4 of 100 openings were refused after six crashes
@@ -444,14 +444,34 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
         if line.starts_with("bank") || (line.starts_with("board") && line.contains("bank")) {
             return Err("unrecognized GPIO bank heading");
         }
-        if line.starts_with("board") || line.contains("bank") {
+        if line.starts_with("board") {
             is_front = false;
         }
         if !is_front {
             continue;
         }
-        let words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-        let words: Vec<_> = words.filter(|word| !word.is_empty()).take(3).collect();
+        // A long reply can append a stored default after the live value.
+        // Never discard another live setting or a bank label as a comment.
+        let (property, default) = match line.split_once(';') {
+            Some((property, tail)) => (property, Some(tail.trim())),
+            None => (line.as_str(), None),
+        };
+        let words: Vec<_> = property.split_ascii_whitespace().collect();
+        if let Some(default) = default {
+            let known = match words.as_slice() {
+                ["inputs", "are", _] => {
+                    matches!(default, "set to single-ended" | "set to differential")
+                }
+                ["inputs", "have", _] => matches!(default, "set to pull-ups" | "set to pull-downs"),
+                ["outputs", "are", _] => {
+                    matches!(default, "set to not-inverted" | "set to inverted")
+                }
+                _ => false,
+            };
+            if !known {
+                return Err("unrecognized front bank annotation");
+            }
+        }
         match words[..] {
             ["inputs", "are", "single-ended"] => inputs.see("se"),
             ["inputs", "are", "differential"] => inputs.see("ds"),
@@ -459,8 +479,8 @@ fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'stat
             ["inputs", "have", "pull-downs"] => bias.see("pd"),
             ["outputs", "are", "not-inverted"] => outputs.see("ni"),
             ["outputs", "are", "inverted"] => outputs.see("in"),
-            ["outputs" | "inputs", ..] => return Err("unrecognized front bank property"),
-            _ => {}
+            [] => {}
+            _ => return Err("unrecognized front bank property"),
         }
     }
     if [&inputs, &bias, &outputs]
@@ -625,6 +645,9 @@ mod tests {
         for first in [
             "echo '0: se,pu,ni'; echo '0 : se,pu,in'",
             "echo '0: se,pu,ni'; echo 'Bank 00: se,pu,in'",
+            "echo '0: se,pu,ni'; echo 'Outputs are inverted (bank 0)'",
+            "echo '0: se,pu,ni'; echo 'Outputs are not-inverted; Outputs are inverted'",
+            "echo '0: se,pu,ni'; echo 'Outputs are not-inverted; set to inverted; Outputs are inverted'",
             "echo '0: se,pu,ni'; echo 'Board 0 , bank 0: se,pu,in'",
             "echo '0: se,pu,ni'; echo 'Bank 0:'; echo 'Outputs are unknown'",
             "echo '0: ds,pu'",
