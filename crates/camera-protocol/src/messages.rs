@@ -4,7 +4,7 @@ use cam_recorder_config::{CameraSettings, Hardware, Readback, Settings};
 use cam_recorder_images::{FilledSlot, Grant, ImageShape, SlotLayout};
 use cam_recorder_model::{CameraName, PixelFormat};
 
-use crate::{CameraLimits, Discovery, MonotonicNanos, wire_enum, wire_struct};
+use crate::{CameraLimits, Discovery, Inventory, MonotonicNanos, wire_enum, wire_struct};
 
 /// What the recorder sends.
 ///
@@ -14,6 +14,11 @@ use crate::{CameraLimits, Discovery, MonotonicNanos, wire_enum, wire_struct};
 /// sent again without one.
 #[derive(Debug, PartialEq)]
 pub enum ToCameras {
+    /// Optional first request. Connect for inventory and keep the board open,
+    /// without applying the requested settings. Answered by [`FromCameras::Surveyed`].
+    /// After success [`Self::Open`] must repeat the same request. After a
+    /// refusal the recorder must close the process.
+    Survey(OpenRequest),
     /// Answered by [`FromCameras::Opened`]. A process can do this once.
     Open(OpenRequest),
     /// The bytes of [`ImagePool::send_to`](cam_recorder_images::ImagePool::send_to)
@@ -76,6 +81,9 @@ pub enum ToCameras {
 /// attempt, or zero if there was none.
 #[derive(Debug, PartialEq)]
 pub enum FromCameras {
+    /// The inventory for a recording. A successful survey requires a release
+    /// report even if the recorder closes without applying any settings.
+    Surveyed(Result<Inventory, CameraError>),
     Opened(Result<Opened, OpenRefusal>),
     PoolTaken {
         handover: u64,
@@ -883,6 +891,7 @@ wire_enum!(ToCameras {
     9 => Close,
     10 => Alive { read },
     11 => FindBoundary { capture, request },
+    12 => Survey(request),
 });
 wire_enum!(FromCameras {
     1 => Opened(result),
@@ -904,6 +913,7 @@ wire_enum!(FromCameras {
     17 => LinkErrors(attempt, errors),
     18 => Found(discovery),
     19 => BoundaryFound { capture, request },
+    21 => Surveyed(result),
 });
 wire_struct!(OpenRequest {
     hardware,
