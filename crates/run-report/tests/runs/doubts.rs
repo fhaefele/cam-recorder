@@ -702,6 +702,42 @@ fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
     assert_eq!(runtime["failures"][0]["camera_ids"], json!(["SYN-C"]));
 }
 
+/// A delayed transfer can take two periods without a missed pulse. The
+/// count at shutdown could then be from before the recording.
+#[test]
+fn an_unexplained_interval_does_not_locate_a_later_skip_count() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = correspondence(41);
+    fault["reason"] = json!("Late transfers do not establish which cameras skipped a pulse");
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    let first = report
+        .incidents()
+        .iter()
+        .find(|incident| incident.event == "integrity-fault")
+        .unwrap();
+    assert!(first.cameras.is_empty(), "{}", report.text());
+    assert!(!first.description.contains("came 1 Frame Trigger late"));
+}
+
+/// One skip at 200 Hz, followed by 4 ms of extra transfer delay.
+#[test]
+fn a_late_transfer_does_not_locate_a_second_skip() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = correspondence(41);
+    fault["frame_period_ns"] = json!(5_000_000);
+    fault["frame_intervals_ns"] = json!({"SYN-A": 5_000_000, "SYN-C": 14_000_000});
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 2);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
 /// The transfer times show which recording has the gap.
 #[test]
 fn a_located_skip_does_not_affect_the_recordings_before_it() {
