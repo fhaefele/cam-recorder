@@ -939,6 +939,19 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
 }
 
 #[test]
+fn a_located_skip_can_follow_overlapping_windows() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.record("two", End::Valid);
+    // Both windows could have used the same five groups. The log does
+    // not give either window's first frame number.
+    run.event("integrity-fault", corroborated(14));
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid), ("two", Valid)]);
+}
+
+#[test]
 fn a_located_skip_needs_enough_images_from_the_reference_camera() {
     for (observed, state) in [(5, Doubtful), (14, Doubtful), (15, Valid)] {
         let mut run = Run::start();

@@ -260,7 +260,7 @@ proptest! {
                         if located > 1 {
                             unexplained.entry(run.acquisition).or_default().push(run.events.len());
                         }
-                        run.event("integrity-fault", corroborated(10 + number));
+                        run.event("integrity-fault", corroborated(41 + number));
                     }
                 }
             }
