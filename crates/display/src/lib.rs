@@ -88,18 +88,8 @@ pub fn png(image: &Image, settings: &Settings, reduction: Reduction) -> Vec<u8> 
         );
     }
     let source = eight_bits(image.samples);
-    let mut shown = Cow::Borrowed(&*source);
-    if let Some(contrast) = &settings.local_contrast {
-        shown = contrast::equalize(&shown, image.width, image.height, contrast).into();
-    }
-    if let Some(level) = settings.hdr_level {
-        let brighter = contrast::brighten(level);
-        shown = shown
-            .iter()
-            .map(|&sample| brighter[usize::from(sample)])
-            .collect();
-    }
-    if settings.clipping || settings.edges {
+    let mut shown = grayscale(&source, image.width, image.height, settings);
+    if settings.has_overlay() {
         let colours = overlay::draw(&source, &shown, image.width, settings);
         return encode(
             image.width,
@@ -115,6 +105,29 @@ pub fn png(image: &Image, settings: &Settings, reduction: Reduction) -> Vec<u8> 
         shown = reduce(&shown, image.width, factor).into();
     }
     encode(width, height, ColorType::Grayscale, BitDepth::Eight, &shown)
+}
+
+/// Apply local contrast and HDR to the 8-bit display samples. Coloured
+/// overlays still need the original samples and a lossless colour image.
+pub fn grayscale<'a>(
+    samples: &'a [u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+) -> Cow<'a, [u8]> {
+    assert_eq!(samples.len(), width * height, "samples of a whole image");
+    let mut shown = Cow::Borrowed(samples);
+    if let Some(contrast) = &settings.local_contrast {
+        shown = contrast::equalize(&shown, width, height, contrast).into();
+    }
+    if let Some(level) = settings.hdr_level {
+        let brighter = contrast::brighten(level);
+        shown = shown
+            .iter()
+            .map(|&sample| brighter[usize::from(sample)])
+            .collect();
+    }
+    shown
 }
 
 fn eight_bits(samples: Samples) -> Cow<[u8]> {

@@ -555,6 +555,15 @@ fn a_slow_camera_close_never_leaves_the_page_armed() {
 
 #[test]
 fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
+    writer_refusal(true);
+}
+
+#[test]
+fn the_page_keeps_the_capacity_at_refusal_after_the_slot_is_free() {
+    writer_refusal(false);
+}
+
+fn writer_refusal(stop_while_busy: bool) {
     drop(TcpListener::bind("127.0.0.1:0").unwrap());
     let rig = configured("port = 0");
     let (mut screen, _terminal, child, _) = rig.armed_keyboard(Some("wait for release"));
@@ -564,13 +573,31 @@ fn the_page_reports_refusal_and_saving_until_the_writer_finishes() {
     wait_for(&rig.session, "writer-start");
     press(&mut screen);
     wait_for_all(&rig.session, "request", 2);
-    signal(&child, Signal::INT);
-    until(&mut page, "saving");
+    if stop_while_busy {
+        signal(&child, Signal::INT);
+        until(&mut page, "saving");
+    } else {
+        let start = Instant::now();
+        while page.state["status"]["last_decline"].is_null() {
+            page.ask();
+            assert!(start.elapsed() < page::PATIENCE, "{}", page.state);
+        }
+    }
     for key in ["in_flight", "publishing", "capacity"] {
         assert_eq!(page.state["status"][key], 1);
     }
-    assert_eq!(page.state["status"]["last_decline"], "writer busy");
+    let reason = "writer busy (1/1 in flight at refusal)";
+    assert_eq!(page.state["status"]["last_decline"], reason);
     fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+    if !stop_while_busy {
+        wait_for(&rig.session, "capacity-released");
+        until(&mut page, "armed");
+        assert_eq!(page.state["status"]["in_flight"], 0);
+        assert_eq!(page.state["status"]["publishing"], 0);
+        assert_eq!(page.state["status"]["capacity"], 1);
+        assert_eq!(page.state["status"]["last_decline"], reason);
+        signal(&child, Signal::INT);
+    }
     while page.state["is_over"] != true {
         page.ask();
     }
