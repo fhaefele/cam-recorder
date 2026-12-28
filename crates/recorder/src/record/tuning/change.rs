@@ -2,8 +2,8 @@
 //! normal retirement path. Never launch while the previous process or its
 //! cleanup can still be using the board.
 use super::{
-    Active, ActivePool, CameraAction, CameraTask, Committed, Disposition, Ended, Recording,
-    RestartPurpose, Trial, pool,
+    Active, ActivePool, CameraAction, CameraTask, Committed, Disposition, Ended, PoolUse,
+    Recording, RestartPurpose, Trial, pool,
 };
 use crate::{
     Controls,
@@ -371,15 +371,15 @@ impl Attempt<'_, '_, '_, '_> {
         facts: &startup::Facts,
     ) -> Result<Option<(u32, startup::Facts)>, Failure> {
         self.step()?;
+        let usage = PoolUse::for_change(
+            self.purpose,
+            &self.active.gate.state().tuning.current().requested,
+            self.session.sink_mut().live.player_running(),
+        )
+        .map_err(Failure::Refused)?;
         self.active
             .allocator
-            .start(
-                requested,
-                applied,
-                opened,
-                self.active.spare.take(),
-                self.session.sink_mut().live.player_running(),
-            )
+            .start(requested, applied, opened, self.active.spare.take(), usage)
             .map_err(unsafe_end)?;
         let pool = loop {
             self.step()?;

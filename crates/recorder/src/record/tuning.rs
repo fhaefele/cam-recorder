@@ -7,7 +7,7 @@ mod return_pool;
 
 use super::{
     log::Log,
-    preflight::{ActivePool, Preflight},
+    preflight::{ActivePool, PoolUse, Preflight},
 };
 use crate::Controls;
 use cam_recorder_camera_supervisor::CameraProcess;
@@ -389,13 +389,21 @@ impl Active {
         };
         let result = if session.tuning_drained() {
             let state = self.gate.state();
-            self.check.start(
-                &state.tuning.current().applied,
-                &change.requested,
-                state.tuning.limits(),
-                self.pool,
+            let current = state.tuning.current();
+            PoolUse::for_change(
+                change.purpose,
+                &current.requested,
                 session.sink_mut().live.player_running(),
             )
+            .and_then(|usage| {
+                self.check.start(
+                    &current.applied,
+                    &change.requested,
+                    state.tuning.limits(),
+                    self.pool,
+                    usage,
+                )
+            })
         } else {
             Err("Wait for the current acquisition before changing camera settings.".into())
         };

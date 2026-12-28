@@ -103,8 +103,36 @@ impl Budget {
             .map_err(|TooLarge| EstimateTooLarge)?
             .slot_bytes();
         let player_bytes = if player_running { PLAYER } else { 0 };
-        Self::checked(settings, slot_bytes as u128, buffer_counts, player_bytes)
-            .ok_or(EstimateTooLarge)
+        Self::checked(
+            settings,
+            slot_bytes as u128,
+            buffer_counts,
+            player_bytes,
+            None,
+        )
+        .ok_or(EstimateTooLarge)
+    }
+
+    /// A disarmed full-sensor view retains the selector's pre-trigger history,
+    /// but cannot start a segment. Keep the existing writers and Player.
+    /// Check the recording budget separately before retiring its pool and
+    /// again on return. Only the temporary pool has these smaller dimensions.
+    pub fn sensor_preview(
+        &self,
+        settings: &Settings,
+        buffer_counts: &BTreeMap<String, u64>,
+    ) -> Result<Self, EstimateTooLarge> {
+        let slot_bytes = slot_layout(settings)
+            .map_err(|TooLarge| EstimateTooLarge)?
+            .slot_bytes();
+        Self::checked(
+            settings,
+            slot_bytes as u128,
+            buffer_counts,
+            self.player_bytes,
+            Some(self),
+        )
+        .ok_or(EstimateTooLarge)
     }
 
     /// Returns nothing if a number does not fit into 128 bits.
@@ -113,10 +141,15 @@ impl Budget {
         slot_bytes: u128,
         buffer_counts: &BTreeMap<String, u64>,
         player_bytes: u128,
+        return_to: Option<&Self>,
     ) -> Option<Self> {
         let recording = &settings.recording;
         let pre_trigger = u128::from(recording.window.pre_trigger_frames());
-        let frames = u128::from(recording.window.total_frames());
+        let frames = if return_to.is_some() {
+            0
+        } else {
+            u128::from(recording.window.total_frames())
+        };
         let capacity = u128::from(recording.recording_capacity);
         let workers = u128::from(recording.writer_workers);
 
@@ -146,9 +179,12 @@ impl Budget {
         // Slots are at least as large as their images.
         let working = shared.checked_sub(segments.checked_add(live)?)?;
 
-        let writers = workers
-            .checked_mul(LEAST_WRITER_OVERHEAD.max(five_percent(segment)))?
-            .checked_add(workers.checked_sub(1)?.checked_mul(PROCESS_OVERHEAD)?)?;
+        let writers = match return_to {
+            Some(original) => original.writer_overhead_bytes,
+            None => workers
+                .checked_mul(LEAST_WRITER_OVERHEAD.max(five_percent(segment)))?
+                .checked_add(workers.checked_sub(1)?.checked_mul(PROCESS_OVERHEAD)?)?,
+        };
         let preview = &settings.preview;
         let (preview_worker_bytes, preview_worker_cpu_percent) = if preview.enabled {
             (
@@ -172,9 +208,13 @@ impl Budget {
             _ => segment,
         };
         let metadata = frames * settings.cameras.len() as u128 * FRAME_METADATA;
-        let file = artifact
-            .checked_add(five_percent(artifact))?
-            .checked_add(FILE_OVERHEAD + metadata)?;
+        let file = if return_to.is_some() {
+            0
+        } else {
+            artifact
+                .checked_add(five_percent(artifact))?
+                .checked_add(FILE_OVERHEAD + metadata)?
+        };
 
         Some(Self {
             completed_segment_bytes: segment,
