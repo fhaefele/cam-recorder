@@ -492,7 +492,7 @@ fn capture(
     session.enable_recovery();
     // A failed or timed-out server must never own tuning workers or gate
     // recording. Publish the routes only after startup, before announcing Live.
-    let routes = Arc::new(OnceLock::<Routes>::new());
+    let routes = Arc::new(OnceLock::<Option<Routes>>::new());
     let handler = routes.clone();
     let live = session.sink_mut().live.start(
         settings,
@@ -500,7 +500,8 @@ fn capture(
         preview_warning,
         player_enabled,
         &mut events,
-        Services::default().settings(move |request| handler.get()?.answer(request)),
+        Services::default()
+            .settings(move |request| Routes::answer_during_startup(&handler, request)),
     );
     let mut tuning = if live
         && let Some((controller, connected)) = Controller::connect(
@@ -512,9 +513,10 @@ fn capture(
             pool,
             &mut events,
         ) {
-        let _ = routes.set(connected);
+        let _ = routes.set(Some(connected));
         controller
     } else {
+        let _ = routes.set(None);
         Controller::default()
     };
     for event in events {

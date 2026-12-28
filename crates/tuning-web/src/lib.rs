@@ -21,7 +21,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -36,6 +36,8 @@ use cam_recorder_web::{Method, Piece, Request, Response};
 use files::Work;
 pub use files::{FileEvent, FileOutcome};
 
+const TUNING_PATH: &str = "/api/tuning";
+const EXPORT_PATH: &str = "/api/tuning/tuned-session.toml";
 const CAPACITY: usize = 8;
 const WAIT: Duration = Duration::from_millis(500);
 type Receipt = Result<Accepted, Refusal>;
@@ -99,10 +101,24 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
 }
 
 impl Routes {
+    /// Live can accept requests before the recorder has finished connecting
+    /// tuning. The recorder publishes None if tuning cannot start.
+    pub fn answer_during_startup(
+        routes: &OnceLock<Option<Self>>,
+        request: &Request,
+    ) -> Option<Response> {
+        match routes.get() {
+            Some(result) => result.as_ref()?.answer(request),
+            // Live falls back to 404, which tells the browser to stop polling.
+            None => matches!(request.path.as_str(), TUNING_PATH | EXPORT_PATH)
+                .then(|| Response::error(503, "camera tuning is starting")),
+        }
+    }
+
     /// None leaves the request for another route.
     pub fn answer(&self, request: &Request) -> Option<Response> {
         let response = match (request.path.as_str(), request.method) {
-            ("/api/tuning", Method::Get) => {
+            (TUNING_PATH, Method::Get) => {
                 let snapshot = self.published.lock().ok()?.clone();
                 let mut status = protocol::status(&snapshot.status, &self.limits);
                 if let (Some(client), Some(id)) =
@@ -116,19 +132,17 @@ impl Routes {
                 }
                 Response::json(&status)
             }
-            ("/api/tuning", Method::Post) => {
+            (TUNING_PATH, Method::Post) => {
                 let Some(order) = protocol::parse(&request.body) else {
                     return Some(Response::error(400, "invalid tuning command"));
                 };
                 self.send(order)
             }
-            ("/api/tuning/tuned-session.toml", Method::Get) => {
+            (EXPORT_PATH, Method::Get) => {
                 let content = self.published.lock().ok()?.export.clone();
                 Response::new("application/octet-stream", vec![Piece::Shared(content)])
             }
-            ("/api/tuning" | "/api/tuning/tuned-session.toml", _) => {
-                Response::error(405, "method not allowed")
-            }
+            (TUNING_PATH | EXPORT_PATH, _) => Response::error(405, "method not allowed"),
             _ => return None,
         };
         Some(response)
