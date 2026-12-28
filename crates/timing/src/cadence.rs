@@ -455,6 +455,25 @@ mod tests {
     }
 
     #[test]
+    fn receipt_lag_growth_discounts_the_clock_tolerance_in_each_block() {
+        let mut cadence = cadence();
+        for frame in 1..=25 {
+            observe(
+                &mut cadence,
+                frame,
+                Some(frame * PERIOD_NS),
+                frame * 6_500_000,
+            );
+        }
+        // Each block spans 52 ms on the host and 40 ms on the board.
+        // Allow one eighth of the host interval plus two ns per block.
+        assert_eq!(
+            cadence.receipt_lag_growth(),
+            Some(Duration::from_nanos(16_499_994))
+        );
+    }
+
+    #[test]
     fn receipt_lag_needs_consecutive_images_with_both_clocks() {
         for interruption in ["missing", "gap", "board reset", "host reset", "restart"] {
             let mut cadence = cadence();
