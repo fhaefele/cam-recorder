@@ -664,6 +664,31 @@ mod tests {
     }
 
     #[test]
+    fn only_canonical_recorder_run_ids_can_contribute_evidence() {
+        let mut totals = Matrix::default();
+        let mut keyboard = trial("keyboard", true);
+        let startup = keyboard.place("startup");
+        keyboard.events[startup]["run_id"] = json!(format!("{:032x}", 10));
+        audit(keyboard.log().as_bytes(), &mut totals).unwrap();
+
+        let mut gpio = trial("front-gpi0", true);
+        let startup = gpio.place("startup");
+        for id in [
+            format!("{:032X}", 10),
+            format!("{:031x}", 10),
+            format!("{:033x}", 10),
+            format!("{:031x}g", 0),
+        ] {
+            gpio.events[startup]["run_id"] = json!(id);
+            assert_eq!(
+                audit(gpio.log().as_bytes(), &mut totals),
+                Err("invalid recorder run ID")
+            );
+        }
+        assert_eq!(totals.gpio.accepted, 0);
+    }
+
+    #[test]
     fn both_decisions_must_use_the_enabled_input() {
         for (source, wrong) in [("keyboard", "rising-edge"), ("front-gpi0", "Ctrl+R")] {
             for accepted in [true, false] {
