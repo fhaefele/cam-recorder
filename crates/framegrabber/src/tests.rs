@@ -1439,15 +1439,19 @@ fn a_stop_reaches_every_camera_although_one_fails() {
 
 #[test]
 fn empty_polls_use_the_generator_period_and_keep_the_callers_deadline() {
-    for (rate, expected_ns) in [(60.0, 16_666_666), (210.0, 4_761_904)] {
+    for (rate, readback, expected_ns) in [(60.0, 60.000005, 16_666_665), (210.0, 210.0, 4_761_904)]
+    {
         let fake = Fake::new(&SERIALS);
         let mut setup = request();
         setup.hardware.frame_rate_hz = rate;
+        // Only Camera2 drives the group. The idle generator reads the request back.
+        fake.state().generator_readback = Some((1, readback));
         let (cameras, opened) = Driver::new(fake.clone())
             .open(&setup)
             .unwrap_or_else(|failure| panic!("{}", failure.error));
         cameras.start_acquisition().unwrap();
-        assert_eq!(opened.applied.frame_rate_hz, rate);
+        assert_eq!(opened.generator, Camera2);
+        assert_eq!(opened.applied.frame_rate_hz, readback);
         let period = Duration::from_nanos(expected_ns);
         let deadline = Instant::now() + Duration::from_millis(1);
         for (camera, channel) in [(Camera1, 0), (Camera2, 1)] {

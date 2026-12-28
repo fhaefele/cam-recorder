@@ -72,6 +72,7 @@ pub struct State {
     /// here does not answer.
     pub link_errors: BTreeMap<u32, Vec<(&'static str, Option<u64>)>>,
     /// The board rounds the width of the pulses to steps of this length.
+    pub generator_readback: Option<(u32, f64)>,
     pub pulse_width_step_us: Option<f64>,
     /// The output for the pulses does not go to ground any more.
     pub trigger_output_stays: bool,
@@ -194,6 +195,7 @@ impl Fake {
             acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
             link_errors: BTreeMap::new(),
+            generator_readback: None,
             pulse_width_step_us: None,
             trigger_output_stays: false,
             is_open: false,
@@ -463,6 +465,13 @@ impl FrameGrabber for Fake {
         }
         let mut value = reading(value);
         let any: &mut dyn Any = &mut value;
+        if name == p::TRIGGER_OUTPUT_FREQUENCY.name()
+            && let Some(rate) = any.downcast_mut::<f64>()
+            && let Some((source, actual)) = self.state().generator_readback
+            && channel == source
+        {
+            *rate = actual;
+        }
         if name == p::PULSE_GENERATOR_WIDTH.name()
             && let Some(width) = any.downcast_mut::<f64>()
             && let Some(step) = self.state().pulse_width_step_us
