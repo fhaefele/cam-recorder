@@ -462,6 +462,13 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
         fake.state().connection = connection;
         let (_, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
         assert_eq!(opened.warnings.len(), 1);
+        if connection.is_none() {
+            let warning = &opened.warnings[0];
+            assert!(
+                warning.contains("slot speed") && warning.contains("lane count"),
+                "{warning}"
+            );
+        }
         assert!(
             opened.warnings[0].contains(expected),
             "{:?}",
