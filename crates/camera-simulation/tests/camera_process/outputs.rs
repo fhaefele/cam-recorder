@@ -7,8 +7,8 @@ use std::{
 
 use cam_recorder_camera_process::{ENDING_LIMIT, SWITCH_OFF_LIMIT};
 use cam_recorder_camera_protocol::{
-    CameraError, ExitReason, FromCameras, ReleaseReport, StartCapture, StopCapture, SwitchError,
-    ToCameras,
+    CameraError, ExitReason, FromCameras, QuietBoundaries, ReleaseReport, StartCapture,
+    StopCapture, SwitchError, ToCameras,
 };
 use cam_recorder_camera_simulation::{Board, Fault, Incident, PlannedFault, Script, Step};
 use cam_recorder_images::ImagePool;
@@ -320,13 +320,19 @@ fn pulses_that_run_after_a_failed_start_are_stopped() {
             fail(Step::StopTriggers, "busy").times(2),
         ],
     );
+    let before_start = Instant::now();
     let _pool = recorder.default_capture(&request(2));
     assert_eq!(start_error(&mut recorder), "no readback");
     let board = bench.board();
     assert!(board.log.contains(&"pulses on".to_owned()));
     assert!(!board.pulses_running);
-    // Everything is known again, so the session goes on.
+    // The failed Start emitted pulses without final image counts. A
+    // fresh acquisition must wait for possible transfers to finish.
     recorder.begin_capture(START);
+    bench.wait_for_board("the next acquisition", |board| {
+        board.calls(Step::StartAcquisition) == 2
+    });
+    assert!(before_start.elapsed() >= QuietBoundaries::LATEST_IMAGE);
     recorder.wait_until_started();
     close(recorder);
 }
