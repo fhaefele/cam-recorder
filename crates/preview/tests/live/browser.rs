@@ -1045,6 +1045,33 @@ fn the_embedded_player_shows_recorder_state_and_a_lost_connection() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_missing_settings_module_tells_the_viewer_to_reload() {
+    use crate::simulation::settings;
+    use cam_recorder_preview::{Preview, Services};
+
+    let settings = settings(&[(1, 64, 64, 0)], PixelFormat::Mono8, 200, "port = 0");
+    let services = Services::default().presentation(|_, _, _, _| false);
+    let started = Preview::start_with(&settings, "/run".as_ref(), services)
+        .ok()
+        .unwrap();
+    let mut tab = Chromium::start();
+    tab.call("Network.enable", json!({}));
+    tab.call(
+        "Network.setBlockedURLs",
+        json!({"urls": ["*/live/settings.js"]}),
+    );
+    tab.open(started.preview.url());
+    tab.wait_for("document.querySelector('#settings-link').textContent.includes('Reload')");
+    tab.wait_for("document.querySelector('#status').textContent.includes('Mode: Record')");
+    assert!(text(&mut tab, "#status").contains("Reload"));
+    assert_eq!(
+        tab.run("document.querySelector('#low-bandwidth').disabled"),
+        true
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn live_zoom_shares_rotated_pixels_and_tracks_a_new_controller() {
     use crate::{
         recorder::PATIENCE,

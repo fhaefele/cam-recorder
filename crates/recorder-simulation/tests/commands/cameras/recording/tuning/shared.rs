@@ -51,8 +51,23 @@ fn live_pages_share_the_view_and_transfer_control_on_takeover() {
     }
 
     // Before anyone claims control either page can change the shared view.
+    // A held slider belongs to the camera selected at pointerdown.
+    second.run(
+        "const slider = document.querySelector('[name=clipLimit]');
+         slider.dispatchEvent(new PointerEvent('pointerdown', {pointerId: 7, bubbles: true}))",
+    );
     first.click(".card:nth-child(2) .view");
     view(&mut second, "camera2", "fit");
+    assert_eq!(
+        second.run(
+            "const previous = slider.value;
+             slider.value = '42';
+             slider.dispatchEvent(new Event('input', {bubbles: true}));
+             slider.dispatchEvent(new PointerEvent('pointerup', {pointerId: 7, bubbles: true}));
+             slider.value === previous",
+        ),
+        true
+    );
     click(&mut second, "#native");
     view(&mut first, "camera2", "native");
     let native = state();
