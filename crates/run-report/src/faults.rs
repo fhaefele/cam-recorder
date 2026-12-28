@@ -13,8 +13,8 @@ use crate::{
 };
 use cam_recorder_events::{
     AcquisitionStopped, CaptureComplete, CorrespondenceFault, EventBody, Fault, FaultEvidence,
-    FrameIdSource, FrameLoss, HostNanos, IntegrityCounters, Record, SkippedFrameTriggers,
-    StopReason, TransportCounters,
+    FrameIdSource, FrameLoss, FrameStatus, HostNanos, IntegrityCounters, Record,
+    SkippedFrameTriggers, StopReason, TransportCounters,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -151,6 +151,8 @@ struct Acquisition {
     has_loss: bool,
     /// The cameras that such lines name.
     lossy: BTreeSet<Camera>,
+    /// Losses cannot be spent twice or moved between cameras.
+    observed_losses: BTreeMap<Camera, LossReports>,
     /// The cameras whose frame numbers had a gap.
     gappy: BTreeSet<Camera>,
     /// At least so much was counted since the cameras were started.
@@ -162,8 +164,175 @@ struct Located {
     /// Cameras with a corroborated skip.
     cameras: BTreeSet<Camera>,
     /// Every camera contributed to the group, including the references.
-    group: Vec<(Camera, u64)>,
+    group: Vec<GroupImage>,
     minimum_frames: u64,
+    losses: Option<u64>,
+}
+
+/// An integrity fault and an observed loss can name the same image. A gap
+/// before that image and a failure of the image itself are separate losses.
+#[derive(Debug, Default)]
+struct LossReports {
+    numbered: BTreeMap<u64, NumberedLoss>,
+    unnumbered_observations: u64,
+    unnumbered_faults: u64,
+    uncertain: bool,
+}
+
+#[derive(Debug, Default)]
+struct NumberedLoss {
+    gap_before: u64,
+    failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ImageLosses {
+    gaps: u64,
+    unnumbered: u64,
+    numbered: u64,
+}
+
+impl LossReports {
+    fn numbered(&mut self, number: u64) -> Option<&mut NumberedLoss> {
+        // This is supplementary evidence in a bounded report. If keeping
+        // more IDs would be necessary, do not clear a recording by a skip.
+        const LIMIT: usize = 32;
+        if self.numbered.len() >= LIMIT && !self.numbered.contains_key(&number) {
+            self.uncertain = true;
+            return None;
+        }
+        Some(self.numbered.entry(number).or_default())
+    }
+
+    fn observed(&mut self, status: &FrameStatus, number: Option<u64>) {
+        let Some(number) = number else {
+            self.unnumbered_observations += 1;
+            return;
+        };
+        if let Some(loss) = self.numbered(number) {
+            if *status == FrameStatus::Dropped {
+                loss.gap_before = loss.gap_before.max(1);
+            } else {
+                loss.failed = true;
+            }
+        }
+    }
+
+    fn failed(&mut self, number: Option<u64>) {
+        if let Some(number) = number {
+            if let Some(loss) = self.numbered(number) {
+                loss.failed = true;
+            }
+        } else {
+            self.unnumbered_faults += 1;
+        }
+    }
+
+    fn discontinuity(&mut self, previous: Option<u64>, number: Option<u64>) {
+        let Some((before, after)) = previous.zip(number) else {
+            self.uncertain = true;
+            return;
+        };
+        let gap = after.saturating_sub(before).saturating_sub(1);
+        if gap == 0 {
+            self.uncertain = true;
+        } else if let Some(loss) = self.numbered(after) {
+            loss.gap_before = loss.gap_before.max(gap);
+        }
+    }
+
+    fn counts(&self) -> Option<ImageLosses> {
+        if self.uncertain {
+            return None;
+        }
+        let mut counts = ImageLosses {
+            unnumbered: self.unnumbered_observations.max(self.unnumbered_faults),
+            ..ImageLosses::default()
+        };
+        for loss in self.numbered.values() {
+            counts.gaps = counts.gaps.checked_add(loss.gap_before)?;
+            counts.numbered += u64::from(loss.failed);
+        }
+        Some(counts)
+    }
+}
+
+/// Numbers are specific to one camera. Only their differences can be compared.
+#[derive(Debug, Default)]
+struct GroupImage {
+    camera: Camera,
+    number: u64,
+    last: Option<u64>,
+    observed: Option<u64>,
+}
+
+impl Located {
+    /// The first doubtful group follows the same complete groups on all cameras.
+    /// Each camera may start numbering at a different nonnegative value.
+    fn minimum_losses(&self, acquisition: &Acquisition) -> Option<u128> {
+        let mut most = u64::MAX;
+        let mut bounds = Vec::new();
+        let mut losses = 0;
+        for image in &self.group {
+            let camera = &image.camera;
+            let number = image.number;
+            let reports = acquisition.observed_losses.get(camera);
+            let named = match reports {
+                Some(reports) => reports.counts()?,
+                None => ImageLosses::default(),
+            };
+            let newest = reports.and_then(|reports| reports.numbered.keys().next_back().copied());
+            if let (Some(last), Some(known)) = (image.last, newest)
+                && last < known
+            {
+                return None;
+            }
+            let span = match image.last.or(newest) {
+                Some(last) => last.checked_sub(number)?,
+                None => 0,
+            };
+            // The common prefix includes this image. Both the prefix and all
+            // subsequent DMA numbers (including gaps) must fit the deliveries.
+            most = most.min(number.saturating_add(1));
+            if let Some(total) = acquisition.delivery_limit(camera) {
+                most = most.min(total.checked_sub(span)?);
+                if let Some(observed) = image.observed
+                    && observed.checked_add(named.gaps)? > total
+                {
+                    return None;
+                }
+            }
+            if let Some(n) = image.observed {
+                // A later final number itself needs at least one observation.
+                most = most.min(n.checked_sub(u64::from(span > 0))?);
+            }
+            losses +=
+                u128::from(named.gaps) + u128::from(named.numbered) + u128::from(named.unnumbered);
+            if let (Some(n), Some(_)) = (image.observed, image.last) {
+                // A failed image with a number contributes to both sides.
+                // Only an unnumbered failure can add an observation without
+                // advancing the number. A gap has the opposite effect.
+                let position = i128::from(n) + i128::from(named.gaps) - i128::from(span);
+                bounds.push([position - i128::from(named.unnumbered), position]);
+            }
+        }
+        if most < self.minimum_frames {
+            return None;
+        }
+        if bounds.is_empty() {
+            return Some(losses);
+        }
+        // The extra losses are the distances to these intervals. A median of
+        // their endpoints minimizes the sum. Clamp it to the feasible prefix.
+        let mut sorted = bounds.as_flattened().to_vec();
+        sorted.sort_unstable();
+        let middle = sorted[sorted.len() / 2];
+        let common = middle.clamp(i128::from(self.minimum_frames), i128::from(most));
+        for interval in bounds {
+            losses += common.abs_diff(common.clamp(interval[0], interval[1]));
+        }
+        Some(losses)
+    }
 }
 
 /// The receipt of the last image or why it cannot be used.
@@ -413,7 +582,20 @@ impl Faults {
         if !is_after_fault(body) {
             return Vec::new();
         }
+        let observed = match body {
+            EventBody::FrameLoss(FrameLoss::Observed(loss)) => {
+                self.camera(&loss.camera_id).map(|camera| (camera, loss))
+            }
+            _ => None,
+        };
         if let Some(acquisition) = self.acquisition(record.acquisition_index) {
+            if let Some((camera, loss)) = observed {
+                acquisition
+                    .observed_losses
+                    .entry(camera)
+                    .or_default()
+                    .observed(&loss.status, loss.frame_id);
+            }
             if stops_for_fault(body) {
                 acquisition.stopped.get_or_insert(at);
             } else {
@@ -577,26 +759,30 @@ impl Faults {
         let Some(acquisition) = self.acquisitions.get_mut(&index) else {
             return;
         };
-        let Some(located) = &acquisition.located else {
+        let Some(located) = &mut acquisition.located else {
             return;
         };
-        acquisition.conflicting_counts |= located.group.iter().any(|&(camera, number)| {
-            let name = &self.cameras[camera];
-            let too_few = stopped
-                .observed_counts
-                .get(name)
-                .is_some_and(|&n| n < located.minimum_frames);
-            let same_counter = matches!(
-                stopped.frame_id_sources.get(name),
-                Some(FrameIdSource::SdkDmaNumber)
+        // Keep only the measurements needed at the end of the log, when
+        // counts reported later in a summary are also available.
+        fn conflicts(known: &mut Option<u64>, next: Option<u64>) -> bool {
+            next.is_some_and(|value| *known.get_or_insert(value) != value)
+        }
+        acquisition.conflicting_counts |=
+            conflicts(&mut located.losses, Some(stopped.observation_losses));
+        for image in &mut located.group {
+            let name = &self.cameras[image.camera];
+            let last = stopped.frame_ids.get(name).copied().filter(|_| {
+                matches!(
+                    stopped.frame_id_sources.get(name),
+                    Some(FrameIdSource::SdkDmaNumber)
+                )
+            });
+            acquisition.conflicting_counts |= conflicts(&mut image.last, last);
+            acquisition.conflicting_counts |= conflicts(
+                &mut image.observed,
+                stopped.observed_counts.get(name).copied(),
             );
-            too_few
-                || same_counter
-                    && stopped
-                        .frame_ids
-                        .get(name)
-                        .is_some_and(|&last| last < number)
-        });
+        }
     }
 
     /// Takes what was counted of a camera since its start. Returns whether nothing
@@ -666,9 +852,19 @@ impl Faults {
         }
         match &fault.evidence {
             // They are found in the frames that they are about.
-            FaultEvidence::FailedObservation(fault)
-            | FaultEvidence::DeliveryIdDiscontinuity(fault) => {
-                self.lost_frame(index, [&fault.camera_id]);
+            FaultEvidence::FailedObservation(frame)
+            | FaultEvidence::DeliveryIdDiscontinuity(frame) => {
+                self.lost_frame(index, [&frame.camera_id]);
+                if let Some(camera) = self.camera(&frame.camera_id)
+                    && let Some(acquisition) = self.acquisition(index)
+                {
+                    let losses = acquisition.observed_losses.entry(camera).or_default();
+                    if matches!(fault.evidence, FaultEvidence::DeliveryIdDiscontinuity(_)) {
+                        losses.discontinuity(frame.previous_frame_id, frame.frame_id);
+                    } else {
+                        losses.failed(frame.frame_id);
+                    }
+                }
             }
             FaultEvidence::MissingGroupMember { expected, observed } => {
                 let missing = expected.iter().filter(|one| !observed.contains(one));
@@ -712,7 +908,11 @@ impl Faults {
         if !cameras.is_empty() {
             for (name, &number) in &fault.frame_ids {
                 if let (Some(camera), Some(number)) = (self.camera(name), number) {
-                    group.push((camera, number));
+                    group.push(GroupImage {
+                        camera,
+                        number,
+                        ..GroupImage::default()
+                    });
                 }
             }
         }
@@ -736,6 +936,7 @@ impl Faults {
                 cameras,
                 group,
                 minimum_frames: corroborated.minimum_frames,
+                losses: None,
             });
         }
     }
@@ -831,39 +1032,30 @@ impl Faults {
 impl Acquisition {
     /// A count from another camera still tells how many pulses were sent
     /// to this one. A located skip needs at least one of them to be missing.
-    fn deliveries_fit(&self, camera: &Camera, frames: u64) -> bool {
+    fn delivery_limit(&self, camera: &Camera) -> Option<u64> {
         if let Some(&delivered) = self.counted.get(camera) {
-            // count() already checked that delivered is below generated.
-            return frames <= delivered;
+            return Some(delivered);
         }
-        let Some(generated) = self.generated else {
-            return true;
-        };
-        if self
+        let generated = self.generated?;
+        let missing = self
             .located
             .as_ref()
-            .is_some_and(|group| group.cameras.contains(camera))
-        {
-            frames < generated
-        } else {
-            frames <= generated
-        }
+            .is_some_and(|group| group.cameras.contains(camera));
+        Some(generated.saturating_sub(u64::from(missing)))
     }
 
     /// A final count can be repeated in a summary before or after the
     /// observed totals. The driver can have lost additional images, but
     /// the frames already observed must fit in the count.
     fn check_skip_counts(&mut self) {
-        let impossible = self
-            .totals
-            .iter()
-            .any(|(camera, totals)| !self.deliveries_fit(camera, totals.observed_frames()))
-            || self.located.as_ref().is_some_and(|located| {
-                located
-                    .group
-                    .iter()
-                    .any(|(camera, _)| !self.deliveries_fit(camera, located.minimum_frames))
-            });
+        let impossible = self.totals.iter().any(|(camera, totals)| {
+            self.delivery_limit(camera)
+                .is_some_and(|limit| totals.observed_frames() > limit)
+        }) || self.located.as_ref().is_some_and(|located| {
+            located
+                .minimum_losses(self)
+                .is_none_or(|needed| located.losses.is_some_and(|n| needed > u128::from(n)))
+        });
         if self.conflicting_counts || impossible {
             // Withdraw even a provisional attribution. Keep the raw
             // counts in the incidents for diagnosis.
@@ -926,6 +1118,60 @@ fn hidden(at: Position) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_numbers_allow_for_unnumbered_failures_and_missing_images() {
+        let minimum = |images: &[(u64, Option<u64>, Option<u64>)]| {
+            let group = images
+                .iter()
+                .enumerate()
+                .map(|(camera, &(number, last, observed))| GroupImage {
+                    camera,
+                    number,
+                    last,
+                    observed,
+                })
+                .collect();
+            let located = Located {
+                minimum_frames: 15,
+                group,
+                ..Located::default()
+            };
+            located.minimum_losses(&Acquisition::default())
+        };
+        let one = |number, last, observed| minimum(&[(number, last, observed)]);
+        let required = |last| one(41, Some(last), Some(900));
+        assert_eq!(required(40), None);
+        assert_eq!(required(898), Some(1));
+        assert_eq!(required(899), Some(0));
+        assert_eq!(required(926), Some(0));
+        assert_eq!(required(928), Some(2));
+        assert_eq!(one(41, None, Some(14)), None);
+        assert_eq!(one(41, Some(40), None), None);
+        assert_eq!(one(41, None, None), Some(0));
+        assert_eq!(one(u64::MAX, Some(u64::MAX), Some(15)), Some(0));
+        let images = [(41, Some(899), Some(900)), (41, Some(926), Some(900))];
+        assert_eq!(minimum(&images), Some(27));
+        let images = [(41, Some(899), Some(900)), (17, None, None)];
+        assert_eq!(minimum(&images), Some(24));
+        assert_eq!(one(41, Some(42), Some(15)), None);
+        let extreme = [(41, Some(u64::MAX), Some(16)); 4];
+        assert_eq!(minimum(&extreme), Some(4 * u128::from(u64::MAX - 42)));
+    }
+
+    #[test]
+    fn a_gap_and_a_failure_can_belong_to_the_same_number() {
+        let mut losses = LossReports::default();
+        losses.observed(&FrameStatus::Dropped, Some(99));
+        losses.failed(Some(99));
+        losses.discontinuity(Some(96), Some(99));
+        let counts = losses.counts().unwrap();
+        assert_eq!((counts.gaps, counts.numbered), (2, 1));
+        for n in 100..200 {
+            losses.failed(Some(n));
+        }
+        assert!(losses.counts().is_none());
+    }
 
     /// The settings of the session are missing if there are so many.
     #[test]
