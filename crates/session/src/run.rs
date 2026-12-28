@@ -1,8 +1,10 @@
 //! The loop around the state of a session.
 
 use std::{
+    fs::Metadata,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     time::{Duration, Instant},
 };
@@ -13,7 +15,7 @@ use cam_recorder_camera_supervisor::{
 };
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
-    SessionLog,
+    SegmentRef, SessionLog,
 };
 use cam_recorder_images::{ImageLease, ImagePool, PoolId};
 use cam_recorder_output::RunDirectory;
@@ -42,6 +44,11 @@ const INPUTS_PER_TURN: usize = 64;
 /// It must not wait for a disk or a terminal.
 pub trait EventSink {
     fn append(&mut self, event: &Event);
+
+    /// Immediately after a writer-complete event, if the writer could read
+    /// the original file's metadata. A complete recording can be invalid.
+    /// Check this identity against the file opened for playback off this thread.
+    fn published(&mut self, _path: &Path, _metadata: &Metadata, _segment: &SegmentRef) {}
 
     /// The delivered images of a validated group. At most one group may be borrowed.
     /// `finished` is when the camera process completed the copy, before delivery.
@@ -375,8 +382,12 @@ impl<S: EventSink> Session<S> {
     fn perform_effects(&mut self, mut process: Option<&mut CameraProcess<'_>>) {
         while let Some(effect) = self.core.next_effect() {
             match effect {
-                Effect::Log(event) => {
+                Effect::Log(event, file) => {
                     self.sink.append(&event);
+                    if let (EventBody::WriterComplete(report), Some(file)) = (&event.body, file) {
+                        self.sink
+                            .published(&file.path, &file.metadata, &report.segment);
+                    }
                     self.check_log();
                 }
                 Effect::Cameras(_) if self.core.camera_lost() => {}

@@ -65,12 +65,15 @@ fn to_cameras() -> Vec<ToCameras> {
         }),
         ToCameras::TakePool { handover: 31 },
         ToCameras::Grants(vec![grant(1), grant(2)]),
-        ToCameras::Start(StartCapture {
-            group_limit: Duration::from_millis(43),
-            quiet: Duration::from_millis(20),
-            pulse_reading_interval: Duration::from_micros(3090),
-            watch_front_input: true,
-        }),
+        ToCameras::Start(
+            17,
+            StartCapture {
+                group_limit: Duration::from_millis(43),
+                quiet: Duration::from_millis(20),
+                pulse_reading_interval: Duration::from_micros(3090),
+                watch_front_input: true,
+            },
+        ),
         ToCameras::Stop(StopCapture {
             limit: Duration::from_secs(1),
         }),
@@ -79,7 +82,10 @@ fn to_cameras() -> Vec<ToCameras> {
             length: Duration::from_micros(1500),
         },
         ToCameras::LowerAcknowledgement,
-        ToCameras::FindBoundary { request: 1 << 41 },
+        ToCameras::FindBoundary {
+            capture: 17,
+            request: 1 << 41,
+        },
         ToCameras::Close,
         ToCameras::Alive { read: 1 << 40 },
     ]
@@ -130,6 +136,7 @@ fn from_cameras() -> Vec<FromCameras> {
     vec![
         FromCameras::Opened(Ok(Opened {
             board: board(),
+            board_hz: Some(713.25),
             applied: Readback {
                 frame_rate_hz: 199.5,
                 pulse_width_us: 40.0,
@@ -144,6 +151,7 @@ fn from_cameras() -> Vec<FromCameras> {
             cameras: BTreeMap::from([(
                 CameraName::Camera2,
                 CameraFacts {
+                    serial: "left".to_owned(),
                     model: "synthetic".to_owned(),
                     connector: 3,
                     channel: 1,
@@ -159,21 +167,29 @@ fn from_cameras() -> Vec<FromCameras> {
         })),
         FromCameras::Opened(Err(CameraError::CamerasMissing {
             missing: vec!["left".to_owned(), "right".to_owned()],
-        })),
+        }
+        .into())),
         FromCameras::PoolTaken { handover: 32 },
-        FromCameras::Started(Err(CameraError::UnsettledBaseline)),
-        FromCameras::Started(Ok(CaptureStart {
-            boundaries: boundaries(),
-            has_first_images: true,
-        })),
-        FromCameras::Stopped(Ok(CaptureEnd {
-            boundaries: boundaries(),
-            triggers_stopped: Err(error()),
-            lost: [(CameraName::Camera1, Ok(2))].into(),
-            has_last_counters: true,
-            acquisition_stopped: Ok(()),
-        })),
+        FromCameras::Started(17, Err(CameraError::UnsettledBaseline)),
+        FromCameras::Started(
+            17,
+            Ok(CaptureStart {
+                boundaries: boundaries(),
+                has_first_images: true,
+            }),
+        ),
+        FromCameras::Stopped(
+            17,
+            Ok(CaptureEnd {
+                boundaries: boundaries(),
+                triggers_stopped: Err(error()),
+                lost: [(CameraName::Camera1, Ok(2))].into(),
+                has_last_counters: true,
+                acquisition_stopped: Ok(()),
+            }),
+        ),
         FromCameras::LinkErrors(
+            17,
             [
                 (
                     CameraName::Camera1,
@@ -215,61 +231,83 @@ fn from_cameras() -> Vec<FromCameras> {
             timing: Some(switched),
         })),
         FromCameras::Closed(Some(report())),
-        FromCameras::Group(CompletedGroup {
-            slot: filled(),
-            frames: [
-                (CameraName::Camera1, Frame::Delivered(facts)),
-                (CameraName::Camera2, Frame::Missing),
-                (CameraName::Camera3, Frame::Failed(failed())),
-            ]
-            .into(),
-            finished: MonotonicNanos(u64::MAX),
-        }),
-        FromCameras::BoundaryFound { request: 6 },
-        FromCameras::Pulses(PulseReading {
-            began: MonotonicNanos(81),
-            ended: MonotonicNanos(82),
-            count: Ok(65_535),
-        }),
-        FromCameras::Pulses(PulseReading {
-            began: MonotonicNanos(83),
-            ended: MonotonicNanos(84),
-            count: Err(error()),
-        }),
-        FromCameras::Counters(CounterReport {
-            at: MonotonicNanos(11),
-            cameras: [(
-                CameraName::Camera1,
-                CameraCounters {
-                    frames_lost: CounterReading::Value(12),
-                    frames_corrupt: CounterReading::Overflowed,
-                    pulses_out: CounterReading::unavailable("idle", Some(14)),
-                    ..CameraCounters::unavailable("unreadable")
+        FromCameras::Group(
+            17,
+            CompletedGroup {
+                slot: filled(),
+                frames: [
+                    (CameraName::Camera1, Frame::Delivered(facts)),
+                    (CameraName::Camera2, Frame::Missing),
+                    (CameraName::Camera3, Frame::Failed(failed())),
+                ]
+                .into(),
+                finished: MonotonicNanos(u64::MAX),
+            },
+        ),
+        FromCameras::BoundaryFound {
+            capture: 17,
+            request: 6,
+        },
+        FromCameras::Pulses(
+            17,
+            PulseReading {
+                began: MonotonicNanos(81),
+                ended: MonotonicNanos(82),
+                count: Ok(65_535),
+            },
+        ),
+        FromCameras::Pulses(
+            17,
+            PulseReading {
+                began: MonotonicNanos(83),
+                ended: MonotonicNanos(84),
+                count: Err(error()),
+            },
+        ),
+        FromCameras::Counters(
+            17,
+            CounterReport {
+                at: MonotonicNanos(11),
+                cameras: [(
+                    CameraName::Camera1,
+                    CameraCounters {
+                        frames_lost: CounterReading::Value(12),
+                        frames_corrupt: CounterReading::Overflowed,
+                        pulses_out: CounterReading::unavailable("idle", Some(14)),
+                        ..CameraCounters::unavailable("unreadable")
+                    },
+                )]
+                .into(),
+            },
+        ),
+        FromCameras::Input(
+            17,
+            vec![
+                InputSample {
+                    at: MonotonicNanos(13),
+                    high: true,
                 },
-            )]
-            .into(),
-        }),
-        FromCameras::Input(vec![
-            InputSample {
-                at: MonotonicNanos(13),
-                high: true,
-            },
-            InputSample {
-                at: MonotonicNanos(16),
-                high: false,
-            },
-        ]),
+                InputSample {
+                    at: MonotonicNanos(16),
+                    high: false,
+                },
+            ],
+        ),
         FromCameras::InputPaused {
+            capture: 17,
             from: MonotonicNanos(14),
             to: MonotonicNanos(15),
         },
-        FromCameras::InputFailed(error()),
-        FromCameras::Fault(CaptureFault::Image {
-            camera: CameraName::Camera3,
-            image: failed(),
-            others: BTreeMap::from([(CameraName::Camera4, failed())]),
-        }),
-        FromCameras::Fault(CaptureFault::Other(error())),
+        FromCameras::InputFailed(17, error()),
+        FromCameras::Fault(
+            17,
+            CaptureFault::Image {
+                camera: CameraName::Camera3,
+                image: failed(),
+                others: BTreeMap::from([(CameraName::Camera4, failed())]),
+            },
+        ),
+        FromCameras::Fault(17, CaptureFault::Other(error())),
         FromCameras::CleanedUp(report()),
         FromCameras::Found(Discovery {
             found: Ok(inventory()),
@@ -445,7 +483,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (14, 2_447_540_114_590_129_661, 6_149_844_340_255_996_121),
+        (16, 17_192_110_990_293_340_258, 10_550_201_795_170_826_840),
         "{structure}"
     );
 }
@@ -524,7 +562,7 @@ fn the_longest_reasons_of_all_counters_fit_a_message() {
         at: MonotonicNanos(1),
         cameras: cameras.map(|name| (name, counters.clone())).collect(),
     };
-    assert!(encode(FromCameras::Counters(report)).is_ok());
+    assert!(encode(FromCameras::Counters(17, report)).is_ok());
 }
 
 /// A recording is complete only if this is true, so each doubt has to count.

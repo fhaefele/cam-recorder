@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use basler_framegrabber::{
-    Error, Parameter, Result, Value,
+    Camera, Error, Parameter, Result, Value,
     parameter::{self as p, Generator},
 };
 use cam_recorder_camera_protocol::RequestedCamera;
@@ -15,7 +15,7 @@ use crate::grabber::{FRONT_CONNECTOR, FrameGrabber, Readable};
 /// A camera and the channel that it is connected to.
 #[derive(Clone, Copy, Debug)]
 pub struct Connected<'a> {
-    pub channel: u32,
+    pub observed: &'a Camera,
     pub request: &'a RequestedCamera,
 }
 
@@ -43,13 +43,14 @@ pub fn apply(
             cameras: [].into(),
         };
         for camera in cameras {
-            let readback = settings(camera.channel).camera(format, &camera.request.settings)?;
-            let hardware_id = camera.request.hardware_id.clone();
+            let readback =
+                settings(camera.observed.dma).camera(format, &camera.request.settings)?;
+            let hardware_id = camera.observed.serial.clone();
             applied.cameras.insert(hardware_id, readback);
         }
         for camera in cameras {
-            let (rate, width) = settings(camera.channel).board_side(hardware, generator)?;
-            if Generator::of_channel(camera.channel) == Some(generator) {
+            let (rate, width) = settings(camera.observed.dma).board_side(hardware, generator)?;
+            if Generator::of_channel(camera.observed.dma) == Some(generator) {
                 (applied.frame_rate_hz, applied.pulse_width_us) = (rate, width);
             }
         }

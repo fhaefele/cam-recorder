@@ -440,7 +440,7 @@ impl PulseRun {
         self.running.observe(number, deliveries, received);
         if let Err(fault) = &mut status {
             if is_first_fault {
-                self.pairing.trust_only(self.running.frames());
+                self.pairing.trust_only(&self.running);
                 self.running.stop_proving();
             }
             if let Some(trusted) = self.pairing.fault() {
@@ -472,7 +472,9 @@ impl PulseRun {
     /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
     /// wrapped unnoticed. Then the [counter is lost](Self::is_counter_lost): every later reading
     /// is an error, and nothing more is proven. The same follows if more than 1024 readings with
-    /// different counts wait for groups that were not passed on, about 5 s at 200 Hz.
+    /// different counts wait for groups or reliable receipt times. With steady pulses and
+    /// readings every [`reading_interval`](Self::reading_interval), this takes about
+    /// 5.1 s at 200 Hz or 2.4 s at 700 Hz. Repeated counts take no extra space.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
@@ -510,8 +512,8 @@ impl PulseRun {
     ///   again,
     /// - after more than 32766 periods without a value that can be true, because it may have
     ///   wrapped unnoticed, as soon as it is read again, whatever it shows,
-    /// - if the groups are more than 1024 readings with different counts behind, because no
-    ///   more are kept to be compared with them, and
+    /// - if more than 1024 readings with different counts need to be kept for comparison
+    ///   with later groups or their receipt times, and
     /// - from the start if the value of the baseline does not fit the counter.
     ///
     /// A single value that cannot be true is only left out. A count that rises too slowly or not
@@ -520,7 +522,9 @@ impl PulseRun {
     ///
     /// From then on no segment is proven that is not proven yet, neither by earlier readings nor
     /// by the counts at the stop. The generator may have started again together with the counter,
-    /// and then its pulses do not follow those that were counted. What is proven stays proven.
+    /// and then its pulses do not follow those that were counted. The loss itself leaves earlier
+    /// proofs intact. A group passed on late can still contradict the readings before the loss
+    /// and refute those proofs.
     pub const fn is_counter_lost(&self) -> bool {
         self.pulses.is_counter_lost()
     }

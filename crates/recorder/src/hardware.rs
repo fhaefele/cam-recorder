@@ -6,7 +6,7 @@ use crate::{
 };
 use cam_recorder_camera_protocol as protocol;
 use cam_recorder_camera_supervisor::{
-    CameraProgram, CleanUpEnd, DiscoverError, Limits, Search, Supervisor,
+    CameraProgram, CleanUpEnd, DiscoverError, Limits, Output, Search, Supervisor,
 };
 use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{RecordStatus, error_text};
@@ -108,29 +108,42 @@ impl ConnectedCameras {
             .map_err(|error| error_text(&error))
     }
 
-    fn search(&self, camera_output: &mut String) -> Searched<protocol::Inventory> {
+    fn search(&self, camera_output: &mut String, verbose: bool) -> Searched<protocol::Inventory> {
         let mut supervisor = match self.supervisor() {
             Ok(supervisor) => supervisor,
             Err(reason) => {
                 return Searched {
                     found: Err(DiscoveryError::Failed(reason)),
+                    display_only: None,
                     outputs: Some(unknown_outputs()),
                 };
             }
         };
-        Self::discover(&mut supervisor, camera_output)
+        Self::discover(&mut supervisor, camera_output, verbose)
     }
 
     pub(crate) fn discover(
         supervisor: &mut Supervisor,
         camera_output: &mut String,
+        verbose: bool,
     ) -> Searched<protocol::Inventory> {
+        // Each process has its own end time, even when cleanup takes
+        // longer than the window for explaining a failed search.
+        let mut append = |output: &Output| {
+            if !camera_output.is_empty() && !camera_output.ends_with('\n') {
+                camera_output.push('\n');
+            }
+            if verbose {
+                camera_output.push_str(&output.text);
+            } else {
+                camera_output.push_str(&output.recent(None, false));
+            }
+        };
         let search = supervisor.discover();
-        camera_output.push_str(&search.output.text);
+        append(&search.output);
         let cleanup = supervisor.settle();
         if let Some(end) = cleanup {
-            camera_output.push('\n');
-            camera_output.push_str(&end.output.text);
+            append(&end.output);
         }
         checked_search(search, cleanup)
     }
@@ -142,15 +155,19 @@ fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<prot
         None => (!search.board_was_opened).then(unknown_outputs),
     };
     let mut failures = Vec::new();
-    let inventory = match search.found {
-        Ok(inventory) => Some(inventory),
-        Err(DiscoverError::Incomplete { inventory, reason }) => {
+    let (inventory, release_failure_only) = match search.found {
+        Ok(inventory) => (Some(inventory), false),
+        Err(DiscoverError::Incomplete {
+            inventory,
+            reason,
+            release_failure_only,
+        }) => {
             failures.push(reason);
-            Some(*inventory)
+            (Some(*inventory), release_failure_only)
         }
         Err(error) => {
             failures.push(error.to_string());
-            None
+            (None, false)
         }
     };
     if let Some(end) = cleanup
@@ -165,17 +182,21 @@ fn checked_search(search: Search, cleanup: Option<&CleanUpEnd>) -> Searched<prot
         }
         failures.extend(end.exit_error.iter().cloned());
     }
-    let found = match (inventory, &mut outputs) {
-        (Some(inventory), _) if failures.is_empty() => Ok(inventory),
-        // List and check still show cameras alongside an unsafe-output
-        // warning. The same warning prevents record from opening them.
-        (Some(inventory), Some(warning)) => {
+    let (found, display_only) = match (inventory, &mut outputs) {
+        (Some(inventory), _) if failures.is_empty() => (Ok(inventory), None),
+        // A timely search can report a problem with the outputs. A crash
+        // or timeout must remain a failed search even with this warning.
+        (Some(inventory), Some(warning)) if release_failure_only => {
             warning.push_str(&format!("; {}", failures.join("; ")));
-            Ok(inventory)
+            (Ok(inventory), None)
         }
-        _ => Err(DiscoveryError::Failed(failures.join("; "))),
+        (inventory, _) => (Err(DiscoveryError::Failed(failures.join("; "))), inventory),
     };
-    Searched { found, outputs }
+    Searched {
+        found,
+        display_only,
+        outputs,
+    }
 }
 
 #[test]
@@ -223,11 +244,13 @@ fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
     // A later successful cleanup cannot cure an earlier failed search.
     end.report.as_mut().unwrap().released = Ok(());
     let partial = DiscoverError::Incomplete {
-        inventory: Box::new(inventory),
+        inventory: Box::new(inventory.clone()),
         reason: "release failed".into(),
+        release_failure_only: true,
     };
     let result = checked_search(search(Err(partial)), Some(&end));
     assert!(result.outputs.is_none());
+    assert_eq!(result.display_only, Some(inventory));
     assert_eq!(
         result.found,
         Err(DiscoveryError::Failed("release failed".into()))
@@ -238,22 +261,7 @@ fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
 fn own_program() -> Result<CameraProgram, String> {
     let installed = InstalledVersion::of_this_program().map_err(|error| error_text(&error))?;
     let path = match installed {
-        Some(version) => match version.camera_program() {
-            Ok(Some((path, _))) => path,
-            Ok(None) => {
-                return Err(
-                    "this version was installed without the camera program. Run \
-                            `cam-recorder self update --cameras` to build it"
-                        .into(),
-                );
-            }
-            Err(error) => {
-                return Err(format!(
-                    "{}. Run `cam-recorder self update --cameras` to build it again",
-                    error_text(&error)
-                ));
-            }
-        },
+        Some(version) => installed_camera_program(&version)?,
         None => env::var_os(DEVELOPMENT_PROGRAM)
             .map(PathBuf::from)
             .ok_or_else(|| {
@@ -268,6 +276,18 @@ fn own_program() -> Result<CameraProgram, String> {
         path,
         ..CameraProgram::default()
     })
+}
+
+fn installed_camera_program(version: &InstalledVersion) -> Result<PathBuf, String> {
+    let problem = match version.camera_program() {
+        Ok(Some((path, _))) => return Ok(path),
+        Ok(None) => "this version was installed without the camera program".to_owned(),
+        Err(error) => error_text(&error),
+    };
+    let recorder = version.recorder_command();
+    Err(format!(
+        "{problem}. Run `{recorder} self update --cameras` to build the camera program"
+    ))
 }
 
 /// Which outputs a cleanup could not make safe.
@@ -297,22 +317,24 @@ pub(crate) fn problem(end: &CleanUpEnd) -> Option<String> {
 }
 
 impl Cameras for ConnectedCameras {
-    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory> {
-        let searched = self.search(camera_output);
-        for camera in searched.found.iter().flat_map(|found| &found.cameras) {
-            if let Err(error) = &camera.state {
-                camera_output.push_str(&format!("\n{}: {error}", camera.serial));
+    fn inventory(&mut self, camera_output: &mut String, verbose: bool) -> Searched<Inventory> {
+        self.search(camera_output, verbose).map(|inventory| {
+            for camera in &inventory.cameras {
+                if let Err(error) = &camera.state {
+                    camera_output.push_str(&format!("\n{}: {error}", camera.serial));
+                }
             }
-        }
-        searched.map(Inventory::from)
+            Inventory::from(inventory)
+        })
     }
 
     fn compare(
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
+        verbose: bool,
     ) -> Searched<HardwareFindings> {
-        self.search(camera_output)
+        self.search(camera_output, verbose)
             .map(|found| compare(session.session.settings(), &found))
     }
 

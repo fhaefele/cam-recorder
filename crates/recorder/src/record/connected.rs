@@ -3,17 +3,19 @@
 use super::{
     budget::RecoveryBudget,
     log::Log,
+    readback,
     recovery::Recovery,
     startup::{self, Space},
 };
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
-    check::compare,
+    cameras::ENDING_SEARCH,
+    check::compare_for_record,
     hardware::{problem, unknown_outputs},
 };
-use cam_recorder_camera_protocol::{ExitReason, OpenRequest, Opened};
+use cam_recorder_camera_protocol::{ExitReason, Inventory, OpenRequest, Opened};
 use cam_recorder_camera_supervisor::{CameraProcess, End, Event, Exit, Outputs, Supervisor};
-use cam_recorder_config::{KeyboardBinding, LoadedSession};
+use cam_recorder_config::{KeyboardBinding, LoadedSession, RequestedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
 };
@@ -84,13 +86,19 @@ impl Controls<'_> {
     }
 }
 
+struct Preflight {
+    space: Space,
+    inventory: Inventory,
+}
+
 /// Keep the same board locked from discovery to the end of capture.
 fn search(
     cameras: ConnectedCameras,
     loaded: &LoadedSession,
     controls: &Controls<'_>,
     status: &mut RecordStatus,
-) -> Result<(Supervisor, Space)> {
+) -> Result<(Supervisor, Preflight)> {
+    let verbose = status.is_verbose();
     let search = Step::start("camera-search", move || {
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
@@ -99,16 +107,19 @@ fn search(
             )
         })?;
         let mut output = String::new();
-        let searched = ConnectedCameras::discover(&mut supervisor, &mut output);
+        let searched = ConnectedCameras::discover(&mut supervisor, &mut output, verbose);
         Ok((supervisor, searched, output))
     })
     .map_err(resources)?;
     let result: Result<_> = match search.unless_stopped(controls.signals) {
         Ok(result) => result,
-        // Give a search that has the board time to release it.
-        Err(search) => search
-            .within(Duration::from_secs(2))
-            .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?,
+        Err(search) => {
+            status.warning(ENDING_SEARCH);
+            // Give a search that has the board time to release it.
+            search
+                .within(Duration::from_secs(2))
+                .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?
+        }
     };
     let (supervisor, searched, output) = result?;
     status.camera_output(
@@ -127,12 +138,14 @@ fn search(
             .join("; ");
         return Err(error);
     }
-    let found = found?;
+    let inventory = found?;
     controls.check()?;
-    let findings = compare(loaded.session.settings(), &found);
+    let findings = compare_for_record(loaded.session.settings(), &inventory, |note| {
+        status.warning(note);
+    });
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
-    Ok((supervisor, space))
+    Ok((supervisor, Preflight { space, inventory }))
 }
 
 pub(crate) fn record(
@@ -141,7 +154,7 @@ pub(crate) fn record(
     controls: Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<FinishedSession> {
-    let (mut supervisor, space) = search(cameras.clone(), &loaded, &controls, status)?;
+    let (mut supervisor, preflight) = search(cameras.clone(), &loaded, &controls, status)?;
     let directory = loaded.session.directory().to_owned();
     let (run, file) = controls.step("new-run", move || {
         let mut run = RunDirectory::create(&directory, SystemTime::now()).map_err(resources)?;
@@ -153,7 +166,10 @@ pub(crate) fn record(
         configuration_path: loaded.path.display().to_string(),
         run_directory: run.path().display().to_string(),
     }));
-    log.emit(space.event());
+    log.emit(preflight.space.event());
+    if let Some(warning) = &preflight.space.player_warning {
+        log.notice(warning);
+    }
     // Retain the last evidence across an unwind, even after capture and before
     // the session has produced its summary.
     let mut outputs = Outputs::Untouched;
@@ -161,7 +177,7 @@ pub(crate) fn record(
         capture(
             &mut supervisor,
             loaded,
-            space,
+            preflight,
             run,
             &controls,
             &mut log,
@@ -173,7 +189,7 @@ pub(crate) fn record(
         Err(mut error) => {
             let mut warning = None;
             if let Some(end) = supervisor.settle() {
-                log.status.camera_output(&end.output.text, true);
+                log.cleanup_output(&end.output, true);
                 warning = problem(end);
                 if let Some(reason) = &end.exit_error {
                     startup_hardware_failure(&mut error, reason);
@@ -390,23 +406,31 @@ fn sentence(text: &mut String, next: &str) {
 fn capture(
     supervisor: &mut Supervisor,
     loaded: LoadedSession,
-    mut space: Space,
+    preflight: Preflight,
     run: RunDirectory,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
     outputs: &mut Outputs,
 ) -> Result<Report> {
     controls.check()?;
-    let mut process = supervisor.start().map_err(hardware)?;
+    let mut process = supervisor
+        .start()
+        .inspect_err(|error| log.launch_failed(error))
+        .map_err(hardware)?;
     controls.check()?;
     let request = OpenRequest::from(loaded.session.settings());
     let budget = RecoveryBudget::new(MonotonicNanos::now().0);
     process.open(request).map_err(hardware)?;
     *outputs = Outputs::Unknown;
+    let Preflight {
+        mut space,
+        inventory,
+    } = preflight;
+    let player_enabled = space.player_enabled();
     let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
-    let opened = match wait_for_cameras(&mut process, controls) {
+    let opened = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
         Ok(opened) => opened,
         Err(mut error) => {
             // Abort an unanswered open without waiting for its full driver timeout.
@@ -415,6 +439,7 @@ fn capture(
                 interrupted_end(&mut error, &end, true);
                 end
             } else {
+                log.opening_failed();
                 process.finish()
             };
             *outputs = end.outputs;
@@ -445,6 +470,9 @@ fn capture(
     } = match ready {
         Ok(ready) => ready,
         Err(mut error) => {
+            if error.problem != RecordProblem::Interrupted {
+                log.opening_failed();
+            }
             let end = process.finish();
             *outputs = end.outputs;
             interrupted_end(&mut error, &end, false);
@@ -456,10 +484,13 @@ fn capture(
     let directory = run.path().to_owned();
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     session.enable_recovery();
-    session
-        .sink_mut()
-        .live
-        .start(settings, &directory, preview_warning, &mut events);
+    session.sink_mut().live.start(
+        settings,
+        &directory,
+        preview_warning,
+        player_enabled,
+        &mut events,
+    );
     for event in events {
         session.announce(event);
     }
@@ -596,12 +627,27 @@ fn prepare(
     })
 }
 
-fn wait_for_cameras(process: &mut CameraProcess<'_>, controls: &Controls<'_>) -> Result<Opened> {
+fn wait_for_cameras(
+    process: &mut CameraProcess<'_>,
+    controls: &Controls<'_>,
+    requested: &RequestedSession,
+    inventory: &Inventory,
+) -> Result<Opened> {
     loop {
         controls.check()?;
         let until = Instant::now() + Duration::from_millis(10);
         if let Some(Event::Opened(opened)) = process.next(until).map_err(hardware)? {
-            return opened.map_err(hardware);
+            let opened = opened.map_err(|error| {
+                let mut reason = error.to_string();
+                if let Some(refusal) = process.refusal()
+                    && let Some(rate) = readback::lower_rate(requested, inventory, refusal)
+                {
+                    reason.push_str(&format!(". Try {rate} Hz for the whole group"));
+                }
+                hardware(reason)
+            })?;
+            readback::verify(requested, inventory, &opened)?;
+            return Ok(opened);
         }
     }
 }

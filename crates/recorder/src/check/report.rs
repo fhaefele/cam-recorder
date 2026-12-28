@@ -17,8 +17,8 @@ pub(super) struct Report<'a> {
     pub comparisons: Vec<Comparison>,
     /// Why no camera can be started with these settings, whatever is connected.
     pub broken_timing: Option<Failure>,
-    /// Why nothing could be compared, if the search for hardware failed.
-    pub not_found: Option<Failure>,
+    /// Why the search failed, even if it reported cameras before failing.
+    pub search_failure: Option<Failure>,
     /// Why outputs of the frame grabber may still be on.
     pub outputs: Option<String>,
     pub output: Output,
@@ -32,6 +32,7 @@ pub(super) struct Report<'a> {
 pub(super) struct Resources {
     budget: Result<Budget, EstimateTooLarge>,
     preview_warning: Option<String>,
+    player_warning: Option<String>,
     /// Hardware IDs of the cameras whose number of buffers is unknown.
     unknown_buffer_counts: Vec<String>,
     memory_bytes: Result<u64, MeasureError>,
@@ -113,18 +114,18 @@ impl Resources {
         system: &impl System,
         directory: Result<PathBuf, MeasureError>,
         file_size_limit: Option<u64>,
+        headroom: impl Fn() -> std::io::Result<u64>,
     ) -> Self {
         let memory_bytes = Available::measure_memory(system);
         let mut budget = Budget::new(settings, buffer_counts);
-        let preview_warning = match (&mut budget, &memory_bytes) {
-            (Ok(budget), Ok(bytes)) => {
-                budget.fit_preview(*bytes, cam_recorder_preview::memory_headroom)
-            }
-            _ => None,
+        let (preview_warning, player_warning) = match (&mut budget, &memory_bytes) {
+            (Ok(budget), Ok(bytes)) => budget.fit_web(*bytes, headroom),
+            _ => (None, None),
         };
         Self {
             budget,
             preview_warning,
+            player_warning,
             unknown_buffer_counts: unknown_buffer_counts(settings, buffer_counts),
             memory_bytes,
             disk_bytes: directory.and_then(|path| Available::measure_disk(system, &path)),
@@ -163,7 +164,7 @@ impl Resources {
     }
 
     /// The sizes by their keys in the JSON document, as far as they are known.
-    fn bytes(&self) -> [(&'static str, Option<u128>); 13] {
+    fn bytes(&self) -> [(&'static str, Option<u128>); 14] {
         let needed = |bytes: fn(&Budget) -> u128| self.budget.as_ref().ok().map(bytes);
         let present = |bytes: &Result<u64, _>| bytes.as_ref().ok().map(|&bytes| bytes.into());
         [
@@ -187,6 +188,7 @@ impl Resources {
                 "preview_worker_bytes",
                 needed(|budget| budget.preview_worker_bytes),
             ),
+            ("player_bytes", needed(|budget| budget.player_bytes)),
             (
                 "safety_margin_bytes",
                 needed(|budget| budget.safety_margin_bytes),
@@ -226,7 +228,7 @@ impl Resources {
 impl Serialize for Resources {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let bytes = self.bytes();
-        let mut fields = serializer.serialize_struct("Resources", bytes.len() + 3)?;
+        let mut fields = serializer.serialize_struct("Resources", bytes.len() + 4)?;
         for (key, count) in bytes {
             fields.serialize_field(key, &count)?;
         }
@@ -238,6 +240,7 @@ impl Serialize for Resources {
             .map(|b| b.preview_worker_cpu_percent);
         fields.serialize_field("preview_worker_cpu_percent", &cpu)?;
         fields.serialize_field("preview_warning", &self.preview_warning)?;
+        fields.serialize_field("player_warning", &self.player_warning)?;
         fields.end()
     }
 }
@@ -259,7 +262,7 @@ impl Report<'_> {
 
     /// What every other command would report instead of its work.
     pub fn failure(&self) -> Option<&Failure> {
-        self.broken_timing.as_ref().or(self.not_found.as_ref())
+        self.broken_timing.as_ref().or(self.search_failure.as_ref())
     }
 
     /// What has to be said beside the report, which can go to a file that nobody reads.
@@ -267,10 +270,10 @@ impl Report<'_> {
         let Some(timing) = &self.broken_timing else {
             // A search that failed names the outputs itself.
             let outputs = self.outputs.clone().map(unsafe_outputs);
-            return self.not_found.clone().or(outputs);
+            return self.search_failure.clone().or(outputs);
         };
         let mut problem = timing.clone();
-        let search = self.not_found.as_ref().map(ToString::to_string);
+        let search = self.search_failure.as_ref().map(ToString::to_string);
         let reasons = problem.reason.into_iter().chain(search);
         let reasons: Vec<_> = reasons.chain(self.outputs.clone()).collect();
         problem.reason = (!reasons.is_empty()).then(|| reasons.join("; "));
@@ -278,7 +281,8 @@ impl Report<'_> {
     }
 
     fn hardware_fits(&self) -> bool {
-        self.outputs.is_none()
+        self.search_failure.is_none()
+            && self.outputs.is_none()
             && self.comparisons.iter().all(|comparison| comparison.passed)
             && self.not_compared().is_empty()
     }
@@ -293,10 +297,10 @@ impl Report<'_> {
         let mut reasons: Vec<_> = timing.iter().map(ToString::to_string).collect();
         reasons.extend(self.outputs.clone());
         reasons.extend(self.resources.shortages());
-        if let Some(failure) = &self.not_found {
-            // It is also the reason why nothing else is known about the hardware.
+        if let Some(failure) = &self.search_failure {
             reasons.push(failure.to_string());
-        } else {
+        }
+        if self.search_failure.is_none() || !self.comparisons.is_empty() {
             reasons.extend(self.misfits());
         }
         reasons.extend(self.output.problem.clone());
@@ -454,12 +458,13 @@ impl Report<'_> {
             String::new(),
             format!(
                 "  Hardware checks: {}",
-                match self.not_found {
-                    Some(_) => verdict(false, "not possible"),
-                    None => passed(
+                if self.search_failure.is_some() && self.comparisons.is_empty() {
+                    verdict(false, "not possible")
+                } else {
+                    passed(
                         self.comparisons.iter().filter(|item| item.passed).count(),
-                        self.comparisons.len() + self.not_compared().len()
-                    ),
+                        self.comparisons.len() + self.not_compared().len(),
+                    )
                 }
             ),
             format!(
@@ -520,6 +525,13 @@ impl Report<'_> {
                 resources.size("preview_worker_bytes"),
                 budget.preview_worker_cpu_percent
             ));
+        }
+        if let Some(warning) = &resources.player_warning {
+            lines.push(format!("  Warning: {warning}"));
+        } else if let Ok(budget) = &resources.budget
+            && budget.player_bytes > 0
+        {
+            lines.push(format!("  Player: {}", resources.size("player_bytes")));
         }
         let mark = verdict(false, "!");
         let reasons = reasons.iter();
@@ -673,14 +685,21 @@ mod tests {
                 })
                 .collect(),
             broken_timing: None,
-            not_found: None,
+            search_failure: None,
             outputs: None,
             output: Output {
                 will_create: false,
                 problem: Some("Cannot prepare /syn/recordings".into()),
                 retained: None,
             },
-            resources: Resources::new(settings, &counts.into(), machine, Ok("/syn".into()), None),
+            resources: Resources::new(
+                settings,
+                &counts.into(),
+                machine,
+                Ok("/syn".into()),
+                None,
+                || Ok(u64::MAX),
+            ),
         }
     }
 
@@ -743,12 +762,44 @@ mod tests {
         let doc: Value = serde_json::from_str(&report.json()).unwrap();
         let resources = &doc["recording_resources"];
         assert_eq!(resources["preview_worker_bytes"], 0);
+        assert_eq!(resources["player_bytes"], 0);
+        assert_eq!(resources["player_warning"], Value::Null);
         assert!(
             resources["preview_warning"]
                 .as_str()
                 .unwrap()
                 .contains("memory")
         );
+    }
+
+    #[test]
+    fn only_the_player_is_optional_when_live_fits() {
+        let session = session("[16, 32, 800, 600]");
+        for (memory, fits) in [(2_u64 << 30, false), (4_u64 << 30, true)] {
+            let machine = Machine {
+                memory: Some(memory),
+                disk: Some(1 << 40),
+            };
+            let mut report = report(&session, &machine, true);
+            report.output.problem = None;
+            assert_eq!(report.outcome(), Outcome::Ok);
+            let text = report.text(false, plain());
+            assert!(text.contains("Preview image worker"));
+            let doc: Value = serde_json::from_str(&report.json()).unwrap();
+            let resources = &doc["recording_resources"];
+            assert_eq!(resources["preview_worker_bytes"], 512 << 20);
+            assert_eq!(resources["preview_warning"], Value::Null);
+            if fits {
+                assert_eq!(resources["player_bytes"], 2_u64 << 30);
+                assert_eq!(resources["player_warning"], Value::Null);
+                assert!(text.contains("Player: 2.0 GiB"));
+            } else {
+                assert_eq!(resources["player_bytes"], 0);
+                let warning = resources["player_warning"].as_str().unwrap();
+                assert!(warning.contains("Player unavailable"));
+                assert!(text.contains(warning));
+            }
+        }
     }
 
     #[test]
@@ -793,7 +844,9 @@ mod tests {
         let mut report = report(&session, &machine, false);
         let settings = session.session.settings();
         let disk = Ok("/syn".into());
-        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk, None);
+        report.resources = Resources::new(settings, &BTreeMap::new(), &machine, disk, None, || {
+            Ok(u64::MAX)
+        });
         let reasons = report.reasons();
         for (reason, part) in reasons.iter().zip([
             "Cannot measure free disk space at /syn",
@@ -821,7 +874,10 @@ mod tests {
         // It does not hide what else is unknown.
         let counts = BTreeMap::from([("cam-left".into(), 0), ("cam-right".into(), 4)]);
         let settings = session.session.settings();
-        report.resources = Resources::new(settings, &counts, &machine, Ok("/syn".into()), None);
+        report.resources =
+            Resources::new(settings, &counts, &machine, Ok("/syn".into()), None, || {
+                Ok(u64::MAX)
+            });
         let reasons = report.reasons();
         let unknown = reasons
             .iter()

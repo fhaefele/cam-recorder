@@ -50,8 +50,8 @@ impl CameraLimits {
         self.reported_hz() / (1.0 + RATE_MARGIN)
     }
 
-    /// Refuses a rate that the camera cannot deliver, and limits that nobody can use.
-    pub fn check(&self, camera: CameraName, frame_rate_hz: f64) -> Result<(), TooMuchData> {
+    /// Checks the readings independently of the requested rate.
+    pub fn check_readings(&self, camera: CameraName) -> Result<(), TooMuchData> {
         for (value, setting) in [
             (self.sensor_hz, "BslResultingAcquisitionFrameRate"),
             (self.link_hz, "BslResultingTransferFrameRate"),
@@ -63,6 +63,12 @@ impl CameraLimits {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Refuses a rate that the camera cannot deliver, and limits that nobody can use.
+    pub fn check(&self, camera: CameraName, frame_rate_hz: f64) -> Result<(), TooMuchData> {
+        self.check_readings(camera)?;
         let highest_hz = self.highest_rate_hz();
         if frame_rate_hz <= highest_hz {
             return Ok(());
@@ -144,6 +150,11 @@ pub struct BoardConnection {
 }
 
 impl BoardConnection {
+    /// Neither discovery nor opening can verify capacity without the current link.
+    pub const UNKNOWN_WARNING: &str = "the PCIe connection of the frame grabber is \
+        unknown. Check the slot speed and lane count before recording to make sure it can \
+        carry all images";
+
     /// Reads what the kernel knows about the first board of the vendor's driver.
     /// This neither opens nor changes the board.
     pub fn read() -> io::Result<Self> {

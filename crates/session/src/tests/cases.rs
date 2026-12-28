@@ -353,6 +353,129 @@ fn a_request_is_refused_if_nobody_knows_its_boundary() {
     assert_eq!(done.outcome.problem, None);
 }
 
+/// The camera process found the boundary and received the next group
+/// while the session was still waiting for the boundary message.
+#[test]
+fn counter_coverage_includes_a_single_post_frame_received_before_commitment() {
+    let story = Story {
+        requests_ms: vec![410],
+        post: 1,
+        report_every_us: 240_000,
+        troubles: vec![
+            Trouble::SlowMessages { ms: 6 },
+            Trouble::BoardLoss { camera: 1, ms: 600 },
+        ],
+        auto_recovery: false,
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    let (decided, committed) = done
+        .events
+        .iter()
+        .find_map(|event| {
+            let EventBody::Request(request) = &event.body else {
+                return None;
+            };
+            let Decision::Accepted {
+                boundary_committed_ns,
+                ..
+            } = &request.decision
+            else {
+                return None;
+            };
+            Some((request.decision_timestamp_ns, *boundary_committed_ns))
+        })
+        .unwrap();
+    let received = done
+        .events
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::CaptureComplete(capture) => capture.last_received_ns,
+            _ => None,
+        })
+        .unwrap();
+    assert!(decided < received && received < committed, "{}", done.log());
+    assert_eq!(
+        done.report.count(RequestState::Valid),
+        1,
+        "{}",
+        done.report.text()
+    );
+    check(&story, &done);
+}
+
+/// A report at 480 ms covers the last image. The acknowledgement or the
+/// comparison with the pulse counter delays handover past that report.
+#[test]
+fn counter_coverage_survives_delayed_acknowledgement_and_pairing() {
+    for delayed_ack in [true, false] {
+        let mut troubles = vec![Trouble::BoardLoss { camera: 1, ms: 600 }];
+        if !delayed_ack {
+            // The camera process keeps sending transport counters, but skips
+            // pulse readings until the recorder catches up.
+            troubles.push(Trouble::Away {
+                ms: 425,
+                until_ms: 515,
+            });
+        }
+        let story = Story {
+            requests_ms: vec![410],
+            acknowledgement_ms: if delayed_ack { 125 } else { 8 },
+            report_every_us: 240_000,
+            troubles,
+            auto_recovery: false,
+            ..Story::default()
+        };
+        let done = play(&story);
+        assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+        let complete = time_of(&done, "capture-complete");
+        let fault = time_of(&done, "integrity-fault");
+        let received =
+            done.first_pulse.unwrap() + Done::received(done.accepted[0].boundary + story.post);
+        let capture = done
+            .events
+            .iter()
+            .position(|event| event.body.name() == "capture-complete")
+            .unwrap();
+        let EventBody::CaptureComplete(captured) = &done.events[capture].body else {
+            unreachable!()
+        };
+        let receipt = captured.last_received_ns.unwrap().0;
+        assert!(receipt <= received && received - receipt < MS);
+        let mut reports = done.events.iter().enumerate().filter_map(|(line, event)| {
+            let EventBody::IntegrityCounters(report) = &event.body else {
+                return None;
+            };
+            let sampled = report.sampled_at_ns.unwrap().0;
+            let logged = event.monotonic_ns.0;
+            (receipt < sampled && logged < fault).then_some((line, sampled, logged))
+        });
+        let (line, sampled, logged) = reports.next().unwrap();
+        assert!(
+            received < sampled && sampled < complete && sampled <= logged,
+            "{}",
+            done.log()
+        );
+        // When the pulse readings resume, the recorder processes the last
+        // group and the queued report on the same turn, in that order.
+        if delayed_ack {
+            assert!(line < capture && logged < complete, "{}", done.log());
+        } else {
+            assert!(line > capture && logged == complete, "{}", done.log());
+        }
+        assert_eq!(reports.next(), None);
+        assert!(complete < fault);
+        assert_eq!(
+            done.report.count(RequestState::Valid),
+            1,
+            "{}",
+            done.report.text()
+        );
+        assert_eq!(done.report.outcome(), RunOutcome::Explained);
+    }
+}
+
 /// Nobody knows of a loss that the board counts before it is asked again.
 #[test]
 fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {
@@ -960,6 +1083,27 @@ fn settings_that_the_open_cameras_do_not_have_are_refused() {
     let revision = revision.unwrap();
     assert!(Cameras::new(&revision, &opened(&names, readback.clone())).is_ok());
 
+    let mut extra = opened(&names, readback.clone());
+    let unexpected = cam_recorder_model::CameraName::Camera4;
+    assert!(
+        extra
+            .cameras
+            .insert(unexpected, extra.cameras[&names[0]].clone())
+            .is_none()
+    );
+    assert!(matches!(
+        Cameras::new(&revision, &extra),
+        Err(PlanError::OtherCameras(name)) if name == unexpected
+    ));
+
+    let mut swapped = opened(&names, readback.clone());
+    let second = swapped.cameras[&names[1]].serial.clone();
+    swapped.cameras.get_mut(&names[0]).unwrap().serial = second;
+    assert!(matches!(
+        Cameras::new(&revision, &swapped),
+        Err(PlanError::OtherHardware { .. })
+    ));
+
     let mut other = readback;
     let camera = other.cameras.values_mut().next().unwrap();
     camera.settings.gain_db += 1.0;
@@ -1176,6 +1320,53 @@ fn continuity_begins_at_handoff_even_when_the_writer_is_slow() {
 }
 
 #[test]
+fn connectors_and_dma_channels_are_independent_but_each_must_be_unique() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let applied = requested.applied(&readback).unwrap();
+    let revision = Revision::new(0, requested, applied).unwrap();
+    let mut group = opened(&names, readback);
+    group.cameras.get_mut(&names[0]).unwrap().channel = 1;
+    group.cameras.get_mut(&names[1]).unwrap().channel = 0;
+    assert!(Cameras::new(&revision, &group).is_ok());
+    for (connector, channel) in [(1, 0), (2, 1), (0, 0)] {
+        let second = group.cameras.get_mut(&names[1]).unwrap();
+        second.connector = connector;
+        second.channel = channel;
+        assert!(
+            matches!(Cameras::new(&revision, &group), Err(PlanError::CameraRoute(name)) if name == names[1])
+        );
+    }
+}
+
+#[test]
+fn each_opening_must_fit_the_reported_board_rate() {
+    let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
+    let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
+    let applied = requested.applied(&readback).unwrap();
+    let required = applied.settings().hardware.frame_rate_hz;
+    let revision = Revision::new(0, requested, applied).unwrap();
+    let mut first = opened(&names, readback);
+    first.board_hz = Some(required * 2.0);
+    let mut next = first.clone();
+    for limit in [None, Some(required), Some(required * 1.5)] {
+        next.board_hz = limit;
+        assert!(Cameras::reopened(&revision, &first, &next).is_ok());
+    }
+    for limit in [required - 1.0, 0.0, f64::NAN, f64::INFINITY] {
+        next.board_hz = Some(limit);
+        assert!(matches!(
+            Cameras::new(&revision, &next),
+            Err(PlanError::BoardRate { .. })
+        ));
+        assert!(matches!(
+            Cameras::reopened(&revision, &first, &next),
+            Err(PlanError::BoardRate { .. })
+        ));
+    }
+}
+
+#[test]
 fn restart_requires_the_same_board_cameras_and_readback() {
     let (requested, readback) = settings(&Story::default(), Path::new("/synthetic"));
     let names: Vec<_> = requested.settings().cameras.keys().copied().collect();
@@ -1186,7 +1377,7 @@ fn restart_requires_the_same_board_cameras_and_readback() {
     next.warnings.push("diagnostic".into());
     next.cameras.get_mut(&names[0]).unwrap().sensor_readout_us += 1.0;
     assert!(Cameras::reopened(&revision, &first, &next).is_ok());
-    for change in 0..10 {
+    for change in 0..11 {
         let mut next = first.clone();
         let camera = next.cameras.get_mut(&names[0]).unwrap();
         match change {
@@ -1198,6 +1389,7 @@ fn restart_requires_the_same_board_cameras_and_readback() {
             5 => camera.driver_buffers += 1,
             6 => camera.connector += 1,
             7 => camera.model.push('2'),
+            9 => camera.serial.push('2'),
             8 => {
                 next.cameras.remove(&names[1]);
             }
@@ -2032,6 +2224,74 @@ fn the_next_cameras_cannot_prove_a_window_after_process_loss() {
         let path = Path::new(&accepted.path);
         let (valid, _) = super::bench::pulses(path, accepted);
         assert_eq!(valid, Some(accepted.acquisition == 2));
+    }
+}
+
+/// The transfers stay on time. Only taking the images from the driver gets later.
+fn receipt_delays(delay_us: impl Fn(u64) -> u64) -> Vec<Trouble> {
+    let mut delays = Vec::new();
+    for pulse in 5..=42 {
+        let us = delay_us(pulse - 4);
+        for camera in 0..2 {
+            delays.push(Trouble::Late { camera, pulse, us });
+        }
+    }
+    delays
+}
+
+fn receipt_warnings(done: &Done) -> Vec<(u64, u64)> {
+    done.events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::Notice(n) if n.message.contains("falling behind") => {
+                Some((event.acquisition_index.get(), event.monotonic_ns.0))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sustained_receipt_lag_warns_early_once_per_capture_without_invalidating_images() {
+    let delayed = receipt_delays(|step| step * 1500);
+    let mut first = delayed.clone();
+    // Let this acquisition catch up, then force a fresh one.
+    first.push(Trouble::Skip {
+        camera: 1,
+        pulse: 130,
+    });
+    let done = play(&Story {
+        troubles: first,
+        replacements: vec![delayed],
+        stop_ms: 1900,
+        requests_ms: vec![400, 1500],
+        ..Story::default()
+    });
+    let warnings = receipt_warnings(&done);
+    assert_eq!(warnings.len(), 2, "{}", done.log());
+    assert_eq!((warnings[0].0, warnings[1].0), (1, 2));
+    assert!(warnings[0].1 < time_of(&done, "session-start") + 300 * MS);
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 2, "{}", done.log());
+}
+
+#[test]
+fn normal_timing_clock_skew_and_a_single_pause_do_not_warn_of_receipt_lag() {
+    for troubles in [
+        vec![],
+        // A 14% difference is possible between these clocks.
+        receipt_delays(|step| step * 700),
+        receipt_delays(|_| 45_000),
+        receipt_delays(|step| if step == 24 { 45_000 } else { 0 }),
+        vec![Trouble::SlowMessages { ms: 40 }],
+    ] {
+        let done = play(&Story {
+            troubles,
+            replacements: vec![vec![]],
+            ..Story::default()
+        });
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert!(receipt_warnings(&done).is_empty(), "{}", done.log());
     }
 }
 

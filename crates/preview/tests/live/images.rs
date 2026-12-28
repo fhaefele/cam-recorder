@@ -113,6 +113,12 @@ fn display_settings_hold_for_all_pages_and_one_camera() {
         let (header, files) = page.images();
         assert_eq!(decode(&files[1], 1).samples[0], 255);
         assert!(header["cameras"][0].get("histogram").is_none());
+        assert!(header["cameras"][0].get("auto_clahe").is_none());
+        // One of the 31 rows of probes crosses the change in brightness.
+        assert_eq!(
+            header["cameras"][1]["auto_clahe"],
+            json!({"clipLimit": 11, "tileGridSize": 8})
+        );
         let histogram = &header["cameras"][1]["histogram"];
         assert_eq!(
             (&histogram[255], &histogram[100]),
@@ -142,7 +148,203 @@ fn display_settings_hold_for_all_pages_and_one_camera() {
         assert_eq!(colours[3 * 64 * 40..][..3], [100, 100, 100]);
         // The histogram is that of the image without the settings.
         assert_eq!(header["cameras"][1]["histogram"][255], 2048);
+        assert_eq!(header["cameras"][1]["auto_clahe"]["clipLimit"], 11);
     }
+}
+
+#[test]
+fn low_bandwidth_sends_only_reduced_grayscale_as_jpeg_to_all_pages() {
+    // Noise, so identical adjacent rows cannot make a smaller PNG than JPEG.
+    fn noise(_: u64, camera: CameraName, x: usize, y: usize) -> u16 {
+        let a = u32::from(sample(0, camera, x, y));
+        let b = u32::from(sample(1, camera, y, x));
+        ((a * b) >> 12) as u16
+    }
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        noise,
+    );
+    let port = recorder.port;
+    let mut pages = [Page::new(port, "a"), Page::new(port, "b")];
+    let (header, original) = pages[0].images();
+    assert_eq!(pages[0].state["low_bandwidth"], false);
+    let session = header["session"].as_str().unwrap();
+    let change = |revision, enabled| {
+        post(
+            port,
+            &format!(
+                "/api/bandwidth?session={session}&generation=1&revision={revision}&enabled={enabled}"
+            ),
+        )
+    };
+    let accepted = change(1_u64, true);
+    assert_eq!(accepted.status, 200);
+    let revision = accepted.json()["encoding_version"].as_u64().unwrap();
+    assert_eq!(change(1, false).status, 422);
+    assert_eq!(get(port, "/api/bandwidth").status, 405);
+    for page in &mut pages {
+        let (header, files) = page.images();
+        assert_eq!(page.state["low_bandwidth"], true);
+        assert!(header["display_version"].as_u64().unwrap() >= revision);
+        assert!(files[0].starts_with(&[0xff, 0xd8]));
+        assert!(files[0].ends_with(&[0xff, 0xd9]));
+        assert!(files[0].len() < original[0].len());
+        assert_eq!(files[1], original[1]); // Already at native resolution.
+    }
+    let page = &mut pages[0];
+    page.wish = "&crop=camera1:7,5,21,19".into();
+    let crop = decode(&page.images().1[0], 1);
+    for (i, &pixel) in crop.samples.iter().enumerate() {
+        assert_eq!(
+            pixel,
+            noise(0, CameraName::Camera1, 7 + i % 21, 5 + i / 21) as u8
+        );
+    }
+    page.wish.clear();
+    let display = |settings: &str| {
+        let target = format!("/api/display?session={session}&camera=camera1&settings={settings}");
+        assert_eq!(post(port, &target).status, 200);
+    };
+    for overlay in ["clipping", "edges"] {
+        display(&format!("{{%22{overlay}%22:true}}"));
+        // Overlays use the lossless RGB format even on reduced views.
+        assert_eq!(decode(&page.images().1[0], 3).width, 160);
+    }
+    display("{}");
+    assert!(page.images().1[0].starts_with(&[0xff, 0xd8]));
+    let current = recorder.state()["encoding_version"].as_u64().unwrap();
+    assert_eq!(change(current, false).status, 200);
+    assert_eq!(page.images().1, original);
+}
+
+#[test]
+fn live_focus_follows_the_native_region_independently_of_display_and_crop() {
+    let cameras = [(1, 64, 32, 90), (2, 64, 32, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono12,
+        "port = 0\nmax_width = 16",
+        |_, _, x, _| if x == 31 { 3007 } else { 1024 },
+    );
+    let mut tab = Page::new(recorder.port, "operator");
+    let (header, _) = tab.images();
+    assert!(header["cameras"][0].get("focus").is_none());
+    assert_eq!(tab.state["focus"]["revision"], "0");
+    let session = tab.state_session();
+    let control = |fields: &str| {
+        post(
+            recorder.port,
+            &format!("/api/focus?session={session}&generation=1&{fields}"),
+        )
+    };
+    let enable = "revision=0&camera=camera1&enabled=true&region=16,8,16,16";
+    for bad in [
+        "revision=0&camera=camera1&enabled=true&region=16,8,7,16",
+        "revision=0&camera=camera1&enabled=true&region=49,0,16,8",
+        "revision=0&camera=camera1&enabled=true&region=0,0,16,8,1",
+        "revision=0&camera=camera1&enabled=true&region=18446744073709551615,0,16,8",
+        "revision=0&camera=camera3&enabled=true&region=0,0,16,8",
+        "revision=0&camera=camera1&enabled=true",
+        "revision=0&camera=camera1&enabled=false",
+    ] {
+        assert_eq!(control(bad).status, 422, "{bad}");
+    }
+    assert_eq!(
+        post(
+            recorder.port,
+            &format!("/api/focus?session=old&generation=1&{enable}")
+        )
+        .status,
+        422
+    );
+    assert_eq!(
+        post(
+            recorder.port,
+            &format!("/api/focus?session={session}&{enable}")
+        )
+        .status,
+        422
+    );
+    let accepted = control(enable);
+    assert_eq!(accepted.status, 200);
+    let response = accepted.json();
+    let focus = &response["focus"];
+    assert_eq!(
+        focus,
+        &json!({"revision":"1","camera":"camera1","region":{"x":16,"y":8,"width":16,"height":16}})
+    );
+    assert_eq!(control(enable).status, 422);
+    assert_eq!(recorder.state()["focus"], *focus);
+
+    // JPEG cannot show the single bright column at x = 31. The histogram
+    // uses the reduced source, but focus uses all 12 bits at native resolution.
+    let bandwidth =
+        format!("/api/bandwidth?session={session}&generation=1&revision=1&enabled=true");
+    assert_eq!(post(recorder.port, &bandwidth).status, 200);
+    tab.wish = "&histogram=camera1".into();
+    let end = std::time::Instant::now() + crate::recorder::PATIENCE;
+    // Every row has one strong gradient in fifteen horizontal intervals.
+    let expected = (3007.0 - 1024.0) / 4095.0 / 15.0_f64.sqrt();
+    loop {
+        assert!(
+            std::time::Instant::now() < end,
+            "no focus reading with JPEG"
+        );
+        let (header, files) = tab.images();
+        assert!(files[0].starts_with(&[0xff, 0xd8]));
+        let camera = &header["cameras"][0];
+        assert_eq!(camera["histogram"][64], 16 * 8);
+        assert!(camera.get("auto_clahe").is_none());
+        if let Some(reading) = camera.get("focus") {
+            assert!((reading["score"].as_f64().unwrap() - expected).abs() < 1e-12);
+            break;
+        }
+    }
+
+    let display = format!(
+        "/api/display?session={session}&generation=1&camera=camera1&settings={{%22edges%22:true}}"
+    );
+    assert_eq!(post(recorder.port, &display).status, 200);
+    // Neither the reduced whole image nor this native crop contains the edge.
+    tab.wish = "&crop=camera1:0,0,8,8&histogram=camera1".into();
+    let end = std::time::Instant::now() + crate::recorder::PATIENCE;
+    loop {
+        assert!(std::time::Instant::now() < end, "no focus reading");
+        let (header, _) = tab.images();
+        assert!(header["cameras"][1].get("focus").is_none());
+        let camera = &header["cameras"][0];
+        let Some(reading) = camera.get("focus") else {
+            continue;
+        };
+        assert_eq!(camera["region"]["width"], 8);
+        // Contrast sees a uniform 16 × 8 thumbnail, but the unreduced
+        // focus region sees the single bright column at x = 31.
+        assert_eq!(camera["histogram"][64], 16 * 8);
+        assert!(camera.get("auto_clahe").is_none());
+        assert!(camera["age_ms"].as_f64().unwrap() >= 0.0);
+        assert_eq!(reading["quality"], "reliable");
+        assert_eq!(reading["revision"], "1");
+        assert!((reading["score"].as_f64().unwrap() - expected).abs() < 1e-12);
+        if reading["peak"].is_number() {
+            assert_eq!(reading["score"], reading["peak"]);
+            break;
+        }
+    }
+    assert_eq!(
+        control("revision=1&camera=camera2&enabled=false").status,
+        422
+    );
+    assert_eq!(
+        control("revision=1&camera=camera1&enabled=false").status,
+        200
+    );
+    let (header, _) = tab.images();
+    assert!(header["cameras"][0].get("focus").is_none());
+    assert_eq!(tab.state["focus"]["revision"], "2");
+    assert!(tab.state["focus"]["camera"].is_null());
 }
 
 #[test]

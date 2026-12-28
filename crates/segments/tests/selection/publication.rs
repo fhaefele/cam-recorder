@@ -327,6 +327,149 @@ fn a_segment_that_nothing_proves_in_time_is_invalid_for_good() {
     }
 }
 
+/// The writer has already stored the reason why this segment is invalid.
+/// It must add the new evidence before it gets permission to publish.
+fn check_late_contradiction(rig: &mut Rig, handoff: Handoff<Image>, fault: Fault) {
+    assert!(fault.reason.starts_with(CONTRADICTION));
+    let written = handoff.provisional_outcome;
+    assert!(matches!(written, SegmentOutcome::Invalid { .. }));
+    let mut expected = loss_texts(&written);
+    assert!(!expected.contains(&fault.reason));
+    expected.push(fault.reason);
+    let id = handoff.segment.handoff_id();
+    drop(handoff.segment);
+    let refusal = rig.selector.clear_for_publication(handoff.slot, &written);
+    let NotCleared::Changed { slot, outcome } = refusal.unwrap_err() else {
+        panic!("the slot is known");
+    };
+    assert_eq!(loss_texts(&outcome), expected);
+    assert_eq!(outcome.failure_cause(), written.failure_cause());
+    assert_eq!(rig.selector.outcome_of(&id).as_ref(), Some(&outcome));
+    let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+    rig.selector.release(clearance).unwrap();
+}
+
+#[test]
+fn an_invalid_handoff_keeps_the_timeout_when_the_counter_later_contradicts_the_frames() {
+    for misses_only_later_frames in [false, true] {
+        let mut rig = unproven();
+        rig.groups(261);
+        let handoff = rig.hand_over().unwrap();
+        assert_eq!(loss_texts(&handoff.provisional_outcome), [NEVER_PROVEN]);
+        // These readings would have proven the segment in time.
+        rig.reads = true;
+        rig.groups(3);
+        if misses_only_later_frames {
+            // Missing frames at the stop do not refute the earlier comparison.
+            rig.skipped[1] = 1;
+            let missing = rig.end_after(rig.pulses()).unwrap();
+            assert!(missing.reason.ends_with("no timestamp shows why"));
+            let written = &handoff.provisional_outcome;
+            let permission = rig.selector.clear_for_publication(handoff.slot, written);
+            assert_eq!(permission.unwrap().outcome(), written);
+        } else {
+            rig.reads = false;
+            rig.groups(1);
+            let fault = rig.read_pulses(rig.next_group - 1).unwrap();
+            check_late_contradiction(&mut rig, handoff, fault);
+        }
+    }
+}
+
+#[test]
+fn an_invalid_handoff_keeps_the_objection_and_the_late_count_across_recovery() {
+    let mut rig = unproven();
+    rig.lose(1, 1);
+    assert_eq!(rig.observe().faults.len(), 1);
+    let handoff = rig.hand_over().unwrap();
+    assert_eq!(
+        loss_texts(&handoff.provisional_outcome),
+        ["Frame Trigger correspondence is not proven from position 0 on"]
+    );
+    rig.silent[1] = 1;
+    let fault = rig.end_after(rig.pulses()).unwrap();
+    rig.restart(window(1, 1)).unwrap();
+    check_late_contradiction(&mut rig, handoff, fault);
+}
+
+#[test]
+fn an_invalid_handoff_keeps_both_contradictions_when_an_extra_group_arrives() {
+    let mut rig = unproven();
+    rig.skipped[1] = 1;
+    let missing = rig.end_after(rig.pulses()).unwrap();
+    assert!(missing.reason.ends_with("no timestamp shows why"));
+    let handoff = rig.hand_over().unwrap();
+    assert!(loss_texts(&handoff.provisional_outcome).contains(&missing.reason));
+    rig.skipped[1] = 0;
+    let mut faults = rig.observe().faults;
+    assert_eq!(faults.len(), 1);
+    check_late_contradiction(&mut rig, handoff, faults.remove(0));
+}
+
+#[test]
+fn an_invalid_handoff_keeps_the_failed_read_when_final_counts_arrive_late() {
+    let mut rig = unproven();
+    assert!(!rig.end_unread());
+    let handoff = rig.hand_over().unwrap();
+    assert_eq!(
+        loss_texts(&handoff.provisional_outcome),
+        ["Frame Trigger correspondence could not be confirmed: no pulse count"]
+    );
+    rig.silent[1] = 1;
+    let fault = rig.end_after(rig.pulses()).unwrap();
+    check_late_contradiction(&mut rig, handoff, fault);
+}
+
+/// A late frame can prove a stronger contradiction while the writer
+/// stores the first one, or before it has even asked for clearance.
+#[test]
+fn an_invalid_handoff_keeps_both_contradictions_across_rewrites() {
+    for rewrites_first in [true, false] {
+        let mut rig = unproven();
+        assert!(!rig.end_unread());
+        let handoff = rig.hand_over().unwrap();
+        let id = handoff.segment.handoff_id();
+        drop(handoff.segment);
+        let mut slot = handoff.slot;
+        let mut written = handoff.provisional_outcome;
+        let mut expected = loss_texts(&written);
+        assert_eq!(expected.len(), 1);
+        assert!(expected[0].ends_with("no pulse count"));
+
+        rig.skipped[1] = 1;
+        let missing = rig.end_after(rig.pulses()).unwrap();
+        assert!(missing.reason.ends_with("no timestamp shows why"));
+        expected.push(missing.reason);
+        if rewrites_first {
+            let refusal = rig.selector.clear_for_publication(slot, &written);
+            let NotCleared::Changed {
+                slot: again,
+                outcome,
+            } = refusal.unwrap_err()
+            else {
+                panic!("the slot is known");
+            };
+            assert_eq!(loss_texts(&outcome), expected);
+            slot = again;
+            written = outcome;
+        }
+
+        rig.skipped[1] = 0;
+        let faults = rig.observe().faults;
+        assert_eq!(faults.len(), 1);
+        assert!(faults[0].reason.starts_with(CONTRADICTION));
+        expected.push(faults[0].reason.clone());
+        assert_eq!(loss_texts(&rig.selector.outcome_of(&id).unwrap()), expected);
+        let refusal = rig.selector.clear_for_publication(slot, &written);
+        let NotCleared::Changed { slot, outcome } = refusal.unwrap_err() else {
+            panic!("the slot is known");
+        };
+        assert_eq!(loss_texts(&outcome), expected);
+        let clearance = rig.selector.clear_for_publication(slot, &outcome).unwrap();
+        rig.selector.release(clearance).unwrap();
+    }
+}
+
 /// The program was busy for longer than the limit. The next group proves the segment.
 #[test]
 fn a_group_that_comes_late_still_proves_a_segment() {
@@ -812,7 +955,7 @@ fn a_counter_whose_readings_wait_too_long_for_groups_is_lost() {
         faults.extend(rig.try_reading(rig.pulses()).ok().flatten());
     }
     assert_eq!(faults.len(), 1);
-    let lost = "can no longer be counted: the groups are more than 1024 readings behind";
+    let lost = "can no longer be counted: 1024 readings still await frame groups";
     assert!(faults[0].reason.contains(lost), "{faults:?}");
     assert_eq!(rig.selector.state(), State::Recovering);
     assert!(rig.selector.clear_for_publication(slot, &valid).is_ok());
@@ -931,21 +1074,44 @@ fn a_group_after_the_stop_command_can_show_a_contradiction() {
     assert_eq!(loss_texts(&outcome), [faults[0].reason.as_str()]);
 }
 
-/// A reading does not have to count the pulse of a frame that came after it, and the
-/// other cameras do not matter.
+/// The previous transfer shows that a reading near the end of the 20 ms
+/// period must include this pulse, even if this group arrived late. For a
+/// reading 1.5 ms into the period, only a prompt receipt establishes that.
 #[test]
 fn the_newest_frame_of_a_group_is_compared_with_the_counter() {
-    for is_late in [false, true] {
+    for (is_late, early_read, contradicted) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
         let mut rig = Rig::new(2, 1, 1, 1);
         rig.reads = false;
         let count = rig.next_group;
+        // host_now is one microsecond before the pulse.
+        let early = later(rig.host_now(), Duration::from_micros(1501));
         let mut group = rig.next();
         if is_late {
             let frame = good(&mut group, 1);
             frame.received_ns = later(frame.received_ns, Duration::from_millis(20));
         }
         assert_eq!(rig.observe_group(group).faults, []);
-        assert_eq!(rig.read_pulses(count).is_none(), is_late);
+        let time = if early_read { early } else { rig.host_now() };
+        let reading = PulseReading {
+            capture: rig.capture(),
+            pulse_count: count,
+            began: time,
+            ended: time,
+        };
+        let fault = rig.selector.read_pulses(reading).unwrap();
+        assert_eq!(
+            fault.is_some(),
+            contradicted,
+            "late={is_late} early={early_read}"
+        );
+        if let Some(fault) = fault {
+            assert!(fault.reason.starts_with(CONTRADICTION));
+        }
     }
 }
 

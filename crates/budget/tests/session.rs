@@ -82,6 +82,56 @@ fn only_the_optional_worker_can_be_left_out() {
 }
 
 #[test]
+fn the_player_never_displaces_live_or_consumes_the_safety_margin() {
+    let unlimited = || Ok(u64::MAX);
+    let mut settings = two_cameras(2048);
+    settings.recording.recording_capacity = 10_000;
+    let live = budget(&settings);
+    let total = live.peak_memory_bytes - live.safety_margin_bytes + (2048_u128 << 20);
+    let margin = total.div_ceil(20);
+    assert!(margin > live.safety_margin_bytes);
+    let needed = u64::try_from(total + margin).unwrap();
+    let mut both = live.clone();
+    assert_eq!(both.fit_web(needed, unlimited), (None, None));
+    assert_eq!(both.player_bytes, 2048 << 20);
+    assert_eq!(both.safety_margin_bytes, margin);
+    assert_eq!(both.peak_memory_bytes, u128::from(needed));
+    assert_eq!(both.pool_slots(), live.pool_slots());
+    assert_eq!(both.disk_total_bytes, live.disk_total_bytes);
+    assert_eq!(both.fit_web(needed, unlimited), (None, None));
+    assert_eq!(both.peak_memory_bytes, u128::from(needed));
+    for memory in [Ok(needed - 1), Err(io::ErrorKind::PermissionDenied)] {
+        let checked_live = std::cell::Cell::new(false);
+        let (preview, player) = both.fit_web(u64::MAX, || {
+            if checked_live.replace(true) {
+                memory.map_err(io::Error::from)
+            } else {
+                Ok(u64::MAX)
+            }
+        });
+        assert!(preview.is_none());
+        assert!(player.unwrap().contains("memory limits"));
+        assert_eq!(both, live);
+    }
+    let (preview, player) = both.fit_web(needed - 1, unlimited);
+    assert!(preview.is_none());
+    assert!(player.unwrap().contains("memory"));
+    assert_eq!(both, live);
+
+    settings.preview.enabled = false;
+    let mut alone = budget(&settings);
+    assert_eq!(alone.fit_web(u64::MAX, unlimited), (None, None));
+    assert_eq!(alone.player_bytes, 0);
+    let required = u64::try_from(alone.peak_memory_bytes).unwrap();
+    assert_eq!(both.fit_web(required - 1, unlimited), (None, None));
+    assert!(both.memory_shortage(required - 1).is_some());
+    let (preview, player) = both.fit_web(required, unlimited);
+    assert!(preview.unwrap().contains("memory"));
+    assert!(player.is_none());
+    assert_eq!(both, alone);
+}
+
+#[test]
 fn unknown_or_insufficient_headroom_costs_only_the_preview() {
     let mut settings = two_cameras(2048);
     let with_preview = budget(&settings);
@@ -599,6 +649,40 @@ impl System for Machine {
         assert_eq!(directory, Path::new("/srv"));
         self.disk.map_err(io::Error::from)
     }
+}
+
+#[test]
+fn the_file_size_limit_applies_to_one_recording_and_the_whole_aligned_pool() {
+    let small = budget(&two_cameras(64));
+    let recording = u64::try_from(small.recording_file_bytes).unwrap();
+    assert_eq!(small.file_size_shortage(recording), None);
+    assert_eq!(
+        small.file_size_shortage(recording - 1),
+        Some(Shortage::FileSize {
+            required_bytes: small.recording_file_bytes,
+            available_bytes: recording - 1,
+        })
+    );
+
+    let large = budget(&session(
+        "roi = [0, 0, 80, 60]",
+        "pre_trigger_frames = 4\npost_trigger_frames = 32\nrecording_capacity = 4",
+        "",
+    ));
+    // Two 4800-byte images occupy three pages in each slot.
+    let pool = (4 * 36 + 4 + 4) * 3 * 4096;
+    assert!(large.recording_file_bytes < u128::from(pool));
+    assert!(large.disk_total_bytes > u128::from(pool));
+    assert_eq!(large.file_size_shortage(pool), None);
+    let shortage = large.file_size_shortage(pool - 1).unwrap();
+    assert_eq!(
+        shortage.to_string(),
+        format!(
+            "shared image pool exceeds the limit for the size of a file \
+             ({pool} B required, {} B available)",
+            pool - 1
+        )
+    );
 }
 
 #[test]

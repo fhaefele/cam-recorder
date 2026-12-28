@@ -14,7 +14,7 @@ use cam_recorder_camera_process::{
 };
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, ImageStatus,
-    MonotonicNanos, OpenRequest, Opened, ReleaseReport, driver_buffers,
+    MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -69,6 +69,7 @@ impl CameraDriver for SimulatedDriver {
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let untouched = |error| OpenFailure {
             error,
+            readback: None,
             released: None,
         };
         let hardware = Hardware::connect(self.script, Step::Open).map_err(untouched)?;
@@ -80,6 +81,7 @@ impl CameraDriver for SimulatedDriver {
         opened.map_err(|error| OpenFailure {
             // A failure after the effect leaves the board as it was found.
             released: is_open.then(|| Box::new(unknown(&error))),
+            readback: None,
             error,
         })?;
         // Before anything can fail, because an earlier process may have left them on.
@@ -90,6 +92,7 @@ impl CameraDriver for SimulatedDriver {
         if !missing.is_empty() {
             return Err(OpenFailure {
                 error: CameraError::CamerasMissing { missing },
+                readback: None,
                 released: Some(Box::new(safe)),
             });
         }
@@ -102,8 +105,9 @@ impl CameraDriver for SimulatedDriver {
                 let cameras = SimulatedCameras::new(hardware, &opened, cameras);
                 Ok((cameras, opened))
             }
-            Err(error) => Err(OpenFailure {
+            Err(OpenRefusal { error, readback }) => Err(OpenFailure {
                 error,
+                readback,
                 released: Some(Box::new(safe)),
             }),
         }
@@ -327,14 +331,34 @@ struct State {
     streams: BTreeMap<CameraName, Stream>,
 }
 
+impl State {
+    fn pulses_running(&self) -> bool {
+        self.generator.running
+            || (self.acquiring
+                && self.generator.foreign
+                && MonotonicNanos::now().0 >= self.generator.started_ns)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Generator {
+    /// What the recorder asked the board to do, independent of foreign pulses.
     running: bool,
+    /// An external source owns the clock, possibly with a start still pending.
+    foreign: bool,
     /// The last pulse before the latest start, and the time of that start.
     base: u64,
     started_ns: u64,
     /// The last pulse.
     sent: u64,
+}
+
+impl Generator {
+    fn start_clock(&mut self, delay: Duration) {
+        self.base = self.sent;
+        let delay = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        self.started_ns = MonotonicNanos::now().0.saturating_add(delay);
+    }
 }
 
 /// The driver's side of one camera.
@@ -371,7 +395,7 @@ struct Arrived {
 fn set_up(
     script: &Script,
     request: &OpenRequest,
-) -> Result<(Opened, BTreeMap<CameraName, Camera>), CameraError> {
+) -> Result<(Opened, BTreeMap<CameraName, Camera>), OpenRefusal> {
     let mut applied = BTreeMap::new();
     let mut facts = BTreeMap::new();
     let mut cameras = BTreeMap::new();
@@ -392,6 +416,7 @@ fn set_up(
         };
         cameras.insert(name, simulated);
         let camera_facts = CameraFacts {
+            serial: camera.hardware_id.clone(),
             model: "simulated".to_owned(),
             connector,
             channel: connector - 1,
@@ -408,9 +433,15 @@ fn set_up(
         };
         applied.insert(camera.hardware_id.clone(), readback);
     }
-    let generator = cameras.keys().next().copied();
-    let opened = Opened {
-        board: inventory().board,
+    let generator = facts
+        .iter()
+        .min_by_key(|(_, facts)| &facts.serial)
+        .map(|(&name, _)| name);
+    let search = script.inventory.clone().unwrap_or_else(inventory);
+    let shapes: Vec<_> = cameras.values().map(|camera| camera.shape).collect();
+    let mut opened = Opened {
+        board: search.board,
+        board_hz: search.connection.map(|link| link.highest_rate_hz(&shapes)),
         applied: Readback {
             frame_rate_hz: request.hardware.frame_rate_hz,
             pulse_width_us: request.hardware.pulse_width_us,
@@ -420,6 +451,20 @@ fn set_up(
         generator: generator.ok_or_else(|| CameraError::failed("no camera was requested"))?,
         warnings: Vec::new(),
     };
+    if let Some((name, hz)) = script.acquisition_limit_hz
+        && let Some(camera) = opened.cameras.get_mut(&name)
+    {
+        camera.highest_acquisition_rate_hz = hz;
+        let exposure_us = opened.applied.cameras[&camera.serial]
+            .settings
+            .exposure_time_us;
+        if let Err(error) = camera
+            .limits(exposure_us)
+            .check(name, opened.applied.frame_rate_hz)
+        {
+            return Err(opened.refused(CameraError::failed(error)));
+        }
+    }
     Ok((opened, cameras))
 }
 
@@ -450,8 +495,8 @@ impl SimulatedCameras {
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = MonotonicNanos::now().0;
-        let generator = &mut state.generator;
-        if generator.running && self.hardware.script.pace == Pace::RealTime {
+        if self.hardware.script.pace == Pace::RealTime && state.pulses_running() {
+            let generator = &mut state.generator;
             let passed = now.saturating_sub(generator.started_ns) as f64;
             generator.sent = generator.base + (passed / self.period_ns) as u64;
         }
@@ -476,6 +521,18 @@ impl SimulatedCameras {
 
     fn has(&self, incident: &Incident) -> bool {
         self.hardware.script.incidents.contains(incident)
+    }
+
+    fn foreign_clock_delay(&self) -> Option<Duration> {
+        let script = &self.hardware.script;
+        if script.pace != Pace::RealTime {
+            return None;
+        }
+        script.incidents.iter().find_map(|incident| match incident {
+            Incident::ForeignPulses => Some(Duration::ZERO),
+            Incident::DelayedForeignPulses { by } => Some(*by),
+            _ => None,
+        })
     }
 
     /// Moves the images that have arrived into the buffers of the driver.
@@ -523,6 +580,7 @@ impl SimulatedCameras {
                     Incident::LateImage { .. }
                     | Incident::StrayImage { .. }
                     | Incident::ForeignPulses
+                    | Incident::DelayedForeignPulses { .. }
                     | Incident::LostAfterStop { .. }
                     | Incident::ShortImage { .. }
                     | Incident::CorruptImage { .. }
@@ -634,6 +692,10 @@ impl Cameras for SimulatedCameras {
             }
             state.acquiring = true;
             state.capture_began = Some(Instant::now());
+            if let Some(delay) = self.foreign_clock_delay() {
+                state.generator.start_clock(delay);
+                state.generator.foreign = true;
+            }
             let sent = state.generator.sent;
             for (&camera, stream) in &mut state.streams {
                 *stream = Stream {
@@ -674,12 +736,13 @@ impl Cameras for SimulatedCameras {
                 return Err(CameraError::failed("pulses start without acquisition"));
             }
             state.stopped_at = None;
-            state.generator = Generator {
-                running: true,
-                base: state.generator.sent,
-                started_ns: MonotonicNanos::now().0,
-                sent: state.generator.sent,
-            };
+            // The first source to start owns this acquisition's clock. Never
+            // reset the transfer times of images already on their way.
+            if !state.pulses_running() {
+                state.generator.start_clock(Duration::ZERO);
+                state.generator.foreign = false;
+            }
+            state.generator.running = true;
             self.hardware.board.note(PULSES_ON);
             Ok(())
         })
@@ -788,10 +851,11 @@ impl Cameras for SimulatedCameras {
     fn pulse_count(&self) -> Result<u64, CameraError> {
         self.hardware.call(Step::ReadPulseCount, || {
             let state = self.state();
-            if state.generator.running && self.has(&Incident::NoPulseCount) {
+            let is_running = state.pulses_running();
+            if is_running && self.has(&Incident::NoPulseCount) {
                 return Err(CameraError::failed("the counter cannot be read now"));
             }
-            let (is_running, sent) = (state.generator.running, state.generator.sent);
+            let sent = state.generator.sent;
             drop(state);
             for incident in &self.hardware.script.incidents {
                 if let Incident::SlowPulseCount { by } = *incident
@@ -842,7 +906,7 @@ impl Cameras for SimulatedCameras {
             let state = self.state();
             // An image that waits in the driver has crossed the connection.
             let is_busy = |stream: &Stream| stream.pulse < state.generator.sent;
-            if state.generator.running || state.streams.values().any(is_busy) {
+            if state.pulses_running() || state.streams.values().any(is_busy) {
                 let text = "the counters of a camera are read while triggers or images come";
                 return Err(CameraError::failed(text));
             }

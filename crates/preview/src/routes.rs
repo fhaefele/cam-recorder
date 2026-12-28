@@ -6,6 +6,8 @@
 //! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `crop`, `histogram` | A [packet](cam_recorder_web::packet) with the newest images |
 //! | `GET /api/state` | | The state as JSON, for scripts |
 //! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
+//! | `POST /api/bandwidth` | `session`, `generation`, `revision`, `enabled` | JPEG for reduced grayscale views on all pages |
+//! | `POST /api/focus` | `session`, `generation`, `revision`, `camera`, `enabled`, `region`, `reset` | One shared region and the new revision |
 //!
 //! # Images
 //!
@@ -17,7 +19,17 @@
 //! `client` is a random name of the page. `seen` and `version` are the numbers
 //! of the last answer. `crop` is `camera1:x,y,width,height` in sensor pixels of
 //! the image that is not turned. That camera is then shown pixel by pixel.
-//! `histogram` names a camera.
+//! `histogram` names a camera for the source histogram and, when there is
+//! enough variation, an automatic CLAHE recommendation.
+//!
+//! Send the current `encoding_version` as the bandwidth revision. A different
+//! encoding version invalidates older images, even those still being decoded.
+//! Native crops and overlays always travel as PNG.
+//!
+//! Enabling focus takes `x,y,width,height` relative to the stored readout.
+//! Omit the region when disabling. Send the revision from the current state
+//! and optionally `reset=true` to clear the peak. The reading belongs only
+//! to its camera image and inherits its age, even when viewing a crop.
 //!
 //! Errors have a text for the operator: 422 if the request cannot be fulfilled
 //! and 503 if it can be repeated soon.
@@ -29,7 +41,7 @@ use crate::{
     image_thread::{ImageThread, MAX_CROP_PIXELS},
     limits::Memory,
     page,
-    picture::Region,
+    picture::{Clahe, Region},
 };
 use cam_recorder_display::Settings as Display;
 use cam_recorder_web::{Method, Piece, Query, Request, Response, packet};
@@ -51,6 +63,7 @@ pub(crate) struct Routes {
     memory: Memory,
     /// Differs between any two sessions, so that no page mixes them up.
     session: String,
+    pub(crate) player_id: Option<String>,
     run_directory: String,
 }
 
@@ -82,6 +95,7 @@ impl Routes {
             memory: images.memory.clone(),
             run_directory: run_directory.to_owned(),
             session,
+            player_id: None,
         }
     }
 
@@ -91,6 +105,8 @@ impl Routes {
             "/api/live" => (Method::Get, Self::live),
             "/api/state" => (Method::Get, Self::state),
             "/api/display" => (Method::Post, Self::display),
+            "/api/bandwidth" => (Method::Post, Self::bandwidth),
+            "/api/focus" => (Method::Post, Self::focus),
             _ => return page::answer(request, player),
         };
         if request.method != method {
@@ -160,13 +176,19 @@ impl Routes {
                 };
                 let file: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(&sent.file) as _;
                 files.push(Piece::Shared(file));
+                let analysis = whole.analysis.as_ref().filter(|_| histogram == Some(name));
                 cameras.push(ImageDocument {
                     name: name.as_str(),
                     image: files.len() - 1,
                     age_ms: age.as_secs_f64() * 1000.0,
                     region: sent.region,
                     step: sent.step,
-                    histogram: (histogram == Some(name)).then_some(&whole.histogram[..]),
+                    histogram: analysis.map(|source| &source.histogram[..]),
+                    auto_clahe: analysis.and_then(|source| source.auto_clahe),
+                    focus: update
+                        .focus
+                        .filter(|report| report.camera == name)
+                        .map(|report| report.document()),
                 });
             }
         }
@@ -179,6 +201,10 @@ impl Routes {
                 .frame
                 .as_ref()
                 .map(|(_, frame)| frame.display_version),
+            capture_rate_hz: update
+                .frame
+                .as_ref()
+                .and_then(|(_, frame)| frame.capture_rate_hz),
             waited_ms: update.waited.as_secs_f64() * 1000.0,
             dropped: self.handover.dropped(),
             cameras,
@@ -191,6 +217,9 @@ impl Routes {
     fn state(&self, _: &Query) -> Result<Response> {
         let mut document = self.board.page(|page| self.document(page));
         document["session"] = self.session.as_str().into();
+        if let Some(id) = &self.player_id {
+            document["player_id"] = id.as_str().into();
+        }
         document["clients"] = self.board.clients().into();
         document["max_clients"] = MAX_CLIENTS.into();
         document["dropped"] = self.handover.dropped().into();
@@ -208,25 +237,69 @@ impl Routes {
         let settings = Display::from_json(text);
         let settings = settings.map_err(|error| Problem::Refused(error.to_string()))?;
         let fields = serde_json::from_str(text).map_err(|_| "invalid display settings")?;
-        let version = self
+        let change = self
             .board
             .set_display(generation(query)?, camera, fields, settings)?;
-        Ok(Response::json(&json!({ "version": version })))
+        Ok(Response::json(&change))
+    }
+
+    fn bandwidth(&self, query: &Query) -> Result<Response> {
+        if query.get("session") != Some(&self.session) {
+            return Err("the recorder was started again. Reload the page.".into());
+        }
+        let field = |key| query.get(key).ok_or("incomplete bandwidth request");
+        let generation = Generation(
+            field("generation")?
+                .parse()
+                .map_err(|_| "invalid generation")?,
+        );
+        let revision = field("revision")?
+            .parse()
+            .map_err(|_| "invalid bandwidth revision")?;
+        let enabled = field("enabled")?
+            .parse()
+            .map_err(|_| "invalid bandwidth option")?;
+        Ok(Response::json(
+            &self.board.set_bandwidth(generation, revision, enabled)?,
+        ))
+    }
+
+    fn focus(&self, query: &Query) -> Result<Response> {
+        if query.get("session") != Some(&self.session) {
+            return Err("the recorder was started again. Reload the page.".into());
+        }
+        let field = |key| query.get(key).ok_or("incomplete focus request");
+        let generation = Generation(
+            field("generation")?
+                .parse()
+                .map_err(|_| "invalid generation")?,
+        );
+        let revision = field("revision")?
+            .parse()
+            .map_err(|_| "invalid focus revision")?;
+        let camera = field("camera")?.parse().map_err(|_| "unknown camera")?;
+        let reset: bool = query
+            .get("reset")
+            .unwrap_or("false")
+            .parse()
+            .map_err(|_| "invalid reset")?;
+        let region = match (field("enabled")?, query.get("region")) {
+            ("true", Some(text)) => Some(region(text).ok_or("a focus region is x,y,width,height")?),
+            ("false", None) if !reset => None,
+            _ => return Err("a focus region is required only when enabled".into()),
+        };
+        let (version, selection) = self
+            .board
+            .set_focus(generation, revision, camera, region, reset)?;
+        Ok(Response::json(
+            &json!({"version": version, "focus": selection.document()}),
+        ))
     }
 
     fn crop(config: &Configuration, text: &str) -> Result<Crop> {
         let malformed = "a part of an image is camera:x,y,width,height";
         let (camera, numbers) = text.split_once(':').ok_or(malformed)?;
-        let numbers: Option<Vec<usize>> = numbers.split(',').map(|n| n.parse().ok()).collect();
-        let Some([x, y, width, height]) = numbers.as_deref() else {
-            return Err(malformed.into());
-        };
-        let region = Region {
-            x: *x,
-            y: *y,
-            width: *width,
-            height: *height,
-        };
+        let region = region(numbers).ok_or(malformed)?;
         let camera = camera.parse().map_err(|_| "unknown camera")?;
         let shown = config.cameras.get(&camera).ok_or("unknown camera")?;
         if !region.is_within(shown.width, shown.height) || region.pixels() > MAX_CROP_PIXELS {
@@ -241,6 +314,9 @@ impl Routes {
         document["run_directory"] = self.run_directory.as_str().into();
         document["generation"] = page.generation.0.to_string().into();
         document["version"] = page.version.into();
+        document["low_bandwidth"] = page.low_bandwidth.into();
+        document["encoding_version"] = page.encoding_version.into();
+        document["focus"] = page.focus.document();
         document["status"] = page.status.as_ref().map(|status| status.document()).into();
         let display = page.display.iter();
         document["display"] = display
@@ -271,6 +347,8 @@ struct UpdateDocument<'a> {
     number: Option<u64>,
     /// The version of the state whose display settings the images have.
     display_version: Option<u64>,
+    /// Camera groups per second, before the preview samples them.
+    capture_rate_hz: Option<f64>,
     /// How long the request waited for them.
     waited_ms: f64,
     /// Images that the preview was too slow for.
@@ -292,6 +370,21 @@ struct ImageDocument<'a> {
     step: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     histogram: Option<&'a [u32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_clahe: Option<Clahe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus: Option<Value>,
+}
+
+fn region(text: &str) -> Option<Region> {
+    let mut numbers = text.split(',');
+    let region = Region {
+        x: numbers.next()?.parse().ok()?,
+        y: numbers.next()?.parse().ok()?,
+        width: numbers.next()?.parse().ok()?,
+        height: numbers.next()?.parse().ok()?,
+    };
+    numbers.next().is_none().then_some(region)
 }
 
 // Clients of the original protocol know only the first acquisition.

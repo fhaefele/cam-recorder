@@ -3,6 +3,7 @@
 use crate::{
     board::{Board, Crop, End, Frame, Sent},
     configuration::Shown,
+    focus::live::{Pending, SCRATCH_BYTES, Sampler},
     handover::Handover,
     limits::{Memory, ProcessorShare},
     picture::{Excerpt, Picture, Region},
@@ -43,7 +44,8 @@ impl ImageThread {
         let limits = &settings.preview;
         // A later acquisition may need the largest crop. Files from all
         // generations, including ones still being sent, share the same limit.
-        let working = MAX_CROP_PIXELS as u64 * WORKING_BYTES_PER_PIXEL;
+        // A larger selection can briefly need both the old and new buffers.
+        let working = MAX_CROP_PIXELS as u64 * WORKING_BYTES_PER_PIXEL + 2 * SCRATCH_BYTES;
         let limit = u64::from(limits.worker_memory_mib) << 20;
         Self {
             board,
@@ -85,7 +87,7 @@ impl ImageThread {
                 return Ok(());
             };
             let generation = group.generation;
-            let Some((config, wanted)) = self.board.for_images(generation) else {
+            let Some((config, wanted, selection)) = self.board.for_images(generation) else {
                 continue;
             };
             let work = self.share.start();
@@ -94,19 +96,26 @@ impl ImageThread {
                 previous = Some(generation);
             }
             let since = group.since;
+            let capture_rate_hz = group.capture_rate_hz;
             excerpts.copy(group.images(), &config.cameras, &wanted, || {
                 self.board.is_stopping()
             })?;
+            let patch = excerpts.focus.copy(selection, group.images(), since);
             drop(group);
-            let (display_version, settings) = self.board.settings();
-            match self.pictures(&excerpts, &settings) {
-                Some((cameras, crops)) => self.board.publish(Frame {
-                    generation,
-                    since,
-                    display_version,
-                    cameras,
-                    crops,
-                }),
+            let sample = patch.map(Pending::measure);
+            let (display_version, low_bandwidth, settings) = self.board.settings();
+            match self.pictures(&excerpts, &settings, low_bandwidth) {
+                Some((cameras, crops)) => self.board.publish_measured(
+                    Frame {
+                        generation,
+                        since,
+                        capture_rate_hz,
+                        display_version,
+                        cameras,
+                        crops,
+                    },
+                    sample,
+                ),
                 None if self.board.is_stopping() => return Ok(()),
                 None => {
                     self.handover.count_dropped();
@@ -122,8 +131,9 @@ impl ImageThread {
         &self,
         excerpts: &Excerpts,
         settings: &BTreeMap<CameraName, Display>,
+        low_bandwidth: bool,
     ) -> Option<Pictures> {
-        let make = |camera: &CameraName, excerpt: &Excerpt| {
+        let make = |camera: &CameraName, excerpt: &Excerpt, whole| {
             let pixels = excerpt.pixels() as f64;
             let bytes = (pixels * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
             if self.board.is_stopping() || !self.memory.has_room(bytes) {
@@ -133,24 +143,25 @@ impl ImageThread {
             let Picture {
                 region,
                 step,
-                histogram,
+                analysis,
                 file,
-            } = excerpt.picture(&settings);
+            } = excerpt.picture(&settings, whole, low_bandwidth);
             let file = Arc::new(self.memory.count(file));
             Some(Sent {
                 region,
                 step,
-                histogram,
+                analysis,
                 file,
             })
         };
         let whole = excerpts.cameras.iter();
         let whole: Option<BTreeMap<_, _>> = whole
-            .map(|(camera, excerpt)| Some((*camera, make(camera, excerpt)?)))
+            .map(|(camera, excerpt)| Some((*camera, make(camera, excerpt, true)?)))
             .collect();
         // A page whose part is missing here gets the next images.
         let crops = excerpts.crops.iter();
-        let crops = crops.filter_map(|(crop, excerpt)| Some((*crop, make(&crop.camera, excerpt)?)));
+        let crops =
+            crops.filter_map(|(crop, excerpt)| Some((*crop, make(&crop.camera, excerpt, false)?)));
         Some((whole?, crops.collect()))
     }
 }
@@ -160,6 +171,7 @@ type Pictures = (BTreeMap<CameraName, Sent>, Vec<(Crop, Sent)>);
 /// Copies of what will be shown of one group.
 #[derive(Default)]
 struct Excerpts {
+    focus: Sampler,
     cameras: BTreeMap<CameraName, Excerpt>,
     crops: Vec<(Crop, Excerpt)>,
 }
@@ -299,7 +311,11 @@ mod tests {
             .unwrap();
         assert_eq!(excerpts.cameras.len(), 1);
         images.board.end(End::Session(None));
-        assert!(images.pictures(&excerpts, &BTreeMap::new()).is_none());
+        assert!(
+            images
+                .pictures(&excerpts, &BTreeMap::new(), false)
+                .is_none()
+        );
     }
 
     #[test]

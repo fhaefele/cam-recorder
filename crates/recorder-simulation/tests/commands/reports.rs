@@ -197,7 +197,9 @@ fn a_check_reports_everything_and_changes_nothing() {
     );
     // Two cameras with 800 x 600 samples of one byte and 125 frames.
     let resources = document["recording_resources"].as_object().unwrap();
-    assert_eq!(resources.len(), 16);
+    assert_eq!(resources.len(), 18);
+    assert!(resources.contains_key("player_bytes"));
+    assert!(resources.contains_key("player_warning"));
     assert_eq!(resources["preview_worker_bytes"], 512 << 20);
     assert_eq!(resources["preview_worker_cpu_percent"], 100);
     assert_eq!(resources["completed_segment_bytes"], 120_000_000);
@@ -389,10 +391,31 @@ fn settings_that_no_camera_can_use_still_get_a_whole_report() {
     assert!(shown.contains("\nTiming constraints\n"), "{shown}");
 }
 
+#[test]
+fn check_reports_the_image_pool_when_one_recording_fits_the_file_size_limit() {
+    let session = Session::new();
+    let check = ["check", "--json", "--config", &session.config];
+    // The recording needs 122 MiB and the pool needs 156 MiB.
+    let (output, _) = run_with_limit(&session, 130 * 2048, &[], "", &check);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["output_access"]["status"], "ready");
+    assert_eq!(document["operations"]["record"]["status"], "failed");
+    let reasons = reasons(&document);
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.starts_with("shared image pool exceeds the limit")),
+        "{reasons:?}"
+    );
+}
+
 /// Without a handler for the signal, the first write would end the process.
 #[test]
 fn a_limit_for_the_size_of_files_is_a_reason_like_a_full_disk() {
     let session = Session::new();
+    // With small images the recording and its metadata need more than the pool.
+    session.change("800, 600", "64, 64");
     let check = ["check", "--json", "--config", &session.config];
     let (output, _) = run_with_limit(&session, 0, &[], "", &check);
     assert_eq!(output.status.code(), Some(1), "{output:?}");

@@ -298,12 +298,34 @@ fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
 fn damaged_images_end_an_open_window_at_once() {
     both(|base| {
         let damage = |camera| Incident::CorruptImage { camera, pulse: 60 };
-        for damaged in [vec![Camera1], vec![Camera1, Camera2]] {
-            let incidents = damaged.into_iter().map(damage).collect();
-            let done = fails(Setup {
-                post: 100,
-                ..with(base, incidents)
-            });
+        for (damaged, extra_pulses) in [
+            (vec![Camera1], false),
+            (vec![Camera1, Camera2], false),
+            (vec![Camera1], true),
+        ] {
+            // At 200 Hz, pulses can still arrive between the reader giving
+            // up on a damaged group and the generator switching off.
+            let mut setup = with(base, damaged.into_iter().map(damage).collect());
+            if extra_pulses {
+                setup.faults.push(PlannedFault::new(
+                    Step::StopTriggers,
+                    Fault::Slow(Duration::from_millis(30)),
+                ));
+            }
+            let done = fails(Setup { post: 100, ..setup });
+            if extra_pulses {
+                assert!(done.board.is_safe());
+                assert!(
+                    done.events.iter().any(|event| matches!(
+                        &event.body,
+                        EventBody::AcquisitionStopped(end) if end.frame_triggers_stopped == Some(true)
+                            && end.ready_frame_counts.as_ref()
+                                .is_some_and(|counts| counts.values().any(|&count| count > 0))
+                    )),
+                    "{}",
+                    done.log()
+                );
+            }
             let summary = &done.outcome.summary;
             assert_eq!((summary.accepted(), summary.saved_valid), (1, 0));
             assert!(!done.log().contains("pulse counter"), "{}", done.log());

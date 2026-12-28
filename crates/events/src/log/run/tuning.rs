@@ -1,7 +1,7 @@
 //! A planned restart drains every recording. A fault still has to go through
 //! recovery, even when it happens during the final checks for Apply.
 
-use super::{Cameras, Conflict, Recovery, Run, fits, has_stopped};
+use super::{Cameras, Conflict, Recording, Recovery, Run, fits, has_stopped};
 use crate::{AcquisitionStopped, ConfigurationApplied, Startup, TuningLocked, TuningRestarting};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,9 @@ pub(super) struct Tuning {
     /// on Lock when the revision does not change. Retain no settings trees.
     snapshot: Option<[u8; 32]>,
     /// A release counts once per recording, after a result.
-    pub released: usize,
+    released: usize,
+    /// The last slot was freed but its report still claimed outstanding work.
+    release_conflict: bool,
     clean_stop: bool,
     /// Older logs can repeat hardware reports. In explicit sessions the
     /// acquisition must identify exactly one readout for Player alignment.
@@ -40,11 +42,11 @@ enum Phase {
 }
 
 /// Only an unchanged restart can discard the history accumulated while
-/// editing. Applying or restoring a configuration leaves editing unlocked.
+/// editing. Apply, restoration and a failed Lock all leave editing unlocked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Restart {
     Unchanged,
-    ApplyOrRestore,
+    StayUnlocked,
 }
 
 impl Run {
@@ -57,7 +59,7 @@ impl Run {
                 && self.cameras == Cameras::Running
                 && self.tuning.hardware_reports <= 1
                 && self.recovery == Recovery::None
-                && self.tuning.released == self.accepted.len(),
+                && self.tuning.drained(self.accepted.len()),
         )?;
         self.tuning.phase = Phase::Drained;
         Ok(())
@@ -70,7 +72,7 @@ impl Run {
             Phase::Drained | Phase::Confirmed | Phase::Failed
         ) && self.cameras == Cameras::Stopped
             && self.tuning.clean_stop
-            && self.tuning.released == self.accepted.len()
+            && self.tuning.drained(self.accepted.len())
             && self.recovery == Recovery::None
             && !self.is_recovering
             && self.troubles.first().is_none();
@@ -78,7 +80,7 @@ impl Run {
         // A failed candidate needs a new acquisition for restoration. Its
         // settings are unchanged, but these images still belong to tuning.
         let purpose = if self.tuning.phase == Phase::Failed {
-            Restart::ApplyOrRestore
+            Restart::StayUnlocked
         } else {
             Restart::Unchanged
         };
@@ -88,14 +90,12 @@ impl Run {
     }
 
     pub(super) fn lock(&mut self, locked: &TuningLocked) -> Result<(), Conflict> {
-        if matches!(self.tuning.phase, Phase::Initial | Phase::Legacy) {
+        let Some(frames) = locked.pre_trigger_frames else {
             return self.tuning.legacy();
-        }
+        };
         fits(
             self.tuning.phase == Phase::Confirmed
-                && locked
-                    .pre_trigger_frames
-                    .is_some_and(|frames| self.has_history(frames))
+                && self.has_history(frames)
                 && self.recovery == Recovery::None
                 && locked.capacity.outstanding_segments == 0,
         )?;
@@ -114,6 +114,30 @@ impl Tuning {
 
     pub fn unlocked(&self) -> bool {
         !matches!(self.phase, Phase::Initial | Phase::Legacy | Phase::Locked)
+    }
+
+    pub fn release(
+        &mut self,
+        recording: &mut Recording,
+        accepted: usize,
+        outstanding: u64,
+    ) -> Result<(), Conflict> {
+        fits(!self.unlocked())?;
+        if recording.result.is_some() && !recording.released {
+            recording.released = true;
+            self.released += 1;
+        }
+        // A session only needs to prove the drain if it explicitly unlocks.
+        self.release_conflict |= self.released == accepted && outstanding != 0;
+        Ok(())
+    }
+
+    fn drained(&self, accepted: usize) -> bool {
+        self.released == accepted && !self.release_conflict
+    }
+
+    pub fn allows_outstanding(&self, count: u64) -> bool {
+        !self.unlocked() || count == 0
     }
 
     pub fn apply(&mut self, cameras: Cameras, applied: &ConfigurationApplied) -> bool {
@@ -151,7 +175,9 @@ impl Tuning {
             Phase::Restarting(restart) => Some(restart),
             Phase::Failed => return false,
             Phase::Refused if cameras == Cameras::Opening => return false,
-            Phase::Applied | Phase::Refused => Some(Restart::ApplyOrRestore),
+            // After a recovery marker, the new startup also needs hardware
+            // and route confirmation before it can have a usable history.
+            Phase::Applied | Phase::Refused | Phase::Drained => Some(Restart::StayUnlocked),
             _ => None,
         };
         if let Some(restart) = restart {
@@ -188,7 +214,7 @@ impl Tuning {
         if let Phase::Hardware(restart) = self.phase {
             self.phase = match restart {
                 Restart::Unchanged => Phase::Confirmed,
-                Restart::ApplyOrRestore => Phase::Drained,
+                Restart::StayUnlocked => Phase::Drained,
             };
         } else {
             fits(!matches!(
@@ -204,6 +230,17 @@ impl Tuning {
     }
 
     pub fn failed_open(&mut self, cameras: Cameras, action: &str) {
+        // A failed Lock invalidates its history even if startup has already
+        // succeeded. Still require the remaining hardware and route evidence.
+        if action == "lock" {
+            match &mut self.phase {
+                Phase::Started(restart) | Phase::Hardware(restart) => {
+                    *restart = Restart::StayUnlocked
+                }
+                Phase::Confirmed => self.phase = Phase::Drained,
+                _ => {}
+            }
+        }
         // A delayed Save or export failure says nothing about the camera attempt.
         if matches!(action, "apply" | "lock" | "restore")
             && matches!(self.phase, Phase::Restarting(_) | Phase::Refused)
@@ -217,12 +254,11 @@ impl Tuning {
     }
 
     pub fn stop(&mut self, cameras: Cameras, stopped: &AcquisitionStopped) -> Result<(), Conflict> {
-        self.clean_stop = stopped.frame_triggers_stopped == Some(true)
-            && !stopped.trigger_eligible
-            && stopped.outstanding_segments == 0
-            && cameras != Cameras::Stopped;
+        let drained = !stopped.trigger_eligible && stopped.outstanding_segments == 0;
+        self.clean_stop =
+            stopped.frame_triggers_stopped == Some(true) && drained && cameras != Cameras::Stopped;
         if self.unlocked() {
-            fits(cameras != Cameras::Stopped && self.phase != Phase::Applied)?;
+            fits(drained && cameras != Cameras::Stopped && self.phase != Phase::Applied)?;
         }
         Ok(())
     }
@@ -231,10 +267,18 @@ impl Tuning {
         // Fresh hardware facts during recovery belong to the unchanged revision.
         // On return a Lock still needs a clean restart and fresh history.
         if self.unlocked() {
-            fits(self.phase != Phase::Applied)?;
+            // A second fault cannot erase missing startup evidence.
+            fits(!matches!(
+                self.phase,
+                Phase::Applied | Phase::Started(_) | Phase::Hardware(_)
+            ))?;
             self.phase = Phase::Drained;
         }
         Ok(())
+    }
+
+    pub fn recovery_ready(&self, outstanding: u64) -> bool {
+        !self.unlocked() || (self.phase == Phase::Drained && outstanding == 0)
     }
 
     pub fn can_end(&self) -> bool {

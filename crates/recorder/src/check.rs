@@ -4,7 +4,7 @@ mod compare;
 mod report;
 mod required;
 
-pub(crate) use compare::compare;
+pub(crate) use compare::{compare, compare_for_record};
 pub use required::required_comparisons;
 
 use crate::{
@@ -126,7 +126,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     let ColorArgument { color } = arguments.color;
     let mut camera_output = String::new();
     let checked = load_session(&arguments.config).and_then(|session| {
-        let report = check(&session, cameras, &mut camera_output)?;
+        let report = check(&session, cameras, &mut camera_output, arguments.verbose)?;
         let text = if arguments.json {
             report.json()
         } else {
@@ -152,13 +152,16 @@ fn check<'a>(
     session: &'a LoadedSession,
     cameras: &mut impl Cameras,
     camera_output: &mut String,
+    verbose: bool,
 ) -> Result<Report<'a>, Failure> {
     const INTERRUPTED: &str = "Configuration check interrupted before startup";
     // A disk can take long, so it comes before anything that has to be told about the outputs.
     let (output, disk) = try_output(session.session.directory());
-    let compared = Searched::wait_for(INTERRUPTED, || cameras.compare(session, camera_output));
-    let (hardware, outputs, not_found) = match compared {
-        Ok((hardware, outputs)) => (hardware, outputs, None),
+    let compared = Searched::wait_for(INTERRUPTED, || {
+        cameras.compare(session, camera_output, verbose)
+    });
+    let (hardware, outputs, search_failure) = match compared {
+        Ok(report) => (report.data, report.outputs, report.failure),
         Err(failure) if failure.outcome == Outcome::Interrupted => return Err(failure),
         // Everything else can still be checked.
         Err(failure) => (HardwareFindings::default(), None, Some(failure)),
@@ -172,10 +175,11 @@ fn check<'a>(
             &ThisMachine,
             disk,
             file_size_limit(),
+            cam_recorder_preview::memory_headroom,
         ),
         broken_timing: broken_timing(session),
         comparisons: hardware.comparisons,
-        not_found,
+        search_failure,
         outputs,
         output,
     })

@@ -170,6 +170,59 @@ fn a_tall_view_shows_the_last_row_at_one_to_one() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn capture_rate_and_browser_clock_follow_the_live_group() {
+    use crate::{
+        recorder::PATIENCE,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_preview::Preview;
+    use std::time::{Duration, Instant};
+
+    let settings = settings(
+        &[(1, 32, 32, 0), (2, 32, 32, 0)],
+        PixelFormat::Mono8,
+        200,
+        "port = 0\nframe_rate_hz = 10",
+    );
+    let source = Cameras::new(&settings, 3);
+    let mut started = Preview::start(&settings, "/run".as_ref()).ok().unwrap();
+    let mut browser = Chromium::start();
+    browser.open(started.preview.url());
+    browser.wait_for("Boolean(document.querySelector('.card'))");
+    // A real group every 10 ms of source time. Neither the configured
+    // 200 Hz nor the preview target of 10 fps describes that rate.
+    let start = Instant::now();
+    let mut next = start;
+    while text(&mut browser, "#capture-rate") != "100.0" {
+        let now = Instant::now();
+        assert!(now.duration_since(start) < PATIENCE);
+        while next <= now {
+            let group = source.group(|_, _, _| 89).unwrap();
+            started.feed.offer_since(&group, next);
+            next += Duration::from_millis(10);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(text(&mut browser, "#capture"), "Capture 100.0 groups/s");
+    assert!(text(&mut browser, ".rate").contains("Target 10 fps · Viewing "));
+    browser.run("window.oldCard = document.querySelector('.card'); 0");
+    started.preview.replace(&settings);
+    browser.wait_for("!window.oldCard.isConnected");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
+
+    // The local clock keeps ticking without camera input.
+    browser.wait_for(
+        "document.querySelector('#local-time').textContent === new Date().toTimeString().slice(0, 8)",
+    );
+    let clock = text(&mut browser, "#clock");
+    assert!(clock.starts_with("Browser local "));
+    browser.wait_for(&format!(
+        "document.querySelector('#clock').textContent !== {clock:?}"
+    ));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_image_that_is_not_live_says_so() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
@@ -206,6 +259,7 @@ fn an_image_that_is_not_live_says_so() {
     let ending = Ending::HardwareFailure("the link of camera2 is lost".into());
     recorder.finish().stop(Some(Outcome { ending, summary }));
     browser.wait_for("document.querySelector('#connection').dataset.state === 'over'");
+    assert_eq!(text(&mut browser, "#capture-rate"), "—");
     let end = text(&mut browser, "#status");
     let expected = "Hardware failurethe link of camera2 is lost4 accepted · 3 saved valid · \
                     0 saved invalid · 0 incomplete · 1 publication failure · 0 rejected/runs/run-7";
@@ -308,6 +362,10 @@ fn display_settings_of_one_page_appear_on_the_other() {
         |name: &str, property: &str| format!("document.querySelector('[name={name}]').{property}");
     second.wait_for(&field("hdrEnabled", "checked"));
     assert_eq!(second.run(&field("hdrLevel", "value")), "6");
+    // The last controls can be below the fold, depending on the fonts.
+    // Exercise the scrollable panel and still hit-test both mouse clicks.
+    second.resize(1200, 600);
+    second.run("document.querySelector('#reset-display').scrollIntoView({block: 'end'})");
     second.click("[name=edges]");
     first.wait_for(&field("edges", "checked"));
     assert_eq!(first.run(&field("hdrEnabled", "checked")), true);
@@ -321,6 +379,263 @@ fn display_settings_of_one_page_appear_on_the_other() {
     second.click("#reset-display");
     first.wait_for(&format!("!{}", field("edges", "checked")));
     assert_eq!(text(&mut first, "#display-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn auto_contrast_and_clip_entry_follow_the_selected_camera() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 90)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono12,
+        "port = 0",
+        |_, camera, x, _| {
+            if camera == CameraName::Camera1 && x % 2 == 1 {
+                3000
+            } else {
+                100
+            }
+        },
+    );
+    let mut tab = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut tab);
+    tab.wait_for("!document.querySelector('#auto-clahe').disabled");
+    tab.click("#auto-clahe");
+    let adjusted = "document.querySelector('[name=claheEnabled]').checked";
+    let number = "document.querySelector('[name=clipNumber]')";
+    let slider = "document.querySelector('[name=clipLimit]')";
+    assert_eq!(tab.run(adjusted), true);
+    assert_eq!(tab.run(&format!("{number}.value")), "16");
+    // The operator can type several digits without a redraw replacing
+    // the partial entry. The slider and the recorder only get legal values.
+    for (entered, expected) in [("0", "1"), ("15.6", "16"), ("90", "64"), ("", "64")] {
+        tab.run(&format!(
+            "{number}.focus(); {number}.value = '{entered}';
+             {number}.dispatchEvent(new Event('input', {{bubbles:true}}))"
+        ));
+        assert_eq!(tab.run(&format!("{number}.value")), entered);
+        assert_eq!(tab.run(&format!("{slider}.value")), expected);
+        tab.run(&format!("{number}.blur(); true"));
+        assert_eq!(tab.run(&format!("{number}.value")), expected);
+    }
+    tab.wait_for("document.querySelector('#display-progress').textContent === ''");
+    assert_eq!(recorder.state()["display"]["camera1"]["clipLimit"], 64);
+
+    // A keyboard selection invalidates the first camera's recommendation.
+    tab.run("document.querySelector('.card:nth-child(2) .view').focus(); true");
+    tab.press("Enter");
+    tab.wait_for(
+        "document.querySelector('#adjusted-camera').textContent === 'camera2'
+                  && !document.querySelector('#auto-clahe').disabled",
+    );
+    assert_eq!(tab.run(adjusted), false);
+    assert_eq!(tab.run(&format!("{number}.value")), "3");
+    tab.click("[name=claheEnabled]");
+    tab.click("[name=hdrEnabled]");
+    tab.click("#auto-clahe");
+    tab.click("#auto-hdr");
+    tab.wait_for("document.querySelector('#display-progress').textContent === ''");
+    let state = recorder.state();
+    assert_eq!(state["display"]["camera2"]["hdrEnabled"], false);
+    assert_eq!(state["display"]["camera2"]["claheEnabled"], false);
+    assert_eq!(state["display"]["camera1"]["clipLimit"], 64);
+    assert_eq!(state["display"]["camera1"]["claheEnabled"], true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_bandwidth_change_keeps_the_native_view_panned_while_images_are_paused() {
+    let cameras = [(1, 1600, 1200, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, x, y| {
+        if x > 900 && y > 640 { 211 } else { 42 }
+    });
+    let mut operator = open(&recorder, "?panel=adjustments");
+    let mut viewer = open(&recorder, "?layout=large");
+    viewer.resize(900, 600);
+    wait_for_images(&mut operator);
+    wait_for_images(&mut viewer);
+    viewer.click("#native");
+    viewer.run(
+        "window.view = document.querySelector('.card[data-selected] .view');
+         window.canvas = () => view.querySelector('canvas');
+         window.pixel = (x, y) => canvas().getContext('2d').getImageData(x, y, 1, 1).data[0];
+         view.scrollTo(880, 600)",
+    );
+    viewer.wait_for("canvas().width === 1600 && pixel(960, 720) === 211 && pixel(0, 0) === 0");
+    recorder.stall(true);
+    viewer.wait_for("view.closest('.card').hasAttribute('data-stale')");
+    let pan = "[view.scrollLeft, view.scrollTop]";
+    let position = viewer.run(pan);
+    operator.click("#low-bandwidth");
+    viewer.wait_for("!document.querySelector('#bandwidth-status').hidden");
+    assert_eq!(viewer.run(pan), position);
+    assert_eq!(viewer.run("pixel(960, 720)"), 0);
+    // Inspect the very first replacement. A second request could mask a
+    // wrong crop by the time the test looks at the page again.
+    viewer.run(
+        "{
+           const observer = new MutationObserver(() => {
+             window.firstPixels = [pixel(960, 720), pixel(0, 0)];
+             observer.disconnect();
+           });
+           observer.observe(view, {childList: true});
+         } 0",
+    );
+    recorder.stall(false);
+    viewer.wait_for("Boolean(window.firstPixels)");
+    assert_eq!(viewer.run("window.firstPixels"), json!([211, 0]));
+    assert_eq!(viewer.run(pan), position);
+}
+
+/// Lose the first POST reply before Live catches up. For the second, wait
+/// until the page has asked for updates from the accepted version onwards.
+fn drop_replies(browser: &mut Chromium, target: &str) {
+    browser.run(&format!("window.dropTarget = {target:?}; 0"));
+    browser.run(
+        "{
+           const load = window.fetch;
+           window.holdLive = true;
+           window.fetch = async (url, options) => {
+             if (url.startsWith('/api/live')) {
+               window.liveVersion = Number(new URL(url, location.href).searchParams.get('version'));
+               if (window.holdLive) await new Promise(done => window.resumeLive = done);
+             }
+             const response = await load(url, options);
+             if (url.startsWith(window.dropTarget)) {
+               window.replyVersion = (await response.json()).version;
+               if (!window.holdLive) await new Promise(done => window.dropReply = done);
+               throw Error('connection lost');
+             }
+             return response;
+           };
+         } 0",
+    );
+    browser.wait_for("Boolean(window.resumeLive)");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_dropped_focus_reply_is_reconciled_with_live_in_either_order() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut browser = open(&recorder, "?panel=focus");
+    wait_for_images(&mut browser);
+    drop_replies(&mut browser, "/api/focus");
+
+    browser.click("#focus-enabled");
+    browser
+        .wait_for("document.querySelector('#focus-problem').textContent.includes('unconfirmed')");
+    assert_eq!(recorder.state()["focus"]["camera"], "camera1");
+    browser.run("window.holdLive = false; window.resumeLive(); 0");
+    browser.wait_for("document.querySelector('#focus-enabled').checked");
+    assert_eq!(text(&mut browser, "#focus-problem"), "");
+
+    // The checkbox shows the pending edit already. Wait for the accepted
+    // revision to arrive via Live before dropping the reply.
+    browser.click("#focus-enabled");
+    browser.wait_for("Boolean(window.dropReply) && window.liveVersion >= window.replyVersion");
+    assert_eq!(recorder.state()["focus"]["camera"], Value::Null);
+    browser.run("window.dropReply(); 0");
+    browser.wait_for("!document.querySelector('#focus-enabled').disabled");
+    assert_eq!(
+        browser.run("document.querySelector('#focus-enabled').checked"),
+        false
+    );
+    assert_eq!(text(&mut browser, "#focus-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_dropped_bandwidth_reply_is_reconciled_with_live_in_either_order() {
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        still,
+    );
+    let mut browser = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut browser);
+    drop_replies(&mut browser, "/api/bandwidth");
+    // The POST was accepted but no Live answer can confirm it yet.
+    browser.click("#low-bandwidth");
+    browser.wait_for(
+        "document.querySelector('#bandwidth-problem').textContent.includes('unconfirmed')",
+    );
+    assert_eq!(recorder.state()["low_bandwidth"], true);
+    browser.run("window.holdLive = false; window.resumeLive(); 0");
+    browser.wait_for("document.querySelector('#low-bandwidth').checked");
+    assert_eq!(text(&mut browser, "#bandwidth-problem"), "");
+
+    // This time Live confirms the mode before the POST fails.
+    browser.click("#low-bandwidth");
+    browser.wait_for(
+        "Boolean(window.dropReply) && document.querySelector('#bandwidth-status').hidden",
+    );
+    browser.run("window.dropReply(); 0");
+    browser.wait_for("!document.querySelector('#low-bandwidth').disabled");
+    assert_eq!(
+        browser.run("document.querySelector('#low-bandwidth').checked"),
+        false
+    );
+    assert_eq!(text(&mut browser, "#bandwidth-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_late_jpeg_cannot_return_after_another_viewer_turns_bandwidth_saving_off() {
+    let cameras = [(1, 320, 128, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        still,
+    );
+    let mut first = open(&recorder, "?panel=adjustments");
+    let mut second = open(&recorder, "");
+    wait_for_images(&mut first);
+    wait_for_images(&mut second);
+    let original = second.run(SHOWN);
+    first.click("#low-bandwidth");
+    for browser in [&mut first, &mut second] {
+        browser.wait_for(
+            "document.querySelector('#low-bandwidth').checked &&
+                         !document.querySelector('#bandwidth-status').hidden",
+        );
+        wait_for_images(browser);
+    }
+    assert_ne!(second.run(SHOWN), original);
+    second.run(
+        "{
+        const decode = window.createImageBitmap;
+        window.createImageBitmap = async (...inputs) => {
+          const bitmap = await decode(...inputs);
+          if (inputs[0].type === 'image/jpeg') {
+            window.late = bitmap;
+            const close = bitmap.close;
+            bitmap.close = () => { window.finished = true; close.call(bitmap); };
+            await new Promise(resolve => window.resume = resolve);
+          }
+          return bitmap;
+        };
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function(image, ...args) {
+          if (image === window.late) window.drewLate = true;
+          return draw.call(this, image, ...args);
+        };
+    } 0",
+    );
+    second.wait_for("Boolean(window.resume)");
+    first.click("#low-bandwidth");
+    second.wait_for(
+        "document.querySelector('#bandwidth-status').hidden &&
+                     !document.querySelector('#low-bandwidth').checked",
+    );
+    second.run("window.resume(); 0");
+    second.wait_for("Boolean(window.finished)");
+    wait_for_images(&mut second);
+    assert_eq!(second.run("Boolean(window.drewLate)"), false);
+    assert_eq!(second.run(SHOWN), original);
 }
 
 #[test]
@@ -419,12 +734,13 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
         .unwrap(),
     );
     let (opened, ready) = std::sync::mpsc::sync_channel(1);
-    let services = Services::default().player(page, move |request| {
-        if request.path == "/api/recording" {
-            let _ = opened.try_send(());
-        }
-        player.answer(request)
-    });
+    let services =
+        Services::default().player(player.collection_id().to_owned(), page, move |request| {
+            if request.path == "/api/recording" {
+                let _ = opened.try_send(());
+            }
+            player.answer(request)
+        });
     let started = Preview::start_with(&settings, "/run".as_ref(), services)
         .ok()
         .unwrap();
@@ -441,4 +757,110 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
     ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
     assert_eq!(browser.run("location.pathname === '/' && window.original.isConnected &&
         !document.querySelector('#adjustments').hidden && document.querySelector('#native').ariaPressed === 'true'"), true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn focus_box_tracks_stored_pixels_in_fit_and_native_views() {
+    let cameras = [(1, 160, 96, 90), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", |_, _, x, _| {
+        if x % 16 < 8 { 64 } else { 192 }
+    });
+    let mut tab = open(&recorder, "?layout=large&panel=focus");
+    wait_for_images(&mut tab);
+    tab.click("#focus-enabled");
+    let ready = "!document.querySelector('#focus-reset').disabled";
+    tab.wait_for(ready);
+    let region = || recorder.state()["focus"]["region"].clone();
+    assert_eq!(region(), json!({"x":56,"y":24,"width":48,"height":48}));
+
+    // The full image is 96 × 160 upright. Fit leaves margins at the sides.
+    let center = tab.run(
+        "(() => {
+           const rect = document.querySelector('.card[data-selected] canvas').getBoundingClientRect();
+           return [rect.x + rect.width / 2, rect.y + rect.height / 2,
+                   Math.min(rect.width / 96, rect.height / 160)];
+         })()",
+    );
+    let [x, y, scale] = [0, 1, 2].map(|i: usize| center[i].as_f64().unwrap());
+    tab.drag([x, y], [x + 9.0 * scale, y + 12.0 * scale]);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":15,"width":48,"height":48}));
+
+    // On a scaled display, three CSS pixels cover six pixels of this image.
+    tab.resize_scaled(1200, 800, 2.0);
+    tab.click("#native");
+    tab.wait_for("document.querySelector('.focus-box').getBoundingClientRect().width === 24");
+    let corner = tab.run(
+        "(() => {
+           const rect = document.querySelector('.focus-box').getBoundingClientRect();
+           return [rect.right - 2, rect.bottom - 2];
+         })()",
+    );
+    let [x, y] = [0, 1].map(|i: usize| corner[i].as_f64().unwrap());
+    tab.drag([x, y], [x + 3.0, y + 4.0]);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":54}));
+    tab.press("ArrowLeft");
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":10,"width":56,"height":54}));
+    tab.press_with("ArrowRight", true);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":55}));
+
+    tab.click("#fit");
+    tab.click(".card:nth-child(2) .view");
+    tab.wait_for(ready);
+    assert_eq!(recorder.state()["focus"]["camera"], "camera2");
+    assert_eq!(region(), json!({"x":16,"y":16,"width":32,"height":32}));
+    tab.click(".card:first-child .view");
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":68,"y":9,"width":56,"height":55}));
+    tab.click("#focus-enabled");
+    tab.wait_for("!document.querySelector('#focus-enabled').disabled");
+    assert_eq!(region(), Value::Null);
+    assert_eq!(
+        tab.run("document.querySelector('.focus-box') === null"),
+        true
+    );
+}
+
+/// A tab that only watches playback still needs to know when recording takes
+/// priority, even if it is waiting for its first file.
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_embedded_player_shows_recorder_state_and_a_lost_connection() {
+    use crate::simulation::settings;
+    use cam_recorder_playback::{Player, page};
+    use cam_recorder_preview::{Preview, Services};
+
+    let cameras = [(1, 16, 8, 0), (2, 16, 8, 0)];
+    let settings = settings(&cameras, PixelFormat::Mono8, 200, "port = 0");
+    let (player, publications) = Player::embedded();
+    let services =
+        Services::default().player(player.collection_id().to_owned(), page, move |request| {
+            player.answer(request)
+        });
+    let mut started = Preview::start_with(&settings, "/run".as_ref(), services)
+        .ok()
+        .unwrap();
+    let mut armed = status("armed");
+    armed.capacity.outstanding_segments = 0;
+    armed.publishing = 0;
+    started.reporter.report(armed);
+    let mut browser = Chromium::start();
+    browser.open(&format!("{}player", started.preview.url()));
+    browser
+        .wait_for("document.querySelector('#recorder-status').textContent === 'Recorder · armed'");
+    assert_eq!(text(&mut browser, "a[href='/']"), "Live");
+    publications.pause(true);
+    started.reporter.report(status("recording"));
+    browser.wait_for(
+        "document.querySelector('#recorder-status').textContent.includes('Playback paused')",
+    );
+    started.reporter.fail();
+    browser.wait_for(
+        "document.querySelector('#recorder-status').textContent === 'Recorder status unavailable'",
+    );
+    assert!(started.preview.stop(None));
 }

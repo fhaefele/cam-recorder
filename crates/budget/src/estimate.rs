@@ -22,6 +22,9 @@ const CHUNK_ROWS: u128 = 256;
 /// after the first.
 const PROCESS_OVERHEAD: u128 = 512 * MIB;
 const LEAST_WRITER_OVERHEAD: u128 = 64 * MIB;
+/// Rendering is limited to 900 MB of answers. Allow also for allocator
+/// retention, open recordings, alignment and the publication list.
+const PLAYER: u128 = 2048 * MIB;
 const LEAST_MARGIN: u128 = 512 * MIB;
 const FILE_OVERHEAD: u128 = MIB;
 const FRAME_METADATA: u128 = 128;
@@ -43,6 +46,8 @@ pub struct Budget {
     pub writer_overhead_bytes: u128,
     pub process_overhead_bytes: u128,
     pub preview_worker_bytes: u128,
+    /// Reserved only when the embedded Player fits alongside Live.
+    pub player_bytes: u128,
     /// The image worker has one thread. HTTP requests run separately.
     pub preview_worker_cpu_percent: u8,
     pub safety_margin_bytes: u128,
@@ -165,6 +170,7 @@ impl Budget {
             writer_overhead_bytes: writers,
             process_overhead_bytes: PROCESS_OVERHEAD,
             preview_worker_bytes,
+            player_bytes: 0,
             preview_worker_cpu_percent,
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
@@ -184,6 +190,9 @@ impl Budget {
         available: u64,
         headroom: impl FnOnce() -> std::io::Result<u64>,
     ) -> Option<String> {
+        if self.player_bytes != 0 {
+            self.set_player(0);
+        }
         if self.preview_worker_bytes == 0 {
             return None;
         }
@@ -209,6 +218,48 @@ impl Budget {
         self.safety_margin_bytes = margin;
         self.peak_memory_bytes = subtotal + margin;
         Some(format!("preview unavailable: {reason}"))
+    }
+
+    /// Keep recording first, then Live. Return their preview warning and
+    /// any separate Player warning. Neither warning refuses recording.
+    pub fn fit_web(
+        &mut self,
+        available: u64,
+        headroom: impl Fn() -> std::io::Result<u64>,
+    ) -> (Option<String>, Option<String>) {
+        let preview = self.fit_preview(available, &headroom);
+        if self.preview_worker_bytes == 0 || self.memory_shortage(available).is_some() {
+            return (preview, None);
+        }
+
+        // The current peak fits in u64, so the extra allowance and its
+        // share of the margin fit in the u128 estimate.
+        self.set_player(PLAYER);
+        let warning = match self.memory_shortage(available) {
+            Some(shortage) => Some(format!("Player unavailable: {shortage} with playback")),
+            None => match headroom() {
+                Ok(bytes) if u128::from(bytes) >= self.peak_memory_bytes => None,
+                Ok(bytes) => Some(format!(
+                    "Player unavailable: memory limits leave {bytes} B, playback and recording need {} B",
+                    self.peak_memory_bytes,
+                )),
+                Err(error) => Some(format!(
+                    "Player unavailable: cannot check memory limits ({error})"
+                )),
+            },
+        };
+        if warning.is_some() {
+            self.set_player(0);
+        }
+        (None, warning)
+    }
+
+    fn set_player(&mut self, bytes: u128) {
+        let subtotal =
+            self.peak_memory_bytes - self.safety_margin_bytes - self.player_bytes + bytes;
+        self.player_bytes = bytes;
+        self.safety_margin_bytes = LEAST_MARGIN.max(five_percent(subtotal));
+        self.peak_memory_bytes = subtotal + self.safety_margin_bytes;
     }
 
     /// The number of image slots to allocate.
@@ -250,10 +301,19 @@ impl Budget {
     }
 
     /// `limit_bytes` is that of [`file_size_limit`](crate::file_size_limit).
+    /// The limit applies per file. The shared image pool is one memory
+    /// file sized with ftruncate, including the padding of every slot.
     pub fn file_size_shortage(&self, limit_bytes: u64) -> Option<Shortage> {
-        let shortage = Shortage::FileSize {
-            required_bytes: self.recording_file_bytes,
-            available_bytes: limit_bytes,
+        let shortage = if self.shared_memory_bytes > self.recording_file_bytes {
+            Shortage::PoolFileSize {
+                required_bytes: self.shared_memory_bytes,
+                available_bytes: limit_bytes,
+            }
+        } else {
+            Shortage::FileSize {
+                required_bytes: self.recording_file_bytes,
+                available_bytes: limit_bytes,
+            }
         };
         Some(shortage).filter(Shortage::is_real)
     }
@@ -308,8 +368,13 @@ pub enum Shortage {
         required_bytes: u128,
         available_bytes: u64,
     },
-    /// The system lets this process write only smaller files.
+    /// A recording exceeds the per-file limit.
     FileSize {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
+    /// The file backing the shared image pool exceeds the per-file limit.
+    PoolFileSize {
         required_bytes: u128,
         available_bytes: u64,
     },
@@ -317,45 +382,54 @@ pub enum Shortage {
 
 impl Shortage {
     fn is_real(&self) -> bool {
-        let (Self::Memory {
-            required_bytes,
-            available_bytes,
-        }
-        | Self::Disk {
-            required_bytes,
-            available_bytes,
-        }
-        | Self::FileSize {
-            required_bytes,
-            available_bytes,
-        }) = *self;
+        let (_, required_bytes, available_bytes) = self.details();
         required_bytes > u128::from(available_bytes)
+    }
+
+    fn details(&self) -> (&'static str, u128, u64) {
+        match *self {
+            Self::Memory {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds available memory",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::Disk {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds free disk space",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::FileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::PoolFileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "shared image pool exceeds the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
+        }
     }
 }
 
 impl fmt::Display for Shortage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (what, required, available) = match self {
-            Self::Memory {
-                required_bytes,
-                available_bytes,
-            } => ("available memory", required_bytes, available_bytes),
-            Self::Disk {
-                required_bytes,
-                available_bytes,
-            } => ("free disk space", required_bytes, available_bytes),
-            Self::FileSize {
-                required_bytes,
-                available_bytes,
-            } => (
-                "the limit for the size of a file",
-                required_bytes,
-                available_bytes,
-            ),
-        };
+        let (reason, required, available) = self.details();
         write!(
             f,
-            "record estimate exceeds {what} ({required} B required, {available} B available)"
+            "{reason} ({required} B required, {available} B available)"
         )
     }
 }

@@ -20,9 +20,9 @@ const PAUSE_AFTER_END_MS = 1000;
 export class Connection {
   /**
    * `wish()` returns the fields that say what to show. `changed(state)` is called
-   * when the state of the recorder changes. `draw(images, displayVersion)` is
+   * when the state of the recorder changes. `draw(images, displayVersion, captureRateHz)` is
    * called with new images, and with the version of the state whose display
-   * settings they have.
+   * settings they have and the measured source rate of their group.
    */
   constructor({wish, changed, draw}) {
     Object.assign(this, {wish, changed, draw});
@@ -185,7 +185,7 @@ export class Connection {
       if (this.isStuck || header.generation !== this.generation) return;
       const images = cameras.map((camera, index) => (
         {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]}));
-      this.draw(images, header.display_version);
+      this.draw(images, header.display_version, header.capture_rate_hz);
       this.imageProblem = null;
     } catch (error) {
       if (header.generation === this.generation) this.imageProblem = error.message;

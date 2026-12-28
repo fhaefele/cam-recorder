@@ -149,6 +149,7 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
         assert_eq!(applied.settings, wanted.cameras[&name].settings);
         assert_eq!(applied.pixel_format, PixelFormat::Mono12);
         let facts = &opened.cameras[&name];
+        assert_eq!(facts.serial, serial);
         assert_eq!(facts.connector, connector);
         assert_eq!(facts.channel, 4 - connector);
         assert_eq!(facts.sensor_readout_us, 4_700.0);
@@ -345,6 +346,52 @@ fn hardware_that_cannot_do_the_recording_is_refused() {
 }
 
 #[test]
+fn a_slow_first_camera_does_not_hide_the_slower_one_or_the_board() {
+    let fake = Fake::new(&SERIALS);
+    fake.put(0, p::RESULTING_TRANSFER_FRAME_RATE, 200.0);
+    fake.put(1, p::RESULTING_ACQUISITION_FRAME_RATE, 110.0);
+    let failure = error(open(&fake));
+    assert!(failure.error.to_string().contains("camera1 cannot deliver"));
+    let measured = failure.readback.unwrap();
+    assert_eq!(measured.cameras[&Camera1].highest_transfer_rate_hz, 200.0);
+    assert_eq!(
+        measured.cameras[&Camera2].highest_acquisition_rate_hz,
+        110.0
+    );
+    assert_eq!(measured.cameras[&Camera2].serial, SERIALS[1]);
+    assert_eq!(
+        measured.applied.cameras[SERIALS[1]]
+            .settings
+            .exposure_time_us,
+        1500.25
+    );
+    // Two bytes per Mono12 pixel on the board, for both actual shapes.
+    let bytes = 2.0 * (1024.0 * 768.0 + 1280.0 * 512.0);
+    assert!((measured.board_hz.unwrap() - 6520e6 / bytes).abs() < 1e-8);
+    assert!(failure.released.unwrap().outputs_are_safe());
+    assert!(fake.is_given_back());
+}
+
+#[test]
+fn a_slow_board_reports_its_own_limit_and_the_measured_camera_speeds() {
+    let fake = Fake::new(&SERIALS);
+    fake.state().connection = Some(BoardConnection {
+        current: PciLink {
+            gigatransfers_per_s: 2.5,
+            lanes: 1,
+        },
+        highest: Some(PCIE_3_X8),
+    });
+    let failure = error(open(&fake));
+    assert!(failure.error.to_string().contains("over PCIe"));
+    let measured = failure.readback.unwrap();
+    assert_eq!(measured.cameras.len(), 2);
+    assert!(measured.board_hz.unwrap() < 210.0);
+    assert!(failure.released.unwrap().outputs_are_safe());
+    assert!(fake.is_given_back());
+}
+
+#[test]
 fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is_opened() {
     // The period at 210 Hz is 4761.9 us.
     for (width, is_refused) in [(4761.0, false), (5000.0, true)] {
@@ -360,6 +407,7 @@ fn a_pulse_that_fills_the_time_between_two_frames_is_refused_before_the_board_is
                 "hardware.pulse_width_us of 5000 must be shorter than the time between two \
                  frames, which is 4761.9 us at 210 Hz"
             );
+            assert!(failure.readback.is_none());
             assert!(failure.released.is_none() && fake.state().calls.is_empty());
         }
     }
@@ -379,6 +427,9 @@ fn a_pulse_that_the_board_rounds_to_the_time_between_two_frames_is_refused() {
             let failure = error(opening);
             let text = failure.error.to_string();
             assert!(text.contains("5000.0 us at 200 Hz"), "{text}");
+            let measured = failure.readback.unwrap();
+            assert_eq!(measured.applied.pulse_width_us, 5000.0);
+            assert!(measured.cameras.is_empty());
             assert!(failure.released.unwrap().outputs_are_safe());
             assert!(fake.is_given_back());
         }
@@ -411,6 +462,13 @@ fn a_slow_or_unknown_connection_that_may_suffice_is_a_warning() {
         fake.state().connection = connection;
         let (_, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
         assert_eq!(opened.warnings.len(), 1);
+        if connection.is_none() {
+            let warning = &opened.warnings[0];
+            assert!(
+                warning.contains("slot speed") && warning.contains("lane count"),
+                "{warning}"
+            );
+        }
         assert!(
             opened.warnings[0].contains(expected),
             "{:?}",
@@ -487,6 +545,8 @@ fn set_up_cameras(fake: &Fake, channels: &[u32]) {
         let base = f64::from(channel) * 250.0;
         fake.put(channel, p::SENSOR_WIDTH, 2448);
         fake.put(channel, p::SENSOR_HEIGHT, 2048);
+        fake.put(channel, p::WIDTH_MAX, 2448);
+        fake.put(channel, p::HEIGHT_MAX, 2048);
         // The limits that a region of 1024 x 768 leaves.
         fake.put(channel, p::OFFSET_X, 16);
         fake.put(channel, p::OFFSET_Y, 32);
@@ -590,6 +650,13 @@ fn a_search_leaves_time_for_the_other_three_cameras() {
 #[test]
 fn a_search_reads_all_cameras_and_changes_none() {
     let fake = installed();
+    // Another program left 2 by 2 binning on. The region starts at (16, 32).
+    fake.put(2, p::WIDTH_MAX, 1224);
+    fake.put(2, p::HEIGHT_MAX, 1024);
+    fake.put_range(2, p::OFFSET_X, (0, 200, Some(4)));
+    fake.put_range(2, p::OFFSET_Y, (0, 256, Some(2)));
+    fake.put_range(2, p::WIDTH, (8, 1208, Some(4)));
+    fake.put_range(2, p::HEIGHT, (6, 992, Some(2)));
     let discovery = Driver::new(fake.clone()).discover();
     assert!(discovery.released.unwrap().outputs_are_safe());
     assert!(fake.is_given_back());
@@ -640,11 +707,14 @@ fn a_search_reads_all_cameras_and_changes_none() {
         (range.lowest, range.highest, range.step)
     };
     let ranges = &state.ranges;
-    // The whole sensor, and not what the current region leaves.
-    assert_eq!(shown(&ranges.offset_x), (0.0, 2447.0, Some(4.0)));
-    assert_eq!(shown(&ranges.offset_y), (0.0, 2047.0, Some(2.0)));
-    assert_eq!(shown(&ranges.width), (8.0, 2448.0, Some(4.0)));
-    assert_eq!(shown(&ranges.height), (6.0, 2048.0, Some(2.0)));
+    // Changing the region can use the entire binned image.
+    assert_eq!(shown(&ranges.offset_x), (0.0, 1223.0, Some(4.0)));
+    assert_eq!(shown(&ranges.offset_y), (0.0, 1023.0, Some(2.0)));
+    assert_eq!(shown(&ranges.width), (8.0, 1224.0, Some(4.0)));
+    assert_eq!(shown(&ranges.height), (6.0, 1024.0, Some(2.0)));
+    let unbinned = &inventory.cameras[1].state.as_ref().unwrap().ranges;
+    assert_eq!(shown(&unbinned.width), (8.0, 2448.0, Some(4.0)));
+    assert_eq!(shown(&unbinned.height), (6.0, 2048.0, Some(2.0)));
     for (range, lowest) in [
         (&ranges.exposure_time_us, 500.0),
         (&ranges.gain_db, 510.0),
@@ -666,6 +736,62 @@ fn a_search_reads_all_cameras_and_changes_none() {
         pulse_width_us: Ok(551.0),
     };
     assert_eq!(state.trigger, expected);
+}
+
+#[test]
+fn a_search_rejects_an_impossible_maximum_without_losing_the_other_axis() {
+    // The current region needs at least 32 + 768 rows including the offset.
+    // At 2^53 a region ending one pixel beyond the image rounds down to the maximum.
+    for height in [i64::MIN, 0, 799, 1 << 53, i64::MAX] {
+        let fake = installed();
+        fake.put(2, p::HEIGHT_MAX, height);
+        let discovery = Driver::new(fake.clone()).discover();
+        assert!(discovery.released.unwrap().outputs_are_safe());
+        assert!(fake.is_given_back());
+        let inventory = discovery.found.unwrap();
+        let state = inventory.cameras[0].state.as_ref().unwrap();
+        assert_eq!(state.settings.height, Ok(768));
+        assert_eq!(state.settings.offset_y, Ok(32));
+        assert!(state.ranges.width.is_ok() && state.ranges.offset_x.is_ok());
+        for range in [&state.ranges.height, &state.ranges.offset_y] {
+            let error = range.as_ref().unwrap_err().to_string();
+            assert!(error.contains("HeightMax"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_search_uses_the_minimum_region_when_the_current_size_is_missing() {
+    // Fail just the reading, leaving the limits of Width available.
+    let baseline = installed();
+    Driver::new(baseline.clone()).discover().found.unwrap();
+    let width_read = baseline
+        .state()
+        .calls
+        .iter()
+        .position(|call| call == "read 2 Width")
+        .unwrap();
+    for (x, maximum, fits) in [(0, 4, false), (16, 20, false), (16, 24, true)] {
+        let fake = installed();
+        fake.put(2, p::OFFSET_X, x);
+        fake.put(2, p::WIDTH_MAX, maximum);
+        fake.state().trouble = Some((width_read, Trouble::Error));
+        let discovery = Driver::new(fake).discover();
+        assert!(discovery.released.unwrap().outputs_are_safe());
+        let inventory = discovery.found.unwrap();
+        let state = inventory.cameras[0].state.as_ref().unwrap();
+        assert!(state.settings.width.is_err());
+        assert_eq!(state.settings.offset_x, Ok(x as u64));
+        assert!(state.ranges.height.is_ok() && state.ranges.offset_y.is_ok());
+        let ranges = &state.ranges;
+        if fits {
+            let width = ranges.width.as_ref().unwrap();
+            assert_eq!((width.lowest, width.highest), (8.0, 24.0));
+            assert_eq!(ranges.offset_x.as_ref().unwrap().highest, 23.0);
+        } else {
+            assert!(ranges.width.is_err() && ranges.offset_x.is_err());
+        }
+    }
 }
 
 #[test]
@@ -785,7 +911,7 @@ fn an_error_of_the_library_says_what_to_do() {
     for step in [
         "remove any newer SDK",
         "set BASLER_FG_SDK_DIR to the absolute path of the 5.11 directory",
-        "cam-recorder self update --cameras",
+        "installed cam-recorder by its full path with `self update --cameras`",
     ] {
         assert!(newer.contains(step), "{newer}");
     }
@@ -807,7 +933,7 @@ fn an_error_of_the_library_says_what_to_do() {
         (
             search(Error::BuiltWithoutSdk),
             "without the Framegrabber SDK",
-            "cam-recorder self update --cameras",
+            "installed cam-recorder by its full path with `self update --cameras`",
         ),
         (
             search(Error::UnsupportedBoard {
@@ -870,9 +996,13 @@ fn a_fact_that_cannot_be_read_hides_no_other() {
     );
 
     let fake = installed();
-    fake.state().unreadable = vec![(2, p::SENSOR_WIDTH.name())];
+    fake.state().unreadable = vec![(2, p::WIDTH_MAX.name())];
     let state = look(fake);
-    assert!(state.ranges.offset_x.is_err() && state.ranges.width.is_err());
+    for range in [&state.ranges.width, &state.ranges.offset_x] {
+        let error = range.as_ref().unwrap_err().to_string();
+        assert!(error.contains("WidthMax"), "{error}");
+    }
+    assert_eq!(state.ranges.offset_y, good.ranges.offset_y);
     assert_eq!(state.ranges.height, good.ranges.height);
     assert_eq!(state.settings, good.settings);
 

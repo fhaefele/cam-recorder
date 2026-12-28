@@ -40,7 +40,7 @@ impl Request {
     const fn of(message: &ToCameras) -> Option<Self> {
         match message {
             ToCameras::Open(_) => Some(Self::Open),
-            ToCameras::Start(_) => Some(Self::Start),
+            ToCameras::Start(..) => Some(Self::Start),
             ToCameras::Stop(_) => Some(Self::Stop),
             ToCameras::ReturnPool => Some(Self::ReturnPool),
             ToCameras::PulseAcknowledgement { .. } => Some(Self::PulseAcknowledgement),
@@ -58,8 +58,8 @@ impl Request {
     const fn answered_by(message: &FromCameras) -> Option<Self> {
         match message {
             FromCameras::Opened(_) => Some(Self::Open),
-            FromCameras::Started(_) => Some(Self::Start),
-            FromCameras::Stopped(_) => Some(Self::Stop),
+            FromCameras::Started(..) => Some(Self::Start),
+            FromCameras::Stopped(..) => Some(Self::Stop),
             FromCameras::PoolReturned { .. } => Some(Self::ReturnPool),
             FromCameras::AcknowledgementRaised(_) => Some(Self::PulseAcknowledgement),
             _ => None,
@@ -82,6 +82,10 @@ impl Contact {
     /// Whether a request to stop has no answer yet.
     pub fn is_stopping(&self) -> bool {
         self.open.contains(&Request::Stop)
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.open.contains(&Request::Close)
     }
 
     /// Call this before the recorder can read the message.

@@ -15,6 +15,9 @@ pub struct Script {
     /// Settings that read back with another value. A difference above
     /// [`TOLERANCE`](crate::TOLERANCE) is refused, as by real cameras.
     pub different_settings: Vec<DifferentSetting>,
+    /// A camera whose acquisition speed must be respected at open. By default
+    /// scripts can also simulate rates far above what the hardware can reach.
+    pub acquisition_limit_hz: Option<(CameraName, f64)>,
     pub incidents: Vec<Incident>,
     pub faults: Vec<PlannedFault>,
     /// Levels of the front input with their time since the start of the capture.
@@ -88,6 +91,10 @@ pub enum Incident {
     /// Something else sends pulses during every acquisition, whatever the generator
     /// was asked to do.
     ForeignPulses,
+    /// With real-time pacing, the foreign clock starts this long after
+    /// acquisition unless local triggers start first. Its first pulse follows
+    /// one period later.
+    DelayedForeignPulses { by: Duration },
     /// The driver loses one more image of the camera, 5 ms after the pulses were
     /// stopped.
     LostAfterStop { camera: CameraName },
@@ -228,6 +235,7 @@ wire_struct!(Script {
     pace,
     absent,
     different_settings,
+    acquisition_limit_hz,
     incidents,
     faults,
     front_input,
@@ -265,6 +273,7 @@ wire_enum!(Incident {
     11 => NoPulseCount,
     12 => LinkErrors { camera, per_pulse },
     13 => SlowPulseCount { by },
+    14 => DelayedForeignPulses { by },
 });
 wire_enum!(Step {
     1 => Open,

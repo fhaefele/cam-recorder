@@ -70,6 +70,67 @@ fn assert_cleaned_up(bench: &Bench, supervisor: &mut Supervisor) {
 }
 
 #[test]
+fn a_missing_camera_with_a_safe_release_needs_no_cleanup() {
+    let bench = Bench::new();
+    let script = Script {
+        absent: vec!["synthetic-2".into()],
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    process.open(request(2)).unwrap();
+    assert!(matches!(
+        next(&mut process).unwrap(),
+        Event::Opened(Err(CameraError::CamerasMissing { .. }))
+    ));
+    let end = process.finish();
+    assert_eq!(end.failure, None);
+    assert_eq!(end.outputs, Outputs::Safe);
+    assert!(end.release.unwrap().outputs_are_safe());
+    assert!(supervisor.settle().is_none());
+    assert!(!bench.board().has_begun(Step::CleanUp));
+}
+
+#[test]
+fn a_rate_refusal_preserves_the_measurements_and_requires_release() {
+    let bench = Bench::new();
+    let script = Script {
+        acquisition_limit_hz: Some((Camera1, 150.0)),
+        ..bench.script()
+    };
+    let mut supervisor = bench.supervisor(simulated(script), long_limits());
+    let mut process = supervisor.start().unwrap();
+    assert!(process.refusal().is_none());
+    process.open(request(2)).unwrap();
+    let Event::Opened(Err(error)) = next(&mut process).unwrap() else {
+        panic!("the excessive rate was accepted");
+    };
+    assert!(error.to_string().contains("camera1 cannot deliver 200 Hz"));
+    assert!(process.opened().is_none());
+    let refusal = process.refusal().unwrap();
+    assert_eq!(error, refusal.error);
+    let measurements = refusal.readback.as_ref().unwrap();
+    assert_eq!(measurements.applied.frame_rate_hz, 200.0);
+    assert_eq!(
+        measurements.cameras[&Camera1].highest_acquisition_rate_hz,
+        150.0
+    );
+    assert_eq!(measurements.cameras[&Camera2].serial, "synthetic-2");
+    assert_eq!(
+        measurements.applied.cameras["synthetic-2"]
+            .settings
+            .exposure_time_us,
+        301.0
+    );
+    assert!(measurements.board_hz.is_some());
+    let end = process.finish();
+    assert!(end.release.unwrap().outputs_are_safe());
+    assert_eq!(end.outputs, Outputs::Safe);
+    assert!(supervisor.settle().is_none());
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
 fn a_session_with_two_pools_ends_as_asked() {
     let bench = Bench::new();
     let mut supervisor = bench.supervisor(simulated(bench.script()), long_limits());
@@ -1057,13 +1118,21 @@ fn a_program_that_is_no_camera_program_is_refused() {
     let error = start(r"printf 'no \033[31mlibrary\007\n' >&2; exit 5");
     assert_eq!(
         error.to_string(),
-        "the camera program did not answer: the camera process ended with code 5\n\
-         no \u{fffd}[31mlibrary\u{fffd}"
+        "the camera program did not answer: the camera process ended with code 5"
     );
+    let StartError::NoAnswer { output, .. } = error else {
+        panic!("it answered")
+    };
+    assert_eq!(output.text, "no \u{fffd}[31mlibrary\u{fffd}\n");
     // What the system does if the SDK of the vendor is not installed.
-    let error = start("echo 'libsynthetic.so: cannot open' >&2; exit 127").to_string();
+    let error = start("echo 'libsynthetic.so: cannot open' >&2; exit 127");
     let advice = "a library is missing: install the version of the Framegrabber SDK";
-    assert!(error.contains(advice) && error.ends_with("\nlibsynthetic.so: cannot open"));
+    assert!(error.to_string().contains(advice));
+    assert!(!error.to_string().contains("libsynthetic.so"));
+    let StartError::NoAnswer { output, .. } = error else {
+        panic!("it answered")
+    };
+    assert_eq!(output.text, "libsynthetic.so: cannot open\n");
 
     let error = start("printf CRCAM >&0; sleep 1000");
     assert!(matches!(
@@ -1479,7 +1548,7 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
     let valid = (0..10_u8).prop_map(move |kind| {
         let message = match kind {
             0 => FromCameras::PoolTaken { handover: 1 },
-            1 => FromCameras::Opened(Err(failed())),
+            1 => FromCameras::Opened(Err(failed().into())),
             2 => FromCameras::PoolReturned {
                 handover: Some(1),
                 result: Ok(()),
@@ -1487,15 +1556,19 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
             3 => FromCameras::AcknowledgementRaised(Err(switch_failure())),
             4 => FromCameras::AcknowledgementLowered(Err(switch_failure())),
             5 => FromCameras::Closed(Some(report.clone())),
-            6 => FromCameras::Counters(CounterReport {
-                at: time,
-                cameras: [].into(),
-            }),
+            6 => FromCameras::Counters(
+                1,
+                CounterReport {
+                    at: time,
+                    cameras: [].into(),
+                },
+            ),
             7 => FromCameras::InputPaused {
+                capture: 1,
                 from: time,
                 to: time,
             },
-            8 => FromCameras::Fault(failed().into()),
+            8 => FromCameras::Fault(1, failed().into()),
             _ => FromCameras::CleanedUp(report.clone()),
         };
         encode(message).unwrap()

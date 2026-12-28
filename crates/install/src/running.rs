@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     Error,
+    commands::invocation,
     disk::HeldLock,
     installation::LOCK,
     manifest::{CAMERA_PROGRAM, CameraProgram, Manifest},
@@ -49,6 +50,11 @@ impl InstalledVersion {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// How to invoke the recorder of this version in a shell.
+    pub fn recorder_command(&self) -> String {
+        invocation("cam-recorder", &self.directory.join("cam-recorder"))
     }
 
     /// The camera program and what it was built against, or `None` if this
