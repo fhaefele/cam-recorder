@@ -517,6 +517,7 @@ fn an_acquisition_that_does_not_stop_can_be_stopped_again() {
 /// again. Here a second reading would call them settled, which the first one could not.
 #[test]
 fn another_stop_repeats_the_last_counts() {
+    let bench = Bench::new();
     let skipped = Incident::SkippedPulse {
         camera: Camera1,
         pulse: 2,
@@ -524,13 +525,17 @@ fn another_stop_repeats_the_last_counts() {
     let fail = Fault::Fail("still acquiring".to_owned());
     let mut recorder = Recorder::start(Script {
         incidents: vec![skipped],
-        faults: vec![PlannedFault::new(Step::StopAcquisition, fail).times(1)],
-        ..Script::default()
+        faults: vec![
+            PlannedFault::new(Step::StopAcquisition, fail).times(1),
+            fail_second_reading(Camera1),
+        ],
+        ..bench.script()
     });
     let pool = recorder.default_capture(&request(1));
     for _ in 0..3 {
         recorder.group(&pool);
     }
+    let before_stop = Instant::now();
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let first = loop {
         match recorder.next() {
@@ -550,6 +555,9 @@ fn another_stop_repeats_the_last_counts() {
         ..first
     };
     assert_eq!(second, stopped);
+    // A successful retry still has the first stop's unproven transfer.
+    assert!(!second.boundaries.is_none_on_its_way);
+    check_delayed_restart(&bench, recorder, pool, before_stop);
 }
 
 #[test]
@@ -702,27 +710,134 @@ fn unknown_errors_of_a_connection_are_no_fault() {
 }
 
 /// The commands to a camera could disturb what is still on its way.
-#[test]
-fn no_errors_are_read_while_an_image_may_still_come() {
+fn stop_with_a_missing_image(bench: &Bench) -> (Recorder, ImagePool, Instant) {
     let skipped = Incident::SkippedPulse {
         camera: Camera1,
         pulse: 9,
     };
     let mut recorder = Recorder::start(Script {
         incidents: vec![skipped],
-        ..Script::default()
+        faults: vec![fail_second_reading(Camera1)],
+        ..bench.script()
     });
     let pool = recorder.default_capture(&request(1));
     for _ in 0..10 {
         recorder.group(&pool);
     }
     // It ends before anybody can know that the image of that pulse does not come.
+    let before_stop = Instant::now();
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let end = stopped(&mut recorder, &pool);
     assert!(!end.boundaries.is_none_on_its_way);
     let text = "pulses or images may still have been on their way";
     let unknown = Err(CameraError::NotPossibleNow(text.to_owned()));
     assert_eq!(link_errors(&mut recorder), [(Camera1, unknown)].into());
+    (recorder, pool, before_stop)
+}
+
+#[test]
+fn no_errors_are_read_while_an_image_may_still_come() {
+    let bench = Bench::new();
+    let (recorder, pool, before_stop) = stop_with_a_missing_image(&bench);
+    check_delayed_restart(&bench, recorder, pool, before_stop);
+}
+
+fn check_delayed_restart(
+    bench: &Bench,
+    mut recorder: Recorder,
+    pool: ImagePool,
+    before_stop: Instant,
+) {
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
+
+    // Check the calls themselves. Delaying the Start reply would not
+    // protect a transfer from an early link counter read.
+    let read = Step::ReadLinkErrors { camera: Camera1 };
+    bench.wait_for_board("the next acquisition", |board| {
+        board.calls(Step::StartAcquisition) == 2
+    });
+    assert!(before_stop.elapsed() >= QuietBoundaries::LATEST_IMAGE);
+    bench.wait_for_board("the new link baseline", |board| board.calls(read) == 2);
+    recorder.group(&pool);
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    assert_second_reading(&mut recorder, Camera1);
+    close(recorder);
+}
+
+#[test]
+fn a_stop_while_waiting_for_the_previous_transfer_cancels_the_restart() {
+    let bench = Bench::new();
+    let (mut recorder, pool, _) = stop_with_a_missing_image(&bench);
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    assert!(matches!(
+        recorder.next(),
+        FromCameras::Started(2, Err(CameraError::NotPossibleNow(_)))
+    ));
+    assert!(matches!(
+        recorder.next(),
+        FromCameras::Stopped(2, Err(CameraError::NotPossibleNow(_)))
+    ));
+    close(recorder);
+    let board = bench.board();
+    assert_eq!(board.calls(Step::StartAcquisition), 1);
+    assert_eq!(board.calls(Step::ReadLinkErrors { camera: Camera1 }), 1);
+}
+
+#[test]
+fn close_cancels_the_restart_before_a_new_link_reading() {
+    let bench = Bench::new();
+    let (mut recorder, pool, _) = stop_with_a_missing_image(&bench);
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
+    close(recorder);
+    let board = bench.board();
+    assert_eq!(board.calls(Step::StartAcquisition), 1);
+    assert_eq!(board.calls(Step::ReadLinkErrors { camera: Camera1 }), 1);
+}
+
+#[test]
+fn a_stop_without_a_pulse_count_cannot_rule_out_an_image_in_transit() {
+    let bench = Bench::new();
+    let failure = Fault::Fail("pulse count unavailable".into());
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        faults: vec![
+            PlannedFault::new(Step::ReadPulseCount, failure).after(5),
+            fail_second_reading(Camera1),
+        ],
+        ..bench.script()
+    });
+    let pool = recorder.default_capture(&request(1));
+    // The baseline succeeds. Wait for the fault to persist into every
+    // reading at Stop, independently of how many the baseline needed.
+    let readings = pulse_readings(&mut recorder, &pool, 5);
+    assert!(readings.last().unwrap().count.is_err());
+    recorder.send(ToCameras::Stop(SHORT_STOP));
+    let end = stopped(&mut recorder, &pool);
+    assert_eq!(end.triggers_stopped, Ok(()));
+    assert_eq!(
+        end.boundaries.later.pulse_count,
+        Err(CameraError::failed("pulse count unavailable"))
+    );
+    assert!(!end.boundaries.is_none_on_its_way);
+    assert!(!end.boundaries.settled());
+    let errors = link_errors(&mut recorder);
+    assert!(matches!(
+        errors[&Camera1],
+        Err(CameraError::NotPossibleNow(_))
+    ));
+    // Only the pre-acquisition reading can have touched the camera.
+    assert_eq!(
+        bench
+            .board()
+            .calls(Step::ReadLinkErrors { camera: Camera1 }),
+        1
+    );
+    close(recorder);
 }
 
 /// After a fault the state of the connections is of most interest, and the counts can then
