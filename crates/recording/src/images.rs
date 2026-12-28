@@ -320,13 +320,13 @@ impl Images {
                 })?;
                 let stored = &mut buffer.chunk;
                 container.read_chunk(chunk, &mut stored.data)?;
-                stored.undo_filters(&self.filters, self.chunk_bytes() as usize)?;
+                let decoded = stored.undo_filters(&self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
                     top: (down * height) as usize,
                     left: (across * width) as usize * sample_bytes,
                     line_bytes: width as usize * sample_bytes,
                 };
-                let plane = &stored.data[(row % rows) as usize * plane_bytes..][..plane_bytes];
+                let plane = &decoded[(row % rows) as usize * plane_bytes..][..plane_bytes];
                 tile.copy_visible(plane, frame, line_bytes);
             }
         }
@@ -438,19 +438,22 @@ impl Tile {
 
 impl ChunkBuffer {
     /// Undoes the filters from the last to the first.
-    fn undo_filters(&mut self, filters: &[Filter], chunk_bytes: usize) -> Result<(), FrameError> {
-        let Self {
-            data,
-            scratch,
-            decoder,
-        } = self;
+    fn undo_filters(
+        &mut self,
+        filters: &[Filter],
+        chunk_bytes: usize,
+    ) -> Result<&[u8], FrameError> {
+        let mut data = &mut self.data;
+        let mut scratch = &mut self.scratch;
         for filter in filters.iter().rev() {
             match filter {
                 // A checksum of the uncompressed samples may still follow them.
                 Filter::Deflate { .. } => {
-                    let decoder = decoder.get_or_insert_with(|| Decompress::new(true));
+                    let decoder = self.decoder.get_or_insert_with(|| Decompress::new(true));
                     inflate(decoder, data, chunk_bytes + CHECKSUM_BYTES, scratch)?;
-                    std::mem::swap(data, scratch);
+                    // Swap references so the next short read cannot shrink the
+                    // inflated buffer and force us to zero it again.
+                    std::mem::swap(&mut data, &mut scratch);
                 }
                 Filter::Shuffle { element_bytes } => {
                     unshuffle(data, *element_bytes as usize, scratch);
@@ -468,7 +471,7 @@ impl ChunkBuffer {
             };
         }
         if data.len() == chunk_bytes {
-            Ok(())
+            Ok(data)
         } else {
             Err("a chunk does not have its declared size".into())
         }
@@ -555,8 +558,7 @@ mod tests {
             data,
             ..ChunkBuffer::default()
         };
-        chunk.undo_filters(filters, bytes)?;
-        Ok(chunk.data)
+        Ok(chunk.undo_filters(filters, bytes)?.to_vec())
     }
 
     fn deflate(data: &[u8]) -> Vec<u8> {
@@ -647,12 +649,29 @@ mod tests {
         for n in [500, 3, 0, 7] {
             let samples = vec![n as u8; n];
             chunk.data = with_checksum(deflate(&samples));
-            chunk.undo_filters(&ALL, n).unwrap();
-            assert_eq!(chunk.data, samples);
+            assert_eq!(chunk.undo_filters(&ALL, n).unwrap(), samples);
 
             chunk.data = with_checksum(vec![0xff; 8]);
             assert!(chunk.undo_filters(&ALL, n).is_err());
         }
+    }
+
+    #[test]
+    fn a_short_read_preserves_the_inflated_workspace() {
+        let mut chunk = ChunkBuffer::default();
+        for value in [7, 42] {
+            let samples = [value; 4096];
+            let stored = with_checksum(deflate(&samples));
+            chunk.data.resize(stored.len(), 0);
+            chunk.data.copy_from_slice(&stored);
+            let decoded = chunk.undo_filters(&ALL[1..], samples.len()).unwrap();
+            assert_eq!(decoded, samples);
+            assert_eq!(chunk.scratch.len(), samples.len());
+            assert!(chunk.data.len() < samples.len());
+        }
+        // A shorter stream cannot borrow the previous image's tail.
+        chunk.data = with_checksum(deflate(&[1; 4095]));
+        assert!(chunk.undo_filters(&ALL[1..], 4096).is_err());
     }
 
     #[test]
