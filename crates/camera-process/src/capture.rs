@@ -875,6 +875,8 @@ impl<C: Cameras> Context<C> {
         // short delay of the recorder loses nothing. A failure must not wait for
         // long, and without a slot its images stay in the count of the queued ones.
         let give_up = failures.any().then(|| Instant::now() + limit);
+        let measure = C::SUPPORTS_COPY_TIMING && self.cameras.measure_copies();
+        let requested = measure.then(MonotonicNanos::now);
         let slot = self.shared.slots.begin(pool, || {
             self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up)
         });
@@ -886,14 +888,20 @@ impl<C: Cameras> Context<C> {
                 return failures.into_result().map(|()| false);
             }
         };
+        let started = measure.then(MonotonicNanos::now);
         let Copied {
             slot,
             images,
             failed,
         } = copying.copy(slot, images);
+        let ended = measure.then(MonotonicNanos::now);
         for (camera, image) in failed {
             failures.images.insert(camera, image.clone());
             frames.insert(camera, Frame::Failed(image));
+        }
+        if let (Some(requested), Some(started), Some(ended)) = (requested, started, ended) {
+            self.cameras
+                .copied_group(self.id, requested, started, ended, &frames);
         }
         for (_, image) in images {
             if let Err(error) = image.release() {
