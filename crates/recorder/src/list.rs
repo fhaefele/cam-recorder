@@ -45,7 +45,7 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     let ColorArgument { color } = arguments.color;
     let mut camera_output = String::new();
     let found = Searched::wait_for("Hardware discovery interrupted", || {
-        cameras.inventory(&mut camera_output)
+        cameras.inventory(&mut camera_output, arguments.verbose)
     });
     console::show_camera_output(
         &camera_output,

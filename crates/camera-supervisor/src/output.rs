@@ -36,6 +36,8 @@ impl Output {
     /// The two seconds before the fault, allowing another quarter second
     /// to drain the pipe. Without an earlier fault, use the time of this
     /// snapshot, before a separate cleanup can delay the report.
+    /// Reads within 100 ms of the first read in a batch share its time,
+    /// so a window boundary can differ by up to 100 ms.
     ///
     /// If release or process exit also failed, include its window once.
     /// Return one text so the same terminal line limits apply to both.

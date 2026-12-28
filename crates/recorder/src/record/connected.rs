@@ -98,6 +98,7 @@ fn search(
     controls: &Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<(Supervisor, Preflight)> {
+    let verbose = status.is_verbose();
     let search = Step::start("camera-search", move || {
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
@@ -106,7 +107,7 @@ fn search(
             )
         })?;
         let mut output = String::new();
-        let searched = ConnectedCameras::discover(&mut supervisor, &mut output);
+        let searched = ConnectedCameras::discover(&mut supervisor, &mut output, verbose);
         Ok((supervisor, searched, output))
     })
     .map_err(resources)?;
