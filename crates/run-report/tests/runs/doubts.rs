@@ -16,17 +16,23 @@ pub fn skipped(run: &mut Run, camera: &str, missing: u64) {
     run.event(
         "integrity-fault",
         json!({"kind": "skipped-frame-triggers", "reason": "fewer frames than Frame Triggers",
-            "camera_id": camera, "generated_frame_triggers": 900, "delivered_frames": 900 - missing}),
+            "camera_id": camera, "generated_frame_triggers": 900 + missing, "delivered_frames": 900}),
     );
 }
 
-/// The first camera group after a skip shows a longer interval.
+/// A long interval without corroboration, as in older logs.
 pub fn correspondence(group: u64) -> Value {
     let time = group * 10_000_000;
     json!({"kind": "frame-trigger-correspondence", "reason": "different Frame Triggers",
         "frame_intervals_ns": {"SYN-A": 10_000_000, "SYN-C": 20_000_000},
         "frame_period_ns": 10_000_000, "frame_ids": {"SYN-A": group, "SYN-C": group},
         "frame_timestamps_ns": {"SYN-A": time + 1, "SYN-C": time + 10_000_001}})
+}
+
+pub fn corroborated(group: u64) -> Value {
+    let mut fault = correspondence(group);
+    fault["corroborated_skips"] = json!(["SYN-C"]);
+    fault
 }
 
 pub fn transport(overflows: u64) -> Value {
@@ -702,13 +708,112 @@ fn a_skipped_frame_trigger_makes_the_recordings_of_its_acquisition_doubtful() {
     assert_eq!(runtime["failures"][0]["camera_ids"], json!(["SYN-C"]));
 }
 
-/// The transfer times show which recording has the gap.
+/// A delayed transfer can take two periods without a missed pulse. The
+/// count at shutdown could then be from before the recording.
+#[test]
+fn an_unexplained_interval_does_not_locate_a_later_skip_count() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = correspondence(41);
+    fault["reason"] = json!("Late transfers do not establish which cameras skipped a pulse");
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Doubtful)]);
+    let first = report
+        .incidents()
+        .iter()
+        .find(|incident| incident.event == "integrity-fault")
+        .unwrap();
+    assert!(first.cameras.is_empty(), "{}", report.text());
+    assert!(!first.description.contains("came 1 Frame Trigger late"));
+}
+
+/// One skip with 4 ms extra delay at 200 Hz gives 14 ms between transfers.
+/// Scale both times to the 100 Hz of this session.
+#[test]
+fn a_late_transfer_does_not_locate_a_second_skip() {
+    for (count, state) in [(1, Valid), (2, Doubtful)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = corroborated(41);
+        fault["frame_intervals_ns"]["SYN-C"] = json!(28_000_000);
+        fault["frame_timestamps_ns"]["SYN-C"] = json!(428_000_001);
+        run.event("integrity-fault", fault);
+        skipped(&mut run, "SYN-C", count);
+        run.stop();
+        assert_eq!(states(&run.report()), [("one", state)], "{count}");
+    }
+}
+
+#[test]
+fn incomplete_or_inconsistent_evidence_cannot_locate_a_skip() {
+    for (field, value) in [
+        ("corroborated_skips", json!([])),
+        ("corroborated_skips", json!(["SYN-C", "SYN-C"])),
+        ("corroborated_skips", json!(["SYN-A", "SYN-C"])),
+        ("corroborated_skips", json!(["SYN-A"])),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": null})),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": 0})),
+        ("frame_ids", json!({"SYN-A": 41, "SYN-C": 1})),
+        ("frame_ids", json!({"SYN-A": 8, "SYN-C": 41})),
+        ("frame_timestamps_ns", json!({"SYN-C": 420_000_001})),
+        (
+            "frame_intervals_ns",
+            json!({"SYN-A": 20_000_000, "SYN-C": 20_000_000}),
+        ),
+        (
+            "frame_intervals_ns",
+            json!({"SYN-A": 10_000_000, "SYN-C": -1}),
+        ),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        let mut fault = corroborated(41);
+        fault[field] = value;
+        run.event("integrity-fault", fault.clone());
+        skipped(&mut run, "SYN-C", 1);
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)], "{fault}");
+        assert!(
+            report.incidents().iter().next().unwrap().cameras.is_empty(),
+            "{fault}"
+        );
+    }
+}
+
+/// A transfer delayed beyond the pairing monitor's model can mimic a
+/// skip. The camera belongs in the timing incident either way.
+#[test]
+fn a_located_skip_without_a_count_is_only_a_timing_incident() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.stop();
+    let report = run.report();
+    assert_eq!(states(&report), [("one", Valid)]);
+    let timing = report
+        .incidents()
+        .iter()
+        .find(|incident| incident.event == "integrity-fault")
+        .unwrap();
+    assert_eq!(timing.cameras, ["SYN-C"]);
+    assert!(
+        !report.text().contains("skipped Frame Triggers"),
+        "{}",
+        report.text()
+    );
+}
+
+/// The pulse comparison and transfer times show which recording has the gap.
 #[test]
 fn a_located_skip_does_not_affect_the_recordings_before_it() {
     let mut run = Run::start();
     run.record("one", End::Valid);
     run.accept("two");
-    run.about("two", "integrity-fault", correspondence(41));
+    run.about("two", "integrity-fault", corroborated(41));
     run.finish("two", End::Invalid);
     skipped(&mut run, "SYN-C", 1);
     run.stop();
@@ -807,14 +912,462 @@ fn a_skip_that_is_located_later_does_not_explain_an_earlier_count() {
         let mut run = Run::start();
         run.record("one", End::Valid);
         if located_first {
-            run.event("integrity-fault", correspondence(41));
+            run.event("integrity-fault", corroborated(41));
         }
         skipped(&mut run, "SYN-C", 1);
         if !located_first {
-            run.event("integrity-fault", correspondence(41));
+            run.event("integrity-fault", corroborated(41));
         }
         run.stop();
         assert_eq!(states(&run.report()), [("one", state)]);
+    }
+}
+
+/// A located skip has an image after it and nine settling groups before
+/// it at 100 Hz, even when the first delivery number is zero.
+/// There is only one final pulse count, however often the log repeats it.
+#[test]
+fn a_located_skip_needs_possible_and_consistent_final_counts() {
+    for (delivered, state) in [
+        (&[900, 900][..], Valid),
+        (&[0], Doubtful),
+        (&[1], Doubtful),
+        (&[9], Doubtful),
+        (&[899], Doubtful),
+        (&[900, 901], Doubtful),
+        (&[901, 900], Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        for &frames in delivered {
+            run.event(
+                "integrity-fault",
+                json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                    "camera_id": "SYN-C", "generated_frame_triggers": frames + 1,
+                    "delivered_frames": frames}),
+            );
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{delivered:?}");
+        if state == Doubtful {
+            assert!(
+                !report.text().contains("camera SYN-C skipped"),
+                "{}",
+                report.text()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_located_skip_can_follow_overlapping_windows() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.record("two", End::Valid);
+    // Both windows could have used the same five groups. The log does
+    // not give either window's first frame number.
+    run.event("integrity-fault", corroborated(14));
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid), ("two", Valid)]);
+}
+
+#[test]
+fn a_located_skip_needs_enough_images_from_the_reference_camera() {
+    for (observed, state) in [(5, Doubtful), (14, Doubtful), (15, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        run.stop_acquisition()["observed_counts"] = json!({"SYN-A": observed, "SYN-C": 900});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+    }
+}
+
+#[test]
+fn a_located_skip_cannot_have_later_numbers_than_the_final_images() {
+    for (last_a, last_c, state) in [
+        (940, 941, Doubtful),
+        (941, 940, Doubtful),
+        (941, 941, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(941));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
+/// With no losses, 900 images need at least numbers 0 through 899.
+/// The first doubtful group must follow nine settling and five saved
+/// groups, so at most 885 more numbers can follow its number 41.
+#[test]
+fn the_final_dma_numbers_must_allow_the_observed_images_on_both_sides_of_a_skip() {
+    for (last_a, last_c, state) in [
+        (899, 899, Valid),
+        (926, 926, Valid),
+        (899, 926, Doubtful),
+        (926, 899, Doubtful),
+        (41, 41, Doubtful),
+        (898, 899, Doubtful),
+        (899, 898, Doubtful),
+        (940, 940, Doubtful),
+        (927, 926, Doubtful),
+        (926, 927, Doubtful),
+        (u64::MAX, u64::MAX, Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{last_a} {last_c}");
+        if state == Doubtful {
+            assert!(
+                !report.text().contains("camera SYN-C skipped"),
+                "{}",
+                report.text()
+            );
+        }
+    }
+}
+
+#[test]
+fn different_initial_dma_numbers_can_locate_the_same_group() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = corroborated(41);
+    fault["frame_ids"]["SYN-C"] = json!(68);
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 926});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+#[test]
+fn the_common_position_must_fit_the_count_even_without_the_last_observation() {
+    for (delivered, state) in [(15, Doubtful), (16, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 41});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number"});
+        stopped["observed_counts"] = json!({"SYN-A": 16});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{delivered}");
+    }
+}
+
+#[test]
+fn an_observation_loss_cannot_increase_the_final_delivery_count() {
+    for (last_a, last_c, state) in [(926, 927, Doubtful), (927, 926, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event("integrity-fault", acquisition_error());
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(1);
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
+#[test]
+fn the_only_observation_loss_cannot_account_for_another_cameras_missing_number() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.event(
+        "frame-loss",
+        json!({"phase": "observed", "camera_id": "SYN-A", "frame_id": 650,
+        "timestamp_ns": null, "status": "dropped", "source": "framegrabber_sdk",
+        "error_code": null, "error_description": null}),
+    );
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    stopped["observation_losses"] = json!(1);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
+#[test]
+fn a_repeated_stop_cannot_erase_or_change_final_camera_numbers() {
+    for (first, last, state) in [
+        (927, None, Doubtful),
+        (926, None, Valid),
+        (926, Some(926), Valid),
+        (926, Some(925), Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        for id in [Some(first), last] {
+            let stopped = run.stop_acquisition();
+            if let Some(id) = id {
+                stopped["frame_ids"] = json!({"SYN-A": id, "SYN-C": id});
+                stopped["frame_id_sources"] =
+                    json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+            }
+        }
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{first} {last:?}");
+    }
+}
+
+#[test]
+fn only_an_unnumbered_failure_can_explain_an_extra_observation() {
+    for (camera, ids, also_fault, state) in [
+        ("SYN-A", vec![Some(650), Some(651)], false, Doubtful),
+        ("SYN-A", vec![], true, Doubtful),
+        ("SYN-C", vec![Some(650)], false, Doubtful),
+        ("SYN-C", vec![None], false, Valid),
+        ("SYN-C", vec![None], true, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        if also_fault {
+            run.event("integrity-fault", json!({"kind":"failed-observation","reason":"damaged",
+                "camera_id":camera,"previous_frame_id":649,"frame_id":ids.first().copied().unwrap_or(Some(650)),
+                "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"corrupt",
+                "error_code":null,"error_description":null}));
+        }
+        for id in &ids {
+            run.event(
+                "frame-loss",
+                json!({"phase":"observed","camera_id":camera,"frame_id":id,
+                "timestamp_ns":null,"status":"corrupt","source":"framegrabber_sdk",
+                "error_code":null,"error_description":null}),
+            );
+        }
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(ids.len().max(1));
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{camera} {ids:?} {also_fault}"
+        );
+    }
+}
+
+#[test]
+fn two_reports_of_one_image_loss_have_to_agree_on_the_number() {
+    for (fault_id, observed_id, budget, state) in [
+        (650, 651, 2, Doubtful),
+        (650, 650, 1, Doubtful),
+        (650, 650, 2, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "integrity-fault",
+            json!({"kind":"failed-observation","reason":"damaged",
+            "camera_id":"SYN-A","previous_frame_id":649,"frame_id":fault_id,
+            "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"corrupt",
+            "error_code":null,"error_description":null}),
+        );
+        run.event(
+            "frame-loss",
+            json!({"phase":"observed","camera_id":"SYN-A","frame_id":observed_id,
+            "timestamp_ns":null,"status":"corrupt","source":"framegrabber_sdk",
+            "error_code":null,"error_description":null}),
+        );
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(budget);
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{fault_id} {observed_id} {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_forward_number_gap_accounts_for_the_missing_image() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.event(
+        "integrity-fault",
+        json!({"kind":"delivery-id-discontinuity","reason":"skipped a number",
+        "camera_id":"SYN-A","previous_frame_id":650,"frame_id":652,
+        "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"accepted",
+        "error_code":null,"error_description":null}),
+    );
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 927, "SYN-C": 926});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    stopped["observation_losses"] = json!(1);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+#[test]
+fn a_drop_consumes_a_delivery_without_an_observation() {
+    for (number, observed, last, fault, state) in [
+        (Some(650), 900, 899, false, Doubtful),
+        (Some(650), 899, 899, false, Valid),
+        (None, 900, 898, false, Doubtful),
+        (None, 899, 898, false, Valid),
+        (None, 900, 898, true, Doubtful),
+        (None, 899, 898, true, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        if fault {
+            run.event(
+                "integrity-fault",
+                json!({"kind":"failed-observation","reason":"unseen loss",
+                "camera_id":"SYN-C","previous_frame_id":last,"frame_id":null,
+                "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"dropped",
+                "error_code":null,"error_description":null}),
+            );
+        }
+        run.event(
+            "frame-loss",
+            json!({"phase":"observed","camera_id":"SYN-C","frame_id":number,
+            "timestamp_ns":null,"status":"dropped","source":"framegrabber_sdk",
+            "error_code":null,"error_description":null}),
+        );
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": last});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observed_counts"]["SYN-C"] = json!(observed);
+        stopped["observation_losses"] = json!(1);
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{number:?} {observed} {fault}"
+        );
+    }
+}
+
+/// Nine settling groups and a valid five-frame window precede this
+/// fault. Its first possible delivery number is 14 when numbering from zero.
+#[test]
+fn a_skip_after_settling_must_leave_room_for_the_prior_recording() {
+    for (number, delivered, state) in [
+        (9, 10, Doubtful),
+        (13, 15, Doubtful),
+        (14, 14, Doubtful),
+        (14, 15, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(number));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        run.stop_acquisition()["observed_counts"] =
+            json!({"SYN-A": delivered + 1, "SYN-C": delivered});
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{number} {delivered}"
+        );
+    }
+}
+
+#[test]
+fn a_located_skip_needs_a_missing_image_in_the_shared_pulse_total() {
+    for (observed, consistent) in [(900, true), (901, false)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        // Only A has a count. Its 901 pulses were sent to C too.
+        skipped(&mut run, "SYN-A", 1);
+        run.stop_acquisition()["observed_counts"] = json!({"SYN-A": 900, "SYN-C": observed});
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)]);
+        let text = report.text();
+        assert!(
+            text.contains("camera SYN-A delivered 900 frames for 901 Frame Triggers"),
+            "{text}"
+        );
+        if consistent {
+            assert!(
+                text.contains("camera SYN-A skipped Frame Triggers"),
+                "{text}"
+            );
+        } else {
+            assert!(!text.contains("skipped Frame Triggers"), "{text}");
+            assert!(!reason(&report, 0).contains("skipped 1"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn cameras_cannot_count_different_pulse_totals_in_one_acquisition() {
+    for generated in [[901, 902], [902, 901]] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        for (camera, pulses) in ["SYN-A", "SYN-C"].into_iter().zip(generated) {
+            run.event(
+                "integrity-fault",
+                json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                    "camera_id": camera, "generated_frame_triggers": pulses,
+                    "delivered_frames": pulses - 1}),
+            );
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", Doubtful)]);
+        assert!(
+            !report.text().contains("skipped Frame Triggers"),
+            "{}",
+            report.text()
+        );
+        assert!(
+            !reason(&report, 0).contains("skipped 1"),
+            "{}",
+            report.text()
+        );
     }
 }
 
@@ -829,7 +1382,7 @@ fn a_count_needs_every_skip_of_its_camera() {
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        run.event("integrity-fault", correspondence(41));
+        run.event("integrity-fault", corroborated(41));
         skipped(&mut run, camera, missing);
         run.stop();
         assert_eq!(
@@ -887,6 +1440,463 @@ pub fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
     for (camera, counter) in missing {
         let counters = reading["unavailable"][*camera].as_array_mut().unwrap();
         counters.push(json!(counter));
+    }
+}
+
+// The last timestamp in the second camera of valid.h5.
+const LAST_RECEIVED: u64 = 7_040_000_300;
+
+fn counter_run() -> Run {
+    let mut run = Run::start();
+    run.wait(time_of("one").max(time_of("two")));
+    run.accept("one");
+    run.wait(LAST_RECEIVED);
+    run
+}
+
+/// The standard fixture deliberately offsets the two host clocks. For
+/// coverage, make a private copy with matching host receipts as written
+/// by the recorder.
+fn matching_receipts(run: &Run) {
+    static FILE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        changed(&recording("valid.h5", "one", 0), |video| {
+            for camera in ["Camera_1", "Camera_3"] {
+                let observations = video.group(&format!("{camera}/observations")).unwrap();
+                let times = observations
+                    .dataset_writer("timestamp_ns")
+                    .unwrap()
+                    .read_raw::<i64>()
+                    .unwrap();
+                observations
+                    .dataset_writer("received_timestamp_ns")
+                    .unwrap()
+                    .write_raw(&times)
+                    .unwrap();
+            }
+        })
+    });
+    run.write("one.h5", &FILE);
+}
+
+fn overflow_reset() -> Value {
+    let mut fault = transport(2);
+    fault["before"]["overflow_count"] = json!(42);
+    fault["increments"] = json!({});
+    fault["unknown_increments"] = json!(["overflow_count"]);
+    fault
+}
+
+/// Counter messages can reach the session after the window goes to its
+/// writer. A report that detects a fault always follows that fault in the log.
+#[test]
+fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
+    for case in [
+        "late fresh sample",
+        "after completion",
+        "missing camera",
+        "faulting sample",
+        "undated",
+        "no receipt",
+        "earlier than request",
+        "later than completion",
+        "after completion without second camera",
+        "after completion before reset",
+    ] {
+        let mut run = counter_run();
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let complete = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        let logged = complete["monotonic_ns"].as_u64().unwrap();
+        if case != "no receipt" {
+            complete["last_received_ns"] = json!(match case {
+                "earlier than request" => time_of("one"),
+                "later than completion" => logged + 1,
+                _ => LAST_RECEIVED,
+            });
+        }
+        assert!(LAST_RECEIVED < logged - 1);
+        if case == "faulting sample" {
+            run.event("integrity-fault", transport(2));
+        }
+        let sample = run.read_counters();
+        if case != "undated" {
+            sample["sampled_at_ns"] = json!(match case {
+                "late fresh sample" | "missing camera" | "faulting sample" => logged - 1,
+                _ => logged + 1,
+            });
+        }
+        assert!(sample["monotonic_ns"].as_u64().unwrap() > logged + 1);
+        if matches!(
+            case,
+            "missing camera" | "after completion without second camera"
+        ) {
+            sample["unavailable"] = json!({"SYN-A": []});
+        }
+        if case != "faulting sample" {
+            let fault = if case == "after completion before reset" {
+                overflow_reset()
+            } else {
+                transport(2)
+            };
+            run.event("integrity-fault", fault);
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if matches!(case, "late fresh sample" | "after completion") {
+            Valid
+        } else {
+            Doubtful
+        };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
+    }
+}
+
+#[test]
+fn counter_coverage_rejects_an_invalid_receipt_even_without_a_later_fault() {
+    for received in [0, time_of("one") + 1, time_of("one") + 2, u64::MAX] {
+        let mut run = counter_run();
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let complete = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        complete["last_received_ns"] = json!(received);
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("one", Doubtful)],
+            "{received}: {}",
+            report.text()
+        );
+    }
+}
+
+/// Rule 7 lets the segment summary reach the log before capture-complete.
+#[test]
+fn counter_coverage_uses_the_receipt_even_if_the_summary_comes_first() {
+    for (received, expected) in [
+        (0, Doubtful),
+        (LAST_RECEIVED - 1, Doubtful),
+        (LAST_RECEIVED, Valid),
+    ] {
+        let mut run = counter_run();
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let complete = run
+            .events
+            .iter()
+            .position(|e| e["event"] == "capture-complete")
+            .unwrap();
+        let summary = run
+            .events
+            .iter()
+            .position(|e| e["phase"] == "segment-summary")
+            .unwrap();
+        let first = run.events[complete]["monotonic_ns"].clone();
+        let last = run.events[summary]["monotonic_ns"].clone();
+        run.events.swap(complete, summary);
+        run.events[complete]["monotonic_ns"] = first;
+        run.events[summary]["monotonic_ns"] = last;
+        run.events[summary]["last_received_ns"] = json!(received);
+        if expected == Valid {
+            run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED + 1);
+            run.event("integrity-fault", transport(2));
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{received}: {}",
+            report.text()
+        );
+    }
+}
+
+/// A later recording with different evidence cannot let a search for the
+/// last covered recording skip over the first doubtful one.
+#[test]
+fn counter_coverage_stops_at_the_first_mixed_receipt() {
+    for dated_first in [true, false] {
+        let mut run = Run::start();
+        run.wait(LAST_RECEIVED);
+        let names = if dated_first {
+            ["one", "two"]
+        } else {
+            ["two", "one"]
+        };
+        for name in names {
+            run.record(name, End::Valid);
+            if name == "one" {
+                matching_receipts(&run);
+                let complete = run
+                    .events
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e["event"] == "capture-complete")
+                    .unwrap();
+                complete["last_received_ns"] = json!(LAST_RECEIVED);
+            }
+        }
+        run.record("three", End::Valid);
+        let sample = run.read_counters();
+        if dated_first {
+            sample["sampled_at_ns"] = sample["monotonic_ns"].clone();
+        }
+        run.event("integrity-fault", transport(2));
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [(names[0], Valid), (names[1], Doubtful), ("three", Doubtful)],
+            "dated first {dated_first}: {}",
+            report.text()
+        );
+    }
+}
+
+/// The writer waits for the missing counter. The report that supplies it
+/// can also reveal a rise of a different counter that was already covered.
+#[test]
+fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
+    for case in [
+        "other camera",
+        "same camera",
+        "also rose",
+        "still missing",
+        "no baseline",
+        "too late",
+        "published after recovery",
+        "new acquisition only",
+    ] {
+        let mut run = counter_run();
+        if case != "no baseline" {
+            let initial = run
+                .events
+                .iter_mut()
+                .find(|e| e["event"] == "integrity-counters")
+                .unwrap();
+            initial["sampled_at_ns"] = initial["monotonic_ns"].clone();
+        }
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        let capture = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        capture["last_received_ns"] = json!(LAST_RECEIVED);
+        let writer = run
+            .events
+            .iter()
+            .position(|e| e["event"] == "writer-complete")
+            .unwrap();
+        let partial = run.read_counters();
+        partial["sampled_at_ns"] = json!(LAST_RECEIVED + 1);
+        let unread = if case == "same camera" {
+            "SYN-A"
+        } else {
+            "SYN-C"
+        };
+        partial["unavailable"][unread] = json!(["overflow_count"]);
+        run.event("integrity-fault", transport(2));
+        if case == "also rose" {
+            run.event("integrity-fault", transport(1))["camera_id"] = json!("SYN-C");
+        }
+        if !matches!(case, "too late" | "new acquisition only") {
+            let fresh = run.read_counters();
+            fresh["sampled_at_ns"] = json!(LAST_RECEIVED + 2);
+            if case == "still missing" {
+                fresh["unavailable"]["SYN-C"] = json!(["overflow_count"]);
+            }
+        }
+        if matches!(case, "published after recovery" | "new acquisition only") {
+            run.recover();
+            for event in &mut run.events[writer..] {
+                if matches!(
+                    event["event"].as_str(),
+                    Some("writer-complete" | "capacity-released")
+                ) {
+                    event["acquisition_index"] = json!(run.acquisition);
+                } else if event.get("outstanding_segments").is_some() {
+                    event["outstanding_segments"] = json!(1);
+                }
+            }
+            run.read_counters();
+        }
+        // Move writer-complete and capacity-released after the reports,
+        // keeping all the original event times in order.
+        let queued = &mut run.events[writer..];
+        let times: Vec<_> = queued
+            .iter()
+            .map(|event| event["monotonic_ns"].clone())
+            .collect();
+        queued.rotate_left(2);
+        for (event, time) in queued.iter_mut().zip(times) {
+            if event["event"] == "integrity-counters" && event["acquisition_index"] == 2 {
+                event["sampled_at_ns"] = time.clone();
+            }
+            event["monotonic_ns"] = time;
+        }
+        if case == "too late" {
+            run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED + 2);
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if matches!(case, "other camera" | "published after recovery") {
+            Valid
+        } else {
+            Doubtful
+        };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
+    }
+}
+
+/// The snapshots of the second recording still show the reading from
+/// before the last image of the first. Only the stop reveals the rise.
+#[test]
+fn counter_coverage_does_not_redate_a_cached_value_before_an_unexplained_rise() {
+    let mut run = counter_run();
+    run.finish("one", End::Valid);
+    matching_receipts(&run);
+    let first = run
+        .events
+        .iter_mut()
+        .find(|e| e["event"] == "capture-complete")
+        .unwrap();
+    first["last_received_ns"] = json!(LAST_RECEIVED);
+    run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED - 1);
+    run.record("two", End::Valid);
+    run.about(
+        "two",
+        "publication-continuity",
+        handed_over(&json!(0), &json!(0)),
+    );
+    run.stop_acquisition()["transport_counters"]["SYN-C"]["overflow_count"] = json!(1);
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(
+        states(&report),
+        [("one", Doubtful), ("two", Doubtful)],
+        "{}",
+        report.text()
+    );
+}
+
+#[test]
+fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
+    for case in [
+        "covered",
+        "legacy",
+        "no receipt",
+        "no sample",
+        "equal",
+        "stale",
+        "future",
+        "unread",
+        "missing camera",
+        "other acquisition",
+        "reset",
+        "early fault",
+        "late stale sample",
+        "backward before fault",
+        "backward fault sample",
+        "future fault sample",
+        "delayed ordered fault sample",
+        "only first camera covered",
+        "conflicting file timestamps",
+    ] {
+        let mut run = counter_run();
+        let sample = run.read_counters();
+        let logged = sample["monotonic_ns"].as_u64().unwrap();
+        let received = if case == "only first camera covered" {
+            LAST_RECEIVED - 300
+        } else {
+            LAST_RECEIVED
+        };
+        if !matches!(case, "legacy" | "no sample") {
+            sample["sampled_at_ns"] = json!(match case {
+                "equal" => received,
+                "stale" | "late stale sample" => received - 1,
+                "future" => logged + 1,
+                "only first camera covered" => LAST_RECEIVED - 1,
+                _ => logged - 1,
+            });
+        }
+        match case {
+            "unread" => sample["unavailable"]["SYN-A"] = json!(["overflow_count"]),
+            "missing camera" => sample["unavailable"] = json!({"SYN-A": []}),
+            "other acquisition" => sample["acquisition_index"] = json!(2),
+            _ => {}
+        }
+        run.finish("one", End::Valid);
+        if case != "conflicting file timestamps" {
+            matching_receipts(&run);
+        }
+        let completion = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        if !matches!(case, "legacy" | "no receipt") {
+            completion["last_received_ns"] = json!(received);
+        }
+        if case == "late stale sample" {
+            run.read_counters()["sampled_at_ns"] = json!(received);
+        }
+        if case == "backward before fault" {
+            run.read_counters()["sampled_at_ns"] = json!(logged - 2);
+        }
+        let fault = if case == "reset" {
+            overflow_reset()
+        } else {
+            transport(2)
+        };
+        let line = run.event("integrity-fault", fault);
+        if case == "early fault" {
+            line["monotonic_ns"] = json!(received - 1);
+        }
+        // The fault precedes its own report in the log. Only the sample
+        // timestamps have to follow each other, even across that fault.
+        let fault_sample = match case {
+            "backward fault sample" => Some(LAST_RECEIVED - 1),
+            "future fault sample" => Some(u64::MAX),
+            "delayed ordered fault sample" => Some(logged),
+            _ => None,
+        };
+        if let Some(sampled) = fault_sample {
+            run.read_counters()["sampled_at_ns"] = json!(sampled);
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if matches!(case, "covered" | "delayed ordered fault sample") {
+            Valid
+        } else {
+            Doubtful
+        };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
     }
 }
 
@@ -962,6 +1972,33 @@ fn a_transport_fault_affects_the_recordings_since_the_last_reading() {
             assert!(reason(&report, 1).contains("the transport counters were not read in between"));
         }
     }
+    // The report that first reveals a dated sample follows its own fault.
+    // Only dates from the same acquisition rule out the legacy comparison.
+    for (dated_acquisition, expected) in [(None, Valid), (Some(1), Doubtful), (Some(2), Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        read_counters(&mut run, Value::Null, &[]);
+        let fault = run.event("integrity-fault", transport(2));
+        let at = fault["monotonic_ns"].as_u64().unwrap();
+        let report = run.read_counters();
+        if dated_acquisition == Some(1) {
+            report["sampled_at_ns"] = json!(at - 1);
+        }
+        run.recover();
+        let next = run.read_counters();
+        if dated_acquisition == Some(2) {
+            next["sampled_at_ns"] = next["monotonic_ns"].clone();
+        }
+        run.stop();
+        let report = run.report();
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{dated_acquisition:?}: {}",
+            report.text()
+        );
+    }
+
     // Without any reading each recording of the acquisition can be affected.
     let mut run = Run::start();
     run.record("one", End::Valid);
@@ -1322,11 +2359,11 @@ fn a_skip_is_located_although_the_interval_is_a_little_short() {
         (15_000_000, 1, Valid),
         (19_990_000, 1, Valid),
         (24_990_000, 2, Doubtful),
-        (25_000_000, 2, Valid),
+        (25_000_000, 2, Doubtful),
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        let mut fault = correspondence(41);
+        let mut fault = corroborated(41);
         fault["frame_intervals_ns"]["SYN-C"] = json!(interval);
         run.event("integrity-fault", fault);
         skipped(&mut run, "SYN-C", missing);

@@ -63,6 +63,7 @@ impl Rig {
 
     fn configure(&self, command: &mut Command) {
         command
+            .env("SIMULATED_CAMERAS", CAMERAS)
             .env("CAMERA_PROGRAM", &self.program)
             .env("CAMERA_SCRIPT", self.script.clone().into_argument())
             .env("BOARD", &self.device);
@@ -317,6 +318,47 @@ fn a_rate_above_what_a_link_carries_is_refused_with_the_highest_one() {
     }
 }
 
+fn slow_camera_on_another_board() -> Rig {
+    let mut found = changed(|camera| camera.link = Ok("CXP6_X1".into()));
+    found.board.serial = "other".into();
+    Rig::with(found)
+}
+
+#[test]
+fn check_separates_a_slow_camera_link_from_the_wrong_board() {
+    let rig = slow_camera_on_another_board();
+    let (code, reasons, failed) = rig.check();
+    assert_eq!(code, 3);
+    assert!(failed.iter().any(|name| name == "camera1.board"));
+    assert!(reasons.contains("only other"), "{reasons}");
+    assert!(!reasons.contains("CXP6_X1"), "{reasons}");
+    let (_, shown, _) = rig.check_text();
+    assert!(
+        shown.contains("Note: camera1 is connected with CXP6_X1"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn record_separates_a_slow_camera_link_from_the_wrong_board() {
+    let rig = slow_camera_on_another_board();
+    let output = rig.record().output().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let events = lines(&output.stdout);
+    let error = events.last().unwrap();
+    assert_eq!(error["event"], "error");
+    let reason = error["message"].as_str().unwrap();
+    assert!(reason.contains("only other"), "{reason}");
+    assert!(reason.contains("camera1.board"), "{reason}");
+    assert!(!reason.contains("CXP6_X1"), "{reason}");
+    let warnings = text(&output.stderr);
+    assert!(
+        warnings.contains("camera1 is connected with CXP6_X1"),
+        "{warnings}"
+    );
+    assert!(!rig.board().has_begun(Step::Open));
+}
+
 #[test]
 fn an_unknown_pcie_connection_leaves_the_session_ready_with_a_warning() {
     let rig = Rig::with(Inventory {
@@ -426,6 +468,97 @@ fn a_board_in_use_is_not_a_missing_one() {
     assert!(!rig.board().is_safe());
 }
 
+fn force_abnormal_exit(rig: &mut Rig) {
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = rig.session.directory.path().join("wrapper");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\n\"$SIMULATED_CAMERAS\" \"$@\"\nexit 9\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    rig.program = wrapper.to_str().unwrap().to_owned();
+}
+
+#[test]
+fn a_search_that_exits_abnormally_after_its_answer_is_for_display_only() {
+    let mut rig = Rig::new();
+    force_abnormal_exit(&mut rig);
+    let (code, document) = rig.json("list");
+    assert_eq!(
+        (code, &document["code"]),
+        (3, &json!("discovery_failed")),
+        "{document}"
+    );
+    assert_eq!(document["cameras"].as_array().unwrap().len(), 2);
+    let message = document["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("code 9") && !message.contains(UNCHECKED),
+        "{message}"
+    );
+    assert!(rig.board().is_safe());
+
+    let (code, document) = rig.json("check");
+    assert_eq!(
+        (code, &document["code"]),
+        (3, &json!("discovery_failed")),
+        "{document}"
+    );
+    assert!(
+        !document["hardware_comparisons"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let record = &document["operations"]["record"];
+    assert_ne!(record["status"], "ready");
+    assert!(
+        record["reasons"].to_string().contains("code 9"),
+        "{document}"
+    );
+    rig.refused(3, "code 9");
+}
+
+#[test]
+fn a_search_that_exits_abnormally_keeps_both_the_failure_and_the_output_warning() {
+    let mut rig = Rig::failing(Step::MakeSafe, Fault::Fail("still high".into()));
+    force_abnormal_exit(&mut rig);
+    let warning = "Front GPO1) may still be on: still high. Switch off";
+    let failure = "code 9 after reporting the search result";
+    for command in ["list", "check"] {
+        let (code, document) = rig.json(command);
+        assert_eq!(
+            (code, &document["code"]),
+            (3, &json!("discovery_failed")),
+            "{document}"
+        );
+        let message = document["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(failure) && message.contains(warning),
+            "{message}"
+        );
+        if command == "list" {
+            assert_eq!(document["cameras"].as_array().unwrap().len(), 2);
+        } else {
+            assert!(
+                !document["hardware_comparisons"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            let record = &document["operations"]["record"];
+            assert_ne!(record["status"], "ready");
+            let reasons = record["reasons"].to_string();
+            assert!(
+                reasons.contains(failure) && reasons.contains(warning),
+                "{document}"
+            );
+        }
+    }
+    rig.refused(3, failure);
+    rig.refused(3, warning);
+}
+
 /// What was found is shown nevertheless.
 #[test]
 fn outputs_that_are_not_safe_are_a_problem_of_every_result() {
@@ -445,6 +578,11 @@ fn outputs_that_are_not_safe_are_a_problem_of_every_result() {
     assert_eq!(document["cameras"].as_array().unwrap().len(), 2);
     let message = document["error"]["message"].as_str().unwrap();
     assert!(message.contains(problem), "{message}");
+    let (code, document) = rig.json("check");
+    assert_eq!(
+        (code, &document["code"]),
+        (3, &json!("hardware_unavailable"))
+    );
     let (code, reasons, failed) = rig.check();
     assert_eq!((code, failed.len()), (3, 0));
     assert!(reasons.contains(problem), "{reasons}");
@@ -539,6 +677,31 @@ fn a_missing_camera_program_or_board_leaves_the_outputs_unknown() {
         "{errors}"
     );
     assert!(errors.contains(UNCHECKED), "{errors}");
+}
+
+#[test]
+fn a_failed_discovery_shows_recent_camera_output_unless_verbose() {
+    let mut rig = Rig::new();
+    rig.script.faults = vec![
+        PlannedFault::new(Step::Discover, Fault::Print(50)),
+        PlannedFault::new(Step::Discover, Fault::Slow(Duration::from_secs(3))),
+        PlannedFault::new(Step::Discover, Fault::Print(200)),
+        PlannedFault::new(Step::Discover, Fault::Fail("search failed".into())),
+    ];
+    for (arguments, count) in [
+        (&["list"][..], 4),
+        (&["list", "--verbose"][..], 6),
+        (&["record", "--config", &rig.session.config][..], 4),
+    ] {
+        let (code, shown, errors) = rig.run(arguments);
+        assert_eq!(code, 3, "{shown}\n{errors}");
+        assert!(!shown.contains("vvvv"));
+        assert_eq!(
+            errors.matches("Camera program: vvv").count(),
+            count,
+            "{errors}"
+        );
+    }
 }
 
 #[test]

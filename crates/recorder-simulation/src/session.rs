@@ -272,6 +272,7 @@ fn accept(
     };
     reporter.emit(EventBody::Acknowledgement(acknowledgement.clone()))?;
     reporter.emit(EventBody::CaptureComplete(CaptureComplete {
+        last_received_ns: None,
         segment: segment.clone(),
         frame_counts: frame_counts.collect(),
     }))?;

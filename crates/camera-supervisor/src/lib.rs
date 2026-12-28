@@ -194,6 +194,9 @@ pub struct Supervisor {
     /// Open and locked.
     device: Arc<File>,
     keeper: Option<Arc<Keeper>>,
+    /// Authorizing the next helper replaces the watched process. If the
+    /// helper never uses the board, the earlier obligation still applies.
+    cleanup_before_launch: bool,
     device_path: PathBuf,
     clean_up: Option<CleanUp>,
     /// Of the last process that used the board, if one was necessary.
@@ -276,6 +279,7 @@ impl Supervisor {
             program,
             limits,
             keeper,
+            cleanup_before_launch: false,
             device: file,
             device_path: device.to_owned(),
             clean_up: None,
@@ -362,8 +366,10 @@ impl Supervisor {
             self.stuck = Some(Stuck::Running(child));
         } else if !given_back {
             self.begin_clean_up(None);
-        } else {
+        } else if board_was_opened {
             self.retired(true);
+        } else {
+            self.untouched();
         }
         let found = match discovery {
             Some(discovery) => search_result(discovery, report.exit, report.timed_out),
@@ -394,12 +400,12 @@ impl Supervisor {
         let deadline = Instant::now() + self.limits.hello;
         let started = Child::start_until(&self.program, role, &self.device, None, deadline);
         let (mut child, socket) = started.map_err(|(error, stuck)| {
-            if stuck.is_some() {
-                self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
-                self.stuck = stuck;
+            if let Some(stuck) = stuck {
+                self.remember_stuck(stuck);
             }
             StartError::Program(error)
         })?;
+        self.cleanup_before_launch = self.keeper.as_deref().is_some_and(Keeper::owes_cleanup);
         let mut may_have_begun = false;
         let error = match child.greet(&socket, deadline, self.keeper.as_deref()) {
             Err(GreetError::Keeper(error)) => {
@@ -429,6 +435,7 @@ impl Supervisor {
                 StartError::NoAnswer {
                     exit,
                     output: child.output(),
+                    timed_out: !closed,
                 }
             }
         };
@@ -437,8 +444,7 @@ impl Supervisor {
         } else if may_have_begun {
             self.begin_clean_up(None);
         } else if !matches!(error, StartError::Program(_)) {
-            // The process could not have used the board.
-            self.retired(true);
+            self.untouched();
         }
         Err(error)
     }
@@ -450,18 +456,16 @@ impl Supervisor {
         self.wait_for_clean_up();
         if let Some(mut stuck) = self.stuck.take() {
             if !stuck.ended() {
-                // What a cleanup could not do says more than that it still runs.
-                let end = self.last_clean_up.take();
-                let end = end.filter(|end| !end.outputs_are_safe());
-                self.last_clean_up =
-                    Some(end.unwrap_or_else(|| CleanUpEnd::failed(stuck.error().to_string())));
-                self.stuck = Some(stuck);
-            } else if matches!(stuck, Stuck::Running(_)) {
+                self.remember_stuck(stuck);
+            } else if let Stuck::Running(child) = stuck {
                 // Only now is the stuck process known to have exited.
                 self.keep_device();
                 if let Err(error) = check_access(&self.device, &self.device_path) {
-                    self.retired(false);
-                    self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                    // The keeper must still check access for itself at recorder
+                    // exit. Preserve the cleaner's original failure and launch.
+                    if !child.is_cleanup() || self.last_clean_up.is_none() {
+                        self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                    }
                 } else {
                     self.begin_clean_up(None);
                     self.wait_for_clean_up();
@@ -469,6 +473,18 @@ impl Supervisor {
             }
         }
         self.last_clean_up.as_ref()
+    }
+
+    fn remember_stuck(&mut self, stuck: Stuck) {
+        // An ungreeted process cannot supersede a failed cleanup. A live
+        // process, on the other hand, can invalidate even a safe output report.
+        if self.last_clean_up.as_ref().is_none_or(|end| match &stuck {
+            Stuck::Starting(_) => end.is_complete(),
+            Stuck::Running(_) => end.outputs_are_safe(),
+        }) {
+            self.last_clean_up = Some(CleanUpEnd::failed(stuck.error().to_string()));
+        }
+        self.stuck = Some(stuck);
     }
 
     fn wait_for_clean_up(&mut self) {
@@ -486,6 +502,12 @@ impl Supervisor {
         }
         self.last_clean_up = Some(end);
         self.stuck = stuck;
+    }
+
+    fn untouched(&self) {
+        if !self.cleanup_before_launch {
+            self.retired(true);
+        }
     }
 
     fn retired(&self, released: bool) {
@@ -534,13 +556,7 @@ impl Drop for Supervisor {
                 // Only now can another process touch the board. Try once, even
                 // if the process that was stuck was itself a cleanup.
                 if check_access(&device, &path).is_ok() {
-                    let (_, stuck) =
-                        clean_up::run(&program, &limits, &device, &path, keeper.as_deref());
-                    if let Some(Stuck::Running(cleaner)) = stuck {
-                        cleaner.reap();
-                    }
-                } else if let Some(keeper) = keeper.as_ref() {
-                    keeper.retired(false);
+                    clean_up::run_to_end(&program, &limits, &device, &path, keeper.as_deref());
                 }
                 thread::sleep(BOARD_SETTLES);
                 drop(device);
@@ -639,7 +655,10 @@ pub enum StartError {
     /// The program did not send its version.
     NoAnswer {
         exit: Exit,
+        /// For stderr only. The error itself can enter a session log.
         output: Output,
+        /// The startup deadline had passed before the supervisor could confirm a version.
+        timed_out: bool,
     },
     /// An earlier process could not be ended, and it may still use the board.
     PreviousStillRuns {
@@ -649,21 +668,34 @@ pub enum StartError {
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const ADVICE: &str = ". Check the system load. Once the camera process has ended, run \
+                              `cam-recorder list` before trying to record";
         match self {
-            Self::Program(error) => write!(f, "cannot start the camera program: {error}"),
+            Self::Program(error) => {
+                write!(f, "cannot start the camera program: {error}")?;
+                if error.kind() == io::ErrorKind::TimedOut {
+                    f.write_str(ADVICE)?;
+                }
+                Ok(())
+            }
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
-            Self::NoAnswer { exit, output } => {
-                write!(f, "the camera program did not answer: {exit}")?;
+            Self::NoAnswer {
+                exit, timed_out, ..
+            } => {
+                if *timed_out {
+                    write!(f, "the camera program did not answer in time: {exit}")?;
+                } else {
+                    write!(f, "the camera program did not answer: {exit}")?;
+                }
                 if *exit == Exit::Code(LIBRARY_MISSING) {
                     f.write_str(
                         ", because a library is missing: install the version of the Framegrabber \
                          SDK that this release needs",
                     )?;
+                } else if *timed_out && *exit != Exit::StillRunning {
+                    f.write_str(ADVICE)?;
                 }
-                match output.text.trim() {
-                    "" => Ok(()),
-                    text => write!(f, "\n{text}"),
-                }
+                Ok(())
             }
             Self::PreviousStillRuns { id } => write!(
                 f,
@@ -722,22 +754,21 @@ fn search_result(
     if failures.is_empty() {
         return found.map_err(DiscoverError::Cameras);
     }
-    let can_display = !timed_out
-        && matches!(
-            exit,
-            Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
-        );
     match found {
-        Ok(inventory) if can_display => {
-            return Err(DiscoverError::Incomplete {
-                inventory: Box::new(inventory),
-                reason: failures.join("; "),
-            });
+        Ok(inventory) => Err(DiscoverError::Incomplete {
+            inventory: Box::new(inventory),
+            reason: failures.join("; "),
+            release_failure_only: !timed_out
+                && matches!(
+                    exit,
+                    Exit::Reason(ExitReason::Finished | ExitReason::OutputsUnknown)
+                ),
+        }),
+        Err(error) => {
+            failures.push(error.to_string());
+            Err(DiscoverError::NoAnswer(failures.join("; ")))
         }
-        Ok(_) => {}
-        Err(error) => failures.push(error.to_string()),
     }
-    Err(DiscoverError::NoAnswer(failures.join("; ")))
 }
 
 /// Why [`Supervisor::discover`] cannot authorize using the cameras.
@@ -746,10 +777,14 @@ pub enum DiscoverError {
     Start(StartError),
     /// The board or the cameras could not be read.
     Cameras(CameraError),
-    /// The board was not safely released. The inventory is for display only.
+    /// The search reported an inventory but failed to release the board or
+    /// finish normally and on time. The inventory is for display only.
     Incomplete {
         inventory: Box<Inventory>,
         reason: String,
+        /// The search ended on time with a release problem and no other
+        /// failure. A crash or timeout is independent of the output state.
+        release_failure_only: bool,
     },
     /// The process failed to answer or ended unexpectedly.
     NoAnswer(String),
@@ -774,6 +809,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launch_timeout_suggests_how_to_check_before_recording() {
+        let error = StartError::Program(io::Error::from(io::ErrorKind::TimedOut)).to_string();
+        assert!(error.contains("cam-recorder list"), "{error}");
+    }
+
+    #[test]
     fn a_crash_after_a_complete_search_answer_is_reported() {
         let inventory = Inventory {
             board: cam_recorder_camera_protocol::BoardFacts {
@@ -787,17 +828,17 @@ mod tests {
         };
         let crash = Exit::Signal(libc::SIGSEGV);
         let discovery = Discovery {
-            found: Ok(inventory),
+            found: Ok(inventory.clone()),
             released: None,
         };
-        let error = search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("did not end in time"), "{error}");
-        let error = search_result(discovery, crash, false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&crash.to_string()), "{error}");
+        let error =
+            search_result(discovery.clone(), Exit::Reason(ExitReason::Finished), true).unwrap_err();
+        assert!(error.to_string().contains("did not end in time"), "{error}");
+        let displays_inventory = |error: &DiscoverError| matches!(error, DiscoverError::Incomplete { inventory: shown, release_failure_only: false, .. } if **shown == inventory);
+        assert!(displays_inventory(&error));
+        let error = search_result(discovery, crash, false).unwrap_err();
+        assert!(error.to_string().contains(&crash.to_string()), "{error}");
+        assert!(displays_inventory(&error));
         let failure = CameraError::failed("no board");
         let discovery = Discovery {
             found: Err(failure),
@@ -913,6 +954,97 @@ mod tests {
             result.unwrap();
             assert!(matches!(locked, Err(TryLockError::WouldBlock)));
             wait_for_unlock(device.as_file());
+        }
+    }
+
+    #[test]
+    fn only_a_stalled_cleanup_spawn_gets_one_late_greeting() {
+        use cam_recorder_camera_protocol::{Hello, ReleaseReport, encode};
+
+        // Even a successful late attempt must not turn a timeout into permission
+        // to restart. The worker's original child receives no greeting at all.
+        let mut reply = Hello::of_this_process().into_bytes().to_vec();
+        reply.extend(
+            encode(FromCameras::CleanedUp(ReleaseReport {
+                triggers_stopped: Ok(()),
+                acknowledgement_low: Ok(()),
+                released: Ok(()),
+            }))
+            .unwrap(),
+        );
+        let answer = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(answer.path(), reply).unwrap();
+        for (cleanup, detached) in [(false, false), (true, false), (true, true)] {
+            let device = tempfile::NamedTempFile::new().unwrap();
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let gate = Arc::new(Mutex::new(()));
+            let blocked = gate.lock().unwrap();
+            let script = r#"
+                dd bs=1 count="$BYTES" >> "$TRACE" 2>/dev/null
+                if [ "$0" = clean-up ]; then exec cat "$ANSWER" >&0; fi
+            "#;
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", script].map(Into::into).into(),
+                environment: vec![
+                    ("BYTES".into(), Hello::BYTES.to_string().into()),
+                    ("TRACE".into(), trace.path().into()),
+                    ("ANSWER".into(), answer.path().into()),
+                ],
+                before_spawn: Some(Arc::clone(&gate)),
+                stalled_spawns: None,
+            };
+            let limits = Limits {
+                hello: Duration::from_millis(100),
+                clean_up: Duration::from_millis(250),
+                ..Limits::default()
+            };
+            let mut supervisor = Supervisor::new(program, device.path(), limits).unwrap();
+            let launch = LaunchId::default();
+            if cleanup {
+                supervisor.begin_clean_up(Some(launch.clone()));
+            } else {
+                assert!(supervisor.start().is_err());
+            }
+            let failure = supervisor.settle().unwrap().clone();
+            assert!(failure.report.is_err());
+            assert_eq!(failure.launch, cleanup.then_some(launch));
+            assert!(supervisor.start().is_err());
+            assert_eq!(trace.as_file().metadata().unwrap().len(), 0);
+            if detached {
+                drop(supervisor);
+                assert!(matches!(
+                    device.as_file().try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ));
+                drop(blocked);
+            } else {
+                drop(blocked);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while supervisor.stuck.is_some() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                }
+                assert_eq!(supervisor.settle(), Some(&failure));
+                assert!(supervisor.recheck().is_err());
+                if cleanup {
+                    // A subsequent manual launch which never reached its
+                    // greeting cannot replace evidence about the last user.
+                    let blocked = gate.lock().unwrap();
+                    assert!(supervisor.start().is_err());
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                    drop(blocked);
+                }
+                drop(supervisor);
+            }
+            wait_for_unlock(device.as_file());
+            let expected = if cleanup {
+                Hello::of_this_process().into_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(std::fs::read(trace.path()).unwrap(), expected);
         }
     }
 

@@ -5,6 +5,7 @@ use cam_recorder_events::DeviceNanos;
 use crate::{
     CameraTiming, FrameRate,
     applied::TransferOffsets,
+    comparison::RunningComparison,
     contradiction::camera_name,
     delays::{Delays, TimedFrame},
 };
@@ -43,17 +44,13 @@ pub struct GroupStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairingFaultCause {
-    /// These cameras delivered frames of another pulse than their group. No skips that all
-    /// cameras share explain the times together with tolerated delays.
-    ///
-    /// Close to a start this can name one camera although all have skipped the same pulse. That
-    /// happens if every frame was late until then, because the expected time is late as well.
+    /// Within the tolerated delays these frames belong to another pulse. The comparison
+    /// with the counter confirms the other cameras through the group that revealed the fault.
     DifferentFrameTriggers {
         cameras: Vec<usize>,
     },
-    /// All cameras may have skipped the same pulses, because tolerated delays explain what is
-    /// left of their lags. Or a camera was late and an incomplete group ends the run before the
-    /// reason is known.
+    /// A common skip may explain the lags, or the available frames and pulse readings
+    /// do not establish which cameras missed a pulse.
     UnexplainedInterval,
     /// A frame arrived before its pulse could have caused it, so the expected
     /// time was wrong. That can have any camera as its origin, and nothing that
@@ -103,8 +100,8 @@ pub struct PairingFault {
     pub cause: PairingFaultCause,
     pub period_ns: i64,
     /// The first doubtful group and all later ones up to the group that revealed
-    /// the fault, oldest first. The first entry is the one to report: it is where
-    /// a skip happened, even if later groups were needed to recognise it.
+    /// the fault, oldest first. Report the first entry even when later groups
+    /// revealed the fault. A long transfer delay can look like a skipped pulse.
     pub groups: Vec<GroupEvidence>,
 }
 
@@ -140,12 +137,6 @@ impl PairingFault {
                 list(cameras)
             )
         };
-        let too_late = |problem: &str, cameras: &[usize]| {
-            format!(
-                "imaWorx deliveries {problem}: frames of {} came too late for their group",
-                list(cameras)
-            )
-        };
         match &self.cause {
             PairingFaultCause::MissingTimestamp { cameras } => {
                 unverifiable("missing FG timestamp", cameras)
@@ -162,11 +153,12 @@ impl PairingFault {
                 self.earliest_camera().as_slice(),
             ),
             PairingFaultCause::DifferentFrameTriggers { cameras } => {
-                too_late("span different Frame Triggers", cameras)
+                unverifiable("frame times exceeded the tolerance", cameras)
             }
-            PairingFaultCause::UnexplainedInterval => too_late(
-                "contain an unexplained Frame Trigger interval",
-                &self.late_cameras(),
+            PairingFaultCause::UnexplainedInterval => format!(
+                "imaWorx deliveries contain an unexplained Frame Trigger interval. \
+                 Late transfers for {} do not show which cameras, if any, skipped a pulse",
+                list(&self.late_cameras())
             ),
             PairingFaultCause::DeliveryNumber { cameras } => format!(
                 "delivery identifier is not consecutive for {}",
@@ -405,15 +397,34 @@ impl PairingMonitor {
         self.fault.as_ref()
     }
 
-    /// Takes the word of the timestamps back that a frame shows the pulse of its group, unless
-    /// the comparison has shown it too. `shown` holds the number of first frames of each camera
-    /// for which it has.
-    pub(crate) fn trust_only(&mut self, shown: impl Iterator<Item = u64> + Clone) {
-        let groups = self.fault.iter_mut().flat_map(|fault| &mut fault.groups);
-        for group in groups {
-            for (frame, shown) in group.frames.iter_mut().zip(shown.clone()) {
+    /// Only keep a frame's on-time verdict if the pulse comparison agrees.
+    pub(crate) fn trust_only(&mut self, comparison: &RunningComparison) {
+        let Some(fault) = &mut self.fault else { return };
+        for group in &mut fault.groups {
+            for (frame, shown) in group.frames.iter_mut().zip(comparison.frames()) {
                 frame.on_time &= shown > group.group;
             }
+        }
+        let PairingFaultCause::DifferentFrameTriggers { cameras } = &fault.cause else {
+            return;
+        };
+        // A shared delay at the start can shift the expected time. A prolonged
+        // delay can even make the camera that skipped a pulse look punctual.
+        // Require independent evidence for the reference frames and never
+        // implicate a frame that the comparison has itself cleared.
+        let last = fault.groups.last().expect("a fault has a group");
+        let frames = last.frames.iter().zip(comparison.frames());
+        let supported = comparison.contradiction().is_none()
+            && cameras.len() < last.frames.len()
+            && frames.enumerate().all(|(camera, (frame, shown))| {
+                if cameras.contains(&camera) {
+                    shown <= last.group
+                } else {
+                    frame.on_time
+                }
+            });
+        if !supported {
+            fault.cause = PairingFaultCause::UnexplainedInterval;
         }
     }
 

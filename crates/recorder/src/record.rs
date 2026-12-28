@@ -224,11 +224,16 @@ mod tests {
     struct Counted(usize);
 
     impl Cameras for Counted {
-        fn inventory(&mut self, _: &mut String) -> Searched<Inventory> {
+        fn inventory(&mut self, _: &mut String, _: bool) -> Searched<Inventory> {
             unreachable!()
         }
 
-        fn compare(&mut self, _: &LoadedSession, _: &mut String) -> Searched<HardwareFindings> {
+        fn compare(
+            &mut self,
+            _: &LoadedSession,
+            _: &mut String,
+            _: bool,
+        ) -> Searched<HardwareFindings> {
             unreachable!()
         }
 

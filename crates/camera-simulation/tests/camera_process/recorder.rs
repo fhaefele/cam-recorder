@@ -91,7 +91,7 @@ impl Recorder {
         Self::spawn(script, request, Stdio::null())
     }
 
-    fn spawn(script: Script, request: &str, errors: Stdio) -> Self {
+    pub(super) fn spawn(script: Script, request: &str, errors: Stdio) -> Self {
         Self::connected(script, request, errors, UnixStream::pair().unwrap())
     }
 

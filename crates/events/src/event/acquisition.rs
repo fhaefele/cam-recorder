@@ -4,7 +4,7 @@ use super::{
     AcknowledgementOutput, ErrorType, FrameIdSource, FrameSource, FrameStatus, PerCamera,
     SegmentRef, StopReason,
 };
-use crate::{DeviceNanos, Diagnostic, Event, clock::seconds, json::Fields};
+use crate::{DeviceNanos, Diagnostic, Event, HostNanos, clock::seconds, json::Fields};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, Error},
@@ -49,6 +49,10 @@ impl TransportCounters {
 /// A reading of the transport counters, at most once per second.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegrityCounters {
+    /// Host time just before reading the first camera. The event itself can
+    /// arrive later, after more images. Older logs have only the event time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at_ns: Option<HostNanos>,
     pub error: Option<String>,
     /// The keys of the counters without a value.
     pub unavailable: PerCamera<Vec<String>>,
@@ -110,7 +114,7 @@ pub enum FaultEvidence {
     FailedObservation(ObservationFault),
     /// The identifier of a frame does not follow the one before it.
     DeliveryIdDiscontinuity(ObservationFault),
-    /// Frames of one group belong to different Frame Triggers.
+    /// The correspondence of frames to Frame Triggers could not be established.
     FrameTriggerCorrespondence(CorrespondenceFault),
     /// A camera delivered fewer frames than Frame Triggers were generated.
     SkippedFrameTriggers(SkippedFrameTriggers),
@@ -226,17 +230,22 @@ pub struct CorrespondenceFault {
     pub frame_period_ns: u64,
     pub frame_ids: PerCamera<Option<u64>>,
     pub frame_timestamps_ns: PerCamera<DeviceNanos>,
+    /// Cameras whose timing can locate at most one independently counted skip
+    /// after a prefix cleared by the pulse comparison. A sustained transfer
+    /// delay can produce the same intervals without any skipped pulse.
+    /// Absent in older logs or without evidence for the location.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corroborated_skips: Vec<String>,
 }
 
 /// The counts of one camera since the start of the acquisition.
 ///
 /// A camera skips a Frame Trigger if the trigger packet is lost on its cable.
 /// Its frame identifiers continue without a gap, so only these counts and the
-/// transfer times show it. The counts do not tell when it happened. If the
-/// transfer times do, there is also a
-/// [`FrameTriggerCorrespondence`](FaultEvidence::FrameTriggerCorrespondence)
-/// fault in the same acquisition. Without one, every recording of the
-/// acquisition can have frames of different Frame Triggers in one group.
+/// transfer times show it. The counts do not tell when it happened. Unless
+/// [`CorrespondenceFault::corroborated_skips`] explains the count in the same
+/// acquisition, any of its recordings can have frames of different Frame
+/// Triggers in one group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedFrameTriggers {
     /// The serial number.

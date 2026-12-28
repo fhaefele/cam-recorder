@@ -45,18 +45,23 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     let ColorArgument { color } = arguments.color;
     let mut camera_output = String::new();
     let found = Searched::wait_for("Hardware discovery interrupted", || {
-        cameras.inventory(&mut camera_output)
+        cameras.inventory(&mut camera_output, arguments.verbose)
     });
     console::show_camera_output(
         &camera_output,
         arguments.verbose,
-        !matches!(found, Ok((_, None))),
+        !found
+            .as_ref()
+            .is_ok_and(|report| report.failure.is_none() && report.outputs.is_none()),
     );
-    let (mut inventory, outputs) = match found {
-        Ok(found) => found,
+    let report = match found {
+        Ok(report) => report,
         Err(failure) => return console::fail(&failure, arguments.json, color),
     };
-    let problem = outputs.map(unsafe_outputs);
+    let mut inventory = report.data;
+    let problem = report
+        .failure
+        .or_else(|| report.outputs.map(unsafe_outputs));
     let outcome = problem.as_ref().map_or(Outcome::Ok, |it| it.outcome);
     inventory.sort();
     let text = if arguments.json {
