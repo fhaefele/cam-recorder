@@ -442,24 +442,23 @@ proptest! {
         if let Some(fault) = run.fault() {
             prop_assert!(fault.first_group() as usize <= pulse.max(start));
             prop_assert!(fault.first_group() as usize + longest_delay >= pulse);
-            // If all others are late as well, they may have skipped the pulse too. At the start
-            // they may have skipped it even if they are on time, because the expected time can
-            // come from late frames.
+            // The other cameras must have independent evidence for the group
+            // that exposed the skip. Timing alone can suggest the wrong camera.
             let period = rig.rate().period_ns();
-            let late = |camera: usize| {
-                let lag_ns = fault.groups.last().and_then(|group| group.frames[camera].lag_ns);
-                lag_ns.is_some_and(|lag_ns| 2 * lag_ns >= period)
-            };
+            let last = &fault.groups.last().unwrap().frames;
+            let others_proven = last.iter().enumerate().all(|(i, frame)| i == camera || frame.on_time);
             // Whether a frame at half a period is late depends on the real rate.
             let lags = fault.groups.iter().flat_map(|group| &group.frames);
             let is_close = lags.filter_map(|frame| frame.lag_ns).any(|lag_ns| {
                 (lag_ns.rem_euclid(period) - period / 2).abs() <= lag_ns.abs() / 5000 + 2
             });
             let different = PairingFaultCause::DifferentFrameTriggers { cameras: vec![camera] };
-            if fault.cause != different {
+            if fault.cause == different {
+                prop_assert!(others_proven);
+            } else {
                 let is_start = fault.first_group() < longest_delay as u64;
                 prop_assert_eq!(&fault.cause, &PairingFaultCause::UnexplainedInterval);
-                prop_assert!(is_start || is_close || (0..rig.cameras.len()).all(late));
+                prop_assert!(is_start || is_close || !others_proven);
             }
         }
     }
@@ -469,11 +468,9 @@ proptest! {
         mut rig in rig(2..=4, 24, 2),
         skips in prop::collection::vec(any::<prop::sample::Index>(), 1..4),
     ) {
-        // Before that the expected time can come from a late frame.
-        let start = limits(rig.rate_hz).start;
         for camera in &mut rig.cameras {
-            let pulses = camera.deviations.len() - start;
-            camera.skipped = skips.iter().map(|skip| start + skip.index(pulses)).collect();
+            let pulses = camera.deviations.len();
+            camera.skipped = skips.iter().map(|skip| skip.index(pulses)).collect();
         }
         let (run, _) = check_claims(&rig)?;
         let cause = run.fault().map(|fault| &fault.cause);

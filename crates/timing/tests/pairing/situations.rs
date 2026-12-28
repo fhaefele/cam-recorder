@@ -660,8 +660,8 @@ fn the_reason_of_a_fault_names_the_cameras() {
     );
     assert_eq!(
         reason(vec![skipping(), skipping()]),
-        "imaWorx deliveries contain an unexplained Frame Trigger interval: \
-         frames of left, right came too late for their group"
+        "imaWorx deliveries contain an unexplained Frame Trigger interval. \
+         Late transfers for left, right do not show which cameras, if any, skipped a pulse"
     );
     // Both are late from the start on, and the right one is the first on time.
     let late = |groups| steady().delayed(0, vec![4_700_000; groups]);
@@ -2607,6 +2607,11 @@ fn a_long_delay_does_not_blame_the_camera_that_skipped_nothing() {
     assert_eq!(fault.first_group(), 20);
     assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
     assert_eq!(fault.kind(), "frame-trigger-correspondence");
+    assert!(
+        fault
+            .reason(&["left", "right"])
+            .contains("Late transfers for right do not show")
+    );
     assert_eq!(fault.groups[0].frames[1].interval_ns, Some(10 * MS));
     assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
 }
