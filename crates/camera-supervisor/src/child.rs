@@ -225,6 +225,10 @@ impl Child {
         Ok((child, socket))
     }
 
+    pub fn is_cleanup(&self) -> bool {
+        self.role == Role::CleanUp
+    }
+
     pub fn id(&self) -> u32 {
         self.process.id()
     }

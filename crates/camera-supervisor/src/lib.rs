@@ -450,12 +450,15 @@ impl Supervisor {
         if let Some(mut stuck) = self.stuck.take() {
             if !stuck.ended() {
                 self.remember_stuck(stuck);
-            } else if matches!(stuck, Stuck::Running(_)) {
+            } else if let Stuck::Running(child) = stuck {
                 // Only now is the stuck process known to have exited.
                 self.keep_device();
                 if let Err(error) = check_access(&self.device, &self.device_path) {
-                    self.retired(false);
-                    self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                    // The keeper must still check access for itself at recorder
+                    // exit. Preserve the cleaner's original failure and launch.
+                    if !child.is_cleanup() || self.last_clean_up.is_none() {
+                        self.last_clean_up = Some(CleanUpEnd::failed(error.to_string()));
+                    }
                 } else {
                     self.begin_clean_up(None);
                     self.wait_for_clean_up();
@@ -541,8 +544,6 @@ impl Drop for Supervisor {
                 // if the process that was stuck was itself a cleanup.
                 if check_access(&device, &path).is_ok() {
                     clean_up::run_to_end(&program, &limits, &device, &path, keeper.as_deref());
-                } else if let Some(keeper) = keeper.as_ref() {
-                    keeper.retired(false);
                 }
                 thread::sleep(BOARD_SETTLES);
                 drop(device);
