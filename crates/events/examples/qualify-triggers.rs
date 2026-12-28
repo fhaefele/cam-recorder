@@ -286,11 +286,17 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             .and_then(Record::into_event)
             .ok_or("damaged, unsupported or oversized log")?;
         let now = event.monotonic_ns;
-        // The Rust session core timestamps these events on one clock.
+        // Core::advance keeps the session clock monotonic. The recorder stamps
+        // shutdown-complete on the same clock after draining the writers.
         if event.body.segment().is_some()
             || matches!(
                 &event.body,
                 EventBody::SessionStart(_)
+                    | EventBody::ShutdownRequested(_)
+                    | EventBody::AcquisitionStopped(_)
+                    | EventBody::RecoveryAcquisitionStopped(_)
+                    | EventBody::PublicationMonitor(_)
+                    | EventBody::ShutdownComplete(_)
                     | EventBody::RecoveryRestarting(_)
                     | EventBody::TuningRestarting(_)
                     | EventBody::FrontGpioStartup(_)
@@ -315,6 +321,11 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
         let revision = event.configuration_revision;
         match event.body {
             EventBody::SessionStart(_) => start = Some(now),
+            // Capture closure reports the last low before acquisition-stopped.
+            // Writers may still have outstanding segments at this point.
+            EventBody::AcquisitionStopped(_) if low_since.is_none() => {
+                return Err("acquisition stopped without a confirmed low");
+            }
             EventBody::FrontGpioStartup(gpio) => {
                 if gpio.signal_mode != "single-ended"
                     || gpio.input_bias != "pull-up"
