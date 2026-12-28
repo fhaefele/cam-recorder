@@ -14,6 +14,7 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
+use rustix::fs::{Access, access};
 use tar::{Archive, EntryType};
 
 use crate::{
@@ -66,7 +67,12 @@ impl Sdk {
             "lib64/libfglib5.so",
             "lib64/libsiso_genicam.so",
         ];
-        if !required.iter().all(|file| real.join(file).is_file()) {
+        // A helper built without the bank reader cannot verify front outputs.
+        let reader = real.join("bin/impl/gpioTool");
+        if !required.iter().all(|file| real.join(file).is_file())
+            || !reader.is_file()
+            || access(&reader, Access::EXEC_OK).is_err()
+        {
             return None;
         }
         // Prefer the version behind a symlink, including when it is too old.

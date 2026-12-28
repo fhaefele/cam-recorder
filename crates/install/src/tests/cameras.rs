@@ -66,11 +66,17 @@ pub(super) fn sdk_in(scene: &Scene, version: &str) -> PathBuf {
         "include/siso_genicam.h",
         "lib64/libfglib5.so",
         "lib64/libsiso_genicam.so",
+        "bin/impl/gpioTool",
     ] {
         let file = sdk.join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "").unwrap();
     }
+    fs::set_permissions(
+        sdk.join("bin/impl/gpioTool"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     sdk
 }
 
@@ -657,6 +663,7 @@ fn an_incomplete_sdk_cannot_hide_a_usable_one() {
         "include/siso_genicam.h",
         "lib64/libfglib5.so",
         "lib64/libsiso_genicam.so",
+        "bin/impl/gpioTool",
     ] {
         let path = newer.join(file);
         let moved = scene.path("missing");
@@ -669,6 +676,12 @@ fn an_incomplete_sdk_cannot_hide_a_usable_one() {
         );
         fs::rename(moved, path).unwrap();
     }
+    fs::set_permissions(
+        newer.join("bin/impl/gpioTool"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_eq!(Sdk::find(&named), None);
 }
 
 #[test]
