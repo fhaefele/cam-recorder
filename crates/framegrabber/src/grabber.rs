@@ -111,7 +111,12 @@ pub trait FrameGrabber: Send + Sync + Sized + 'static {
     fn start_checked(&self, channel: u32, buffers: u32, expected: ImageLayout) -> Result<()>;
     fn stop(&self, channel: u32) -> Result<()>;
     /// `None` at the deadline.
-    fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Option<Self::Image<'_>>>;
+    fn wait_image(
+        &self,
+        channel: u32,
+        deadline: Instant,
+        period: Duration,
+    ) -> Result<Option<Self::Image<'_>>>;
     fn waiting(&self, channel: u32) -> Result<u64>;
     fn lost(&self, channel: u32) -> Result<u64>;
     fn close(self) -> Result<()>;
@@ -225,8 +230,13 @@ impl FrameGrabber for Board {
         self.stop(channel)
     }
 
-    fn wait_image(&self, channel: u32, deadline: Instant) -> Result<Option<Image<'_>>> {
-        match self.wait_image(channel, deadline)? {
+    fn wait_image(
+        &self,
+        channel: u32,
+        deadline: Instant,
+        period: Duration,
+    ) -> Result<Option<Image<'_>>> {
+        match self.wait_image_with_cadence(channel, deadline, period)? {
             Wait::Image(image) => Ok(Some(image)),
             Wait::TimedOut => Ok(None),
             Wait::Stopped => Err(Error::NotAcquiring { channel }),

@@ -59,6 +59,7 @@ pub struct State {
     pub unreadable: Vec<(u32, &'static str)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     ranges: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
+    pub last_wait: Option<(u32, Instant, Duration)>,
     pub images: BTreeMap<u32, VecDeque<Frame>>,
     /// For the next image, once.
     pub image_error: Option<Error>,
@@ -70,6 +71,8 @@ pub struct State {
     /// The counters of each camera, of which `None` cannot be read. A camera that is not
     /// here does not answer.
     pub link_errors: BTreeMap<u32, Vec<(&'static str, Option<u64>)>>,
+    /// Channel and actual frequency reported by the selected generator.
+    pub generator_readback: Option<(u32, f64)>,
     /// The board rounds the width of the pulses to steps of this length.
     pub pulse_width_step_us: Option<f64>,
     /// The output for the pulses does not go to ground any more.
@@ -186,12 +189,14 @@ impl Fake {
             unreadable: Vec::new(),
             values: BTreeMap::new(),
             ranges: BTreeMap::new(),
+            last_wait: None,
             images: BTreeMap::new(),
             image_error: None,
             on_acquisition: None,
             acquiring: BTreeMap::new(),
             counts: BTreeMap::new(),
             link_errors: BTreeMap::new(),
+            generator_readback: None,
             pulse_width_step_us: None,
             trigger_output_stays: false,
             is_open: false,
@@ -461,6 +466,13 @@ impl FrameGrabber for Fake {
         }
         let mut value = reading(value);
         let any: &mut dyn Any = &mut value;
+        if name == p::TRIGGER_OUTPUT_FREQUENCY.name()
+            && let Some(rate) = any.downcast_mut::<f64>()
+            && let Some((source, actual)) = self.state().generator_readback
+            && channel == source
+        {
+            *rate = actual;
+        }
         if name == p::PULSE_GENERATOR_WIDTH.name()
             && let Some(width) = any.downcast_mut::<f64>()
             && let Some(step) = self.state().pulse_width_step_us
@@ -586,8 +598,14 @@ impl FrameGrabber for Fake {
         Ok(())
     }
 
-    fn wait_image(&self, channel: u32, _: Instant) -> Result<Option<FakeImage<'_>>> {
+    fn wait_image(
+        &self,
+        channel: u32,
+        deadline: Instant,
+        period: Duration,
+    ) -> Result<Option<FakeImage<'_>>> {
         let mut state = self.state();
+        state.last_wait = Some((channel, deadline, period));
         if !state.acquiring.contains_key(&channel) {
             return Err(Error::NotAcquiring { channel });
         }

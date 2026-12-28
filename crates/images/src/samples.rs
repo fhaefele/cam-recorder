@@ -33,7 +33,18 @@ pub fn store(words: &[AtomicU64], delivered: &[u8], format: PixelFormat) {
 fn store_words(words: &[AtomicU64], delivered: &[u8], convert: impl Fn(u64) -> u64) {
     let (chunks, rest) = delivered.as_chunks::<WORD_BYTES>();
     let (whole, last) = words.split_at(chunks.len());
-    for (word, chunk) in whole.iter().zip(chunks) {
+    // Batch the source loads before the streaming stores. Each destination
+    // remains a separate atomic word, including in the last partial batch.
+    const BATCH: usize = 8;
+    let (batches, tail) = whole.as_chunks::<BATCH>();
+    let (sources, remaining) = chunks.as_chunks::<BATCH>();
+    for (batch, source) in batches.iter().zip(sources) {
+        let values = source.map(|chunk| convert(u64::from_le_bytes(chunk)).to_le());
+        for (word, value) in batch.iter().zip(values) {
+            store_uncached(word, value);
+        }
+    }
+    for (word, chunk) in tail.iter().zip(remaining) {
         store_uncached(word, convert(u64::from_le_bytes(*chunk)).to_le());
     }
     if !rest.is_empty() {
@@ -136,6 +147,32 @@ mod tests {
                 .map(|pair| u16::from(pair[0]) + 256 * u16::from(pair[1]))
                 .collect();
             assert_eq!(samples, expected, "{format}");
+        }
+    }
+
+    #[test]
+    fn batches_and_the_tail_keep_each_sample_and_zero_padding() {
+        let source: Vec<u8> = (0..256).map(|i| (i * 73 + 19) as u8).collect();
+        for (format, shift) in [
+            (PixelFormat::Mono8, 0),
+            (PixelFormat::Mono10, 6),
+            (PixelFormat::Mono12, 4),
+        ] {
+            for length in (56..=150).step_by(format.bytes_per_sample()) {
+                let input = &source[1..=length];
+                let mut expected = input.to_vec();
+                if shift != 0 {
+                    for sample in expected.as_chunks_mut::<2>().0 {
+                        let value = u16::from_le_bytes(*sample);
+                        sample.copy_from_slice(&(value >> shift).to_le_bytes());
+                    }
+                }
+                let words = stored(input, format);
+                expected.resize(words.len() * WORD_BYTES, 0);
+                let mut read = vec![0xa5; expected.len()];
+                load(&words, 0, &mut read);
+                assert_eq!(read, expected, "{format} {length}");
+            }
         }
     }
 
