@@ -239,6 +239,40 @@ fn an_image_queued_during_the_second_wait_refuses_the_start() {
     other_camera_arrives_during_wait(Duration::from_millis(1100));
 }
 
+#[test]
+fn a_receiver_that_fails_during_the_last_question_prevents_pulses() {
+    let ms = Duration::from_millis;
+    let wait = Step::WaitImage {
+        camera: Camera1,
+        taken: 0,
+    };
+    let first = Step::ReadWaitingImages { camera: Camera1 };
+    let second = Step::ReadWaitingImages { camera: Camera2 };
+    let bench = Bench::new();
+    // Hold the fourth question to camera 1 open. By now the baseline has
+    // asked camera 2 three times and the receiver four times. Its fifth
+    // attempt fails before the baseline can see another empty queue.
+    let mut recorder = with_faults(
+        &bench,
+        [
+            PlannedFault::new(wait, Fault::Slow(ms(250))),
+            PlannedFault::new(first, Fault::Slow(ms(400)))
+                .after_effect()
+                .after(3)
+                .times(1),
+            fail(second, "camera 2 queue unreadable").after(7).times(1),
+        ],
+    );
+    let start = StartCapture {
+        quiet: ms(300),
+        ..START
+    };
+    let _pool = recorder.capture(&request(2), 4, start);
+    assert_eq!(start_error(&mut recorder), "camera 2 queue unreadable");
+    close(recorder);
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
 fn other_camera_arrives_during_wait(after: Duration) {
     let ms = Duration::from_millis;
     let step = Step::WaitImage {
