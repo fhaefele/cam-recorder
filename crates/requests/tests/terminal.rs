@@ -260,7 +260,12 @@ fn under_nohup_closing_the_terminal_ends_only_the_keyboard() {
         assert!(terminal.wait_for_end().success());
         assert_eq!(
             terminal.reported,
-            ["open", &format!("stop by {cause}"), "closed"]
+            [
+                "open",
+                &format!("stop by {cause}"),
+                "keyboard detached",
+                "closed"
+            ]
         );
     }
 }
@@ -281,6 +286,7 @@ fn under_nohup_losing_the_shell_restores_the_terminal_and_ends_only_the_keyboard
     terminal.wait_for_normal_mode();
     job.terminate();
     terminal.wait_for("stop by Sigterm");
+    terminal.wait_for("keyboard detached");
     terminal.wait_for("closed");
     job.wait_for_end();
 }
