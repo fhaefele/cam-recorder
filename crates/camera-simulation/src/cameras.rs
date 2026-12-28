@@ -331,10 +331,21 @@ struct State {
     streams: BTreeMap<CameraName, Stream>,
 }
 
+impl State {
+    fn pulses_running(&self) -> bool {
+        self.generator.running
+            || (self.acquiring
+                && self.generator.foreign
+                && MonotonicNanos::now().0 >= self.generator.started_ns)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Generator {
     /// What the recorder asked the board to do, independent of foreign pulses.
     running: bool,
+    /// An external source owns the clock, possibly with a start still pending.
+    foreign: bool,
     /// The last pulse before the latest start, and the time of that start.
     base: u64,
     started_ns: u64,
@@ -484,7 +495,7 @@ impl SimulatedCameras {
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = MonotonicNanos::now().0;
-        if self.hardware.script.pace == Pace::RealTime && self.pulses_running(&state) {
+        if self.hardware.script.pace == Pace::RealTime && state.pulses_running() {
             let generator = &mut state.generator;
             let passed = now.saturating_sub(generator.started_ns) as f64;
             generator.sent = generator.base + (passed / self.period_ns) as u64;
@@ -522,10 +533,6 @@ impl SimulatedCameras {
             Incident::DelayedForeignPulses { by } => Some(*by),
             _ => None,
         })
-    }
-
-    fn pulses_running(&self, state: &State) -> bool {
-        state.generator.running || (state.acquiring && self.foreign_clock_delay().is_some())
     }
 
     /// Moves the images that have arrived into the buffers of the driver.
@@ -687,6 +694,7 @@ impl Cameras for SimulatedCameras {
             state.capture_began = Some(Instant::now());
             if let Some(delay) = self.foreign_clock_delay() {
                 state.generator.start_clock(delay);
+                state.generator.foreign = true;
             }
             let sent = state.generator.sent;
             for (&camera, stream) in &mut state.streams {
@@ -728,9 +736,11 @@ impl Cameras for SimulatedCameras {
                 return Err(CameraError::failed("pulses start without acquisition"));
             }
             state.stopped_at = None;
-            // Foreign pulses keep their own schedule, including any image in flight.
-            if self.foreign_clock_delay().is_none() {
+            // The first source to start owns this acquisition's clock. Never
+            // reset the transfer times of images already on their way.
+            if !state.pulses_running() {
                 state.generator.start_clock(Duration::ZERO);
+                state.generator.foreign = false;
             }
             state.generator.running = true;
             self.hardware.board.note(PULSES_ON);
@@ -841,7 +851,7 @@ impl Cameras for SimulatedCameras {
     fn pulse_count(&self) -> Result<u64, CameraError> {
         self.hardware.call(Step::ReadPulseCount, || {
             let state = self.state();
-            let is_running = self.pulses_running(&state);
+            let is_running = state.pulses_running();
             if is_running && self.has(&Incident::NoPulseCount) {
                 return Err(CameraError::failed("the counter cannot be read now"));
             }
@@ -896,7 +906,7 @@ impl Cameras for SimulatedCameras {
             let state = self.state();
             // An image that waits in the driver has crossed the connection.
             let is_busy = |stream: &Stream| stream.pulse < state.generator.sent;
-            if self.pulses_running(&state) || state.streams.values().any(is_busy) {
+            if state.pulses_running() || state.streams.values().any(is_busy) {
                 let text = "the counters of a camera are read while triggers or images come";
                 return Err(CameraError::failed(text));
             }

@@ -92,7 +92,8 @@ pub enum Incident {
     /// was asked to do.
     ForeignPulses,
     /// With real-time pacing, the foreign clock starts this long after
-    /// acquisition. Its first pulse follows one period later.
+    /// acquisition unless local triggers start first. Its first pulse follows
+    /// one period later.
     DelayedForeignPulses { by: Duration },
     /// The driver loses one more image of the camera, 5 ms after the pulses were
     /// stopped.
