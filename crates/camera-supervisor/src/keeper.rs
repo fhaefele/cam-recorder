@@ -44,7 +44,7 @@ use rustix::{
 
 use crate::{
     BOARD_SETTLES, CameraProgram, Limits, check_access,
-    child::{ReadUntil, Stuck, separate},
+    child::{ReadUntil, separate},
     clean_up,
 };
 
@@ -220,6 +220,10 @@ impl Keeper {
         }
     }
 
+    pub fn owes_cleanup(&self) -> bool {
+        !self.retired.load(Ordering::SeqCst)
+    }
+
     pub fn cleanup_barrier(&self) -> Option<Arc<io::PipeWriter>> {
         self.barrier.clone()
     }
@@ -364,10 +368,7 @@ pub fn serve(program: CameraProgram, path: PathBuf) -> io::Result<()> {
         if orphan && needs_cleanup(&barrier) && check_access(&device, &path).is_ok() {
             // Never recurse into another keeper. No acquisition is possible
             // in cleanup. A stuck cleanup still owns the locked device.
-            let (end, stuck) = clean_up::run(&program, &Limits::default(), &device, &path, None);
-            if let Some(Stuck::Running(child)) = stuck {
-                child.reap();
-            }
+            let end = clean_up::run_to_end(&program, &Limits::default(), &device, &path, None);
             if !end.is_complete() {
                 settles = Instant::now() + BOARD_SETTLES;
             }
@@ -642,6 +643,247 @@ mod tests {
             drop(release);
             drop(reader);
             drop(keeper);
+        }
+    }
+
+    /// The keeper is still watching the last process to use the board.
+    fn watch_device(supervisor: &mut Supervisor) -> (UnixStream, OwnedFd) {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        supervisor.keeper = Some(Arc::new(Keeper {
+            socket,
+            child: Command::new("true").spawn().unwrap(),
+            failed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            barrier: Some(Arc::new(writer)),
+            device: Arc::clone(&supervisor.device),
+            path: supervisor.device_path.clone(),
+        }));
+        (peer, OwnedFd::from(reader))
+    }
+
+    #[test]
+    fn a_manual_helper_that_never_used_the_board_preserves_the_keeper_obligation() {
+        use crate::{CleanUpEnd, DiscoverError, LaunchId, Outputs, StartError};
+        use cam_recorder_camera_protocol::{CameraError, Discovery, FromCameras, Hello, encode};
+
+        enum Reply {
+            WrongVersion,
+            Eof,
+            Untouched,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("device");
+        let answer = root.path().join("answer");
+        let trace = root.path().join("greeting");
+        File::create(&path).unwrap();
+        let program = CameraProgram {
+            path: "/bin/sh".into(),
+            arguments: [
+                "-c",
+                r#"
+                dd bs=1 count="$BYTES" of="$TRACE" 2>/dev/null
+                exec cat "$ANSWER" >&0
+            "#,
+            ]
+            .map(Into::into)
+            .into(),
+            environment: vec![
+                ("BYTES".into(), Hello::BYTES.to_string().into()),
+                ("TRACE".into(), trace.clone().into()),
+                ("ANSWER".into(), answer.clone().into()),
+            ],
+            ..CameraProgram::default()
+        };
+        let hello = Hello::of_this_process();
+        for pending in [true, false] {
+            let mut supervisor =
+                Supervisor::new(program.clone(), &path, Limits::default()).unwrap();
+            let (mut peer, barrier) = watch_device(&mut supervisor);
+            // An earlier cleanup failed. Only a greeted cleanup could have
+            // told the keeper that its own fallback was no longer necessary.
+            let mut failure = CleanUpEnd::failed("earlier cleanup failed".into());
+            failure.launch = Some(LaunchId::default());
+            supervisor.cleaned_up(failure.clone(), None);
+            if !pending {
+                supervisor.retired(false);
+                assert_eq!(receive(&peer).unwrap().0, SETTLE);
+            }
+            for (role, registration) in [(Role::Serve, WATCH), (Role::Discover, DISCOVER)] {
+                for reply in [Reply::WrongVersion, Reply::Eof, Reply::Untouched] {
+                    let bytes = match reply {
+                        Reply::WrongVersion => Hello {
+                            version: 0,
+                            ..hello
+                        }
+                        .into_bytes()
+                        .to_vec(),
+                        Reply::Eof => Vec::new(),
+                        Reply::Untouched => {
+                            let mut bytes = hello.into_bytes().to_vec();
+                            if role == Role::Discover {
+                                bytes.extend(
+                                    encode(FromCameras::Found(Discovery {
+                                        found: Err(CameraError::failed("no board")),
+                                        released: None,
+                                    }))
+                                    .unwrap(),
+                                );
+                            }
+                            bytes
+                        }
+                    };
+                    fs::write(&answer, bytes).unwrap();
+                    peer.write_all(&[registration]).unwrap();
+                    if role == Role::Serve {
+                        match reply {
+                            Reply::WrongVersion => {
+                                assert!(matches!(supervisor.start(), Err(StartError::Version(_))))
+                            }
+                            Reply::Eof => assert!(matches!(
+                                supervisor.start(),
+                                Err(StartError::NoAnswer { .. })
+                            )),
+                            Reply::Untouched => assert_eq!(
+                                supervisor.start().unwrap().abort().outputs,
+                                Outputs::Untouched
+                            ),
+                        }
+                    } else {
+                        let found = supervisor.discover().found;
+                        match reply {
+                            Reply::WrongVersion => assert!(matches!(
+                                found,
+                                Err(DiscoverError::Start(StartError::Version(_)))
+                            )),
+                            Reply::Eof => assert!(matches!(
+                                found,
+                                Err(DiscoverError::Start(StartError::NoAnswer { .. }))
+                            )),
+                            Reply::Untouched => {
+                                assert!(matches!(found, Err(DiscoverError::Cameras(_))))
+                            }
+                        }
+                    }
+                    let (message, child) = receive(&peer).unwrap();
+                    assert_eq!(message, registration);
+                    assert!(child.is_some());
+                    assert_eq!(receive(&peer).unwrap().0, AUTHORIZE);
+                    assert_eq!(fs::read(&trace).unwrap(), hello.into_bytes());
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                    assert!(supervisor.recheck().is_err());
+                    if !pending {
+                        assert_eq!(receive(&peer).unwrap().0, RELEASED);
+                    }
+                    assert!(!ready(&peer), "no earlier obligation was retired");
+                }
+            }
+            drop(supervisor);
+            assert_eq!(needs_cleanup(&barrier), pending);
+        }
+    }
+
+    #[test]
+    fn ungreeted_cleanup_attempts_leave_the_keeper_responsible() {
+        for missing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("device");
+            let moved = root.path().join("moved");
+            File::create(&path).unwrap();
+            let stalls = Arc::new(std::sync::Mutex::new(0));
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", "read line"].map(Into::into).into(),
+                stalled_spawns: Some(Arc::clone(&stalls)),
+                ..CameraProgram::default()
+            };
+            let limits = Limits {
+                clean_up: Duration::from_millis(50),
+                ..Limits::default()
+            };
+            let mut supervisor = Supervisor::new(program, &path, limits).unwrap();
+            let (peer, barrier) = watch_device(&mut supervisor);
+            if missing {
+                // A failed access check must prevent even the second spawn.
+                fs::rename(&path, &moved).unwrap();
+            }
+            let launch = crate::LaunchId::default();
+            supervisor.begin_clean_up(Some(launch.clone()));
+            let failure = supervisor.settle().unwrap().clone();
+            assert!(failure.report.is_err());
+            assert_eq!(failure.launch, Some(launch));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while supervisor.stuck.is_some() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+                assert_eq!(supervisor.settle(), Some(&failure));
+            }
+            assert_eq!(*stalls.lock().unwrap(), if missing { 1 } else { 2 });
+            if missing {
+                fs::rename(&moved, &path).unwrap();
+            }
+            check_access(&supervisor.device, &path).unwrap();
+            assert!(supervisor.recheck().is_err());
+            assert!(!ready(&peer), "no cleaner or retirement was announced");
+            drop(supervisor);
+            assert!(needs_cleanup(&barrier));
+        }
+    }
+
+    #[test]
+    fn an_ungreeted_cleaner_reaped_after_device_replacement_keeps_orphan_protection() {
+        use crate::{CleanUpEnd, LaunchId, child::Stuck};
+
+        for detached in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("device");
+            File::create(&path).unwrap();
+            let program = CameraProgram {
+                path: "/bin/sh".into(),
+                arguments: ["-c", "read line"].map(Into::into).into(),
+                ..CameraProgram::default()
+            };
+            let mut supervisor = Supervisor::new(program, &path, Limits::default()).unwrap();
+            let (mut peer, barrier) = watch_device(&mut supervisor);
+            let keeper = supervisor.keeper.as_ref().unwrap();
+            let (child, input) = Child::start(
+                &supervisor.program,
+                Role::CleanUp,
+                &supervisor.device,
+                keeper.cleanup_barrier(),
+            )
+            .unwrap();
+            child.announce_cleanup(keeper);
+            assert_eq!(receive(&peer).unwrap().0, CLEANER);
+            fs::rename(&path, root.path().join("original")).unwrap();
+            File::create(&path).unwrap();
+            // The access check before the greeting failed and killing the
+            // cleaner has not ended it yet. EOF stands in for its actual exit.
+            let denied = check_access(&supervisor.device, &path).unwrap_err();
+            let mut failure = CleanUpEnd::failed(denied.to_string());
+            failure.launch = Some(LaunchId::default());
+            supervisor.cleaned_up(failure.clone(), Some(Stuck::Running(child)));
+            if detached {
+                drop(supervisor);
+                drop(input);
+            } else {
+                drop(input);
+                let Some(Stuck::Running(child)) = supervisor.stuck.as_mut() else {
+                    unreachable!()
+                };
+                assert_ne!(
+                    child.wait(Duration::from_secs(5)),
+                    crate::Exit::StillRunning
+                );
+                assert_eq!(supervisor.settle(), Some(&failure));
+                assert!(supervisor.recheck().is_err());
+                drop(supervisor);
+            }
+            // No second cleaner or retirement, even after the waiter exits.
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            assert!(needs_cleanup(&barrier));
         }
     }
 

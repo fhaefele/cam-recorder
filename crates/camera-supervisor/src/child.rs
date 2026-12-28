@@ -44,6 +44,9 @@ pub struct CameraProgram {
     pub environment: Vec<(OsString, OsString)>,
     #[cfg(test)]
     pub before_spawn: Option<Arc<std::sync::Mutex<()>>>,
+    /// Hold every launch until its own timeout, then count each late spawn.
+    #[cfg(test)]
+    pub stalled_spawns: Option<Arc<std::sync::Mutex<usize>>>,
 }
 
 /// How a process ended.
@@ -136,6 +139,11 @@ impl Child {
         barrier: Option<Arc<io::PipeWriter>>,
         deadline: Instant,
     ) -> Result<(Self, UnixStream), (io::Error, Option<Stuck>)> {
+        #[cfg(test)]
+        let _hold = program
+            .stalled_spawns
+            .as_ref()
+            .map(|gate| gate.lock().unwrap());
         let (program, device) = (program.clone(), Arc::clone(device));
         // A late child stays with the worker, even if the deadline and the
         // return from spawn coincide.
@@ -200,6 +208,10 @@ impl Child {
         if let Some(gate) = &program.before_spawn {
             drop(gate.lock().unwrap());
         }
+        #[cfg(test)]
+        if let Some(gate) = &program.stalled_spawns {
+            *gate.lock().unwrap() += 1;
+        }
         let process = command.spawn()?;
         // It has no copy of the pipe or the socket after this.
         drop(command);
@@ -211,6 +223,10 @@ impl Child {
             exit: None,
         };
         Ok((child, socket))
+    }
+
+    pub fn is_cleanup(&self) -> bool {
+        self.role == Role::CleanUp
     }
 
     pub fn id(&self) -> u32 {

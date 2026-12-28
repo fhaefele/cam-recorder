@@ -20,7 +20,7 @@ use cam_recorder_camera_simulation::{
     DifferentSetting, FIRST_PULSE_COUNT, Fault, Incident, JITTER_NS, Pace, PlannedFault, Script,
     Setting, Step,
 };
-use cam_recorder_images::ImagePool;
+use cam_recorder_images::{ImagePool, ImageShape, SlotLayout};
 use cam_recorder_model::{
     CameraName::{self, Camera1, Camera2, Camera3},
     ReadoutRegion,
@@ -77,6 +77,47 @@ fn close(mut recorder: Recorder) {
         }
     }
     assert_eq!(recorder.wait().code(), Some(0));
+}
+
+#[test]
+fn real_time_foreign_pulses_prevent_starting_the_generator() {
+    let bench = Bench::new();
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: vec![Incident::ForeignPulses],
+        ..bench.script()
+    });
+    let before = MonotonicNanos::now().0;
+    let pool = recorder.default_capture(&request(2));
+    let mut received = false;
+    let error = loop {
+        match recorder.next() {
+            FromCameras::Group(_, group) => {
+                let (group, images) = accept(&pool, group);
+                let first = facts(&group.frames[&Camera1]);
+                // At 200 Hz each pulse takes 5 ms, then at least 300 µs for exposure.
+                assert!(first.transferred_ns >= before + first.number * 5_000_000 + 300_000);
+                assert!(first.transferred_ns <= first.received.0);
+                if !received {
+                    assert_images(&images, &[(Camera1, 1), (Camera2, 1)].into());
+                    received = true;
+                }
+                drop(images);
+                recorder.grant(&pool);
+            }
+            FromCameras::Started(_, Err(error)) => break error,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(received);
+    assert_eq!(
+        error.to_string(),
+        "images or pulses arrive although the generator is stopped"
+    );
+    close(recorder);
+    let board = bench.board();
+    assert_eq!(board.calls(Step::StartTriggers), 0);
+    assert!(board.is_safe() && board.closed);
 }
 
 #[test]
@@ -375,6 +416,78 @@ fn two_names_for_one_camera_are_refused_before_the_board_is_used() {
     assert_eq!(error.to_string(), expected);
     assert!(bench.board().log.is_empty());
     recorder.open(&request(3));
+    close(recorder);
+}
+
+/// The reader can accept image memory while the main thread is still
+/// opening the cameras. The request before it must keep its place.
+fn hand_over_during_open(
+    bench: &Bench,
+    earlier: impl FnOnce(&mut Recorder),
+) -> (Recorder, ImagePool) {
+    let request = request(1);
+    let region = request.cameras[&Camera1].settings.readout_region;
+    let shape = ImageShape::new(region, request.pixel_format).unwrap();
+    let pool = pool(SlotLayout::new(&[(Camera1, shape)].into()).unwrap(), 6);
+    let slow = Fault::Slow(Duration::from_millis(500));
+    let mut recorder = Recorder::start(Script {
+        faults: vec![PlannedFault::new(Step::Open, slow)],
+        ..bench.script()
+    });
+    recorder.send(ToCameras::Open(request));
+    earlier(&mut recorder);
+    // PoolTaken before Opened proves this exercised the delayed request.
+    recorder.hand_over(&pool);
+    assert!(matches!(recorder.next(), FromCameras::Opened(Ok(_))));
+    (recorder, pool)
+}
+
+#[test]
+fn a_start_during_open_cannot_use_a_later_pool() {
+    let bench = Bench::new();
+    let (mut recorder, pool) = hand_over_during_open(&bench, |r| r.begin_capture(START));
+    assert_eq!(
+        recorder.next(),
+        FromCameras::Started(
+            1,
+            Err(CameraError::NotPossibleNow(
+                "the recorder sent no image slots".into()
+            ))
+        )
+    );
+    let board = bench.board();
+    assert!(!board.has_begun(Step::StartAcquisition));
+    assert!(!board.has_begun(Step::StartTriggers));
+
+    // The failed attempt consumed its number, not the new image memory.
+    recorder.grant(&pool);
+    recorder.begin_capture(START);
+    let (_, images) = recorder.group(&pool);
+    assert_images(&images, &[(Camera1, 1)].into());
+    drop(images);
+    assert!(stop(&mut recorder, &pool).1.boundaries.settled());
+    close(recorder);
+}
+
+#[test]
+fn a_return_during_open_cannot_take_a_later_pool() {
+    let bench = Bench::new();
+    let (mut recorder, _pool) = hand_over_during_open(&bench, |r| r.send(ToCameras::ReturnPool));
+    assert_eq!(
+        recorder.next(),
+        FromCameras::PoolReturned {
+            handover: None,
+            result: Ok(())
+        }
+    );
+    recorder.send(ToCameras::ReturnPool);
+    assert_eq!(
+        recorder.next(),
+        FromCameras::PoolReturned {
+            handover: Some(1),
+            result: Ok(())
+        }
+    );
     close(recorder);
 }
 

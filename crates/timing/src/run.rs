@@ -520,7 +520,9 @@ impl PulseRun {
     ///
     /// From then on no segment is proven that is not proven yet, neither by earlier readings nor
     /// by the counts at the stop. The generator may have started again together with the counter,
-    /// and then its pulses do not follow those that were counted. What is proven stays proven.
+    /// and then its pulses do not follow those that were counted. The loss itself leaves earlier
+    /// proofs intact. A group passed on late can still contradict the readings before the loss
+    /// and refute those proofs.
     pub const fn is_counter_lost(&self) -> bool {
         self.pulses.is_counter_lost()
     }
