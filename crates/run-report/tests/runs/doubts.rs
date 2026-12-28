@@ -1006,6 +1006,42 @@ fn a_located_skip_cannot_have_later_numbers_than_the_final_images() {
     }
 }
 
+/// With no losses, 900 images need at least numbers 0 through 899.
+/// The first doubtful group must follow nine settling and five saved
+/// groups, so at most 885 more numbers can follow its number 41.
+#[test]
+fn the_final_dma_numbers_must_allow_the_observed_images_on_both_sides_of_a_skip() {
+    for (last_a, last_c, state) in [
+        (899, 899, Valid),
+        (926, 926, Valid),
+        (41, 41, Doubtful),
+        (898, 899, Doubtful),
+        (899, 898, Doubtful),
+        (940, 940, Doubtful),
+        (927, 926, Doubtful),
+        (926, 927, Doubtful),
+        (u64::MAX, u64::MAX, Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{last_a} {last_c}");
+        if state == Doubtful {
+            assert!(
+                !report.text().contains("camera SYN-C skipped"),
+                "{}",
+                report.text()
+            );
+        }
+    }
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
