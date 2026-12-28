@@ -252,6 +252,7 @@ impl LoggedSettings {
         &self,
         revision: u64,
         evidence: &'a FaultEvidence,
+        prior_frames: u64,
     ) -> Corroboration<'a> {
         let FaultEvidence::FrameTriggerCorrespondence(fault) = evidence else {
             return Corroboration::default();
@@ -278,12 +279,17 @@ impl LoggedSettings {
         {
             return Corroboration::default();
         }
-        // The first delivery can be numbered zero. Pairing requires
-        // consecutive numbers without wrap throughout settling.
-        let settling = PulseRun::settling_groups(rate);
+        // The first delivery can be numbered zero. The excluded settling
+        // groups, earlier window and first doubtful group must all fit.
+        let Some(minimum_frames) = PulseRun::settling_groups(rate)
+            .checked_add(prior_frames)
+            .and_then(|before| before.checked_add(1))
+        else {
+            return Corroboration::default();
+        };
         let complete = intervals.iter().all(|(name, &interval)| {
             interval > 0
-                && matches!(fault.frame_ids.get(name), Some(Some(id)) if *id >= settling)
+                && matches!(fault.frame_ids.get(name), Some(Some(id)) if *id >= minimum_frames - 1)
                 && fault
                     .frame_timestamps_ns
                     .get(name)
@@ -297,7 +303,7 @@ impl LoggedSettings {
         if complete && reference && consistent {
             Corroboration {
                 cameras: skips,
-                minimum_frames: settling + 1,
+                minimum_frames,
             }
         } else {
             Corroboration::default()

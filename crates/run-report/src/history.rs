@@ -424,11 +424,7 @@ impl History {
             }
             // The cameras delivered at least these images until now.
             EventBody::CaptureComplete(event) => {
-                let acquisition = event.segment.capture_acquisition_index;
-                for (camera, images) in &event.frame_counts {
-                    let images = Totals::of_frames(*images);
-                    self.faults.go_on(acquisition, camera, images);
-                }
+                self.faults.captured(event);
             }
             _ => {}
         }
@@ -468,9 +464,11 @@ impl History {
                 let what = format!("gives another increment of {counter} than its values show");
                 self.contradicts(at.line, &what, problems);
             }
-            let skips = self
-                .settings
-                .corroborated_skips(record.configuration_revision, &fault.evidence);
+            let skips = self.settings.corroborated_skips(
+                record.configuration_revision,
+                &fault.evidence,
+                self.faults.longest_capture(record.acquisition_index),
+            );
             let is_new = self.faults.observe(at, record, fault, place, skips);
             let described = Described::of(&fault.evidence, skips.cameras);
             self.faults.blame(record, place, &described.cameras);
@@ -493,6 +491,7 @@ impl History {
         stopped: &AcquisitionStopped,
         problems: &mut Problems,
     ) {
+        self.faults.check_final_group(acquisition, stopped);
         let timings = &stopped.camera_timing;
         let has_other_count = timings.iter().any(|(camera, timing)| {
             stopped.observed_counts.get(camera).copied().unwrap_or(0) != timing.observed_frames

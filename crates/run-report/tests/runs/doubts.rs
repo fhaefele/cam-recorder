@@ -939,18 +939,78 @@ fn a_located_skip_needs_possible_and_consistent_final_counts() {
 }
 
 #[test]
-fn a_skip_after_settling_allows_delivery_numbers_starting_at_zero() {
+fn a_located_skip_can_follow_overlapping_windows() {
     let mut run = Run::start();
     run.record("one", End::Valid);
-    run.event("integrity-fault", corroborated(9));
-    run.event(
-        "integrity-fault",
-        json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
-            "camera_id": "SYN-C", "generated_frame_triggers": 11, "delivered_frames": 10}),
-    );
-    run.stop_acquisition()["observed_counts"] = json!({"SYN-A": 11, "SYN-C": 10});
-    run.shut_down();
-    assert_eq!(states(&run.report()), [("one", Valid)]);
+    run.record("two", End::Valid);
+    // Both windows could have used the same five groups. The log does
+    // not give either window's first frame number.
+    run.event("integrity-fault", corroborated(14));
+    skipped(&mut run, "SYN-C", 1);
+    run.stop();
+    assert_eq!(states(&run.report()), [("one", Valid), ("two", Valid)]);
+}
+
+#[test]
+fn a_located_skip_needs_enough_images_from_the_reference_camera() {
+    for (observed, state) in [(5, Doubtful), (14, Doubtful), (15, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        run.stop_acquisition()["observed_counts"] = json!({"SYN-A": observed, "SYN-C": 900});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+    }
+}
+
+#[test]
+fn a_located_skip_cannot_have_later_numbers_than_the_final_images() {
+    for (last_a, last_c, state) in [
+        (940, 941, Doubtful),
+        (941, 940, Doubtful),
+        (941, 941, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(941));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
+/// Nine settling groups and a valid five-frame window precede this
+/// fault. Its first possible delivery number is 14 when numbering from zero.
+#[test]
+fn a_skip_after_settling_must_leave_room_for_the_prior_recording() {
+    for (number, delivered, state) in [
+        (9, 10, Doubtful),
+        (13, 15, Doubtful),
+        (14, 14, Doubtful),
+        (14, 15, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(number));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        run.stop_acquisition()["observed_counts"] =
+            json!({"SYN-A": delivered + 1, "SYN-C": delivered});
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{number} {delivered}"
+        );
+    }
 }
 
 #[test]
