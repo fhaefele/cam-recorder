@@ -641,6 +641,29 @@ fn link_errors(
     }
 }
 
+#[test]
+fn local_pulses_can_start_before_a_delayed_foreign_clock() {
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: vec![
+            Incident::DelayedForeignPulses {
+                by: Duration::from_secs(5),
+            },
+            // This must not affect the quiet readings before or after capture.
+            Incident::NoPulseCount,
+        ],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    assert!(pulse_readings(&mut recorder, &pool, 1)[0].count.is_err());
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    assert!(pulses(&end) > 0);
+    assert!(link_errors(&mut recorder)[&Camera1].is_ok());
+    close(recorder);
+}
+
 /// The baseline consumes the first call. The second call leaves a trace
 /// even if its answer is discarded.
 fn fail_second_reading(camera: CameraName) -> PlannedFault {
