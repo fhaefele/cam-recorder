@@ -15,8 +15,12 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-# The licence of the HDF5 library is a BSD licence with other words.
-exceptions = [{ crate = "hdf5-metno-src", allow = ["HDF5"] }]
+exceptions = [
+    # The licence of the HDF5 library is a BSD licence with other words.
+    { crate = "hdf5-metno-src", allow = ["HDF5"] },
+    # The packager includes the IJG terms and credit with the recorder.
+    { crate = "jpeg-encoder@0.7.1", allow = ["IJG"] },
+]
 unused-allowed-license = "allow"
 private = { ignore = false }
 
