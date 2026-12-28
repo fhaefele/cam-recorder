@@ -121,6 +121,9 @@ struct Context<C: Cameras> {
     /// How many calls that wait for an image have returned. What they brought is counted
     /// already then.
     calls: AtomicU64,
+    /// Once per start, leave the queues alone for the final look before pulses.
+    pause_reader: AtomicBool,
+    reader_paused: AtomicBool,
     /// Since when images have to come, while pulses do.
     pulses_since: Mutex<Option<Instant>>,
     frame_rate_hz: f64,
@@ -238,6 +241,8 @@ impl<C: Cameras> Capture<C> {
             ending: AtomicBool::new(false),
             has_first_images: AtomicBool::new(false),
             calls: AtomicU64::new(0),
+            pause_reader: AtomicBool::new(false),
+            reader_paused: AtomicBool::new(false),
             pulses_since: Mutex::new(None),
             frame_rate_hz,
             count_before: OnceLock::new(),
@@ -410,18 +415,53 @@ impl<C: Cameras> Capture<C> {
             for waiting in images.waiting.into_values().chain(now) {
                 has_come |= waiting? > 0;
             }
-            // A new call can take an image during the second round of questions.
-            // Wait for that call too, before trusting the receiver's counts.
-            let has_all = images.has_all && returned();
-            let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
-            has_come |= self.context.sent().images.values().any(is_taken);
-            if has_come || has_all {
-                return Ok(has_come);
+            if has_come || self.context.has_taken_image() {
+                return Ok(true);
+            }
+            if self.delivery.is_none() {
+                // Already joined after an unsettled baseline.
+                return Ok(false);
+            }
+            if images.has_all {
+                break;
             }
             if self.context.ending() || Instant::now() >= give_up {
                 return Err(CameraError::failed(IMAGES_UNKNOWN));
             }
         }
+
+        // A new call could have taken an image during the second round.
+        // Another camera's queue can fill while that call returns. Check both
+        // with the reader paused between calls, then let it run before the
+        // generator starts (the call that starts it can itself be slow).
+        self.context.pause_reader.store(true, SeqCst);
+        let result = self.check_paused_reader(give_up);
+        self.context.pause_reader.store(false, SeqCst);
+        result
+    }
+
+    fn check_paused_reader(&self, give_up: Instant) -> Result<bool, CameraError> {
+        while !self.context.reader_paused.load(SeqCst) && !self.has_delivered() {
+            if self.context.has_taken_image() {
+                return Ok(true);
+            }
+            self.context.shared.check_start()?;
+            if Instant::now() >= give_up {
+                return Err(CameraError::failed(IMAGES_UNKNOWN));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        // An empty queue does not rule out a reader that failed and exited.
+        self.check()?;
+        for &camera in &self.context.names {
+            if self.context.cameras.waiting_images(camera)? > 0 {
+                return Ok(true);
+            }
+        }
+        if Instant::now() >= give_up {
+            return Err(CameraError::failed(IMAGES_UNKNOWN));
+        }
+        Ok(self.context.has_taken_image())
     }
 
     /// Waits until the call that was looking for an image has returned, but not for long.
@@ -608,6 +648,13 @@ impl<C: Cameras> Drop for Capture<C> {
 }
 
 impl<C: Cameras> Context<C> {
+    fn has_taken_image(&self) -> bool {
+        self.sent()
+            .images
+            .values()
+            .any(|image| image.reported > 0 || image.in_hand > 0)
+    }
+
     fn ending(&self) -> bool {
         self.ending.load(SeqCst) || self.shared.alarm.raised().is_some()
     }
@@ -881,6 +928,13 @@ impl<C: Cameras> Context<C> {
         for &camera in &self.names {
             let asked = MonotonicNanos::now();
             let image = loop {
+                if self.pause_reader.load(SeqCst) {
+                    self.reader_paused.store(true, SeqCst);
+                    while self.pause_reader.load(SeqCst) && !self.ending() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    self.reader_paused.store(false, SeqCst);
+                }
                 if self.ending() {
                     group.has_ended = true;
                     return Ok(group);
