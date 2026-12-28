@@ -10,8 +10,8 @@ use cam_recorder_segments::*;
 use cam_recorder_timing::PulseReading;
 use std::time::{Duration, Instant};
 
-const SKIPPED: &str = "imaWorx deliveries span different Frame Triggers: \
-                       frames of cam-green came too late for their group";
+const LATE: &str = "imaWorx cannot verify Frame Trigger correspondence: \
+                    frame times exceeded the tolerance for cam-green";
 
 fn incomplete_cause(outcome: &SegmentOutcome) -> &str {
     match outcome {
@@ -161,7 +161,7 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
         assert_eq!(
             observed.faults,
             [Fault {
-                reason: SKIPPED.into(),
+                reason: LATE.into(),
                 evidence: FaultEvidence::FrameTriggerCorrespondence(CorrespondenceFault {
                     corroborated_skips: vec![camera_id(1)],
                     frame_intervals_ns: cameras(period, 2 * period),
@@ -180,7 +180,7 @@ fn frames_of_another_pulse_are_taken_out_of_a_finished_window() {
         assert_eq!(rig.observe(), Observed::default());
 
         let (segment, outcome) = rig.publish();
-        assert_eq!(incomplete_cause(&outcome), SKIPPED);
+        assert_eq!(incomplete_cause(&outcome), LATE);
         assert_eq!(frame_ids(&segment), [vec![1, 2], vec![1]]);
         assert!(segment.cameras()[0].accounting.missing_positions.is_empty());
         assert_eq!(segment.cameras()[1].accounting.missing_positions, [1]);

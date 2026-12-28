@@ -655,8 +655,8 @@ fn the_reason_of_a_fault_names_the_cameras() {
     let reason = |cameras| fault(&Rig::at(200.0, cameras)).reason(&names);
     assert_eq!(
         reason(vec![steady(), skipping()]),
-        "imaWorx deliveries span different Frame Triggers: \
-         frames of right came too late for their group"
+        "imaWorx cannot verify Frame Trigger correspondence: \
+         frame times exceeded the tolerance for right"
     );
     assert_eq!(
         reason(vec![skipping(), skipping()]),
