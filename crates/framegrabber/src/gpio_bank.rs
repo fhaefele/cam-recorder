@@ -14,10 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::sdk_version::sdk_version;
 use cam_recorder_camera_process::tool;
 use cam_recorder_camera_protocol::CameraError;
 use rustix::{
-    fs::{MemfdFlags, memfd_create},
+    fs::{Access, MemfdFlags, access, memfd_create},
     process::{Pid, Signal, kill_process_group},
 };
 
@@ -30,9 +31,9 @@ const LONGEST_OUTPUT: u64 = 64 * 1024;
 const LAST_LINES: usize = 5;
 const LAST_BYTES: u64 = 500;
 
-/// An attempt that failed in any other way than a crash is repeated once.
+/// Retry an ordinary failure once. An invalid reply stops the read immediately.
 ///
-/// After crashes only the time ends the attempts. While this process had the board open, the
+/// After crashes only the time ends the attempts. With SDK 5.11.5 and the board open, the
 /// tool crashed in 40 to 60 % of its runs, and 4 of 100 openings were refused after six crashes
 /// in a row. Otherwise it crashed in 5 to 33 % of them, 40 of 240 in all, so it runs only while
 /// the board is not open here. A crash takes 1.1 to 1.2 s and a good run 0.4 s.
@@ -91,7 +92,7 @@ pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError
         all: longest,
         ..LIMITS
     };
-    read_with(command, limits).map_err(|error| {
+    read_for_board(board_index, command, limits).map_err(|error| {
         let path = path.display();
         CameraError::failed(format_args!(
             "cannot read the front GPIO settings with {path}: {error}"
@@ -100,24 +101,29 @@ pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError
 }
 
 fn find(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Result<PathBuf, CameraError> {
-    let candidates = candidates(configured, vendor, path);
-    let path = candidates
+    let executable = |tool: &Path| tool.is_file() && access(tool, Access::EXEC_OK).is_ok();
+    let path = candidates(configured, vendor, path)
         .into_iter()
-        .find(|tool| tool.is_file())
+        .find(|tool| tool.is_absolute() && executable(tool))
         .ok_or_else(|| {
             CameraError::failed(
-                "cannot read the front GPIO settings: no gpioTool installation found",
+                "cannot read the front GPIO settings: set BASLER_FG_SDK_DIR to the absolute path of a Framegrabber SDK 5.11.10 or later with executable gpioTool",
             )
         })?;
     // Only the immediate child gets the parent-death signal. Follow a link in
     // PATH to the SDK's bin directory and bypass the script there.
     let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+    check_tool_version(&path)?;
+    check_tool_version(&resolved)?;
     if is_elf(&resolved) {
         return Ok(if path.ends_with(TOOL) { path } else { resolved });
     }
     if let Some(bin) = resolved.parent().filter(|dir| dir.ends_with("bin")) {
         let implementation = bin.join("impl/gpioTool");
-        if is_elf(&implementation) {
+        if executable(&implementation) && is_elf(&implementation) {
+            if let Ok(target) = implementation.canonicalize() {
+                check_tool_version(&target)?;
+            }
             return Ok(implementation);
         }
     }
@@ -126,6 +132,33 @@ fn find(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Result<PathB
          Set BASLER_FG_SDK_DIR to the SDK directory containing {TOOL}",
         path.display()
     )))
+}
+
+// An explicit root or a PATH wrapper can lead to an older tool even when
+// the camera program itself was built with a supported SDK.
+fn check_tool_version(path: &Path) -> Result<(), CameraError> {
+    let root = if path.ends_with(TOOL) {
+        path.ancestors().nth(3)
+    } else if path.ends_with("bin/gpioTool") {
+        path.ancestors().nth(2)
+    } else {
+        None
+    };
+    if let Some(root) = root {
+        if root.ends_with("pylonCXP") {
+            return Err(CameraError::failed(
+                "use gpioTool from the standalone Framegrabber SDK 5.11.10 or later",
+            ));
+        }
+        if let Some(version) = sdk_version(root)
+            && !basler_framegrabber::supports_sdk(&version)
+        {
+            return Err(CameraError::failed(format_args!(
+                "gpioTool belongs to unsupported Framegrabber SDK {version}. Set BASLER_FG_SDK_DIR to SDK 5.11.10 or later"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_elf(path: &Path) -> bool {
@@ -137,29 +170,34 @@ fn is_elf(path: &Path) -> bool {
         && &header == b"\x7fELF"
 }
 
-/// Where the tool can be, the best place first.
+/// Use an explicit SDK exclusively. Otherwise prefer the newest installed SDK.
 ///
 /// `PATH` is the last one. An SDK has a script there that starts the tool and hides its
 /// crashes, so they would not be repeated often enough.
 fn candidates(configured: Option<&OsStr>, vendor: &Path, path: &OsStr) -> Vec<PathBuf> {
-    let configured = configured.map(|sdk| Path::new(sdk).join(TOOL));
+    if let Some(sdk) = configured {
+        return vec![Path::new(sdk).join(TOOL)];
+    }
     let in_path = env::split_paths(path).map(|directory| directory.join("gpioTool"));
-    configured
-        .into_iter()
-        .chain(installed(vendor))
-        .chain(in_path)
-        .collect()
+    installed(vendor).into_iter().chain(in_path).collect()
 }
 
-/// The tools of all installed SDKs, the newest version first.
+/// The tools of supported installed SDKs, the newest version first.
 fn installed(vendor: &Path) -> Vec<PathBuf> {
     let entries = vendor.read_dir().into_iter().flatten().flatten();
     let mut found: Vec<(Vec<u64>, PathBuf)> = entries
         .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let version = name.strip_prefix("FramegrabberSDK")?;
-            let numbers = version.split('.').map(|part| part.parse().unwrap_or(0));
-            Some((numbers.collect(), entry.path().join(TOOL)))
+            let version = sdk_version(&entry.path())?;
+            if !basler_framegrabber::supports_sdk(&version) {
+                return None;
+            }
+            let release = version.split('-').next()?;
+            let numbers = release
+                .split('.')
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .ok()?;
+            Some((numbers, entry.path().join(TOOL)))
         })
         .collect();
     found.sort();
@@ -192,6 +230,8 @@ struct Limits {
 enum Failure {
     /// A signal ended the tool before it had shown all settings.
     Crash(ExitStatus),
+    /// A retry must never override conflicting evidence.
+    Invalid(&'static str),
     Other(String),
 }
 
@@ -201,23 +241,33 @@ impl fmt::Display for Failure {
             Self::Crash(status) => {
                 write!(f, "it crashed and showed no settings of bank 0, {status}")
             }
+            Self::Invalid(reason) => f.write_str(reason),
             Self::Other(text) => f.write_str(text),
         }
     }
 }
 
 /// Settings that the tool has shown are final, whatever they are.
-fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
+fn read_for_board(
+    board_index: u64,
+    command: impl Fn() -> Command,
+    limits: Limits,
+) -> Result<GpioBank, String> {
     let give_up = Instant::now() + limits.all;
     let mut failures = Vec::new();
     let mut others = 0;
     loop {
         let left = give_up.saturating_duration_since(Instant::now());
-        let (failure, last_words) = match attempt(&mut command(), limits.run.min(left)) {
+        let (failure, last_words) = match attempt(board_index, &mut command(), limits.run.min(left))
+        {
             Ok(bank) => return Ok(bank),
             Err(failed) => failed,
         };
         let pause = match failure {
+            Failure::Invalid(_) => {
+                failures.push(failure.to_string());
+                return Err(summary(&failures));
+            }
             Failure::Crash(_) => {
                 let number = failures.len() + 1;
                 let _ = writeln!(
@@ -241,12 +291,18 @@ fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, 
 }
 
 /// An error has the last words of the tool with it.
-fn attempt(command: &mut Command, limit: Duration) -> Result<GpioBank, (Failure, String)> {
+fn attempt(
+    board_index: u64,
+    command: &mut Command,
+    limit: Duration,
+) -> Result<GpioBank, (Failure, String)> {
     let run = run(command, limit).map_err(|error| {
         let failure = Failure::Other(format!("cannot run it: {error}"));
         (failure, String::new())
     })?;
-    let failure = match (run.end, parse(&run.output)) {
+    let bank = parse_bank(board_index, &run.output)
+        .map_err(|reason| (Failure::Invalid(reason), String::new()))?;
+    let failure = match (run.end, bank) {
         // It also crashes when it ends, after its work is done. So the output counts.
         (Some(status), Some(bank)) => {
             if !status.success() {
@@ -257,6 +313,9 @@ fn attempt(command: &mut Command, limit: Duration) -> Result<GpioBank, (Failure,
         (Some(status), None) if status.signal().is_some() => Failure::Crash(status),
         (Some(status), None) => {
             Failure::Other(format!("it showed no settings of bank 0, {status}"))
+        }
+        (None, Some(bank)) if bank != GpioBank::REQUIRED => {
+            Failure::Invalid("gpioTool timed out after reporting incompatible settings")
         }
         // What it had still to say is unknown.
         (None, _) => {
@@ -323,7 +382,8 @@ fn run(command: &mut Command, limit: Duration) -> io::Result<Run> {
     errors.seek(SeekFrom::Start(written.saturating_sub(LAST_BYTES)))?;
     Ok(Run {
         end,
-        output: read_text(output, LONGEST_OUTPUT)?,
+        // Include one extra byte so a truncated prefix cannot pass as a complete reply.
+        output: read_text(output, LONGEST_OUTPUT + 1)?,
         last_words: last_lines(&read_text(errors, LAST_BYTES)?),
     })
 }
@@ -345,17 +405,29 @@ fn last_lines(text: &str) -> String {
 }
 
 /// The settings of bank 0, which is the front connector, in the short or the long
-/// form of the tool. `None` if one is missing or shown with two values.
+/// form of the tool. A missing reply allows a retry. Conflicting or unsafe
+/// evidence must never be replaced by another attempt.
 ///
 /// Only what follows the name of this bank counts, because the tool also prints examples and
 /// the settings of other banks.
-fn parse(output: &str) -> Option<GpioBank> {
+fn parse_bank(board_index: u64, output: &str) -> Result<Option<GpioBank>, &'static str> {
+    // All settings must come from the requested board. The short form
+    // names just the bank, while long output can have a separate heading.
+    if output.len() as u64 > LONGEST_OUTPUT {
+        return Err("the GPIO bank reply is too long");
+    }
     let mut is_front = false;
     let (mut inputs, mut bias, mut outputs) = (Once::Unseen, Once::Unseen, Once::Unseen);
     for line in output.lines() {
         let line = line.trim().to_ascii_lowercase();
+        if let Some(board) = line.strip_prefix("board") {
+            let number = board.trim_start().split([',', ':', ' ']).next();
+            if !board.starts_with(' ') || number.and_then(|n| n.parse().ok()) != Some(board_index) {
+                return Err("the GPIO reply does not identify the requested board");
+            }
+        }
         if let Some((bank, rest)) = named_bank(&line) {
-            is_front = bank == "0";
+            is_front = bank.bytes().all(|b| b == b'0');
             let short: Vec<_> = rest.split(',').map(str::trim).collect();
             if let (true, [a @ ("se" | "ds"), b @ ("pu" | "pd"), c @ ("ni" | "in")]) =
                 (is_front, &short[..])
@@ -363,18 +435,43 @@ fn parse(output: &str) -> Option<GpioBank> {
                 inputs.see(if *a == "se" { "se" } else { "ds" });
                 bias.see(if *b == "pu" { "pu" } else { "pd" });
                 outputs.see(if *c == "ni" { "ni" } else { "in" });
+            } else if is_front && !rest.trim().is_empty() {
+                return Err("unrecognized front bank settings");
             }
             continue;
         }
         // Something else begins here.
-        if line.starts_with("board") || line.contains("bank") {
+        if line.starts_with("bank") || (line.starts_with("board") && line.contains("bank")) {
+            return Err("unrecognized GPIO bank heading");
+        }
+        if line.starts_with("board") {
             is_front = false;
         }
         if !is_front {
             continue;
         }
-        let words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-        let words: Vec<_> = words.filter(|word| !word.is_empty()).take(3).collect();
+        // A long reply can append a stored default after the live value.
+        // Never discard another live setting or a bank label as a comment.
+        let (property, default) = match line.split_once(';') {
+            Some((property, tail)) => (property, Some(tail.trim())),
+            None => (line.as_str(), None),
+        };
+        let words: Vec<_> = property.split_ascii_whitespace().collect();
+        if let Some(default) = default {
+            let known = match words.as_slice() {
+                ["inputs", "are", _] => {
+                    matches!(default, "set to single-ended" | "set to differential")
+                }
+                ["inputs", "have", _] => matches!(default, "set to pull-ups" | "set to pull-downs"),
+                ["outputs", "are", _] => {
+                    matches!(default, "set to not-inverted" | "set to inverted")
+                }
+                _ => false,
+            };
+            if !known {
+                return Err("unrecognized front bank annotation");
+            }
+        }
         match words[..] {
             ["inputs", "are", "single-ended"] => inputs.see("se"),
             ["inputs", "are", "differential"] => inputs.see("ds"),
@@ -382,20 +479,34 @@ fn parse(output: &str) -> Option<GpioBank> {
             ["inputs", "have", "pull-downs"] => bias.see("pd"),
             ["outputs", "are", "not-inverted"] => outputs.see("ni"),
             ["outputs", "are", "inverted"] => outputs.see("in"),
-            _ => {}
+            [] => {}
+            _ => return Err("unrecognized front bank property"),
         }
     }
-    Some(GpioBank {
-        inputs: inputs.value()?,
-        bias: bias.value()?,
-        outputs: outputs.value()?,
-    })
+    if [&inputs, &bias, &outputs]
+        .iter()
+        .any(|v| matches!(v, Once::Contradicted))
+    {
+        return Err("the GPIO reply gives conflicting settings");
+    }
+    match (inputs.value(), bias.value(), outputs.value()) {
+        (Some(inputs), Some(bias), Some(outputs)) => Ok(Some(GpioBank {
+            inputs,
+            bias,
+            outputs,
+        })),
+        (Some("ds"), _, _) | (_, Some("pd"), _) | (_, _, Some("in")) => {
+            Err("the incomplete GPIO reply already shows incompatible settings")
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The number of the bank whose settings begin in this line, and what follows the colon. The
 /// line begins with `Bank 0`, `Board 0, bank 0` or `0:`.
 fn named_bank(line: &str) -> Option<(&str, &str)> {
     let (name, rest) = line.split_once(':').unwrap_or((line, ""));
+    let name = name.trim_end();
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     if is_number(name) {
         return Some((name, rest));
@@ -410,11 +521,17 @@ fn named_bank(line: &str) -> Option<(&str, &str)> {
         None => name,
     };
     // Its label can follow, such as "Front GPIO".
-    let number = name
-        .trim_start()
-        .strip_prefix("bank ")?
-        .split_whitespace()
-        .next()?;
+    let bank = name.trim_start().strip_prefix("bank ")?.trim_start();
+    let number = match bank.split_once(char::is_whitespace) {
+        Some((number, label)) => {
+            let label = label.trim().strip_prefix('"')?.strip_suffix('"')?;
+            if label.contains('"') {
+                return None;
+            }
+            number
+        }
+        None => bank,
+    };
     is_number(number).then_some((number, rest))
 }
 
@@ -461,6 +578,14 @@ mod tests {
         pause: Duration::ZERO,
     };
 
+    fn read_with(command: impl Fn() -> Command, limits: Limits) -> Result<GpioBank, String> {
+        read_for_board(0, command, limits)
+    }
+
+    fn parse(output: &str) -> Option<GpioBank> {
+        parse_bank(0, output).ok().flatten()
+    }
+
     fn bank(inputs: &'static str, bias: &'static str, outputs: &'static str) -> Option<GpioBank> {
         Some(GpioBank {
             inputs,
@@ -482,7 +607,15 @@ mod tests {
     #[test]
     fn both_forms_of_the_settings_are_understood() {
         assert_eq!(parse("0: se,pu,ni\n"), Some(GpioBank::REQUIRED));
-        assert_eq!(parse("Board 3, bank 0: DS, pd, in"), bank("ds", "pd", "in"));
+        assert_eq!(
+            parse_bank(3, "Board 3, bank 0: DS, pd, in").unwrap(),
+            bank("ds", "pd", "in")
+        );
+        let current = "Board 0 is a frame grabber\nBank 0 \"Front GPIO\":\n\
+                       \tOutputs are not-inverted; set to not-inverted\n\
+                       \tInputs have pull-ups; set to pull-ups\n\
+                       \tInputs are single-ended; set to single-ended\n";
+        assert_eq!(parse(current), Some(GpioBank::REQUIRED));
         // The tool of SDK 5.11.5 shows them like this. What they were set to does not count.
         let long = "Board 0 is a imaWorx CXP-12 Quad\nBank 0 \"Front GPIO\":\n\
                     \tOutputs are not-inverted; set to inverted\n\
@@ -491,6 +624,74 @@ mod tests {
         assert_eq!(parse(long), Some(GpioBank::REQUIRED));
         let long = "Bank 0:\nInputs are differential\nInputs have pull-downs\nOutputs are inverted";
         assert_eq!(parse(long), bank("ds", "pd", "in"));
+    }
+
+    #[test]
+    fn explicit_board_numbers_must_match_the_request() {
+        for text in [
+            "Board 3, bank 0: se,pu,ni",
+            "Board 3 is a frame grabber\nBank 0: se,pu,ni",
+            "Board 0, bank 0: se,pu,ni\nBoard 3: something else",
+            "Board\t3\nBank 0: se,pu,ni",
+            "Board3\nBank 0: se,pu,ni",
+            "Board 0x3\n0: se,pu,ni",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        let other = script("echo 'Board 2, bank 0: se,pu,ni'", Path::new(""));
+        assert_eq!(read_for_board(2, other, QUICK), Ok(GpioBank::REQUIRED));
+    }
+
+    #[test]
+    fn oversized_output_cannot_hide_a_contradictory_reading() {
+        let noisy = script(
+            "echo '0: se,pu,ni'; yes extra | head -c 70000; echo; echo '0: se,pu,in'",
+            Path::new(""),
+        );
+        assert!(read_with(noisy, QUICK).is_err());
+    }
+
+    #[test]
+    fn retries_cannot_erase_an_unsafe_or_untrustworthy_reading() {
+        for first in [
+            "echo '0: se,pu,ni'; echo '0 : se,pu,in'",
+            "echo '0: se,pu,ni'; echo 'Bank 00: se,pu,in'",
+            "echo '0: se,pu,ni'; echo 'Outputs are inverted (bank 0)'",
+            "echo '0: se,pu,ni'; echo 'Bank 0 Outputs are inverted'",
+            "echo '0: se,pu,ni'; echo 'Outputs are not-inverted; Outputs are inverted'",
+            "echo '0: se,pu,ni'; echo 'Outputs are not-inverted; set to inverted; Outputs are inverted'",
+            "echo '0: se,pu,ni'; echo 'Board 0 , bank 0: se,pu,in'",
+            "echo '0: se,pu,ni'; echo 'Bank 0:'; echo 'Outputs are unknown'",
+            "echo '0: ds,pu'",
+            "echo 'Board 4, bank 0: se,pu,ni'",
+            "echo 'Board 0, bank 0: se,pu,in'; echo 'Board 4'",
+            "echo '0: se,pu,in'; yes extra | head -c 70000",
+            "echo '0: se,pu,in'; echo '0: se,pu,ni'",
+            "echo 'Bank 0:'; echo 'Outputs are inverted'; kill -KILL $$",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let runs = directory.path().join("runs");
+            let reply = format!(
+                r#"if test -f "$1"; then echo '0: se,pu,ni'; else touch "$1"; {first}; fi"#
+            );
+            assert!(read_with(script(&reply, &runs), QUICK).is_err(), "{first}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_cannot_erase_an_incompatible_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let runs = directory.path().join("runs");
+        let reply = script(
+            r#"if test -f "$1"; then echo '0: se,pu,ni'; else touch "$1"; echo '0: se,pu,in'; exec sleep 60; fi"#,
+            &runs,
+        );
+        let limits = Limits {
+            run: Duration::from_secs(1),
+            ..QUICK
+        };
+        let error = read_with(reply, limits).unwrap_err();
+        assert!(error.contains("incompatible"), "{error}");
     }
 
     #[test]
@@ -797,6 +998,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         fs::write(path.join("gpioTool"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path.join("gpioTool"), fs::Permissions::from_mode(0o755)).unwrap();
         let error = find(None, path, path.as_os_str()).unwrap_err().to_string();
         assert!(
             error.contains("gpioTool") && error.contains("BASLER_FG_SDK_DIR"),
@@ -805,15 +1007,56 @@ mod tests {
     }
 
     #[test]
+    fn an_old_bank_reader_is_rejected_even_through_a_link() {
+        let vendor = tempfile::tempdir().unwrap();
+        let root = vendor.path();
+        let old = root.join("FramegrabberSDK5.11.9");
+        let new = root.join("FramegrabberSDK5.11.10");
+        let broken = root.join("FramegrabberSDK5.12.0");
+        fs::create_dir_all(broken.join("bin/impl")).unwrap();
+        fs::write(broken.join(TOOL), b"\x7fELF").unwrap();
+        fs::set_permissions(broken.join(TOOL), fs::Permissions::from_mode(0o644)).unwrap();
+        for sdk in [&old, &new] {
+            fs::create_dir_all(sdk.join("bin/impl")).unwrap();
+            fs::write(sdk.join(TOOL), b"\x7fELF").unwrap();
+            fs::set_permissions(sdk.join(TOOL), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bundled = root.join("pylonCXP");
+        fs::create_dir_all(bundled.join("bin/impl")).unwrap();
+        fs::write(bundled.join(TOOL), b"\x7fELF").unwrap();
+        fs::set_permissions(bundled.join(TOOL), fs::Permissions::from_mode(0o755)).unwrap();
+        let error = find(Some(bundled.as_os_str()), root, OsStr::new("")).unwrap_err();
+        assert!(error.to_string().contains("standalone"));
+        let alias = root.join("current");
+        symlink(&old, &alias).unwrap();
+        for sdk in [&old, &alias, &broken] {
+            let error = find(Some(sdk.as_os_str()), root, OsStr::new("")).unwrap_err();
+            assert!(error.to_string().contains("5.11.10"));
+        }
+        assert_eq!(find(None, root, OsStr::new("")).unwrap(), new.join(TOOL));
+        symlink(old.join(TOOL), root.join("gpioTool")).unwrap();
+        let empty = root.join("empty");
+        let error = find(None, &empty, root.as_os_str()).unwrap_err();
+        assert!(error.to_string().contains("5.11.9"));
+    }
+
+    #[test]
     fn the_newest_installed_tool_comes_first_with_its_libraries() {
         let vendor = tempfile::tempdir().unwrap();
-        for version in ["5.9.3", "5.11.5.100", "5.11.5.20", "4"] {
+        for version in [
+            "5.9.3",
+            "5.11.10.100",
+            "5.11.10.20",
+            "5.11.9",
+            "5.11.10.bad",
+            "4",
+        ] {
             let sdk = format!("FramegrabberSDK{version}");
             fs::create_dir(vendor.path().join(sdk)).unwrap();
         }
         fs::create_dir(vendor.path().join("pylon")).unwrap();
         let tools = installed(vendor.path());
-        let expected = ["5.11.5.100", "5.11.5.20", "5.9.3", "4"].map(|version| {
+        let expected = ["5.11.10.100", "5.11.10.20"].map(|version| {
             vendor
                 .path()
                 .join(format!("FramegrabberSDK{version}/{TOOL}"))
@@ -822,14 +1065,15 @@ mod tests {
 
         // The scripts of the SDKs can be in the path.
         let own = Path::new("/synthetic/sdk");
-        let path = vendor.path().join("FramegrabberSDK5.11.5.100/bin");
+        let path = vendor.path().join("FramegrabberSDK5.11.10.100/bin");
         let all = candidates(Some(own.as_os_str()), vendor.path(), path.as_os_str());
-        assert_eq!(all[0], own.join(TOOL));
-        assert_eq!(all[1..5], tools);
-        assert_eq!(all[5..], [path.join("gpioTool")]);
+        assert_eq!(all, [own.join(TOOL)]);
+        let automatic = candidates(None, vendor.path(), path.as_os_str());
+        assert_eq!(automatic[..2], tools);
+        assert_eq!(automatic[2..], [path.join("gpioTool")]);
 
         let libraries = library_path(&tools[0]).unwrap();
-        let sdk = vendor.path().join("FramegrabberSDK5.11.5.100");
+        let sdk = vendor.path().join("FramegrabberSDK5.11.10.100");
         let libraries: Vec<_> = env::split_paths(&libraries).take(2).collect();
         assert_eq!(libraries, [sdk.join("lib64"), sdk.join("bin/impl")]);
         assert_eq!(library_path(Path::new("/usr/bin/gpioTool")), None);

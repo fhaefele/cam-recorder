@@ -18,7 +18,9 @@ use std::{
 };
 
 use cam_recorder_install::{
-    manifest::{CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, OWN_LICENSES, is_program},
+    manifest::{
+        CAMERA_PROGRAM, FileRecord, MANIFEST, Manifest, OWN_LICENSES, SDK_FILES, is_program,
+    },
     version::Printed,
 };
 use clap::Parser;
@@ -163,7 +165,7 @@ fn read_program(
         .ok_or("this is not a program of cam-recorder")?;
     let content = fs::read(path)?;
     for text in texts_of(&content) {
-        let library = || find_any(&text.to_ascii_lowercase(), &VENDOR_LIBRARIES);
+        let library = || vendor_library(&text);
         if let Some(vendor) = find_any(&text, &VENDOR_FUNCTIONS).or_else(library) {
             return Err(
                 format!("it uses the camera SDK ({vendor}), which must not be passed on").into(),
@@ -256,6 +258,21 @@ fn comparable(content: &[u8], is_windows: bool) -> Vec<u8> {
     comparable
 }
 
+/// The installer contains one list of paths to check on the target. An
+/// actual import is a separate name. Never exempt a whole program or line.
+fn vendor_library(text: &[u8]) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let name = find_any(&lower, &VENDOR_LIBRARIES)?;
+    let Some(start) = text
+        .windows(SDK_FILES.len())
+        .position(|s| s == SDK_FILES.as_bytes())
+    else {
+        return Some(name);
+    };
+    find_any(&lower[..start], &VENDOR_LIBRARIES)
+        .or_else(|| find_any(&lower[start + SDK_FILES.len()..], &VENDOR_LIBRARIES))
+}
+
 fn find_any<'n>(content: &[u8], names: &[&'n str]) -> Option<&'n str> {
     // Few bytes begin a name, and only there the names are compared.
     let begins = |byte: u8| names.iter().any(|name| name.as_bytes()[0] == byte);
@@ -300,6 +317,18 @@ fn write_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_installer_file_list_is_exempt() {
+        assert_eq!(vendor_library(SDK_FILES.as_bytes()), None);
+        for text in [
+            format!("libfglib5.so\0{SDK_FILES}"),
+            format!("{SDK_FILES}libsiso_genicam.so\0"),
+            SDK_FILES.replace("include/basler_fg.h", "other"),
+        ] {
+            assert!(vendor_library(text.as_bytes()).is_some());
+        }
+    }
 
     /// Whether the path of the directory is found in a program with this text.
     fn is_found(text: &str, directory: &str, canonical: Option<&str>, is_windows: bool) -> bool {

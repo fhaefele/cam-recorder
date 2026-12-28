@@ -2,6 +2,10 @@ use std::fmt;
 
 use cam_recorder_images::WRITABLE_MEMORY_EXIT_CODE;
 
+/// Before [`Role::Discover`], ask only for the identities found during the port scan.
+/// The process still reports the full release status.
+pub const IDENTITIES_ARGUMENT: &str = "--identities";
+
 /// What the recorder starts the camera program for, its last argument.
 ///
 /// Standard input is always the socket to the recorder.

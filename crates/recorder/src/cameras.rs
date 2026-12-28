@@ -28,6 +28,12 @@ pub trait Cameras {
     /// grabber back. The caller notices them afterwards.
     fn inventory(&mut self, camera_output: &mut String, verbose: bool) -> Searched<Inventory>;
 
+    /// Returns only what identifies the board and its cameras. The same rules
+    /// about outputs and interruptions apply as for [`Self::inventory`].
+    fn identities(&mut self, camera_output: &mut String) -> Searched<Inventory> {
+        self.inventory(camera_output, false)
+    }
+
     /// Compares the connected hardware with the session, after a search like that
     /// of [`Self::inventory`]. A difference is a part of the findings, not an error.
     fn compare(

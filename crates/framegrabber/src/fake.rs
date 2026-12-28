@@ -359,6 +359,13 @@ impl Installation for Fake {
         Ok(self.clone())
     }
 
+    fn scan(&self) -> std::result::Result<(Self, Vec<Camera>), OpenFailure> {
+        let board = self.open(None, &[])?;
+        // No camera settings or generators are accessible through the returned board.
+        let cameras = std::mem::take(&mut self.state().cameras);
+        Ok((board, cameras))
+    }
+
     fn front_gpio_bank(
         &self,
         board_index: u64,
@@ -408,7 +415,7 @@ impl FrameGrabber for Fake {
             serial: "00ab12".to_owned(),
             model: "imaWorx CXP-12 Quad".to_owned(),
             applet: "Acq_QuadCXP12Area".to_owned(),
-            sdk_version: "5.11.5".to_owned(),
+            sdk_version: "5.11.10".to_owned(),
         }
     }
 

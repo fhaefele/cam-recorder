@@ -103,13 +103,27 @@ impl ConnectedCameras {
 
     /// Opens the board for camera processes. The error is for the operator.
     pub(crate) fn supervisor(&self) -> Result<Supervisor, String> {
-        let (program, board) = self.program()?;
+        self.supervisor_for(false)
+    }
+
+    fn supervisor_for(&self, identities: bool) -> Result<Supervisor, String> {
+        let (mut program, board) = self.program()?;
+        if identities {
+            // Only the discovery role acts on this argument. Any subsequent cleanup
+            // still runs in full under the same supervisor and device keeper.
+            program.arguments.push(protocol::IDENTITIES_ARGUMENT.into());
+        }
         Supervisor::guarded(program, Path::new(&board), Limits::default())
             .map_err(|error| error_text(&error))
     }
 
-    fn search(&self, camera_output: &mut String, verbose: bool) -> Searched<protocol::Inventory> {
-        let mut supervisor = match self.supervisor() {
+    fn search(
+        &self,
+        camera_output: &mut String,
+        verbose: bool,
+        identities: bool,
+    ) -> Searched<protocol::Inventory> {
+        let mut supervisor = match self.supervisor_for(identities) {
             Ok(supervisor) => supervisor,
             Err(reason) => {
                 return Searched {
@@ -318,7 +332,7 @@ pub(crate) fn problem(end: &CleanUpEnd) -> Option<String> {
 
 impl Cameras for ConnectedCameras {
     fn inventory(&mut self, camera_output: &mut String, verbose: bool) -> Searched<Inventory> {
-        self.search(camera_output, verbose).map(|inventory| {
+        self.search(camera_output, verbose, false).map(|inventory| {
             for camera in &inventory.cameras {
                 if let Err(error) = &camera.state {
                     camera_output.push_str(&format!("\n{}: {error}", camera.serial));
@@ -328,13 +342,17 @@ impl Cameras for ConnectedCameras {
         })
     }
 
+    fn identities(&mut self, camera_output: &mut String) -> Searched<Inventory> {
+        self.search(camera_output, false, true).map(Inventory::from)
+    }
+
     fn compare(
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
         verbose: bool,
     ) -> Searched<HardwareFindings> {
-        self.search(camera_output, verbose)
+        self.search(camera_output, verbose, false)
             .map(|found| compare(session.session.settings(), &found))
     }
 

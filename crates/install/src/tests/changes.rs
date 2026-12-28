@@ -88,7 +88,7 @@ fn a_version_records_its_camera_program() {
     let scene = Scene::new();
     let installation = scene.installation();
     let with = |version| Options {
-        cameras: Cameras::Ready(scene.camera_program(version, "5.11.5")),
+        cameras: Cameras::Ready(scene.camera_program(version, "5.11.10")),
         ..Options::default()
     };
     installation
@@ -110,7 +110,7 @@ fn a_version_records_its_camera_program() {
     let version = version.unwrap().unwrap();
     assert_eq!(version.manifest().commit, commit(NEW));
     let (path, built) = version.camera_program().unwrap().unwrap();
-    assert_eq!(built.sdk, "5.11.5");
+    assert_eq!(built.sdk, "5.11.10");
     write_program(&path, "#!/bin/sh\n");
     let error = version.camera_program().unwrap_err();
     assert!(error.to_string().contains("not the one"), "{error}");
@@ -163,7 +163,7 @@ fn a_damaged_version_does_not_hide_what_an_update_would_lose() {
     let scene = Scene::new();
     let installation = scene.installation();
     let options = Options {
-        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11")),
+        cameras: Cameras::Ready(scene.camera_program(OLD, "5.11.10")),
         ..Options::default()
     };
     installation.install(&scene.release(OLD), &options).unwrap();

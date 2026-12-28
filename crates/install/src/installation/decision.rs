@@ -10,7 +10,7 @@ use semver::Version as Semver;
 
 use super::{Cameras, Installation, Options, PATIENCE, SHORT_PATIENCE, Update, number};
 use crate::{
-    BlockState, Channel, Error, ShellSetup,
+    BlockState, Channel, Error, Sdk, ShellSetup, camera,
     github::{Build, GitHub, Order},
     manifest::{CAMERA_PROGRAM, FileRecord, Manifest},
     ownership::is_file_with,
@@ -239,6 +239,12 @@ impl Installation {
         settings: &Settings,
     ) -> Option<String> {
         let installed = manifest.files.get(CAMERA_PROGRAM);
+        if settings.cameras
+            && let Some(built) = &manifest.camera_program
+            && let Some(problem) = camera::incompatible(&built.sdk)
+        {
+            return Some(problem);
+        }
         // Otherwise the program that is there does.
         let is_sdk_wanted =
             options.cameras == Cameras::Build || self.computer.sdk.is_some() && settings.cameras;
@@ -255,9 +261,20 @@ impl Installation {
                 .cameras
                 .then(|| "it has no camera program".to_owned()),
             (_, Some(built)) if is_sdk_wanted => {
-                let version = self.sdk()?.version;
+                let Some(sdk) = self.sdk() else {
+                    return Some(Sdk::missing(&self.computer));
+                };
+                // Two custom SDK directories can both report "unknown". Only
+                // an explicit build request should force an otherwise intact
+                // program to be rebuilt when their identity cannot be checked.
+                if options.cameras == Cameras::Build
+                    && sdk.version.is_none()
+                    && built.sdk == "unknown"
+                {
+                    return Some("the selected SDK has no version to compare with the installed camera program".to_owned());
+                }
                 // As the camera program calls it.
-                let wanted = version.as_deref().unwrap_or("unknown");
+                let wanted = sdk.version.as_deref().unwrap_or("unknown");
                 (wanted != built.sdk).then(|| {
                     format!(
                         "its camera program was built with SDK {} and not with {wanted}",

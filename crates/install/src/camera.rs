@@ -14,13 +14,14 @@ use std::{
 };
 
 use flate2::read::GzDecoder;
+use rustix::fs::{Access, access};
 use tar::{Archive, EntryType};
 
 use crate::{
     Error,
     computer::Computer,
     github::GitHub,
-    manifest::{CAMERA_PROGRAM, Manifest},
+    manifest::{CAMERA_PROGRAM, Manifest, SDK_FILES},
     process,
 };
 
@@ -35,47 +36,107 @@ pub struct Sdk {
 }
 
 impl Sdk {
-    /// The one that `BASLER_FG_SDK_DIR` names, or the newest installed one.
+    /// Honor an explicit directory even when it is unusable. Otherwise take
+    /// the newest complete SDK with a supported version in its directory name.
     pub(crate) fn find(computer: &Computer) -> Option<Self> {
         if let Some(directory) = &computer.sdk {
-            return Self::in_directory(directory);
+            let sdk = Self::in_directory(directory)?;
+            if let Some(version) = &sdk.version {
+                supported_version(version)?;
+            }
+            return Some(sdk);
         }
         fs::read_dir(&computer.sdk_parent)
             .ok()?
-            .filter_map(|entry| Self::in_directory(&entry.ok()?.path()))
-            .filter(|sdk| sdk.version.is_some())
-            .max_by_key(|sdk| numbers(sdk.version.as_deref().unwrap_or_default()))
+            .filter_map(|entry| {
+                let sdk = Self::in_directory(&entry.ok()?.path())?;
+                Some((supported_version(sdk.version.as_deref()?)?, sdk))
+            })
+            .max_by_key(|(version, _)| *version)
+            .map(|(_, sdk)| sdk)
     }
 
     fn in_directory(directory: &Path) -> Option<Self> {
-        let is_complete =
-            directory.join("include/basler_fg.h").is_file() && directory.join("lib64").is_dir();
-        let version = |path: &Path| {
-            let name = path.file_name()?.to_str()?;
-            let version = name.strip_prefix(SDK_NAME)?;
-            (!version.is_empty()).then(|| version.to_owned())
+        if !directory.is_absolute() {
+            return None;
+        }
+        let real = directory.canonicalize().ok()?;
+        // A helper built without the bank reader cannot verify front outputs.
+        let reader = real.join("bin/impl/gpioTool");
+        if !SDK_FILES
+            .split_ascii_whitespace()
+            .all(|file| real.join(file).is_file())
+            || access(&reader, Access::EXEC_OK).is_err()
+        {
+            return None;
+        }
+        // Prefer the version behind a symlink, including when it is too old.
+        // Preserve the name of a versioned link to an unversioned directory
+        // because the camera program also records it at build time.
+        fn suffix(path: &Path) -> Option<&[u8]> {
+            path.file_name()?
+                .as_encoded_bytes()
+                .strip_prefix(SDK_NAME.as_bytes())
+                .filter(|suffix| !suffix.is_empty())
+        }
+        let directory = if suffix(&real).is_none() && suffix(directory).is_some() {
+            directory.to_owned()
+        } else {
+            real
         };
-        // A link can lead to another SDK later, and the program must stay with the one
-        // that it was built with. The camera program finds out its version in the same
-        // way, from the name of the directory that it is built with.
-        let directory = directory
-            .canonicalize()
-            .ok()
-            .filter(|real| version(real).is_some())
-            .unwrap_or_else(|| directory.to_owned());
-        is_complete.then(|| Self {
-            version: version(&directory),
-            directory,
-        })
+        let version = suffix(&directory).map(|name| String::from_utf8_lossy(name).into_owned());
+        Some(Self { version, directory })
+    }
+
+    pub(crate) fn missing(computer: &Computer) -> String {
+        match &computer.sdk {
+            Some(path) => format!(
+                "BASLER_FG_SDK_DIR must name the absolute path to a complete Framegrabber SDK 5.11.10 or later. Check {}",
+                path.display()
+            ),
+            None => format!(
+                "no complete Framegrabber SDK 5.11.10 or later found in {}. Install it or set BASLER_FG_SDK_DIR to its absolute path",
+                computer.sdk_parent.display()
+            ),
+        }
     }
 }
 
-/// So that 5.11 comes after 5.9.
-fn numbers(version: &str) -> Vec<u64> {
-    version
-        .split('.')
-        .map(|part| part.parse().unwrap_or(0))
-        .collect()
+/// The optional fourth number is the vendor build. An omitted build sorts as zero.
+/// The hexadecimal revision after a build does not affect the order.
+fn supported_version(version: &str) -> Option<[u32; 4]> {
+    let mut parts = version.split('.');
+    let component = |part: &str| {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    let major = component(parts.next()?)?;
+    let minor = component(parts.next()?)?;
+    let patch = component(parts.next()?)?;
+    let build = parts.next().unwrap_or("0");
+    let build = match build.split_once('-') {
+        Some((_, revision))
+            if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return None;
+        }
+        Some((number, _)) => number,
+        None => build,
+    };
+    let numbers = [major, minor, patch, component(build)?];
+    (parts.next().is_none() && numbers >= [5, 11, 10, 0]).then_some(numbers)
+}
+
+/// Custom directories have no build-time version. The camera helper checks
+/// the loaded library at runtime. Historical versions remain readable.
+pub(crate) fn incompatible(version: &str) -> Option<String> {
+    (version != "unknown" && supported_version(version).is_none()).then(|| {
+        format!(
+            "the camera program reports SDK {version} and needs Framegrabber SDK 5.11.10 or later"
+        )
+    })
 }
 
 /// Builds the camera program for the recorder of this manifest and returns its
@@ -86,13 +147,7 @@ pub(crate) fn build(
     manifest: &Manifest,
     work: &Path,
 ) -> Result<PathBuf, Error> {
-    let sdk = Sdk::find(computer).ok_or_else(|| {
-        failed(format!(
-            "the Framegrabber SDK is in neither {} nor the directory that BASLER_FG_SDK_DIR \
-             names. Install it from the website of the vendor",
-            computer.sdk_parent.display()
-        ))
-    })?;
+    let sdk = Sdk::find(computer).ok_or_else(|| failed(Sdk::missing(computer)))?;
     if !computer.has_program("cargo") {
         return Err(failed(
             "Rust is needed to build it. Install it from https://rustup.rs",

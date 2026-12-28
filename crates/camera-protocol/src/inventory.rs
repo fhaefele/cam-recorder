@@ -71,7 +71,8 @@ pub struct FoundCamera {
     /// The errors that a camera has counted on its link are not here. Their number alone
     /// says nothing, see [`LinkErrorRise`](crate::LinkErrorRise).
     pub link: Result<String, CameraError>,
-    /// An error only if the camera does not answer.
+    /// An error if the camera does not answer or the recorder requested
+    /// identities alone, in which case neither this nor `link` is read.
     pub state: Result<CameraState, CameraError>,
 }
 
