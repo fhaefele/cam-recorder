@@ -2,7 +2,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use cam_recorder_events::{DeviceNanos, FrameTiming, HostNanos};
 
-use crate::{FrameRate, pairing::saturate};
+use crate::{FrameRate, pairing::saturate, tolerances::at_least};
 
 const WINDOW: usize = 64;
 const DRIFT_BLOCK: usize = 8;
@@ -137,6 +137,41 @@ impl CameraCadence {
         self.transfers.first_ns.get_or_insert(transferred_ns);
         self.transfers.last = Some((number, transferred_ns));
         push(&mut self.transfers.recent_ns, transferred_ns);
+    }
+
+    /// A lower bound on recent growth in the delay between transfer and receipt.
+    /// This is advice for the operator. A delay alone proves no image loss.
+    ///
+    /// The two clocks have different origins. Compare elapsed times, allowing
+    /// for the host clock to run fast. Require growth of at least a quarter
+    /// period in each of three blocks, so a single pause cannot trigger this.
+    pub fn receipt_lag_growth(&self) -> Option<Duration> {
+        const BLOCKS: usize = 3;
+        const INTERVALS: usize = 8;
+        let board = &self.transfers;
+        if board.last?.0 != self.last_number? {
+            return None;
+        }
+        let mut growth = 0;
+        for block in 0..BLOCKS {
+            let elapsed = |times: &VecDeque<u64>| {
+                let end = times.len().checked_sub(1 + block * INTERVALS)?;
+                let start = end.checked_sub(INTERVALS)?;
+                (times[start] != 0).then(|| i128::from(times[end] - times[start]))
+            };
+            let extra = at_least(elapsed(&self.received_ns)?) - elapsed(&board.recent_ns)?;
+            if 4 * extra < i128::from(self.rate.period_ns()) {
+                return None;
+            }
+            growth += extra;
+        }
+        // Both histories restart when their clock goes backwards. A missing
+        // frame or timestamp would put different frames at the block ends.
+        let mut intervals = board.recent_intervals.iter().rev().take(BLOCKS * INTERVALS);
+        if intervals.any(|&(_, frames)| frames != 1) {
+            return None;
+        }
+        Some(Duration::from_nanos(u64::try_from(growth).ok()?))
     }
 
     pub fn statistics(&self) -> CadenceStatistics {
@@ -417,6 +452,35 @@ mod tests {
         assert_eq!(statistics.stall_count, 1);
         assert_eq!(statistics.longest_interval_ns, PERIOD_NS);
         assert_eq!(statistics.drift_ns, 0);
+    }
+
+    #[test]
+    fn receipt_lag_needs_consecutive_images_with_both_clocks() {
+        for interruption in ["missing", "gap", "board reset", "host reset", "restart"] {
+            let mut cadence = cadence();
+            for frame in 1..=42 {
+                let mut number = frame;
+                let mut transfer = Some(frame * PERIOD_NS);
+                let mut received = 9_000_000_000 + frame * 7_000_000;
+                if frame == 15 {
+                    match interruption {
+                        "missing" => transfer = None,
+                        "board reset" => transfer = Some(1),
+                        "host reset" => received = 1,
+                        "restart" => cadence.restart(),
+                        _ => {}
+                    }
+                }
+                if interruption == "gap" && frame >= 15 {
+                    number += 1;
+                }
+                observe(&mut cadence, number, transfer, received);
+                if frame < 39 {
+                    assert_eq!(cadence.receipt_lag_growth(), None, "{interruption} {frame}");
+                }
+            }
+            assert!(cadence.receipt_lag_growth().is_some(), "{interruption}");
+        }
     }
 
     #[test]
