@@ -660,8 +660,8 @@ fn the_reason_of_a_fault_names_the_cameras() {
     );
     assert_eq!(
         reason(vec![skipping(), skipping()]),
-        "imaWorx deliveries contain an unexplained Frame Trigger interval: \
-         frames of left, right came too late for their group"
+        "imaWorx deliveries contain an unexplained Frame Trigger interval. \
+         Late transfers for left, right do not show which cameras, if any, skipped a pulse"
     );
     // Both are late from the start on, and the right one is the first on time.
     let late = |groups| steady().delayed(0, vec![4_700_000; groups]);
@@ -2745,6 +2745,64 @@ fn no_camera_is_blamed_if_a_common_skip_gives_the_same_times() {
             assert_eq!(fault.groups.last().unwrap().group as usize, last);
         }
     }
+}
+
+/// Both cameras catch up over sixteen frames, then skip the pulse that would
+/// have established the expected time. Only the right camera looks late.
+#[test]
+fn a_common_skip_after_a_delayed_start_does_not_identify_one_camera() {
+    let delays = (0..16).rev().map(|n| 3_250_000 + n * 300_000);
+    let left = Camera::steady(24).delayed(0, delays).skipping(&[16]);
+    let right = left.clone().delayed(17, [1_500_000; 7]);
+    let rig = Rig::at(200.0, vec![left, right]);
+    let (run, _, fault) = play(&rig);
+    let fault = fault.unwrap();
+    assert!((0..=17).all(|group| !rig.is_torn(group)));
+    assert_eq!(fault.first_group(), 16);
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(judge(START..18, &run), SegmentProof::Refuted);
+}
+
+/// The left camera skipped the first pulse. The right camera answers every
+/// pulse, but starts a period late and falls another period behind.
+#[test]
+fn a_long_delay_does_not_blame_the_camera_that_skipped_nothing() {
+    let left = Camera::steady(30).skipping(&[0]);
+    let right = Camera::steady(30)
+        .delayed(0, [5 * MS; 20])
+        .delayed(20, [10 * MS; 10]);
+    let rig = Rig::at(200.0, vec![left, right]);
+    let (run, _, fault) = play(&rig);
+    let fault = fault.unwrap();
+    assert_eq!((rig.pulse(0, 20), rig.pulse(1, 20)), (21, 20));
+    assert_eq!(fault.first_group(), 20);
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(fault.kind(), "frame-trigger-correspondence");
+    assert!(
+        fault
+            .reason(&["left", "right"])
+            .contains("Late transfers for right do not show")
+    );
+    assert_eq!(fault.groups[0].frames[1].interval_ns, Some(10 * MS));
+    assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
+}
+
+/// The same relative timestamps are possible when the right camera skipped
+/// pulse 20. A comparison with the counter distinguishes the two runs.
+#[test]
+fn naming_a_camera_needs_evidence_for_the_other_frames() {
+    let cameras = vec![Camera::steady(30), Camera::steady(30).skipping(&[20])];
+    let rig = Rig::at(200.0, cameras);
+    let known = fault(&rig);
+    assert_eq!(known.cause, different(&[1]));
+    let (mut run, _, uncertain) = play(&without_readings(rig));
+    let uncertain = uncertain.unwrap();
+    assert_eq!(uncertain.first_group(), known.first_group());
+    assert_eq!(uncertain.cause, PairingFaultCause::UnexplainedInterval);
+    // A delayed reading cannot change a fault that has already been reported.
+    run.read(&Reading::at(114 * MS), 23);
+    assert_eq!(run.fault(), Some(&uncertain));
+    assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
 }
 
 /// Camera 1 may have skipped the same pulse if its last frame has no timestamp, even if it was

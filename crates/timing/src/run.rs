@@ -440,7 +440,7 @@ impl PulseRun {
         self.running.observe(number, deliveries, received);
         if let Err(fault) = &mut status {
             if is_first_fault {
-                self.pairing.trust_only(self.running.frames());
+                self.pairing.trust_only(&self.running);
                 self.running.stop_proving();
             }
             if let Some(trusted) = self.pairing.fault() {
