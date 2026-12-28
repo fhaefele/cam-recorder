@@ -74,25 +74,79 @@ impl fmt::Display for GpioBank {
     }
 }
 
+/// The explicit pylon option is a separate, read-only child. Never change
+/// the recorder's SDK, start a second camera producer or switch readers on failure.
+const READER: &str = "CAM_RECORDER_GPIO_READER";
+const PYLON: &str = "/opt/pylon/lib/pylonCXP";
+
+enum Reader {
+    Sdk(PathBuf),
+    Pylon(PathBuf),
+}
+
+impl Reader {
+    fn select(choice: Option<&OsStr>, pylon: &Path) -> Result<Self, CameraError> {
+        match choice {
+            None => {
+                let configured = env::var_os("BASLER_FG_SDK_DIR");
+                let path = env::var_os("PATH").unwrap_or_default();
+                find(configured.as_deref(), Path::new("/opt/Basler"), &path).map(Self::Sdk)
+            }
+            Some(name) if name == "pylon" => {
+                if !is_elf(&pylon.join(TOOL)) || !pylon.join("lib").is_dir() {
+                    return Err(CameraError::failed(
+                        "the pylon GPIO reader or its libraries are missing",
+                    ));
+                }
+                Ok(Self::Pylon(pylon.to_owned()))
+            }
+            Some(_) => Err(CameraError::failed(format_args!(
+                "unset {READER} for the SDK reader or set it to pylon"
+            ))),
+        }
+    }
+
+    fn command(&self, board: u64) -> Command {
+        let mut command = match self {
+            Self::Sdk(path) => {
+                let mut command = tool(path);
+                if let Some(libraries) = library_path(path) {
+                    command.env("LD_LIBRARY_PATH", libraries);
+                }
+                command
+            }
+            Self::Pylon(root) => {
+                // Use the vendor launcher's bundled libraries. Keep the executable
+                // as the direct child so signals and exit status reach us.
+                let mut command = tool(root.join(TOOL));
+                command
+                    .env("BASLER_FG_SDK_DIR", root)
+                    .env("PATH", root.join("bin"))
+                    .env(
+                        "LD_LIBRARY_PATH",
+                        format!("{0}/.deps:{0}/lib", root.display()),
+                    )
+                    .env("BASLER_CALLED_FROM_STARTUP_SCRIPT", "1")
+                    .env_remove("BASLER_FGSDK_USE_EXTERNAL_LIBS");
+                command
+            }
+        };
+        command.args(["-b", &board.to_string(), "-g"]);
+        command
+    }
+}
+
 /// Reads the settings within the time `longest` and changes nothing.
 pub fn read(board_index: u64, longest: Duration) -> Result<GpioBank, CameraError> {
-    let configured = env::var_os("BASLER_FG_SDK_DIR");
-    let path = env::var_os("PATH").unwrap_or_default();
-    let path = find(configured.as_deref(), Path::new("/opt/Basler"), &path)?;
-    let command = || {
-        let mut command = tool(&path);
-        command.args(["-b", &board_index.to_string(), "-g"]);
-        if let Some(libraries) = library_path(&path) {
-            command.env("LD_LIBRARY_PATH", libraries);
-        }
-        command
-    };
+    let reader = Reader::select(env::var_os(READER).as_deref(), Path::new(PYLON))?;
+    let command = || reader.command(board_index);
     let limits = Limits {
         all: longest,
         ..LIMITS
     };
     read_for_board(board_index, command, limits).map_err(|error| {
-        let path = path.display();
+        let command = command();
+        let path = Path::new(command.get_program()).display();
         CameraError::failed(format_args!(
             "cannot read the front GPIO settings with {path}: {error}"
         ))
@@ -909,6 +963,31 @@ mod tests {
         kill_process_group(Pid::from_child(&camera), Signal::KILL).unwrap();
         assert_eq!(camera.wait().unwrap().signal(), Some(Signal::KILL.as_raw()));
         assert_ended(pid.expect("the tool did not start"));
+    }
+
+    #[test]
+    fn pylon_is_an_explicit_read_only_child_with_its_own_libraries() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let choice = Some(OsStr::new("pylon"));
+        assert!(Reader::select(Some(OsStr::new("typo")), root).is_err());
+        assert!(Reader::select(choice, root).is_err());
+        fs::create_dir_all(root.join("bin/impl")).unwrap();
+        symlink("/bin/sh", root.join(TOOL)).unwrap();
+        assert!(Reader::select(choice, root).is_err());
+        fs::create_dir(root.join("lib")).unwrap();
+        let command = Reader::select(choice, root).unwrap().command(7);
+        assert_eq!(command.get_program(), root.join(TOOL));
+        assert!(command.get_args().eq(["-b", "7", "-g"]));
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        let setting = |key: &str| vars[OsStr::new(key)].unwrap();
+        assert_eq!(setting("BASLER_FG_SDK_DIR"), root);
+        assert_eq!(setting("PATH"), root.join("bin"));
+        assert_eq!(setting("BASLER_CALLED_FROM_STARTUP_SCRIPT"), "1");
+        assert_eq!(vars[OsStr::new("BASLER_FGSDK_USE_EXTERNAL_LIBS")], None);
+        assert!(!vars.contains_key(OsStr::new("LD_PRELOAD")));
+        let paths: Vec<_> = env::split_paths(setting("LD_LIBRARY_PATH")).collect();
+        assert_eq!(paths, [root.join(".deps"), root.join("lib")]);
     }
 
     #[test]
