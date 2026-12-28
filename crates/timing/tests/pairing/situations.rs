@@ -1908,9 +1908,15 @@ fn a_rising_count_must_still_explain_the_next_uncounted_group() {
     (camera.exposure_us, camera.readout_us) = (50.0, 50.0);
     let rig = without_readings(Rig::at(500.0, vec![camera]));
     let mut run = rig.begin();
+    // The delay already makes the pairing uncertain. Later counter readings
+    // must still reveal any contradiction with those frames.
     for group in rig.groups() {
-        run.observe(&group).unwrap();
+        let _ = run.observe(&group);
     }
+    assert_eq!(
+        run.fault().unwrap().cause,
+        PairingFaultCause::UnexplainedInterval
+    );
     let first = Reading {
         began: 1_000_000,
         ..Reading::at(6_110_000)
