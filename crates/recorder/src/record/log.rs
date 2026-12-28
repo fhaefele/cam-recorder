@@ -17,6 +17,7 @@ use cam_recorder_requests::Step;
 use cam_recorder_session::EventSink;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fs::{File, Metadata},
     io,
     num::NonZeroU64,
@@ -274,29 +275,35 @@ impl<'a> Log<'a> {
         self.camera_fault = Some(MonotonicNanos::now());
     }
 
-    fn camera_output(&mut self, output: &Output, failed: bool, fault: Option<MonotonicNanos>) {
+    fn camera_output(
+        &mut self,
+        output: &Output,
+        failed: bool,
+        fault: Option<MonotonicNanos>,
+        failed_exit: bool,
+    ) {
         let text = if self.status.is_verbose() {
-            &output.text
+            Cow::Borrowed(output.text.as_str())
         } else {
-            output.recent(fault)
+            output.recent(fault, failed_exit)
         };
-        self.status.camera_output(text, failed);
+        self.status
+            .camera_output(&text, failed || fault.is_some() || failed_exit);
     }
 
     /// Cleanup runs in a different process with its own output.
     pub fn cleanup_output(&mut self, output: &Output, failed: bool) {
-        self.camera_output(output, failed, None);
+        self.camera_output(output, false, None, failed);
     }
 
     pub fn end(&mut self, end: &End, failed: bool) {
         let fault = self.camera_fault.take();
         let close = end.release.as_ref().and_then(close_failure);
-        let failed = failed
-            || end.failure.is_some()
+        let failed_exit = end.failure.is_some()
             || end.exit != Exit::Reason(ExitReason::Finished)
             || close.is_some();
-        self.routine &= !failed;
-        self.camera_output(&end.output, failed || fault.is_some(), fault);
+        self.routine &= !(failed || failed_exit);
+        self.camera_output(&end.output, failed, fault, failed_exit);
         if let Some(failure) = close {
             self.emit(failure);
         }

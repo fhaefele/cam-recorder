@@ -1,6 +1,8 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     io::{self, PipeReader, Read},
+    ops::Range,
     os::fd::OwnedFd,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
@@ -34,10 +36,32 @@ impl Output {
     /// The two seconds before the fault, allowing another quarter second
     /// to drain the pipe. Without an earlier fault, use the time of this
     /// snapshot, before a separate cleanup can delay the report.
-    pub fn recent(&self, fault: Option<MonotonicNanos>) -> &str {
+    ///
+    /// If release or process exit also failed, include its window once.
+    /// Return one text so the same terminal line limits apply to both.
+    pub fn recent(&self, fault: Option<MonotonicNanos>, failed_exit: bool) -> Cow<'_, str> {
         let Some(at) = fault.or(self.taken) else {
-            return &self.text;
+            return Cow::Borrowed(&self.text);
         };
+        let text = |span: Range<usize>| self.text.get(span).unwrap_or_default();
+        let Some(end) = self.taken.filter(|time| failed_exit && *time != at) else {
+            return Cow::Borrowed(text(self.window(at)));
+        };
+        let first = self.window(at.min(end));
+        let last = self.window(at.max(end));
+        if first.end >= last.start {
+            return Cow::Borrowed(text(first.start..last.end));
+        }
+        let (early, late) = (text(first), text(last));
+        if early.is_empty() || late.is_empty() {
+            return Cow::Borrowed(if early.is_empty() { late } else { early });
+        }
+        // At least one byte was skipped. Never splice two lines together.
+        let separator = if early.ends_with('\n') { "" } else { "\n" };
+        Cow::Owned(format!("{early}{separator}{late}"))
+    }
+
+    fn window(&self, at: MonotonicNanos) -> Range<usize> {
         let old = self
             .batches
             .partition_point(|&(time, _)| at.since(time) > Duration::from_secs(2));
@@ -45,9 +69,7 @@ impl Output {
             .batches
             .partition_point(|&(time, _)| time.since(at) <= Duration::from_millis(250));
         let offset = |end: usize| end.checked_sub(1).map_or(0, |i| self.batches[i].1);
-        self.text
-            .get(offset(old)..offset(through))
-            .unwrap_or_default()
+        offset(old)..offset(through)
     }
 }
 
@@ -218,9 +240,20 @@ mod tests {
         kept.append(b"cleanup\n", second(19));
         let output = kept.output(second(20));
 
-        assert_eq!(output.recent(Some(second(10))), "warning\nerror\n");
-        assert_eq!(output.recent(None), "cleanup\n");
+        assert_eq!(output.recent(Some(second(10)), false), "warning\nerror\n");
+        assert_eq!(output.recent(None, false), "cleanup\n");
         assert_eq!(output.text, "startup\nwarning\nerror\ncleanup\n");
+    }
+
+    #[test]
+    fn recent_camera_output_separates_distinct_failures_and_merges_overlaps() {
+        let mut kept = Kept::default();
+        kept.append(b"capture", second(1));
+        kept.append(b"\nother\n", second(4));
+        kept.append(b"release\n", second(8));
+        let output = kept.output(second(9));
+        assert_eq!(output.recent(Some(second(1)), true), "capture\nrelease\n");
+        assert_eq!(output.recent(Some(second(8)), true), "release\n");
     }
 
     #[test]
@@ -231,7 +264,7 @@ mod tests {
         let output = kept.output(second(5));
 
         assert_eq!(output.text, "\u{fffd}\u{fffd}é\n\u{fffd}error\n");
-        assert_eq!(output.recent(None), "\n\u{fffd}error\n");
+        assert_eq!(output.recent(None, false), "\n\u{fffd}error\n");
     }
 
     #[test]
@@ -246,6 +279,6 @@ mod tests {
 
         assert_eq!(output.dropped_bytes, 6);
         assert_eq!(output.text.len(), KEPT_BYTES);
-        assert_eq!(output.recent(None), "error\n");
+        assert_eq!(output.recent(None, false), "error\n");
     }
 }
