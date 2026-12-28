@@ -609,7 +609,8 @@ fn a_start_before_the_answer_to_a_stop_is_refused() {
 fn no_image_waits_for_a_reading_of_the_pulses() {
     let slow = Duration::from_millis(400);
     let mut recorder = Recorder::start(Script {
-        faults: vec![PlannedFault::new(Step::ReadPulseCount, Fault::Slow(slow))],
+        // Delay the periodic readings during capture, after the startup checks.
+        incidents: vec![Incident::SlowPulseCount { by: slow }],
         ..Script::default()
     });
     let pool = recorder.capture(&request(2), 6, START);
@@ -638,6 +639,29 @@ fn link_errors(
         FromCameras::LinkErrors(_, errors) => errors,
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[test]
+fn local_pulses_can_start_before_a_delayed_foreign_clock() {
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: vec![
+            Incident::DelayedForeignPulses {
+                by: Duration::from_secs(5),
+            },
+            // This must not affect the quiet readings before or after capture.
+            Incident::NoPulseCount,
+        ],
+        ..Script::default()
+    });
+    let pool = recorder.default_capture(&request(1));
+    recorder.group(&pool);
+    assert!(pulse_readings(&mut recorder, &pool, 1)[0].count.is_err());
+    let (_, end) = stop(&mut recorder, &pool);
+    assert!(end.boundaries.settled());
+    assert!(pulses(&end) > 0);
+    assert!(link_errors(&mut recorder)[&Camera1].is_ok());
+    close(recorder);
 }
 
 /// The baseline consumes the first call. The second call leaves a trace
@@ -809,7 +833,8 @@ fn a_stop_without_a_pulse_count_cannot_rule_out_an_image_in_transit() {
     let mut recorder = Recorder::start(Script {
         pace: Pace::RealTime,
         faults: vec![
-            PlannedFault::new(Step::ReadPulseCount, failure).after(5),
+            // Leave room for startup to repeat stale queue surveys.
+            PlannedFault::new(Step::ReadPulseCount, failure).after(15),
             fail_second_reading(Camera1),
         ],
         ..bench.script()
@@ -817,7 +842,7 @@ fn a_stop_without_a_pulse_count_cannot_rule_out_an_image_in_transit() {
     let pool = recorder.default_capture(&request(1));
     // The baseline succeeds. Wait for the fault to persist into every
     // reading at Stop, independently of how many the baseline needed.
-    let readings = pulse_readings(&mut recorder, &pool, 5);
+    let readings = pulse_readings(&mut recorder, &pool, 16);
     assert!(readings.last().unwrap().count.is_err());
     recorder.send(ToCameras::Stop(SHORT_STOP));
     let end = stopped(&mut recorder, &pool);

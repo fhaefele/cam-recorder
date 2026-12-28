@@ -976,10 +976,10 @@ impl<'a> CameraProcess<'a> {
             if let Some(pool) = &pool {
                 pool.reclaim_granted();
             }
-            if outputs == Outputs::Unknown {
-                self.supervisor.begin_clean_up(Some(self.launch.clone()));
-            } else {
-                self.supervisor.retired(given_back);
+            match outputs {
+                Outputs::Unknown => self.supervisor.begin_clean_up(Some(self.launch.clone())),
+                Outputs::Safe => self.supervisor.retired(given_back),
+                Outputs::Untouched => self.supervisor.untouched(),
             }
         }
         End {

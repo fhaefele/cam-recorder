@@ -1,7 +1,7 @@
 //! Every way in which the process ends without being asked by its recorder.
 
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Stdio},
     thread,
@@ -21,6 +21,7 @@ use cam_recorder_camera_simulation::{
 use cam_recorder_model::CameraName::Camera2;
 use rustix::{
     io::ioctl_fionread,
+    pipe::fcntl_getpipe_size,
     process::{Pid, Resource, Rlimit, Signal, prlimit},
 };
 
@@ -569,6 +570,33 @@ fn a_process_that_was_not_started_by_its_recorder_ends() {
     other.kill().unwrap();
     other.wait().unwrap();
     assert_eq!(reason, Some(ExitReason::RecorderGone));
+}
+
+#[test]
+fn another_version_is_refused_even_when_stderr_is_full() {
+    let bench = Bench::new();
+    for role in Role::ALL {
+        // Keep the read end open without draining it until the process exits.
+        let (_reader, mut errors) = io::pipe().unwrap();
+        let capacity = fcntl_getpipe_size(&errors).unwrap();
+        errors.write_all(&vec![0; capacity]).unwrap();
+        let mut recorder = Recorder::spawn(bench.script(), role.argument(), errors.into());
+        let mut bytes = [0; Hello::BYTES];
+        recorder.socket.read_exact(&mut bytes).unwrap();
+        let camera = Hello::from_bytes(&bytes).unwrap();
+        assert_eq!(camera.process_id, recorder.process.id());
+        let hello = Hello {
+            version: VERSION + 1,
+            ..Hello::of_this_process()
+        };
+        recorder.write(&hello.into_bytes());
+        assert_eq!(
+            recorder.reason(),
+            Some(ExitReason::OtherVersion),
+            "{role:?}"
+        );
+    }
+    assert!(bench.board().log.is_empty());
 }
 
 /// The versions tell the recorder what is wrong, before anything else can.
