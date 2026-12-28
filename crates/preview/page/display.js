@@ -82,6 +82,9 @@ export class DisplayPanel {
 
   select(camera) {
     if (this.camera === camera) return;
+    // Another viewer can change cameras during a drag without taking control.
+    // Keep edits already queued for the original camera.
+    if (this.drag) this.drag.cancelled = true;
     this.clip.blur();
     this.camera = camera;
     this.cameraName.textContent = camera;
