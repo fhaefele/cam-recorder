@@ -623,10 +623,12 @@ impl History {
                 if complete.segment == request.segment
                     && acquisition == record.acquisition_index
                     && segment.configuration_revision == record.configuration_revision
+                    // Admission precedes the boundary search. The camera
+                    // can receive the next group before the session commits.
                     && request
                         .acceptance
                         .as_ref()
-                        .is_some_and(|accepted| accepted.committed_ns < received)
+                        .is_some_and(|accepted| accepted.decided_ns < received)
                     && received < record.monotonic_ns
                 {
                     Receipt::At(received)
