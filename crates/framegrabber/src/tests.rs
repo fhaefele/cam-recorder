@@ -741,7 +741,8 @@ fn a_search_reads_all_cameras_and_changes_none() {
 #[test]
 fn a_search_rejects_an_impossible_maximum_without_losing_the_other_axis() {
     // The current region needs at least 32 + 768 rows including the offset.
-    for height in [i64::MIN, 0, 799, i64::MAX] {
+    // At 2^53 a region ending one pixel beyond the image rounds down to the maximum.
+    for height in [i64::MIN, 0, 799, 1 << 53, i64::MAX] {
         let fake = installed();
         fake.put(2, p::HEIGHT_MAX, height);
         let discovery = Driver::new(fake.clone()).discover();
@@ -755,6 +756,40 @@ fn a_search_rejects_an_impossible_maximum_without_losing_the_other_axis() {
         for range in [&state.ranges.height, &state.ranges.offset_y] {
             let error = range.as_ref().unwrap_err().to_string();
             assert!(error.contains("HeightMax"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_search_uses_the_minimum_region_when_the_current_size_is_missing() {
+    // Fail just the reading, leaving the limits of Width available.
+    let baseline = installed();
+    Driver::new(baseline.clone()).discover().found.unwrap();
+    let width_read = baseline
+        .state()
+        .calls
+        .iter()
+        .position(|call| call == "read 2 Width")
+        .unwrap();
+    for (x, maximum, fits) in [(0, 4, false), (16, 20, false), (16, 24, true)] {
+        let fake = installed();
+        fake.put(2, p::OFFSET_X, x);
+        fake.put(2, p::WIDTH_MAX, maximum);
+        fake.state().trouble = Some((width_read, Trouble::Error));
+        let discovery = Driver::new(fake).discover();
+        assert!(discovery.released.unwrap().outputs_are_safe());
+        let inventory = discovery.found.unwrap();
+        let state = inventory.cameras[0].state.as_ref().unwrap();
+        assert!(state.settings.width.is_err());
+        assert_eq!(state.settings.offset_x, Ok(x as u64));
+        assert!(state.ranges.height.is_ok() && state.ranges.offset_y.is_ok());
+        let ranges = &state.ranges;
+        if fits {
+            let width = ranges.width.as_ref().unwrap();
+            assert_eq!((width.lowest, width.highest), (8.0, 24.0));
+            assert_eq!(ranges.offset_x.as_ref().unwrap().highest, 23.0);
+        } else {
+            assert!(ranges.width.is_err() && ranges.offset_x.is_err());
         }
     }
 }
