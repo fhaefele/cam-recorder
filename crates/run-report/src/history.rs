@@ -85,6 +85,8 @@ pub(crate) struct LoggedRequest {
     pub(crate) pulse: LoggedPulse,
     /// When the capture ended.
     ended: Option<Moment>,
+    /// Receipt used for counter coverage, pending comparison with the file.
+    pub(crate) last_received_ns: Option<HostNanos>,
     pub(crate) doubt: Option<Doubt>,
     pub(crate) conflict: Option<LoggedConflict>,
 }
@@ -610,6 +612,7 @@ impl History {
                 .faults
                 .ended(index, acquisition, record.monotonic_ns, received);
             request.ended = Some(end);
+            request.last_received_ns = received;
             request.doubt = request.doubt.or(doubt);
         }
     }
@@ -636,6 +639,7 @@ impl History {
             uncompressed_bytes: None,
             pulse: LoggedPulse::default(),
             ended: None,
+            last_received_ns: None,
             doubt: None,
             conflict: None,
         };
