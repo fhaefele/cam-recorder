@@ -21,15 +21,8 @@ impl Rig {
         let errors = self.output("stderr");
         let log = fs::read_to_string(self.session.run_directory().join("runtime.jsonl")).unwrap();
         assert!(log.contains("camera program did not answer"), "{log}");
-        for source in ["stdout", "stderr"] {
-            let text = format!("synthetic {source} before greeting");
-            assert!(!log.contains(&text), "{log}");
-            assert!(!status.contains(&text), "{status}");
-            assert!(
-                errors.contains(&format!("Camera program: {text}")),
-                "{errors}"
-            );
-        }
+        assert!(!log.contains("before greeting"), "{log}");
+        check_greeting_output(&status, &errors);
     }
 
     fn missing_camera(&mut self) {
@@ -315,21 +308,35 @@ fn a_crash_requires_cleanup_and_the_old_writer_keeps_its_slot_until_it_finishes(
     assert_eq!(rig.inspect()["outcome"], "explained");
 }
 
+fn check_greeting_output(status: &str, errors: &str) {
+    for source in ["stdout", "stderr"] {
+        let text = format!("synthetic {source} before greeting");
+        assert!(!status.contains(&text), "{status}");
+        assert!(
+            errors.contains(&format!("Camera program: {text}")),
+            "{errors}"
+        );
+    }
+}
+
 #[test]
 fn a_failed_greeting_keeps_camera_output_off_the_status_and_log() {
-    for previous_opens in [0, 1] {
-        let rig = if previous_opens == 0 {
-            Rig::recording()
-        } else {
-            Rig::damaged_image()
-        };
-        let mut command = start("", &rig.session);
-        rig.configure(&mut command);
-        command.env("SIMULATED_NO_HELLO_AFTER_OPENS", previous_opens.to_string());
-        rig.finish(rig.spawn(command), 3);
-        assert_eq!(rig.board().calls(Step::Open), previous_opens);
-        rig.check_greeting_diagnostics();
-    }
+    // At startup the greeting precedes the survey and the run directory.
+    let rig = Rig::recording();
+    let mut command = rig.record();
+    command.env("SIMULATED_NO_HELLO_AFTER_OPENS", "0");
+    let output = rig.refused_before_survey(command, "camera program did not answer");
+    assert!(!rig.board().is_safe());
+    check_greeting_output(text(&output.stdout), text(&output.stderr));
+
+    // During recovery the previous helper has already released the board.
+    let rig = Rig::damaged_image();
+    let mut command = start("", &rig.session);
+    rig.configure(&mut command);
+    command.env("SIMULATED_NO_HELLO_AFTER_OPENS", "1");
+    rig.finish(rig.spawn(command), 3);
+    assert_eq!(rig.board().calls(Step::Open), 1);
+    rig.check_greeting_diagnostics();
 }
 
 #[test]
