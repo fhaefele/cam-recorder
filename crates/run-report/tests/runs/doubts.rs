@@ -1059,6 +1059,44 @@ fn different_initial_dma_numbers_can_locate_the_same_group() {
     assert_eq!(states(&run.report()), [("one", Valid)]);
 }
 
+#[test]
+fn the_common_position_must_fit_the_count_even_without_the_last_observation() {
+    for (delivered, state) in [(15, Doubtful), (16, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 41});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number"});
+        stopped["observed_counts"] = json!({"SYN-A": 16});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{delivered}");
+    }
+}
+
+#[test]
+fn an_observation_loss_cannot_increase_the_final_delivery_count() {
+    for (last_a, last_c, state) in [(926, 927, Doubtful), (927, 926, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event("integrity-fault", acquisition_error());
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(1);
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
