@@ -83,7 +83,7 @@ impl<I: Installation> CameraDriver for Driver<I> {
         Self::configure(self.connect(Some(&board), &serials)?, request)
     }
 
-    fn survey(self, _request: &OpenRequest) -> Result<(Self::Survey, Inventory), OpenFailure> {
+    fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure> {
         let connection = self.installation.connection().ok();
         // Ground the actual board and show the recorder every connected camera,
         // even if the configured board or cameras are missing.

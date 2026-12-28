@@ -5,7 +5,7 @@ fn the_survey_reads_before_any_settings_change_and_open_uses_the_same_board() {
     let fake = Fake::new(&SERIALS);
     set_up_cameras(&fake, &[0, 1]);
     let request = request();
-    let (board, inventory) = Driver::new(fake.clone()).survey(&request).unwrap();
+    let (board, inventory) = Driver::new(fake.clone()).survey().unwrap();
     assert_eq!(inventory.cameras.len(), SERIALS.len());
     for camera in inventory.cameras {
         let settings = camera.state.unwrap().settings;
@@ -40,7 +40,7 @@ fn a_declined_survey_reports_every_grounding_and_release_failure() {
     // Two generators, two front outputs and the final board release.
     for failed in 0..=5 {
         let fake = Fake::new(&SERIALS);
-        let (board, _) = Driver::new(fake.clone()).survey(&request()).unwrap();
+        let (board, _) = Driver::new(fake.clone()).survey().unwrap();
         let before = fake.state().calls.len();
         if failed < 5 {
             fake.state().trouble = Some((before + failed, Trouble::Error));
@@ -63,7 +63,7 @@ fn a_survey_never_treats_an_unverified_bank_as_safe() {
         } else {
             fake.state().bank.outputs = "in";
         }
-        let Err(failure) = Driver::new(fake.clone()).survey(&request()) else {
+        let Err(failure) = Driver::new(fake.clone()).survey() else {
             panic!("a survey succeeded without a verified bank");
         };
         let report = failure.released.unwrap();
@@ -76,7 +76,7 @@ fn a_survey_never_treats_an_unverified_bank_as_safe() {
 #[test]
 fn a_failed_configuration_releases_the_surveyed_board() {
     let fake = Fake::new(&SERIALS);
-    let (board, _) = Driver::new(fake.clone()).survey(&request()).unwrap();
+    let (board, _) = Driver::new(fake.clone()).survey().unwrap();
     fake.put(0, p::FRONT_INPUTS, 0);
     let failure = error(Driver::<Fake>::configure(board, &request()));
     let report = failure.released.unwrap();
@@ -94,7 +94,7 @@ fn the_survey_finds_the_actual_board_and_cameras_but_cannot_apply_a_mismatch() {
         } else {
             request.cameras.get_mut(&Camera1).unwrap().hardware_id = "missing".into();
         }
-        let (board, inventory) = Driver::new(fake.clone()).survey(&request).unwrap();
+        let (board, inventory) = Driver::new(fake.clone()).survey().unwrap();
         assert_eq!(fake.state().calls[1], "open None []");
         assert_eq!(inventory.board.serial, "00ab12");
         let mut found: Vec<_> = inventory
@@ -133,7 +133,7 @@ fn only_the_requested_cameras_are_configured_after_full_discovery() {
     let fake = Fake::new(&SERIALS);
     let mut request = request();
     request.cameras.remove(&Camera2).unwrap();
-    let (board, inventory) = Driver::new(fake.clone()).survey(&request).unwrap();
+    let (board, inventory) = Driver::new(fake.clone()).survey().unwrap();
     assert_eq!(inventory.cameras.len(), 2);
     let (cameras, opened) = Driver::<Fake>::configure(board, &request).unwrap();
     assert_eq!(opened.cameras.len(), 1);
