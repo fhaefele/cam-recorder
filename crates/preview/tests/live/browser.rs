@@ -502,6 +502,10 @@ fn display_settings_of_one_page_appear_on_the_other() {
         |name: &str, property: &str| format!("document.querySelector('[name={name}]').{property}");
     second.wait_for(&field("hdrEnabled", "checked"));
     assert_eq!(second.run(&field("hdrLevel", "value")), "6");
+    // The last controls can be below the fold, depending on the fonts.
+    // Exercise the scrollable panel and still hit-test both mouse clicks.
+    second.resize(1200, 600);
+    second.run("document.querySelector('#reset-display').scrollIntoView({block: 'end'})");
     second.click("[name=edges]");
     first.wait_for(&field("edges", "checked"));
     assert_eq!(first.run(&field("hdrEnabled", "checked")), true);

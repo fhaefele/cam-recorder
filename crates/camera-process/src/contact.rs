@@ -84,6 +84,10 @@ impl Contact {
         self.open.contains(&Request::Stop)
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.open.contains(&Request::Close)
+    }
+
     /// Call this before the recorder can read the message.
     pub fn sending(&mut self, message: &FromCameras, now: Instant) {
         if self.read == self.sent {
