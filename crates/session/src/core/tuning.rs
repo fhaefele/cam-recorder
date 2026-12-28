@@ -23,6 +23,9 @@ pub trait Admission: Send {
         false
     }
 
+    /// Only the first sample of Front GPI0 is still missing for this restart.
+    fn waiting_for_input(&mut self) {}
+
     /// Complete the current Restart action with this instant as the lower
     /// bound for new requests. A refusal keeps the gate closed.
     fn ready(&mut self, now: HostNanos) -> bool;
