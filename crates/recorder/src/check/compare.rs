@@ -26,7 +26,6 @@ pub(crate) fn compare_for_record(
     found: &Inventory,
     mut warn: impl FnMut(&str),
 ) -> HardwareFindings {
-    let rate_hz = settings.hardware.frame_rate_hz;
     let shape =
         |camera: &Camera| ImageShape::new(camera.settings.readout_region, settings.pixel_format);
     let shapes: Result<Vec<_>, _> = settings.cameras.values().map(shape).collect();
@@ -88,14 +87,25 @@ pub(crate) fn compare_for_record(
             )
         });
     }
-    let buffers = settings.cameras.values().filter_map(|camera| {
-        let buffers = driver_buffers(shape(camera).ok()?, rate_hz);
-        Some((camera.hardware_id.clone(), buffers.into()))
-    });
     HardwareFindings {
         comparisons,
-        buffer_counts: buffers.collect::<BTreeMap<_, _>>(),
+        buffer_counts: requested_buffers(settings),
     }
+}
+
+/// Buffer sizes depend on the requested image and rate. They are checked
+/// again against the applied settings before capture.
+pub(crate) fn requested_buffers(settings: &Settings) -> BTreeMap<String, u64> {
+    settings
+        .cameras
+        .values()
+        .filter_map(|camera| {
+            let shape =
+                ImageShape::new(camera.settings.readout_region, settings.pixel_format).ok()?;
+            let buffers = driver_buffers(shape, settings.hardware.frame_rate_hz);
+            Some((camera.hardware_id.clone(), buffers.into()))
+        })
+        .collect()
 }
 
 fn board(

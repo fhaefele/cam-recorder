@@ -546,6 +546,21 @@ fn ctrl_c_ends_a_blocked_reservation_without_an_acknowledgement() {
 }
 
 #[test]
+fn reserving_images_during_discovery_cannot_configure_cameras_on_cancel() {
+    let mut rig = Rig::recording();
+    rig.script.faults.push(PlannedFault::new(
+        Step::Discover,
+        Fault::Slow(Duration::from_secs(1)),
+    ));
+    let child = rig.stall(start("", &rig.session), "image-pool");
+    rig.wait_on_board(|board| board.has_begun(Step::Discover));
+    signal(&child, Signal::INT);
+    rig.finish(child, 130);
+    assert!(rig.board().closed && !rig.board().has_begun(Step::Open));
+    assert!(rig.output("stderr").contains("Ending the hardware search"));
+}
+
+#[test]
 fn ctrl_c_ends_a_blocked_disk_or_allocation_during_startup() {
     for step in ["check-output", "create run", "image-pool", "save settings"] {
         let rig = Rig::recording();
