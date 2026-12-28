@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7c1310800a21388cf9dddb06e929e7a738e0e7b86462144a71003160b06eb37b # shrinks to cameras = 1, window = (0, 1), capacity = 1, auto_recovery = false, steps = [Group([Nothing, Nothing, Nothing, Nothing]), Group([OldReceiveTime { is_far: false }, Nothing, Nothing, Nothing]), SomeSeconds, SomeSeconds, SomeSeconds, SomeSeconds], last = LastData { groups: [], reading: None, late: None }
+cc 97632907267e2fcbb4da3044cd61e276bde67306e58f55217cbc3dc811bebf62 # reversed receive time followed by continued pulse readings

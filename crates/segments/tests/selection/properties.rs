@@ -1428,6 +1428,23 @@ proptest! {
     }
 }
 
+#[test]
+fn readings_can_fill_up_after_receive_times_go_back() {
+    let mut session = Session::new(1, (0, 1), 1, false);
+    let ordinary = [Incident::Nothing; 4];
+    session.group(&ordinary);
+    let mut old = ordinary;
+    old[0] = Incident::OldReceiveTime { is_far: false };
+    session.group(&old);
+    assert!(session.closed && !session.usable);
+    for _ in 0..1100 {
+        session.group(&ordinary);
+    }
+    assert!(session.incidents().lost);
+    session.stuck_counter();
+    assert!(!session.rig.selector.is_eligible());
+}
+
 /// The rules above would also hold for a recorder that never records.
 #[test]
 fn random_sessions_produce_every_outcome() {
