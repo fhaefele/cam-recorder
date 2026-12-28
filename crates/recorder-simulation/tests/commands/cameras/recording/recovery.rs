@@ -12,8 +12,24 @@ impl Rig {
         rig
     }
 
-    fn reopen(&mut self, script: Script) {
+    pub(super) fn reopen(&mut self, script: Script) {
         self.script.later_opens.push(script.into_argument());
+    }
+
+    pub(super) fn check_greeting_diagnostics(&self) {
+        let status = self.output("stdout");
+        let errors = self.output("stderr");
+        let log = fs::read_to_string(self.session.run_directory().join("runtime.jsonl")).unwrap();
+        assert!(log.contains("camera program did not answer"), "{log}");
+        for source in ["stdout", "stderr"] {
+            let text = format!("synthetic {source} before greeting");
+            assert!(!log.contains(&text), "{log}");
+            assert!(!status.contains(&text), "{status}");
+            assert!(
+                errors.contains(&format!("Camera program: {text}")),
+                "{errors}"
+            );
+        }
     }
 
     fn missing_camera(&mut self) {
@@ -24,17 +40,17 @@ impl Rig {
     }
 
     // Allow time for one real 12 s interval between attempts at a time.
-    fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
+    pub(super) fn wait_for_event(&self, child: &mut Child, name: &str, count: usize) {
         let event = format!("\"event\":\"{name}\"");
         self.wait_for_log(child, &event, count, Duration::from_secs(30));
     }
 }
 
-fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
+pub(super) fn events<'a>(log: &'a [Value], name: &str) -> Vec<&'a Value> {
     log.iter().filter(|line| line["event"] == name).collect()
 }
 
-fn check_run(log: &[Value]) {
+pub(super) fn check_run(log: &[Value]) {
     for name in ["session-start", "resource-preflight", "shutdown-complete"] {
         assert_eq!(events(log, name).len(), 1, "{name}");
     }
@@ -73,7 +89,7 @@ fn check_run(log: &[Value]) {
     assert_eq!(log[boundary]["next_acquisition_index"], 2);
 }
 
-fn live_with_fault(pulse: u64) -> Rig {
+pub(super) fn live_with_fault(pulse: u64) -> Rig {
     let mut rig = live::configured("port = 0");
     rig.script.incidents.push(Incident::CorruptImage {
         camera: CameraName::ALL[0],
@@ -266,6 +282,7 @@ fn a_crash_requires_cleanup_and_the_old_writer_keeps_its_slot_until_it_finishes(
         Fault::Crash,
     ));
     rig.reopen(Script {
+        faults: vec![PlannedFault::new(Step::Open, Fault::Print(50))],
         pace: Pace::RealTime,
         ..Script::default()
     });
@@ -276,6 +293,9 @@ fn a_crash_requires_cleanup_and_the_old_writer_keeps_its_slot_until_it_finishes(
     rig.wait_for_event(&mut child, "recovery-complete", 1);
     signal(&child, Signal::TERM);
     let last = rig.finish(child, 0);
+    // A clean replacement has no camera failure to explain.
+    let errors = rig.output("stderr");
+    assert!(!errors.contains("Camera program: vvv"), "{errors}");
     assert_eq!(last["summary"]["saved_valid"], 1);
     assert!(rig.board().has_begun(Step::CleanUp));
     assert_eq!(rig.board().calls(Step::Open), 2);
@@ -293,6 +313,57 @@ fn a_crash_requires_cleanup_and_the_old_writer_keeps_its_slot_until_it_finishes(
     assert_eq!(writer["event_id"], one(&log, "writer-start")["event_id"]);
     check_images(writer["path"].as_str().unwrap());
     assert_eq!(rig.inspect()["outcome"], "explained");
+}
+
+#[test]
+fn a_failed_greeting_keeps_camera_output_off_the_status_and_log() {
+    for previous_opens in [0, 1] {
+        let rig = if previous_opens == 0 {
+            Rig::recording()
+        } else {
+            Rig::damaged_image()
+        };
+        let mut command = start("", &rig.session);
+        rig.configure(&mut command);
+        command.env("SIMULATED_NO_HELLO_AFTER_OPENS", previous_opens.to_string());
+        rig.finish(rig.spawn(command), 3);
+        assert_eq!(rig.board().calls(Step::Open), previous_opens);
+        rig.check_greeting_diagnostics();
+    }
+}
+
+#[test]
+fn the_replacement_reports_its_own_camera_diagnostics_after_a_crash() {
+    let image = |pulse| Step::TakeImage {
+        camera: CameraName::ALL[0],
+        pulse,
+    };
+    let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(image(30), Fault::Crash));
+    // At 125 Hz, pulse 375 is three seconds after the new start.
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        faults: vec![
+            PlannedFault::new(Step::Open, Fault::Print(200)),
+            PlannedFault::new(image(375), Fault::Print(50)),
+            PlannedFault::new(
+                image(375),
+                Fault::Fail("replacement image unavailable".into()),
+            ),
+        ],
+        ..Script::default()
+    });
+    let mut child = rig.start();
+    wait_for(&rig.session, "recovery-started");
+    rig.wait_for_event(&mut child, "recovery-complete", 1);
+    rig.wait_for_event(&mut child, "recovery-restarting", 2);
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    assert_eq!(rig.board().calls(Step::Open), 2);
+    let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
 }
 
 #[test]

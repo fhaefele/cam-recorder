@@ -55,15 +55,7 @@ impl Core {
         };
         let details = serde_json::to_string(&self.plan.route.details).unwrap_or_default();
         // Without the front input the session is not armed, also not for a key.
-        let is_watching = !self.gate_closed() && self.capture.watches_input();
-        let Some(selector) = self.selector.as_mut().filter(|_| is_watching) else {
-            let reason = if self.is_stopping() {
-                RejectionReason::ShuttingDown
-            } else if self.waiting_for_slot() {
-                RejectionReason::WriterBusy
-            } else {
-                RejectionReason::NotArmed
-            };
+        if let Err(reason) = self.may_record(facts.detected) {
             let decision = Decision::Rejected {
                 reason,
                 limit: None,
@@ -71,7 +63,11 @@ impl Core {
             };
             self.log_decision(&facts, self.now, decision);
             return;
-        };
+        }
+        let selector = self
+            .selector
+            .as_mut()
+            .expect("admission requires a selector");
         let request = TriggerRequest {
             source: facts.source.clone(),
             detected_ns: facts.detected,
@@ -170,18 +166,25 @@ impl Core {
         let Some(pending) = self.pending.take_if(is_ready) else {
             return;
         };
+        if let Err(reason) = self.may_record(pending.facts.detected) {
+            self.release_name(pending.name.and_then(Result::ok));
+            let obstacle = if reason == RejectionReason::Tuning {
+                Obstacle::Tuning
+            } else {
+                Obstacle::ShuttingDown
+            };
+            self.refuse(pending.ticket, &pending.facts, obstacle);
+            return;
+        }
         match pending.name {
-            Some(Ok(name)) if !self.gate_closed() => {
+            Some(Ok(name)) => {
                 self.commit(pending.ticket, pending.facts, pending.admitted, name);
             }
-            Some(Err(error)) if !self.gate_closed() => {
+            Some(Err(error)) => {
                 let obstacle = Obstacle::FilenameUnavailable(error);
                 self.refuse(pending.ticket, &pending.facts, obstacle);
             }
-            name => {
-                self.release_name(name.and_then(Result::ok));
-                self.refuse(pending.ticket, &pending.facts, Obstacle::ShuttingDown);
-            }
+            None => unreachable!("a decision requires a reservation answer"),
         }
     }
 
@@ -234,11 +237,16 @@ impl Core {
         self.acknowledge(segment);
     }
 
-    /// The session has begun to stop.
+    /// Admission closed before the boundary was committed.
     pub(super) fn refuse_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.release_name(pending.name.and_then(Result::ok));
-            self.refuse(pending.ticket, &pending.facts, Obstacle::ShuttingDown);
+            let obstacle = if self.gate.tuning() && !self.is_stopping() {
+                Obstacle::Tuning
+            } else {
+                Obstacle::ShuttingDown
+            };
+            self.refuse(pending.ticket, &pending.facts, obstacle);
         }
     }
 

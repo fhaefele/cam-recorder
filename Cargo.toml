@@ -42,6 +42,7 @@ cam-recorder-session = { path = "crates/session" }
 cam-recorder-session-file = { path = "crates/session-file" }
 cam-recorder-timing = { path = "crates/timing" }
 cam-recorder-tuning = { path = "crates/tuning" }
+cam-recorder-tuning-web = { path = "crates/tuning-web" }
 cam-recorder-web = { path = "crates/web" }
 cam-recorder-writer = { path = "crates/writer" }
 clap = { version = "4.6", features = ["derive", "string", "wrap_help"] }

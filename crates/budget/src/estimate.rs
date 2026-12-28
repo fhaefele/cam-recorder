@@ -89,10 +89,22 @@ impl Budget {
         settings: &Settings,
         buffer_counts: &BTreeMap<String, u64>,
     ) -> Result<Self, EstimateTooLarge> {
+        Self::for_session(settings, buffer_counts, false)
+    }
+
+    /// When changing settings the Player can already be serving requests.
+    /// Include its reservation in the peak before checking the new settings.
+    pub fn for_session(
+        settings: &Settings,
+        buffer_counts: &BTreeMap<String, u64>,
+        player_running: bool,
+    ) -> Result<Self, EstimateTooLarge> {
         let slot_bytes = slot_layout(settings)
             .map_err(|TooLarge| EstimateTooLarge)?
             .slot_bytes();
-        Self::checked(settings, slot_bytes as u128, buffer_counts).ok_or(EstimateTooLarge)
+        let player_bytes = if player_running { PLAYER } else { 0 };
+        Self::checked(settings, slot_bytes as u128, buffer_counts, player_bytes)
+            .ok_or(EstimateTooLarge)
     }
 
     /// Returns nothing if a number does not fit into 128 bits.
@@ -100,6 +112,7 @@ impl Budget {
         settings: &Settings,
         slot_bytes: u128,
         buffer_counts: &BTreeMap<String, u64>,
+        player_bytes: u128,
     ) -> Option<Self> {
         let recording = &settings.recording;
         let pre_trigger = u128::from(recording.window.pre_trigger_frames());
@@ -149,7 +162,8 @@ impl Budget {
             .checked_add(buffers)?
             .checked_add(writers)?
             .checked_add(PROCESS_OVERHEAD)?
-            .checked_add(preview_worker_bytes)?;
+            .checked_add(preview_worker_bytes)?
+            .checked_add(player_bytes)?;
         let margin = LEAST_MARGIN.max(five_percent(subtotal));
 
         // Without compression, chunks reach the disk with their unused rows.
@@ -170,7 +184,7 @@ impl Budget {
             writer_overhead_bytes: writers,
             process_overhead_bytes: PROCESS_OVERHEAD,
             preview_worker_bytes,
-            player_bytes: 0,
+            player_bytes,
             preview_worker_cpu_percent,
             safety_margin_bytes: margin,
             peak_memory_bytes: subtotal.checked_add(margin)?,
@@ -301,10 +315,19 @@ impl Budget {
     }
 
     /// `limit_bytes` is that of [`file_size_limit`](crate::file_size_limit).
+    /// The limit applies per file. The shared image pool is one memory
+    /// file sized with ftruncate, including the padding of every slot.
     pub fn file_size_shortage(&self, limit_bytes: u64) -> Option<Shortage> {
-        let shortage = Shortage::FileSize {
-            required_bytes: self.recording_file_bytes,
-            available_bytes: limit_bytes,
+        let shortage = if self.shared_memory_bytes > self.recording_file_bytes {
+            Shortage::PoolFileSize {
+                required_bytes: self.shared_memory_bytes,
+                available_bytes: limit_bytes,
+            }
+        } else {
+            Shortage::FileSize {
+                required_bytes: self.recording_file_bytes,
+                available_bytes: limit_bytes,
+            }
         };
         Some(shortage).filter(Shortage::is_real)
     }
@@ -359,8 +382,13 @@ pub enum Shortage {
         required_bytes: u128,
         available_bytes: u64,
     },
-    /// The system lets this process write only smaller files.
+    /// A recording exceeds the per-file limit.
     FileSize {
+        required_bytes: u128,
+        available_bytes: u64,
+    },
+    /// The file backing the shared image pool exceeds the per-file limit.
+    PoolFileSize {
         required_bytes: u128,
         available_bytes: u64,
     },
@@ -368,45 +396,54 @@ pub enum Shortage {
 
 impl Shortage {
     fn is_real(&self) -> bool {
-        let (Self::Memory {
-            required_bytes,
-            available_bytes,
-        }
-        | Self::Disk {
-            required_bytes,
-            available_bytes,
-        }
-        | Self::FileSize {
-            required_bytes,
-            available_bytes,
-        }) = *self;
+        let (_, required_bytes, available_bytes) = self.details();
         required_bytes > u128::from(available_bytes)
+    }
+
+    fn details(&self) -> (&'static str, u128, u64) {
+        match *self {
+            Self::Memory {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds available memory",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::Disk {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds free disk space",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::FileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "record estimate exceeds the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
+            Self::PoolFileSize {
+                required_bytes,
+                available_bytes,
+            } => (
+                "shared image pool exceeds the limit for the size of a file",
+                required_bytes,
+                available_bytes,
+            ),
+        }
     }
 }
 
 impl fmt::Display for Shortage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (what, required, available) = match self {
-            Self::Memory {
-                required_bytes,
-                available_bytes,
-            } => ("available memory", required_bytes, available_bytes),
-            Self::Disk {
-                required_bytes,
-                available_bytes,
-            } => ("free disk space", required_bytes, available_bytes),
-            Self::FileSize {
-                required_bytes,
-                available_bytes,
-            } => (
-                "the limit for the size of a file",
-                required_bytes,
-                available_bytes,
-            ),
-        };
+        let (reason, required, available) = self.details();
         write!(
             f,
-            "record estimate exceeds {what} ({required} B required, {available} B available)"
+            "{reason} ({required} B required, {available} B available)"
         )
     }
 }

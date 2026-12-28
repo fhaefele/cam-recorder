@@ -1,4 +1,4 @@
-//! An episode lasts from the first fault until admission reopens. The caller
+//! An episode lasts from the first fault until capture is ready again. The caller
 //! decides when to open cameras and tells us about each actual attempt.
 
 use cam_recorder_events::{
@@ -7,7 +7,7 @@ use cam_recorder_events::{
     StopReason,
 };
 
-use super::{Core, Disposition, PlanError};
+use super::{Core, Disposition, Gate, PlanError};
 
 pub(super) struct Recovery {
     pub since: HostNanos,
@@ -27,6 +27,11 @@ impl Recovery {
 
 impl Core {
     pub(super) fn start_recovery(&mut self, fault: Fault) {
+        self.cancel_restart();
+        // A fault during an operator Lock requires a new Lock after recovery.
+        if self.gate == Gate::Locking {
+            self.gate = Gate::Unlocked;
+        }
         self.recovery.get_or_insert_with(|| Recovery {
             since: self.capture.lost_at().unwrap_or(self.now),
             fault: fault.clone(),
@@ -56,6 +61,10 @@ impl Core {
     }
 
     pub fn opening(&mut self) -> Result<(), PlanError> {
+        if self.can_open_for_change() {
+            self.opening = true;
+            return Ok(());
+        }
         if self.disposition != Disposition::Recovering || self.closed.is_none() || self.opening {
             return Err(PlanError::NotRecovering);
         }
@@ -85,14 +94,16 @@ impl Core {
 
     pub(super) fn recovered(&mut self) {
         self.disposition = Disposition::Recording;
-        self.ready_since = Some(self.now);
+        let open = !self.gate_closed();
+        self.ready_since = open.then_some(self.now);
         if let Some(recovery) = self.recovery.take() {
             let recording = &self.plan.revision.settings().recording;
             self.log(EventBody::RecoveryComplete(Box::new(RecoveryComplete {
                 pre_trigger_frames: u64::from(recording.window.pre_trigger_frames()),
                 outstanding_segments: self.capacity().outstanding_segments,
-                trigger_gate_open: true,
-                trigger_eligible: recording.keyboard_enabled || recording.front_gpio_enabled,
+                trigger_gate_open: open,
+                trigger_eligible: open
+                    && (recording.keyboard_enabled || recording.front_gpio_enabled),
                 episode: recovery.episode(self.now),
             })));
         }

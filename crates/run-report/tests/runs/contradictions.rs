@@ -1,7 +1,9 @@
 //! Facts that a session tells in more than one place, and not the same.
 
 use crate::{
-    doubts::{correspondence, handed_over, read_counters, skipped, timing, transport},
+    doubts::{
+        correspondence, corroborated, handed_over, read_counters, skipped, timing, transport,
+    },
     run::*,
 };
 use cam_recorder_run_report::{Outcome, RequestState, RequestState::*, RunReport};
@@ -478,31 +480,35 @@ fn a_fault_tells_every_counter_that_rose() {
     }
 }
 
-/// Only one skip is located, whatever the words are.
+/// The pairing monitor stops at its first fault. Later reports can
+/// repeat its evidence but cannot establish a second location.
 #[test]
 fn a_fault_in_other_words_is_the_same_fault() {
-    let with = |change: &dyn Fn(&mut Value)| {
+    let with = |missing, change: &dyn Fn(&mut Value)| {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        run.event("integrity-fault", correspondence(41));
-        let mut again = correspondence(41);
+        run.event("integrity-fault", corroborated(41));
+        let mut again = corroborated(41);
         change(&mut again);
         run.event("integrity-fault", again);
-        skipped(&mut run, "SYN-C", 2);
+        skipped(&mut run, "SYN-C", missing);
         run.stop();
         states(&run.report())[0].1
     };
-    assert_eq!(with(&|again| *again = correspondence(42)), Valid);
-    assert_eq!(with(&|_| {}), Doubtful);
+    assert_eq!(with(1, &|_| {}), Valid);
+    assert_eq!(with(2, &|_| {}), Doubtful);
+    for missing in [1, 2] {
+        assert_eq!(with(missing, &|again| *again = corroborated(42)), Doubtful);
+    }
     assert_eq!(
-        with(&|again| again["reason"] = json!("SYN-C was late")),
-        Doubtful
+        with(1, &|again| again["reason"] = json!("SYN-C was late")),
+        Valid
     );
     for (key, value) in [
         ("frame_ids", json!(42)),
         ("frame_timestamps_ns", json!(999_000_000)),
     ] {
-        let state = with(&|again| again[key]["SYN-C"] = value.clone());
+        let state = with(1, &|again| again[key]["SYN-C"] = value.clone());
         assert_eq!(state, Doubtful, "{key}");
     }
 }
@@ -512,7 +518,7 @@ fn a_fault_in_other_words_is_the_same_fault() {
 fn a_repeated_fault_can_have_other_words() {
     let mut run = Run::start();
     run.record("one", End::Valid);
-    run.event("integrity-fault", correspondence(41));
+    run.event("integrity-fault", corroborated(41));
     skipped(&mut run, "SYN-C", 1);
     run.stop();
     assert_eq!(states(&run.report()), [("one", Valid)]);
@@ -766,7 +772,7 @@ fn the_period_of_a_fault_is_that_of_the_applied_rate() {
     ] {
         let mut run = Run::start();
         run.record("one", End::Valid);
-        let mut fault = correspondence(41);
+        let mut fault = corroborated(41);
         fault["frame_period_ns"] = json!(period);
         run.event("integrity-fault", fault);
         skipped(&mut run, if is_same { "SYN-C" } else { "SYN-A" }, 1);
@@ -1014,4 +1020,76 @@ fn the_read_back_rate_still_applies_while_admission_is_closed() {
         .filter(|line| line["event"] == "acquisition-stopped");
     stops.nth(1).unwrap()["camera_timing"] = timing(&json!({"configured_rate_hz": 33.0}));
     assert_contradicts(&run.report(), Doubtful, &"configured_rate_hz");
+}
+
+fn roi_context() -> Run {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("tuning-unlocked", json!({"explicit_restarts": true}));
+    run.restart_for_tuning();
+    run.event("front-gpio-startup", route(true, true)["details"].clone());
+    let mut temporary: Value = serde_json::from_str(&settings(0).json).unwrap();
+    temporary["hardware"]["frame_rate_hz"] = json!(25.0);
+    temporary["camera1"]["roi"] = json!([0, 0, 1920, 1080]);
+    run.event(
+        "tuning-roi-context",
+        json!({"camera_id": "SYN-A", "temporary_configuration": temporary}),
+    );
+    run.tuning_hardware();
+    run
+}
+
+#[test]
+fn roi_context_has_its_own_timing_but_no_recording_revision() {
+    let mut run = roi_context();
+    // The stop counts 900 observed frames per camera.
+    let preview = timing(
+        &json!({"configured_rate_hz": 25.0, "observed_rate_hz": 25.0,
+        "segment_rate_hz": 25.0, "longest_interval_ns": 40_100_000, "observed_frames": 900}),
+    );
+    run.event("camera-timing", json!({"cameras": preview}));
+    run.restart_for_tuning();
+    let stop = run.events.len() - 2;
+    run.events[stop]["camera_timing"] = preview;
+    run.announce_startup();
+    run.tuning_hardware();
+    let restored = timing(&json!({"observed_frames": 900}));
+    run.event("camera-timing", json!({"cameras": restored}));
+    run.stop_acquisition()["camera_timing"] = restored;
+    run.shut_down();
+
+    let report = run.report();
+    assert_eq!(report.outcome(), Outcome::Complete, "{}", report.text());
+    assert_eq!(states(&report), [("one", Valid)]);
+    let revisions = &document(&report)["runtime"]["configuration_revisions"];
+    assert_eq!(revisions.as_array().unwrap().len(), 1);
+    assert_eq!(revisions[0]["fps"], 100.0);
+    let valid = run.events.clone();
+    for (name, acquisition, field, wrong) in [
+        ("camera-timing", 2, "cameras", 100.0),
+        ("acquisition-stopped", 2, "camera_timing", 100.0),
+        ("camera-timing", 3, "cameras", 25.0),
+        ("acquisition-stopped", 3, "camera_timing", 25.0),
+    ] {
+        run.events.clone_from(&valid);
+        let line = run
+            .events
+            .iter_mut()
+            .find(|line| line["event"] == name && line["acquisition_index"] == acquisition)
+            .unwrap();
+        line[field]["SYN-A"]["configured_rate_hz"] = json!(wrong);
+        assert_contradicts(&run.report(), Doubtful, &(name, acquisition));
+    }
+}
+
+#[test]
+fn recovery_after_roi_context_uses_the_committed_rate_again() {
+    let mut run = roi_context();
+    run.recover_unlocked();
+    run.event("camera-timing", json!({"cameras": timing(&json!({}))}));
+    run.stop();
+    let report = run.report();
+    assert!(!report.has_errors(), "{}", report.text());
+    event(&mut run, "camera-timing")["cameras"] = timing(&json!({"configured_rate_hz": 25.0}));
+    assert!(run.report().has_errors());
 }

@@ -5,7 +5,7 @@ use crate::{
     image_thread::ImageThread,
     limits,
     routes::Routes,
-    services::Services,
+    services::{Presentation, Services},
     status::{self, Outcome, Reporter},
 };
 use cam_recorder_config::Settings;
@@ -18,6 +18,9 @@ const TIME_TO_TELL: Duration = Duration::from_millis(350);
 const SERVER_GRACE: Duration = Duration::from_millis(100);
 /// More than a picture with every display setting takes on a busy computer.
 const TIME_FOR_LAST_PICTURE: Duration = Duration::from_millis(500);
+
+/// Camera descriptions ready to publish after the new acquisition is confirmed.
+pub struct PreparedChange(Arc<Configuration>);
 
 /// A running preview.
 pub struct Preview {
@@ -57,9 +60,10 @@ impl Preview {
                 .map_err(|error| format!("cannot lower the priority: {error}"))?;
             let writers = settings.recording.writer_workers;
             let mut services = services;
+            let tuning = services.has_settings();
             let warning = services.fit_player(|player| {
                 limits::check_file_descriptors(writers, player)?;
-                limits::check_tasks(writers, player)
+                limits::check_tasks(writers, player, tuning)
             })?;
             let mut started = Self::start_threads(settings, run_directory, services)?;
             started.preview.player_warning = warning;
@@ -82,7 +86,7 @@ impl Preview {
     fn start_threads(
         settings: &Settings,
         run_directory: &Path,
-        services: Services,
+        mut services: Services,
     ) -> Result<Started, String> {
         let port = settings.preview.port;
         let server =
@@ -94,7 +98,8 @@ impl Preview {
             ssh_forwarding: Some(format!("ssh -N -L {port}:127.0.0.1:{port} <camera-host>")),
         };
 
-        let (mut started, mut routes) = Self::start_live(settings, ready)?;
+        let (mut started, mut routes) =
+            Self::start_live(settings, ready, services.presentation.take())?;
         routes.player_id = services.player_id.clone();
         // If this fails, the drop of the preview ends the image thread.
         let server = server
@@ -107,11 +112,13 @@ impl Preview {
     pub(crate) fn start_live(
         settings: &Settings,
         ready: PreviewReady,
+        presentation: Option<Box<Presentation>>,
     ) -> Result<(Started, Routes), String> {
         let (reporter, reports) = status::channel();
-        let board = Arc::new(Board::new(
+        let board = Arc::new(Board::with_presentation(
             reports,
             Configuration::new(settings, &settings.preview),
+            presentation,
         ));
         let period = Duration::from_secs(1) / u32::from(settings.preview.frame_rate_hz.max(1));
         let (feed, handover) = handover::channel(period);
@@ -144,6 +151,14 @@ impl Preview {
         ))
     }
 
+    /// Use standalone Live controls for the rest of this run. Call only at
+    /// startup, before announcing Live, if the controller could not be installed.
+    /// A failed authority check or a disconnected browser must never trigger this.
+    /// Does not wait for a browser or change the camera generation.
+    pub fn without_presentation(&mut self) {
+        self.board.without_presentation();
+    }
+
     /// Installs the verified cameras between acquisitions. The server and its
     /// preview limits stay the same. Withdraw the old pool with [`Feed::withdraw`]
     /// before releasing it. Use [`Feed::offer_for`] with the returned generation
@@ -153,6 +168,20 @@ impl Preview {
         let generation = self.board.replace(config);
         self.handover.switch_to(generation);
         generation
+    }
+
+    /// Prepare a camera change without making it visible to pages.
+    pub fn prepare_change(&self, settings: &Settings) -> PreparedChange {
+        PreparedChange(Arc::new(Configuration::new(settings, &self.limits)))
+    }
+
+    /// Install a verified change without waiting for a browser or image worker.
+    /// On contention keep the change and retry on the next recorder turn. Only
+    /// offer images once the new generation is known.
+    pub fn try_replace(&mut self, change: PreparedChange) -> Result<Generation, PreparedChange> {
+        let generation = self.board.try_replace(change.0).map_err(PreparedChange)?;
+        self.handover.switch_to(generation);
+        Ok(generation)
     }
 
     /// Starts another acquisition with unchanged cameras and settings. This

@@ -22,7 +22,7 @@ use cam_recorder_timing::{
     BoundaryReading, CameraDeliveries, CaptureId, PulseReading, QuietBoundary,
 };
 
-use super::{CameraOrder, Core, Disposition, Effect, faults::Found, since};
+use super::{CameraOrder, Core, Disposition, Effect, Gate, faults::Found, since};
 use crate::{
     counters::Counters,
     groups::{self, Deliveries},
@@ -51,6 +51,7 @@ struct History {
     received: HostNanos,
     /// Camera work at that point, including groups delayed in transit.
     worked: Duration,
+    reported_input_wait: bool,
 }
 
 impl History {
@@ -211,6 +212,10 @@ impl Capture {
         matches!(self.phase, Phase::Starting | Phase::Running)
     }
 
+    pub(super) fn running(&self) -> bool {
+        self.phase == Phase::Running
+    }
+
     pub fn waiting(&self) -> bool {
         self.phase == Phase::Waiting
     }
@@ -228,9 +233,8 @@ impl Capture {
     }
 
     /// Only counter reports can precede a start that failed without an image or pulse.
-    fn can_retry(&self) -> bool {
+    fn failed_before_images(&self) -> bool {
         self.phase == Phase::Starting
-            && !self.retried
             && !self.is_lost()
             && self
                 .early
@@ -264,7 +268,9 @@ impl Capture {
 
 impl Core {
     pub(super) fn filling(&self) -> bool {
-        self.disposition == Disposition::Recovering
+        (self.disposition == Disposition::Recovering
+            || self.disposition == Disposition::Recording
+                && matches!(self.gate, Gate::Arming | Gate::Locking))
             && self.capture.is_wanted()
             && self.faults.is_empty()
             && !self.capture.is_lost()
@@ -286,8 +292,46 @@ impl Core {
             self.capture.history = Some(History {
                 received: self.capture.deliveries.last_received,
                 worked: self.capture.watch.worked,
+                reported_input_wait: false,
             });
-            self.history_ready();
+            if self.disposition == Disposition::Recovering {
+                self.history_ready();
+            }
+        }
+    }
+
+    /// Ask last, after this acquisition's history and counter requirements.
+    fn can_arm(&mut self) -> bool {
+        if !self.filling() || self.reservations_pending() || !self.pulse.is_idle() {
+            return false;
+        }
+        if self.capture.watches_input() {
+            return true;
+        }
+        if !self.gate.stays_unlocked()
+            && !self.waiting_for_slot()
+            && let Some(history) = &mut self.capture.history
+            && !history.reported_input_wait
+            && let Some(tuning) = &mut self.tuning
+        {
+            history.reported_input_wait = true;
+            tuning.waiting_for_input();
+        }
+        false
+    }
+
+    /// The initial selector starts open. Allow reservation as soon as the
+    /// history and input are ready, even with more camera messages waiting.
+    /// Commitment still waits for the queue, and publication for counters.
+    pub(super) fn arm_initial(&mut self) {
+        if self.gate == Gate::Arming
+            && self.disposition == Disposition::Recording
+            && self.capture.history.is_some()
+            && self.selector.as_ref().is_some_and(Selector::is_eligible)
+            && self.can_arm()
+        {
+            self.capture.history = None;
+            self.locked();
         }
     }
 
@@ -298,12 +342,11 @@ impl Core {
         let Some(history) = &self.capture.history else {
             return;
         };
-        if !self.filling()
-            || self.reservations_pending()
-            || !self.capture.watches_input()
-            || !self.pulse.is_idle()
+        let recovering = self.disposition == Disposition::Recovering;
+        if !(recovering || self.gate == Gate::Locking)
             || history.awaits_pulses(self.capture.last_pulses)
             || self.capture.counters.counted_until() <= Some(history.received)
+            || !self.can_arm()
         {
             return;
         }
@@ -311,7 +354,19 @@ impl Core {
             return;
         };
         match selector.reopen(self.now) {
-            Ok(()) => self.recovered(),
+            Ok(()) => {
+                if self.gate.stays_unlocked() {
+                    // Unlock may have arrived after the fault. The selector
+                    // then just reopened into Open, with admission still shut
+                    // here. Otherwise it already returned to tuning.
+                    self.drain_selector();
+                } else {
+                    self.locked();
+                }
+                if recovering && !self.is_stopping() {
+                    self.recovered();
+                }
+            }
             Err(NotReady::HistoryNotFull | NotReady::NoFreeSlot) => {}
             Err(error) => self.fail(ErrorType::Acquisition, error.to_string()),
         }
@@ -374,6 +429,16 @@ impl Core {
         }
     }
 
+    /// The selector still belongs to the previous acquisition. Its presence
+    /// distinguishes a restart from the first start even after cancellation.
+    fn unconfirmed_restart(&self) -> bool {
+        self.selector.is_some() && !self.capture.selecting
+    }
+
+    fn cancelling_restart(&self) -> bool {
+        self.unconfirmed_restart() && (self.capture.phase == Phase::Stopping || self.is_stopping())
+    }
+
     pub(super) fn capture_event(&mut self, event: CameraEvent) {
         let is_early = !self.capture.selecting
             && matches!(self.capture.phase, Phase::Starting | Phase::Stopping);
@@ -382,18 +447,37 @@ impl Core {
             CameraEvent::Stopped(result) => self.stopped(result),
             CameraEvent::AcknowledgementRaised(result) => self.raised(result),
             CameraEvent::AcknowledgementLowered(result) => self.lowered(result),
-            CameraEvent::LinkErrors(errors) => self.link_errors(&errors),
+            CameraEvent::LinkErrors(errors) => {
+                self.link_errors(&errors);
+                self.links_received();
+            }
             CameraEvent::BoundaryFound { request } => self.boundary_found(request),
+            CameraEvent::InputFailed(error) => self.fail(
+                ErrorType::Hardware,
+                format!("Front GPI polling failed: {error}"),
+            ),
+            // The input can run for the whole baseline wait. Its debounce
+            // state is bounded and the closed gate refuses every request.
             CameraEvent::Input(samples) => self.front_samples(&samples),
             CameraEvent::InputPaused { from, to } => {
                 let length = since(HostNanos(from.0), HostNanos(to.0));
                 self.input_pauses.count += 1;
                 self.input_pauses.longest = self.input_pauses.longest.max(length);
             }
-            CameraEvent::InputFailed(error) => self.fail(
-                ErrorType::Hardware,
-                format!("Front GPI polling failed: {error}"),
-            ),
+            // The helper may send its last counter before answering Start.
+            // Neither that reading nor an image can belong to the old revision.
+            _ if is_early && self.cancelling_restart() => {}
+            event if is_early && (self.awaiting_lock_start() || self.awaiting_change_start()) => {
+                // A faulty helper must not grow the pre-start queue indefinitely.
+                if self.capture.early.len() >= 256 {
+                    self.start_failed(
+                        ErrorType::Hardware,
+                        "Too many readings before the camera start reply.".into(),
+                    );
+                } else {
+                    self.capture.early.push(event);
+                }
+            }
             // They belong to before and after the capture.
             CameraEvent::Opened(_) | CameraEvent::PoolReturned(_) => {}
             // The first one is from before the pulses and needs nothing else.
@@ -419,18 +503,35 @@ impl Core {
         let start = match result {
             Ok(start) => start,
             Err(CameraError::UnsettledBaseline)
-                if !self.is_stopping() && self.capture.can_retry() =>
+                if !self.is_stopping()
+                    && !self.capture.retried
+                    && self.capture.failed_before_images() =>
             {
                 // Only this answer confirms that acquisition already stopped without
                 // an image. Start afresh, including the counters and the front input.
                 // Wait for the next input check before starting again.
-                let settings = self.plan.revision.settings();
+                let settings = self.capture_revision().settings();
                 let id = CaptureId(self.capture.id.0 + 1);
                 self.capture = Capture::new(id, &self.cameras, settings, self.now);
                 self.capture.retried = true;
                 return;
             }
             Err(error) => {
+                // With a clean refusal there are no pulses to compare. Any
+                // early image, fault or lost process rules out restoration.
+                if self.capture.failed_before_images()
+                    && matches!(
+                        error,
+                        CameraError::Failed(_)
+                            | CameraError::NotPossibleNow(_)
+                            | CameraError::UnsettledBaseline
+                    )
+                    && self.refused_change_start(format!("The cameras cannot be started: {error}"))
+                {
+                    self.capture.early.clear();
+                    self.capture.phase = Phase::Ended;
+                    return;
+                }
                 self.capture.early.clear();
                 if self.capture.phase == Phase::Stopping
                     && matches!(
@@ -454,7 +555,7 @@ impl Core {
                 return;
             }
         };
-        if self.capture.phase == Phase::Stopping && self.selector.is_some() {
+        if self.cancelling_restart() {
             self.capture.early.clear();
             return;
         }
@@ -476,6 +577,14 @@ impl Core {
                 self.reservation_wait_since.get_or_insert(self.now);
             }
         }
+        self.confirm_lock_start();
+        if !self.confirm_change_start() {
+            // The controller refused this start. Never publish evidence for
+            // an acquisition whose revision was not installed.
+            self.capture.early.clear();
+            self.capture.selecting = false;
+            return;
+        }
         for event in mem::take(&mut self.capture.early) {
             self.capture_event(event);
         }
@@ -489,10 +598,9 @@ impl Core {
     /// Takes the counts from before the first pulse, or says why they are of no use.
     fn begin_selection(&mut self, boundaries: &QuietBoundaries) -> Result<(), String> {
         let (baseline, pulses) = self.quiet_boundary(boundaries)?;
-        let settings = self.plan.revision.settings();
         let start = AcquisitionStart {
             capture: self.capture.id,
-            window: settings.recording.window,
+            window: self.capture_revision().settings().recording.window,
             frame_rate: self.cameras.rate,
             cameras: self.cameras.timings.clone(),
             baseline,
@@ -507,7 +615,7 @@ impl Core {
         let mut selector = Selector::new(
             self.cameras.ids.clone(),
             self.capacity().recording_capacity,
-            self.managed || settings.recording.auto_recovery,
+            self.managed || self.plan.revision.settings().recording.auto_recovery,
             self.now,
             start,
         )
@@ -515,6 +623,8 @@ impl Core {
         self.capture.selecting = true;
         if self.is_stopping() {
             selector.stop();
+        } else if self.gate == Gate::Draining {
+            selector.begin_tuning().map_err(|error| error.to_string())?;
         }
         if self.capture.phase == Phase::Stopping {
             selector.stop_generator(self.now, || ());
@@ -582,6 +692,13 @@ impl Core {
         }
         found.extend(observed.faults.into_iter().map(Found::applied));
         self.found_with_losses(found, losses);
+        if let Some(growth) = self.capture.deliveries.new_receipt_lag() {
+            self.acquisition_notice(format!(
+                "The recorder is falling behind image transfers. The delay grew by at least \
+                 {growth:?}. If this continues, driver buffers may fill and images may be lost. \
+                 Check system load and the frame rate."
+            ));
+        }
     }
 
     fn pulses(&mut self, reading: &RawPulses) {

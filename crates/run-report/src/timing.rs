@@ -18,6 +18,10 @@ impl Totals {
         Self([Some(count), None, None, None])
     }
 
+    pub(crate) fn observed_frames(self) -> u64 {
+        self.0[0].unwrap_or_default()
+    }
+
     pub(crate) fn has_gap(&self) -> bool {
         self.0[1].is_some_and(|gaps| gaps > 0)
     }

@@ -6,17 +6,18 @@ use super::{
 };
 use crate::{RecordError, RecordProblem};
 use cam_recorder_camera_protocol::{CameraError, ExitReason, MonotonicNanos, ReleaseReport};
-use cam_recorder_camera_supervisor::{End, Exit, Outputs};
+use cam_recorder_camera_supervisor::{End, Exit, Output, Outputs, StartError};
 use cam_recorder_events::{
     AcknowledgementOutput, CleanupFailure, CleanupStage, ErrorType, Event, EventBody, Failure,
     HostNanos, LifecycleState, LogStorage, Notice, RecordStatus, SegmentRef, SessionFailure,
-    SessionLog, ShutdownComplete,
+    SessionLog, ShutdownComplete, StopReason,
 };
 use cam_recorder_output::{Removal, RunDirectory};
 use cam_recorder_requests::Step;
 use cam_recorder_session::EventSink;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fs::{File, Metadata},
     io,
     num::NonZeroU64,
@@ -161,6 +162,7 @@ pub(super) struct Log<'a> {
     acquisition_index: NonZeroU64,
     configuration_revision: u64,
     shutdown: Option<ShutdownComplete>,
+    camera_fault: Option<MonotonicNanos>,
     pub armed: bool,
     routine: bool,
 }
@@ -182,6 +184,7 @@ impl<'a> Log<'a> {
             acquisition_index: NonZeroU64::MIN,
             configuration_revision: 0,
             shutdown: None,
+            camera_fault: None,
             armed: false,
             routine: true,
         })
@@ -204,7 +207,23 @@ impl<'a> Log<'a> {
 
     fn write(&mut self, event: &Event) {
         self.live.observe(event);
+        // A failed start can request shutdown before there is a capture
+        // to report an integrity fault against.
+        if matches!(&event.body, EventBody::IntegrityFault(_))
+            || matches!(&event.body, EventBody::ShutdownRequested(stop)
+                if stop.reason == StopReason::IntegrityFault)
+        {
+            // Stopping the cameras can take longer than the diagnostics
+            // window. The first fault is the one that prompted the stop.
+            self.camera_fault
+                .get_or_insert(MonotonicNanos(event.monotonic_ns.0));
+        }
         match &event.body {
+            // Retiring a dead process can first reveal its fault after end()
+            // has already reported that process's diagnostics.
+            EventBody::RecoveryRestarting(_) | EventBody::TuningRestarting(_) => {
+                self.camera_fault = None;
+            }
             EventBody::Lifecycle(state) if state.state == LifecycleState::Armed => {
                 self.armed = true
             }
@@ -240,6 +259,9 @@ impl<'a> Log<'a> {
             | EventBody::RecoveryRetry(_)
             | EventBody::RecoveryCancelled(_)
             | EventBody::RecoveryFailed(_)
+            | EventBody::ConfigurationApplied(_)
+            | EventBody::TuningOverwrite(_)
+            | EventBody::TuningOperationFailed(_)
             | EventBody::CleanupFailure(_)
             | EventBody::IntegrityFault(_)
             | EventBody::Failure(_)
@@ -251,14 +273,47 @@ impl<'a> Log<'a> {
         self.status.event(event);
     }
 
+    /// A process that never greeted the recorder has no end report.
+    pub fn launch_failed(&mut self, error: &StartError) {
+        if let StartError::NoAnswer { output, .. } = error {
+            self.camera_output(output, true, None, false);
+        }
+    }
+
+    /// An opening failure can also precede a slow close.
+    pub fn opening_failed(&mut self) {
+        self.camera_fault = Some(MonotonicNanos::now());
+    }
+
+    fn camera_output(
+        &mut self,
+        output: &Output,
+        failed: bool,
+        fault: Option<MonotonicNanos>,
+        failed_exit: bool,
+    ) {
+        let text = if self.status.is_verbose() {
+            Cow::Borrowed(output.text.as_str())
+        } else {
+            output.recent(fault, failed_exit)
+        };
+        self.status
+            .camera_output(&text, failed || fault.is_some() || failed_exit);
+    }
+
+    /// Cleanup runs in a different process with its own output.
+    pub fn cleanup_output(&mut self, output: &Output, failed: bool) {
+        self.camera_output(output, false, None, failed);
+    }
+
     pub fn end(&mut self, end: &End, failed: bool) {
+        let fault = self.camera_fault.take();
         let close = end.release.as_ref().and_then(close_failure);
-        let failed = failed
-            || end.failure.is_some()
+        let failed_exit = end.failure.is_some()
             || end.exit != Exit::Reason(ExitReason::Finished)
             || close.is_some();
-        self.routine &= !failed;
-        self.status.camera_output(&end.output.text, failed);
+        self.routine &= !(failed || failed_exit);
+        self.camera_output(&end.output, failed, fault, failed_exit);
         if let Some(failure) = close {
             self.emit(failure);
         }
@@ -369,6 +424,7 @@ impl EventSink for &mut Log<'_> {
         // Keep this context even when we defer the final event until after cleanup.
         self.acquisition_index = match &event.body {
             EventBody::RecoveryRestarting(restart) => restart.next_acquisition_index,
+            EventBody::TuningRestarting(restart) => restart.next_acquisition_index,
             _ => event.acquisition_index,
         };
         // A writer can still be reporting a recording made with older settings.
@@ -470,8 +526,41 @@ fn command_events_follow_the_restart_even_before_startup_and_during_cleanup() {
 }
 
 #[test]
-fn a_failed_open_keeps_even_a_run_without_requests() {
-    use cam_recorder_events::StatusStream;
+fn a_tuning_restart_changes_the_acquisition_before_the_revision() {
+    use cam_recorder_events::{LogReader, StatusStream, Stopped, TuningRestarting};
+
+    let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut log = Log::start(file.reopen().unwrap(), &mut status).unwrap();
+    let mut restart = example("recovery-restarting");
+    restart.configuration_revision = 3;
+    restart.body = EventBody::TuningRestarting(TuningRestarting {
+        next_acquisition_index: NonZeroU64::new(2).unwrap(),
+        stopped: Stopped {
+            acknowledgement_output: AcknowledgementOutput::Low,
+            frame_triggers_stopped: Some(true),
+            outstanding_segments: 0,
+        },
+    });
+    (&mut log).append(&restart);
+    log.notice("Checking the new settings");
+    log.close(None, Outputs::Safe).unwrap();
+    let bytes = std::fs::read(file.path()).unwrap();
+    let notice = LogReader::new(&bytes[..])
+        .nth(1)
+        .unwrap()
+        .content
+        .unwrap()
+        .into_event()
+        .unwrap();
+    assert_eq!(notice.body.name(), "notice");
+    assert_eq!(notice.acquisition_index.get(), 2);
+    assert_eq!(notice.configuration_revision, 3);
+}
+
+#[cfg(test)]
+fn assert_kept_without_requests(event: Event) {
+    use cam_recorder_events::{LogReader, StatusStream};
 
     let directory = tempfile::tempdir().unwrap();
     let mut run = RunDirectory::create(directory.path(), std::time::SystemTime::now()).unwrap();
@@ -479,9 +568,40 @@ fn a_failed_open_keeps_even_a_run_without_requests() {
     run.save_settings(0, "# synthetic settings").unwrap();
     let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
     let mut log = Log::start(run.create_log().unwrap(), &mut status).unwrap();
-    (&mut log).append(&example("recovery-retry"));
-    assert!(!log.close(Some(run), Outputs::Safe).unwrap());
-    assert!(path.join("runtime.jsonl").is_file());
+    (&mut log).append(&event);
+    assert!(
+        !log.close(Some(run), Outputs::Safe).unwrap(),
+        "{}",
+        event.body.name()
+    );
+    let bytes = std::fs::read(path.join("runtime.jsonl")).unwrap();
+    let first = LogReader::new(&bytes[..]).next().unwrap().content.unwrap();
+    assert_eq!(first.into_event(), Some(event));
+}
+
+#[test]
+fn a_failed_open_keeps_even_a_run_without_requests() {
+    assert_kept_without_requests(example("recovery-retry"));
+}
+
+#[test]
+fn a_tuning_overwrite_keeps_even_a_run_without_requests() {
+    // Saving the initial settings can change the operator's file without
+    // adding a revision file to the run directory.
+    let mut overwrite = example("tuning-overwrite");
+    overwrite.configuration_revision = 0;
+    assert_kept_without_requests(overwrite);
+}
+
+#[test]
+fn a_failed_tuning_operation_keeps_even_a_run_without_requests() {
+    assert_kept_without_requests(example("tuning-operation-failed"));
+}
+
+#[test]
+fn applied_settings_keep_even_a_run_without_requests() {
+    // The log must survive even if the revision file is no longer there.
+    assert_kept_without_requests(example("configuration-applied"));
 }
 
 #[test]

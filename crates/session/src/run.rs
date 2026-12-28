@@ -11,8 +11,9 @@ use std::{
 
 use cam_recorder_camera_protocol::{ExitReason, MonotonicNanos, Opened, ReleaseReport};
 use cam_recorder_camera_supervisor::{
-    CameraProcess, CleanUpEnd, End, Exit, Failure, LaunchId, Outputs,
+    CameraProcess, CleanUpEnd, End, Event as CameraEvent, Exit, Failure, LaunchId, Outputs,
 };
+use cam_recorder_config::AppliedSession;
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
     SegmentRef, SessionLog,
@@ -23,10 +24,11 @@ use cam_recorder_requests::{Input, StopSignals};
 
 use crate::{
     core::{
-        CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem, faults::lost_delivery,
+        Admission, CameraOrder, Closed, Core, Disposition, Effect, Outcome, Problem,
+        RestartPurpose, TuningStart, faults::lost_delivery,
     },
-    files::{Files, FilesAnswer, FilesOrder},
-    plan::{Plan, PlanError},
+    files::{Files, FilesAnswer, FilesOrder, PendingSnapshot},
+    plan::{Cameras, Plan, PlanError, Revision},
     writers::{WriterAnswer, Writers, message},
 };
 
@@ -98,6 +100,8 @@ pub struct Session<S> {
     writers: Writers,
     work: Receiver<Work>,
     has_log_failed: bool,
+    /// The capture loop holds the process while control uses this session.
+    in_control: bool,
 }
 
 /// What is left of the cameras once they are closed.
@@ -168,6 +172,7 @@ impl<S: EventSink> Session<S> {
             writers: writers.map_err(PlanError::Thread)?,
             work,
             has_log_failed: false,
+            in_control: false,
         })
     }
 
@@ -175,6 +180,33 @@ impl<S: EventSink> Session<S> {
     /// even when the settings forbid another start.
     pub fn enable_recovery(&mut self) {
         self.core.managed = true;
+    }
+
+    /// Attach the optional tuning controller before announcing startup.
+    pub fn set_admission(&mut self, admission: impl Admission + 'static) -> Result<(), PlanError> {
+        self.core.set_admission(admission)
+    }
+
+    /// Synchronously close admission for an accepted Unlock. Keep capturing
+    /// until any accepted post windows and their publications finish.
+    pub fn begin_tuning(&mut self) {
+        self.core.begin_tuning(now());
+    }
+
+    /// Whether a pending Drain may complete.
+    pub fn tuning_drained(&self) -> bool {
+        self.core.tuning_drained()
+    }
+
+    /// Queue Stop in the active capture loop. Lock restarts the same process,
+    /// while hardware changes return it to the caller for retirement.
+    pub fn retire_for_tuning(&mut self, purpose: RestartPurpose, operation: String) -> bool {
+        // An abandoned write or ticket may still occupy the sole worker
+        // that next has to reserve a recording. Restoration stays possible.
+        if purpose != RestartPurpose::Restore && self.directory_busy() {
+            return false;
+        }
+        self.core.retire_for_tuning(purpose, operation, now())
     }
 
     pub fn disposition(&self) -> Disposition {
@@ -227,6 +259,46 @@ impl<S: EventSink> Session<S> {
         self.perform(None);
     }
 
+    /// Whether the directory worker still owes the session a snapshot or
+    /// a reservation, or has stopped. Do not rearm while this is true.
+    pub fn directory_busy(&self) -> bool {
+        self.files.directory_busy()
+    }
+
+    /// Whether a snapshot write or its answer is still outstanding. Even
+    /// after a timeout, wait to rearm until the worker that reserves recording
+    /// names has finished the write.
+    pub fn snapshot_pending(&self) -> bool {
+        self.files.snapshot_pending()
+    }
+
+    /// Queue the effective settings for a candidate revision while images are
+    /// stopped. Keep servicing the session and poll the returned handle until
+    /// completion. Abandon the handle on stop or loss of the camera action.
+    pub fn save_snapshot(
+        &mut self,
+        revision: u32,
+        applied: AppliedSession,
+        limit: Duration,
+    ) -> Result<PendingSnapshot, String> {
+        if self.disposition() != Disposition::Replacing(RestartPurpose::Apply)
+            || !self.core.closed.as_ref().is_some_and(Closed::is_safe)
+            || !self.core.is_drained()
+        {
+            return Err("settings can only be saved during a stopped Apply".into());
+        }
+        if u64::from(revision) <= self.core.plan.revision.number {
+            return Err("the settings revision must increase".into());
+        }
+        if limit.is_zero() {
+            return Err("the settings snapshot needs a positive time limit".into());
+        }
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .ok_or("the settings snapshot deadline is out of range")?;
+        self.files.save_snapshot(revision, applied, deadline)
+    }
+
     /// For starting optional services and forwarding camera output between captures.
     pub fn sink_mut(&mut self) -> &mut S {
         &mut self.sink
@@ -250,7 +322,7 @@ impl<S: EventSink> Session<S> {
     ///
     /// This does not wait for the writers, so the hardware is safe before the disk is.
     pub fn capture(&mut self, process: CameraProcess<'_>, inputs: &Receiver<Input>) -> Ended {
-        self.capture_using(process, Inputs::new(inputs, None))
+        self.capture_using(process, Inputs::new(inputs, None), None)
     }
 
     /// Like [`capture`](Self::capture), with the signals that own this receiver. Their
@@ -264,10 +336,35 @@ impl<S: EventSink> Session<S> {
         self.capture_using(
             process,
             Inputs::new(inputs, Some(&|| signals.is_stopping())),
+            None,
         )
     }
 
-    fn capture_using(&mut self, mut process: CameraProcess<'_>, mut inputs: Inputs<'_>) -> Ended {
+    /// Like [capture_with_signals](Self::capture_with_signals), servicing the
+    /// owner before the first Start and before each turn's input decisions.
+    /// A pending stop takes precedence. The callback must do bounded,
+    /// nonblocking work. Announcements and camera orders are delivered in
+    /// order after it returns, while the loop still owns the live process.
+    pub fn capture_with_control(
+        &mut self,
+        process: CameraProcess<'_>,
+        inputs: &Receiver<Input>,
+        signals: &StopSignals,
+        mut control: impl FnMut(&mut Self),
+    ) -> Ended {
+        self.capture_using(
+            process,
+            Inputs::new(inputs, Some(&|| signals.is_stopping())),
+            Some(&mut control),
+        )
+    }
+
+    fn capture_using(
+        &mut self,
+        mut process: CameraProcess<'_>,
+        mut inputs: Inputs<'_>,
+        control: Option<&mut dyn FnMut(&mut Self)>,
+    ) -> Ended {
         let run = AssertUnwindSafe(|| {
             if self.launch.as_ref() != Some(process.launch())
                 || !self.core.may_start(process.id())
@@ -277,7 +374,7 @@ impl<S: EventSink> Session<S> {
                 self.reject_process("Unexpected camera process or image pool");
                 return;
             }
-            self.run(&mut process, &mut inputs)
+            self.run(&mut process, &mut inputs, control)
         });
         if let Err(panic) = catch_unwind(run) {
             let reason = format!("internal error: {}", message(&*panic));
@@ -299,9 +396,20 @@ impl<S: EventSink> Session<S> {
         Ended { process: end }
     }
 
-    fn run(&mut self, process: &mut CameraProcess<'_>, inputs: &mut Inputs<'_>) {
+    fn run(
+        &mut self,
+        process: &mut CameraProcess<'_>,
+        inputs: &mut Inputs<'_>,
+        mut control: Option<&mut dyn FnMut(&mut Self)>,
+    ) {
         // A stop that came during the start counts.
-        let mut can_wait = self.take_work(inputs, true);
+        self.check_log();
+        self.take_answers();
+        if let Some(action) = &mut control {
+            self.control_turn(inputs, action);
+            self.perform_effects(Some(process));
+        }
+        let mut can_wait = inputs.take(&mut self.core, true, now);
         self.perform(Some(process));
         while !self.core.can_close_cameras() {
             let turn = if !can_wait {
@@ -311,41 +419,93 @@ impl<S: EventSink> Session<S> {
             } else {
                 TURN
             };
-            let next = process.next(Instant::now() + turn);
-            let cameras_idle = matches!(next, Ok(None));
-            match next {
-                Ok(Some(event)) => {
-                    if let cam_recorder_camera_supervisor::Event::Group(group) = &event {
-                        self.sink.offer(&group.images, group.finished);
-                    }
-                    self.core.camera(event, now());
-                }
-                Ok(None) => {}
-                Err(failure) => {
-                    self.core
-                        .camera_failed(&failure.to_string(), lost_delivery(&failure), now())
-                }
-            }
+            let mut cameras_idle = self.next_camera(process, inputs, turn);
             self.perform(Some(process));
             self.check_log();
+            if let Some(action) = &mut control
+                && self.control_turn(inputs, action)
+            {
+                self.perform_effects(Some(process));
+                // Even a nonblocking callback may have been preempted. Do
+                // not commit against an empty queue observed before it ran.
+                if cameras_idle && !self.core.can_close_cameras() {
+                    cameras_idle = self.next_camera(process, inputs, Duration::ZERO);
+                }
+            }
             can_wait = inputs.take(&mut self.core, cameras_idle, now) && cameras_idle;
             self.take_answers();
             self.perform(Some(process));
         }
     }
 
+    /// Whether no camera message was waiting when this returned.
+    fn next_camera(
+        &mut self,
+        process: &mut CameraProcess<'_>,
+        inputs: &Inputs<'_>,
+        turn: Duration,
+    ) -> bool {
+        match process.next(Instant::now() + turn) {
+            Ok(Some(event)) => {
+                match &event {
+                    // A candidate may have new geometry. Never lend its
+                    // images to the previous preview before Start succeeds.
+                    CameraEvent::Group(group) if self.core.images_started() => {
+                        self.sink.offer(&group.images, group.finished);
+                    }
+                    // The signal may have arrived while next() was waiting.
+                    // Keep the queued Stop as the source of its actual cause.
+                    CameraEvent::Started(_) if inputs.stop_pending() => {
+                        self.core.cancel_pending_start();
+                    }
+                    _ => {}
+                }
+                self.core.camera(event, now());
+            }
+            Ok(None) => return true,
+            Err(failure) => {
+                self.core
+                    .camera_failed(&failure.to_string(), lost_delivery(&failure), now());
+            }
+        }
+        false
+    }
+
+    fn control_turn(&mut self, inputs: &Inputs<'_>, control: &mut dyn FnMut(&mut Self)) -> bool {
+        // The controller still sees the preview until the process retires.
+        // Do not let a queued EndRegionEdit compete with automatic recovery.
+        if inputs.stop_pending()
+            || (self.disposition() == Disposition::Recovering && self.previewing())
+            || self.disposition() == Disposition::Stopping
+            || self.core.camera_lost()
+        {
+            return false;
+        }
+        self.in_control = true;
+        let result = catch_unwind(AssertUnwindSafe(|| control(self)));
+        self.in_control = false;
+        if let Err(panic) = result {
+            // The cameras still work. Finish any accepted post window and
+            // acknowledgement before closing them in the usual way.
+            self.core.failed(
+                Problem {
+                    kind: ErrorType::Internal,
+                    message: format!("Session control failed: {}", message(&*panic)),
+                },
+                now(),
+            );
+        }
+        true
+    }
+
     /// One nonblocking turn while waiting to open, or for the answer to an open.
     pub fn service(&mut self, inputs: &Receiver<Input>) -> Disposition {
-        self.take_work(&mut Inputs::new(inputs, None), false);
+        self.check_log();
+        self.take_answers();
+        Inputs::new(inputs, None).take(&mut self.core, false, now);
         self.core.service(now());
         self.perform(None);
         self.disposition()
-    }
-
-    fn take_work(&mut self, inputs: &mut Inputs<'_>, cameras_idle: bool) -> bool {
-        self.check_log();
-        self.take_answers();
-        inputs.take(&mut self.core, cameras_idle, now)
     }
 
     fn check_log(&mut self) {
@@ -365,13 +525,21 @@ impl<S: EventSink> Session<S> {
 
     fn take_answer(&mut self, answer: Work) {
         match answer {
-            Work::Files(answer) => self.core.files(answer, now()),
+            Work::Files(answer) => {
+                self.files.received(&answer);
+                self.core.files(answer, now());
+            }
             Work::Writer(number, answer) => self.core.writer(number, answer, now()),
         }
     }
 
     /// Does what the session wants to have done, in this order.
     fn perform(&mut self, process: Option<&mut CameraProcess<'_>>) {
+        // announce() and fail() normally flush immediately between captures.
+        // Inside control they must leave even earlier orders for the live process.
+        if self.in_control {
+            return;
+        }
         if let Some(failure) = self.sink.update() {
             self.core
                 .announce(EventBody::PreviewFailure(failure), now());
@@ -452,6 +620,7 @@ impl<S: EventSink> Session<S> {
             .as_ref()
             .is_some_and(|pool| Some(pool.id()) == self.pool && pool.usage().granted == 0);
         let attempt = self.core.opening;
+        let replacing = matches!(self.disposition(), Disposition::Replacing(_));
         if !attempt && self.core.closed.is_some() {
             return Err(self.reject_process("No camera process is awaiting retirement"));
         }
@@ -481,7 +650,14 @@ impl<S: EventSink> Session<S> {
             Some(reason)
         } else if !safe_release(end.exit, end.outputs, end.release.as_ref(), clean_up) {
             Some("Camera release or process exit did not establish a safe restart")
-        } else if !attempt && self.disposition() == Disposition::Recovering && !reusable {
+        } else if replacing
+            && (end.failure.is_some() || end.exit != Exit::Reason(ExitReason::Finished))
+        {
+            Some("The camera process failed during a planned restart")
+        } else if !attempt
+            && (self.disposition() == Disposition::Recovering || replacing)
+            && !reusable
+        {
             Some("The original image pool was not returned with all grants reclaimed")
         } else {
             None
@@ -517,11 +693,100 @@ impl<S: EventSink> Session<S> {
         if let Some(problem) = problem {
             return Err(problem);
         }
-        Ok(if self.disposition() == Disposition::Recovering {
-            ended.process.pool.take()
-        } else {
-            None
-        })
+        Ok(
+            if matches!(
+                self.disposition(),
+                Disposition::Recovering | Disposition::Replacing(_)
+            ) {
+                ended.process.pool.take()
+            } else {
+                None
+            },
+        )
+    }
+
+    /// The new baseline is usable, including after a recovery in tuning.
+    pub fn images_started(&self) -> bool {
+        self.core.images_started()
+    }
+
+    /// Check the announced process's own reply before tuning can propose a
+    /// restore. A refusal may still identify a different camera or channel.
+    pub fn check_tuning_identity(&self, process: &CameraProcess<'_>) -> Result<(), PlanError> {
+        if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
+            return Err(PlanError::NotRecovering);
+        }
+        let reply = match (process.opened(), process.refusal()) {
+            (Some(opened), None) => Ok(opened),
+            (None, Some(refusal)) => Err(refusal),
+            _ => return Err(PlanError::InvalidOpenReply),
+        };
+        Cameras::check_identity(&self.core.plan.opened, reply)
+    }
+
+    /// The proposal could not be used. Retire the opening before this call,
+    /// even if the cameras opened successfully but snapshot creation failed.
+    pub fn restore_after_refusal(&mut self, message: String) -> Result<(), PlanError> {
+        if self.launch.is_some() {
+            return Err(PlanError::NotRecovering);
+        }
+        self.core.restore_after_refusal(message, now())?;
+        self.perform(None);
+        Ok(())
+    }
+
+    /// A confirmed temporary acquisition still needs its recording settings
+    /// back, including after camera loss and unsuccessful recovery attempts.
+    pub fn previewing(&self) -> bool {
+        self.core.previewing()
+    }
+
+    /// After handing the pool to the announced process, prepare its first
+    /// start. Supply a new revision for Apply, temporary settings numbered
+    /// like the current revision for Preview, and neither for Restore.
+    /// Only a usable baseline and [`Admission::started`] publish the events.
+    pub fn replace_for_tuning(
+        &mut self,
+        process: &CameraProcess<'_>,
+        opened: &Opened,
+        route: &AcknowledgementRoute,
+        revision: Option<Revision>,
+        events: Vec<EventBody>,
+    ) -> Result<(), PlanError> {
+        if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
+            self.reject_process("This replacement process was not announced");
+            return Err(PlanError::NotRecovering);
+        }
+        if self.disposition() == Disposition::Stopping {
+            return Err(PlanError::NotRecovering);
+        }
+        let result = check_opened(process, opened).and_then(|actual| {
+            let pool = process.pool().ok_or(PlanError::OtherSettings)?;
+            if revision.is_some() && (self.directory_busy() || Some(pool.id()) == self.pool) {
+                return Err(PlanError::OtherSettings);
+            }
+            self.core.stage_for_tuning(
+                TuningStart {
+                    process: process.id(),
+                    opened: actual,
+                    request: process.open_request().ok_or(PlanError::OtherSettings)?,
+                    pool,
+                    route,
+                    revision,
+                    events,
+                },
+                now(),
+            )?;
+            self.pool = Some(pool.id());
+            Ok(())
+        });
+        if let Err(error) = &result {
+            self.fail(Problem {
+                kind: ErrorType::Hardware,
+                message: error.to_string(),
+            });
+        }
+        result
     }
 
     /// Check the newly opened group against the original before handing over the
@@ -532,6 +797,28 @@ impl<S: EventSink> Session<S> {
         process: &CameraProcess<'_>,
         route: &AcknowledgementRoute,
     ) -> Result<(), PlanError> {
+        self.restart_with_pool(opened, process, route, None)
+    }
+
+    /// After losing a temporary full-sensor acquisition, bind a fresh pool
+    /// for the committed settings. Hand it over only after this succeeds.
+    pub fn restart_after_preview(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+        images: &ImagePool,
+    ) -> Result<(), PlanError> {
+        self.restart_with_pool(opened, process, route, Some(images))
+    }
+
+    fn restart_with_pool(
+        &mut self,
+        opened: &Opened,
+        process: &CameraProcess<'_>,
+        route: &AcknowledgementRoute,
+        images: Option<&ImagePool>,
+    ) -> Result<(), PlanError> {
         if !self.core.opening || self.launch.as_ref() != Some(process.launch()) {
             self.reject_process("This replacement process was not announced");
             return Err(PlanError::NotRecovering);
@@ -540,8 +827,21 @@ impl<S: EventSink> Session<S> {
             return Err(PlanError::NotRecovering);
         }
         let result = check_opened(process, opened).and_then(|actual| {
-            self.core
-                .restart(actual, process.id(), process.open_request(), route, now())
+            if images.is_some_and(|pool| Some(pool.id()) == self.pool || process.pool().is_some()) {
+                return Err(PlanError::OtherSettings);
+            }
+            self.core.restart(
+                actual,
+                process.id(),
+                process.open_request(),
+                route,
+                images,
+                now(),
+            )?;
+            if let Some(pool) = images {
+                self.pool = Some(pool.id());
+            }
+            Ok(())
         });
         if let Err(error) = &result {
             self.fail(Problem {
@@ -602,6 +902,12 @@ impl<S: EventSink> Session<S> {
         } else if self.core.closed.is_none() {
             self.core.cameras_closed(Closed::unknown(), now());
             self.perform(None);
+        }
+        if matches!(self.disposition(), Disposition::Replacing(_)) {
+            self.fail(Problem {
+                kind: ErrorType::Acquisition,
+                message: "Camera tuning ended before replacement".into(),
+            });
         }
         if self.disposition() == Disposition::Recovering {
             self.fail(Problem {
@@ -701,6 +1007,10 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    fn stop_pending(&self) -> bool {
+        self.stopping.is_some_and(|stop| stop())
+    }
+
     /// Return whether the loop can wait. A full batch yields to cameras and files first.
     pub fn take(
         &mut self,
@@ -714,7 +1024,7 @@ impl<'a> Inputs<'a> {
             // first could leave the camera inbox stale again.
             if index == 0 && cameras_idle {
                 let clear = match &input {
-                    Err(TryRecvError::Empty) => self.stopping.is_none_or(|stop| !stop()),
+                    Err(TryRecvError::Empty) => !self.stop_pending(),
                     // A plain receiver cannot rule out a stop behind this key.
                     Ok(Input::Request(_)) => self.stopping.is_some_and(|stop| !stop()),
                     _ => false,
@@ -886,5 +1196,96 @@ fn cleanup_after_death_cannot_excuse_a_failed_release_or_protocol_error() {
             output: Default::default(),
         };
         assert!(!safe_release(died, Outputs::Unknown, None, Some(&failed)));
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use cam_recorder_events::NoFacts;
+    use cam_recorder_requests::{StopCause, StopRequest};
+    use std::cell::Cell;
+
+    fn with_session(test: impl FnOnce(&mut Session<&SessionLog>)) {
+        let (core, run, log, _root) = crate::tests::for_control_turn();
+        let mut session = Session::with_core(core, run, LaunchId::default(), None, &log).unwrap();
+        test(&mut session);
+        let limit = Duration::from_secs(20);
+        assert!(session.files.close(limit).is_some());
+        assert!(log.close(limit).failure.is_none());
+    }
+
+    #[test]
+    fn announcing_a_file_result_in_control_leaves_the_stop_for_the_live_process() {
+        with_session(|session| {
+            let (_sender, queue) = mpsc::channel();
+            let inputs = Inputs::new(&queue, None);
+            assert!(session.control_turn(&inputs, &mut |owner| {
+                owner.begin_tuning();
+                assert!(owner.retire_for_tuning(RestartPurpose::Lock, "test-lock".into()));
+                owner.announce(EventBody::TuningReload(NoFacts {}));
+            }));
+            assert_eq!(
+                session.disposition(),
+                Disposition::Replacing(RestartPurpose::Lock)
+            );
+            let mut effects = std::iter::from_fn(|| session.core.next_effect());
+            assert!(effects.any(|effect| matches!(effect, Effect::Cameras(CameraOrder::Stop(_)))));
+            assert!(effects.any(|effect| matches!(effect, Effect::Log(event, _) if matches!(event.body, EventBody::TuningReload(_)))));
+        });
+    }
+
+    #[test]
+    fn a_preview_fault_takes_precedence_over_a_queued_return_before_stop() {
+        use cam_recorder_camera_protocol::{CameraError, CaptureFault};
+
+        let (core, run, log, _root) = crate::tests::preview_for_control_turn();
+        let mut session = Session::with_core(core, run, LaunchId::default(), None, &log).unwrap();
+        let (_sender, queue) = mpsc::channel();
+        let inputs = Inputs::new(&queue, None);
+        let fault = CaptureFault::Other(CameraError::failed("sensor preview interrupted"));
+        session.core.camera(CameraEvent::Fault(fault), now());
+        assert_eq!(session.disposition(), Disposition::Recovering);
+        assert!(session.previewing());
+        assert!(!session.core.camera_lost());
+        assert!(!session.control_turn(&inputs, &mut |_| panic!("queued EndRegionEdit")));
+        assert_eq!(session.disposition(), Disposition::Recovering);
+        let limit = Duration::from_secs(20);
+        assert!(session.files.close(limit).is_some());
+        assert!(log.close(limit).failure.is_none());
+    }
+
+    #[test]
+    fn the_stop_flag_and_then_the_stop_message_each_suppress_controls() {
+        with_session(|session| {
+            let (sender, queue) = mpsc::channel();
+            let pending = Cell::new(true);
+            let stopping = || pending.get();
+            let mut inputs = Inputs::new(&queue, Some(&stopping));
+            assert!(!session.control_turn(&inputs, &mut |_| panic!("pending stop")));
+            sender
+                .send(Input::Stop(StopRequest {
+                    cause: StopCause::CtrlC,
+                    detected: cam_recorder_requests::MonotonicNanos::now(),
+                }))
+                .unwrap();
+            inputs.take(&mut session.core, true, now);
+            pending.set(false);
+            assert_eq!(session.disposition(), Disposition::Stopping);
+            assert!(!session.control_turn(&inputs, &mut |_| panic!("already stopping")));
+        });
+    }
+
+    #[test]
+    fn a_control_panic_stops_capture_without_claiming_camera_loss() {
+        with_session(|session| {
+            let (_sender, queue) = mpsc::channel();
+            let inputs = Inputs::new(&queue, None);
+            assert!(session.control_turn(&inputs, &mut |_| panic!("control fault")));
+            assert_eq!(session.disposition(), Disposition::Stopping);
+            assert!(!session.core.camera_lost());
+            let mut effects = std::iter::from_fn(|| session.core.next_effect());
+            assert!(effects.any(|effect| matches!(effect, Effect::Cameras(CameraOrder::Stop(_)))));
+        });
     }
 }

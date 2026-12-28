@@ -24,6 +24,7 @@ cam-recorder-preview.workspace = true
 cam-recorder-requests.workspace = true
 cam-recorder-session.workspace = true
 cam-recorder-tuning.workspace = true
+cam-recorder-tuning-web.workspace = true
 sha2.workspace = true
 clap.workspace = true
 num-bigint.workspace = true

@@ -10,3 +10,4 @@ mod disturbed;
 mod end;
 mod images;
 mod recorder;
+mod settings;

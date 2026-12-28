@@ -4,11 +4,40 @@ mod lifetime;
 #[path = "live.rs"]
 mod live;
 mod recovery;
+mod tuning;
 
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
 use cam_recorder_recording::{CompletionState, Recording, Samples};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fs::{fcntl_getfl, fcntl_setfl},
+    io::Errno,
+};
+
+/// Reap the simulated recorder even if the terminal handshake or a browser
+/// assertion fails. Only hand it off to the caller for a normal shutdown.
+struct Recorder(Option<Child>);
+
+impl Recorder {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn into_child(mut self) -> Child {
+        self.0.take().unwrap()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 impl Rig {
     fn recording() -> Self {
@@ -95,6 +124,10 @@ fn check_images(path: &str) {
 }
 
 fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) -> Recording {
+    check_window_after(path, u64::from(previous_opens) << 24, cut)
+}
+
+fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) -> Recording {
     let file = Recording::open(path.as_ref()).unwrap();
     assert_eq!(file.is_published(), cut.is_none());
     assert_eq!(file.contents().valid(), Some(cut.is_none()));
@@ -119,7 +152,7 @@ fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) -> Recordin
             let frame = camera.frame_ids.as_ref().unwrap()[at as usize];
             let expected = *first.get_or_insert(frame) + at;
             assert_eq!(frame, expected);
-            let pulse = expected + (u64::from(previous_opens) << 24);
+            let pulse = expected + pulse_offset;
             let format = camera.pixel_format().unwrap();
             assert_eq!(data.len(), 80 * 60);
             for (i, &byte) in data.iter().enumerate() {
@@ -248,10 +281,35 @@ fn a_failed_capture_is_logged_before_shutdown() {
     failed_capture(Fault::Fail("image unavailable".into()));
 }
 
+#[test]
+fn a_failed_camera_close_keeps_its_own_diagnostics_after_a_capture_fault() {
+    let mut rig = Rig::recording();
+    rig.without_recovery();
+    let image = Step::TakeImage {
+        camera: CameraName::ALL[0],
+        pulse: 30,
+    };
+    rig.script.faults = vec![
+        PlannedFault::new(image, Fault::Print(50)),
+        PlannedFault::new(image, Fault::Fail("image unavailable".into())),
+        PlannedFault::new(Step::Close, Fault::Slow(Duration::from_millis(600))),
+        PlannedFault::new(Step::Close, Fault::Print(50)),
+        PlannedFault::new(Step::Close, Fault::Fail("camera release failed".into())),
+    ];
+    let last = rig.finish(rig.start(), 3);
+    assert_eq!(last["code"], "hardware_unavailable");
+    let errors = rig.output("stderr");
+    // The two time windows overlap. Show each line once.
+    assert_eq!(errors.matches("Camera program: vvv").count(), 4, "{errors}");
+}
+
 /// Nobody should look for a problem with closing the cameras.
 #[test]
 fn a_failed_start_is_not_called_a_failed_shutdown() {
     let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::StartTriggers, Fault::Print(50)));
     let fault = Fault::Fail("synthetic".into());
     rig.script
         .faults
@@ -259,6 +317,7 @@ fn a_failed_start_is_not_called_a_failed_shutdown() {
     let last = rig.finish(rig.start(), 3);
     assert_eq!(last["code"], "hardware_unavailable", "{last}");
     let errors = rig.output("stderr");
+    assert_eq!(errors.matches("Camera program: vvv").count(), 2, "{errors}");
     let told = "Hardware initialization failed: The cameras cannot be started";
     assert!(errors.contains(told), "{errors}");
 }
@@ -519,31 +578,98 @@ fn press(screen: &mut File) {
     screen.write_all(b"\x1b[114;5u\x1b[114;1:3u").unwrap();
 }
 
-impl Rig {
-    fn armed_keyboard(&self, stall: Option<&str>) -> (File, File, Child, String) {
-        let (mut screen, terminal) = terminal::terminal(80);
-        let before = format!("{:?}", tcgetattr(&terminal).unwrap());
-        let command = self.keyboard(&terminal);
-        let child = match stall {
-            Some(what) => self.with_stall(command, what),
-            None => self.spawn(command),
-        };
+impl Recorder {
+    fn answer_keyboard_queries(&mut self, screen: &mut File) -> io::Result<()> {
+        // We keep the program side open to check its settings after exit, so
+        // the screen cannot tell us when the recorder has gone away.
+        let flags = fcntl_getfl(&*screen)?;
+        fcntl_setfl(&*screen, flags | OFlags::NONBLOCK)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let interval = Duration::from_millis(20).try_into().unwrap();
         // The parent terminal already requested the extended keyboard protocol.
         let mut shown = b"\x1b[=7u".to_vec();
         let mut buffer = [0; 4096];
-        for _ in 0..2 {
+        for query in 1..=2 {
             loop {
-                let read = screen.read(&mut buffer).unwrap();
-                assert_ne!(read, 0);
-                shown.extend(&buffer[..read]);
-                if terminal::answer(&mut screen, &shown) {
+                if let Some(status) = self.child().try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "recorder exited before keyboard query {query} ({status})"
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for keyboard query {query}"),
+                    ));
+                }
+                let mut waiting = [PollFd::new(screen, PollFlags::IN)];
+                match poll(&mut waiting, Some(&interval)) {
+                    Ok(0) | Err(Errno::INTR) => continue,
+                    result => result?,
+                };
+                match rustix::io::read(&*screen, &mut buffer) {
+                    Err(Errno::AGAIN | Errno::INTR) => continue,
+                    Ok(0) => return Err(io::Error::other("terminal closed during keyboard setup")),
+                    result => shown.extend(&buffer[..result?]),
+                }
+                if shown.len() > 64 * 1024 {
+                    return Err(io::Error::other("unexpected output during keyboard setup"));
+                }
+                if terminal::answer(screen, &shown) {
                     break;
                 }
             }
         }
+        fcntl_setfl(screen, flags)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn keyboard_setup_detects_a_silent_recorder_exit() {
+    let (mut screen, terminal) = terminal::terminal(80);
+    let child = Command::new("false")
+        .stdin(terminal.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let mut recorder = Recorder(Some(child));
+    let error = recorder.answer_keyboard_queries(&mut screen).unwrap_err();
+    assert!(
+        error.to_string().contains("exited before keyboard query 1"),
+        "{error}"
+    );
+    assert_eq!(
+        recorder.child().try_wait().unwrap().unwrap().code(),
+        Some(1)
+    );
+}
+
+impl Rig {
+    fn armed_keyboard(&self, stall: Option<&str>) -> (File, File, Child, String) {
+        let (screen, terminal, recorder, before) = self.guarded_keyboard(stall);
+        (screen, terminal, recorder.into_child(), before)
+    }
+
+    fn guarded_keyboard(&self, stall: Option<&str>) -> (File, File, Recorder, String) {
+        let (mut screen, terminal) = terminal::terminal(80);
+        let before = format!("{:?}", tcgetattr(&terminal).unwrap());
+        let command = self.keyboard(&terminal);
+        let mut recorder = Recorder(Some(match stall {
+            Some(what) => self.with_stall(command, what),
+            None => self.spawn(command),
+        }));
+        recorder
+            .answer_keyboard_queries(&mut screen)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{error}\n{}\n{}",
+                    self.output("stderr"),
+                    self.output("stdout")
+                )
+            });
         wait_for(&self.session, "trigger-eligibility");
         assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
-        (screen, terminal, child, before)
+        (screen, terminal, recorder, before)
     }
 }
 
@@ -1122,7 +1248,14 @@ fn ctrl_c_during_a_failed_search_keeps_the_failure_after_cleanup() {
     let child = rig.start();
     rig.wait_on_board(|board| board.has_begun(Step::Discover));
     signal(&child, Signal::INT);
+    // The operator should see progress while the search is still running.
+    rig.wait_on_board(|board| {
+        board.has_begun(Step::CleanUp)
+            || rig.output("stderr").contains("Ending the hardware search")
+    });
+    let before_cleanup = !rig.board().has_begun(Step::CleanUp);
     let last = rig.finish(child, 3);
+    assert!(before_cleanup, "{}", rig.output("stderr"));
     assert_eq!(last["code"], "discovery_failed", "{last}");
     assert!(
         last["message"].as_str().unwrap().contains("signal 6"),
@@ -1235,6 +1368,39 @@ fn the_camera_program_only_explains_the_step_that_failed() {
 }
 
 #[test]
+fn only_recent_camera_output_explains_a_failure_unless_verbose() {
+    for verbose in [false, true] {
+        let mut rig = Rig::recording();
+        rig.script.faults = vec![
+            PlannedFault::new(Step::Open, Fault::Print(50)),
+            PlannedFault::new(Step::Open, Fault::Slow(Duration::from_secs(3))),
+            PlannedFault::new(Step::Open, Fault::Print(200)),
+            PlannedFault::new(Step::Open, Fault::Crash),
+        ];
+        let mut arguments = vec!["record", "--config", &rig.session.config];
+        if verbose {
+            arguments.push("--verbose");
+        }
+        let (code, shown, errors) = rig.run(&arguments);
+        assert_eq!(code, 3, "{shown}\n{errors}");
+        // One old and two recent lines on each of stdout and stderr.
+        let printed = "Camera program: vvv";
+        assert_eq!(
+            errors.matches(printed).count(),
+            if verbose { 6 } else { 4 },
+            "{errors}"
+        );
+        assert!(!shown.contains("vvvv"));
+        let log = rig.log();
+        assert!(!log.iter().any(|entry| entry.to_string().contains("vvvv")));
+        assert_eq!(
+            one(&log, "shutdown-complete")["acknowledgement_output"],
+            "low"
+        );
+    }
+}
+
+#[test]
 fn the_exact_rate_after_opening_can_refuse_a_different_region() {
     let mut rig = Rig::recording();
     rig.session.change(
@@ -1288,14 +1454,25 @@ impl Rig {
 #[test]
 fn the_file_size_limit_refuses_the_recording_before_opening() {
     let rig = Rig::recording();
-    let last = rig.finish(rig.limited("--fsize=65536"), 1);
-    assert!(
-        last["message"]
-            .as_str()
-            .unwrap()
-            .contains("limit for the size of a file"),
-        "{last}"
+    refused_before_opening(&rig, "--fsize=65536", "record estimate exceeds the limit");
+}
+
+#[test]
+fn the_file_size_limit_refuses_the_image_pool_before_opening() {
+    let rig = Rig::recording();
+    rig.session
+        .change("recording_capacity = 1", "recording_capacity = 4");
+    // One recording and even the unpadded images fit in 1.5 MiB.
+    refused_before_opening(
+        &rig,
+        "--fsize=1572864",
+        "shared image pool exceeds the limit",
     );
+}
+
+fn refused_before_opening(rig: &Rig, limit: &str, reason: &str) {
+    let last = rig.finish(rig.limited(limit), 1);
+    assert!(last["message"].as_str().unwrap().contains(reason), "{last}");
     assert!(!rig.board().has_begun(Step::Open));
     assert!(!rig.session.directory.path().join("recordings").exists());
 }

@@ -15,7 +15,7 @@ use std::{
 /// The camera process prints lines of the vendor library. An implementation
 /// adds them to `camera_output` or passes them to
 /// [`RecordStatus::camera_output`]. The commands show them on stderr and never
-/// on stdout.
+/// on stdout. Unless verbose, include only recent diagnostics from each process.
 pub trait Cameras {
     /// Finds the frame grabber and its cameras. A frame grabber without cameras is
     /// a success.
@@ -26,7 +26,7 @@ pub trait Cameras {
     ///
     /// Signals do not end the process meanwhile, so that it can give the frame
     /// grabber back. The caller notices them afterwards.
-    fn inventory(&mut self, camera_output: &mut String) -> Searched<Inventory>;
+    fn inventory(&mut self, camera_output: &mut String, verbose: bool) -> Searched<Inventory>;
 
     /// Compares the connected hardware with the session, after a search like that
     /// of [`Self::inventory`]. A difference is a part of the findings, not an error.
@@ -34,6 +34,7 @@ pub trait Cameras {
         &mut self,
         session: &LoadedSession,
         camera_output: &mut String,
+        verbose: bool,
     ) -> Searched<HardwareFindings>;
 
     /// Records until the operator or a failure ends the session, and passes the
@@ -100,15 +101,27 @@ pub struct FinishedSession {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Searched<T> {
     pub found: Result<T, DiscoveryError>,
+    /// A complete answer received before the failure in `found`. Only `list`
+    /// and `check` can show this, and only alongside the failure.
+    pub display_only: Option<T>,
     /// Why outputs of the frame grabber may still be on, and what to do. Nothing if they
     /// are known to be off.
     pub outputs: Option<String>,
 }
 
+/// What list and check can show after the search has ended.
+#[derive(Debug)]
+pub(crate) struct SearchReport<T> {
+    pub data: T,
+    pub outputs: Option<String>,
+    pub failure: Option<Failure>,
+}
+
 impl<T> Searched<T> {
-    pub(crate) fn map<U>(self, change: impl FnOnce(T) -> U) -> Searched<U> {
+    pub(crate) fn map<U>(self, mut change: impl FnMut(T) -> U) -> Searched<U> {
         Searched {
-            found: self.found.map(change),
+            found: self.found.map(&mut change),
+            display_only: self.display_only.map(change),
             outputs: self.outputs,
         }
     }
@@ -117,11 +130,11 @@ impl<T> Searched<T> {
     /// result as an interruption that the search itself noticed. `interrupted` says what the
     /// operator interrupted.
     ///
-    /// A failure names the outputs as well. What was found comes with their problem.
+    /// A report can contain a failure if we have data to show alongside it.
     pub(crate) fn wait_for(
         interrupted: &str,
         search: impl FnOnce() -> Self,
-    ) -> Result<(T, Option<String>), Failure> {
+    ) -> Result<SearchReport<T>, Failure> {
         let (signals, inputs) = StopSignals::install().map_err(|error| no_signals(&error))?;
         let (sender, stop) = mpsc::channel();
         let notice = thread::Builder::new()
@@ -129,7 +142,11 @@ impl<T> Searched<T> {
             .spawn(move || announce_stop(inputs, sender))
             .map_err(|error| no_signals(&error))?;
 
-        let Self { found, outputs } = search();
+        let Self {
+            found,
+            outputs,
+            display_only,
+        } = search();
         let stopping = signals.is_stopping();
         let (error, search_error) = if stopping {
             let stop = match stop.recv() {
@@ -143,7 +160,13 @@ impl<T> Searched<T> {
             (stop, reason)
         } else {
             match found {
-                Ok(found) => return Ok((found, outputs)),
+                Ok(data) => {
+                    return Ok(SearchReport {
+                        data,
+                        outputs,
+                        failure: None,
+                    });
+                }
                 Err(error) => (error, None),
             }
         };
@@ -161,10 +184,22 @@ impl<T> Searched<T> {
         }
         if stopping {
             let _ = notice.join();
+        } else if failure.outcome != Outcome::Interrupted
+            && let Some(data) = display_only
+        {
+            // The failure already includes any warning about the outputs.
+            return Ok(SearchReport {
+                data,
+                outputs: None,
+                failure: Some(failure),
+            });
         }
         Err(failure)
     }
 }
+
+pub(crate) const ENDING_SEARCH: &str =
+    "Ending the hardware search. Waiting for the frame grabber to be released.";
 
 /// The search must finish even when the operator interrupts it. Forward the
 /// input before writing anything so a stalled stderr cannot delay the exit timer.
@@ -174,8 +209,8 @@ fn announce_stop(inputs: Receiver<Input>, stop: mpsc::Sender<Input>) {
     };
     let interrupted = matches!(input, Input::Stop(_));
     if stop.send(input).is_ok() && interrupted {
-        let line = b"Ending the hardware search. Waiting for the frame grabber to be released.\n";
-        let _ = write_text(&mut io::stderr(), line);
+        let line = format!("{ENDING_SEARCH}\n");
+        let _ = write_text(&mut io::stderr(), line.as_bytes());
     }
 }
 
@@ -327,6 +362,7 @@ mod tests {
                 io::stdin().read_exact(&mut [0]).unwrap();
                 Searched {
                     found: Err(DiscoveryError::Failed("camera did not answer".into())),
+                    display_only: Some(()),
                     outputs: Some("pulses may still be on".into()),
                 }
             })

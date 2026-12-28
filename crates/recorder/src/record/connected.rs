@@ -3,13 +3,16 @@
 use super::{
     budget::RecoveryBudget,
     log::Log,
+    preflight::ActivePool,
     readback,
     recovery::Recovery,
     startup::{self, Space},
+    tuning::Controller,
 };
 use crate::{
     ConnectedCameras, Controls, FinishedSession, RecordError, RecordProblem,
-    check::compare,
+    cameras::ENDING_SEARCH,
+    check::compare_for_record,
     hardware::{problem, unknown_outputs},
 };
 use cam_recorder_camera_protocol::{ExitReason, Inventory, OpenRequest, Opened};
@@ -20,8 +23,10 @@ use cam_recorder_events::{
 };
 use cam_recorder_images::PageResidence;
 use cam_recorder_output::RunDirectory;
+use cam_recorder_preview::Services;
 use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
 use cam_recorder_session::{Outcome, Plan, Report, Session};
+use cam_recorder_tuning_web::Routes;
 use std::{
     io,
     sync::{Arc, OnceLock},
@@ -97,6 +102,7 @@ fn search(
     controls: &Controls<'_>,
     status: &mut RecordStatus,
 ) -> Result<(Supervisor, Preflight)> {
+    let verbose = status.is_verbose();
     let search = Step::start("camera-search", move || {
         let mut supervisor = cameras.supervisor().map_err(|reason| {
             RecordError::new(
@@ -105,16 +111,19 @@ fn search(
             )
         })?;
         let mut output = String::new();
-        let searched = ConnectedCameras::discover(&mut supervisor, &mut output);
+        let searched = ConnectedCameras::discover(&mut supervisor, &mut output, verbose);
         Ok((supervisor, searched, output))
     })
     .map_err(resources)?;
     let result: Result<_> = match search.unless_stopped(controls.signals) {
         Ok(result) => result,
-        // Give a search that has the board time to release it.
-        Err(search) => search
-            .within(Duration::from_secs(2))
-            .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?,
+        Err(search) => {
+            status.warning(ENDING_SEARCH);
+            // Give a search that has the board time to release it.
+            search
+                .within(Duration::from_secs(2))
+                .ok_or_else(|| RecordError::new(RecordProblem::Interrupted, unknown_outputs()))?
+        }
     };
     let (supervisor, searched, output) = result?;
     status.camera_output(
@@ -135,7 +144,9 @@ fn search(
     }
     let inventory = found?;
     controls.check()?;
-    let findings = compare(loaded.session.settings(), &inventory);
+    let findings = compare_for_record(loaded.session.settings(), &inventory, |note| {
+        status.warning(note);
+    });
     let loaded = loaded.clone();
     let space = controls.step("check-output", move || Space::check(&loaded, findings))?;
     Ok((supervisor, Preflight { space, inventory }))
@@ -182,7 +193,7 @@ pub(crate) fn record(
         Err(mut error) => {
             let mut warning = None;
             if let Some(end) = supervisor.settle() {
-                log.status.camera_output(&end.output.text, true);
+                log.cleanup_output(&end.output, true);
                 warning = problem(end);
                 if let Some(reason) = &end.exit_error {
                     startup_hardware_failure(&mut error, reason);
@@ -406,7 +417,10 @@ fn capture(
     outputs: &mut Outputs,
 ) -> Result<Report> {
     controls.check()?;
-    let mut process = supervisor.start().map_err(hardware)?;
+    let mut process = supervisor
+        .start()
+        .inspect_err(|error| log.launch_failed(error))
+        .map_err(hardware)?;
     controls.check()?;
     let request = OpenRequest::from(loaded.session.settings());
     let budget = RecoveryBudget::new(MonotonicNanos::now().0);
@@ -420,8 +434,8 @@ fn capture(
     let preview_warning = space.preview_warning.take();
     let requested = loaded.clone();
     let pool = Step::start("image-pool", move || space.allocate(&requested)).map_err(resources)?;
-    let opened = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
-        Ok(opened) => opened,
+    let verified = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
+        Ok(verified) => verified,
         Err(mut error) => {
             // Abort an unanswered open without waiting for its full driver timeout.
             let end = if error.problem == RecordProblem::Interrupted {
@@ -429,6 +443,7 @@ fn capture(
                 interrupted_end(&mut error, &end, true);
                 end
             } else {
+                log.opening_failed();
                 process.finish()
             };
             *outputs = end.outputs;
@@ -444,7 +459,7 @@ fn capture(
         &mut process,
         loaded.clone(),
         run,
-        opened,
+        verified.opened,
         pool,
         controls,
         log,
@@ -456,9 +471,13 @@ fn capture(
         binding,
         facts,
         settings,
+        pool,
     } = match ready {
         Ok(ready) => ready,
         Err(mut error) => {
+            if error.problem != RecordProblem::Interrupted {
+                log.opening_failed();
+            }
             let end = process.finish();
             *outputs = end.outputs;
             interrupted_end(&mut error, &end, false);
@@ -468,15 +487,48 @@ fn capture(
     };
     // Give the recording workers first claim on the available threads.
     let directory = run.path().to_owned();
+    let run_id = plan.run_id;
     let mut session = Session::new(plan, run, &process, &mut *log).map_err(hardware)?;
     session.enable_recovery();
-    session.sink_mut().live.start(
+    // A failed or timed-out server must never own tuning workers or gate
+    // recording. Publish the routes only after startup, before announcing Live.
+    let routes = Arc::new(OnceLock::<Option<Routes>>::new());
+    let handler = routes.clone();
+    let presentation = routes.clone();
+    let live = session.sink_mut().live.start(
         settings,
         &directory,
         preview_warning,
         player_enabled,
         &mut events,
+        Services::default()
+            .settings(move |request| Routes::answer_during_startup(&handler, request))
+            .presentation(move |client, run, lease, epoch| {
+                presentation
+                    .get()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|routes| routes.may_edit(client, run, lease, epoch))
+            }),
     );
+    let mut tuning = if live
+        && let Some((controller, connected)) = Controller::connect(
+            &mut session,
+            run_id,
+            &loaded,
+            &verified.trial,
+            verified.limits,
+            pool,
+            &mut events,
+        ) {
+        let _ = routes.set(Some(connected));
+        controller
+    } else {
+        // The controller will never be installed. An unavailable or stale
+        // lease during a running session must never take this path.
+        session.sink_mut().live.without_controller();
+        let _ = routes.set(None);
+        Controller::default()
+    };
     for event in events {
         session.announce(event);
     }
@@ -494,13 +546,15 @@ fn capture(
             None
         }
     };
-    let ended = session.capture_with_signals(process, &controls.inputs, controls.signals);
+    let ended = tuning.capture(&mut session, process, controls);
     let mut recovery = Recovery {
         budget,
+        tuning,
         loaded,
         facts,
     };
     recovery.run(&mut session, supervisor, controls, outputs, ended);
+    recovery.tuning.stop(&mut session);
     let mut wait = Saving::default();
     let mut report = session.finish_retired_until(|log, count| wait.give_up(log, count, controls));
     // Keyboard also restores the terminal on unwind, with the same time limit.
@@ -570,6 +624,7 @@ struct Ready {
     binding: Option<KeyboardBinding>,
     facts: startup::Facts,
     settings: cam_recorder_config::Settings,
+    pool: ActivePool,
 }
 
 fn prepare(
@@ -594,6 +649,7 @@ fn prepare(
     for warning in &opened.warnings {
         log.notice(warning);
     }
+    let active_pool = ActivePool::from(&pool);
     process.hand_over(pool).map_err(hardware)?;
     let startup::Saved {
         run,
@@ -604,6 +660,7 @@ fn prepare(
         startup::save(run, loaded, opened, applied)
     })?;
     Ok(Ready {
+        pool: active_pool,
         run,
         plan,
         events,
@@ -618,7 +675,7 @@ fn wait_for_cameras(
     controls: &Controls<'_>,
     requested: &RequestedSession,
     inventory: &Inventory,
-) -> Result<Opened> {
+) -> Result<readback::Verified> {
     loop {
         controls.check()?;
         let until = Instant::now() + Duration::from_millis(10);
@@ -632,8 +689,7 @@ fn wait_for_cameras(
                 }
                 hardware(reason)
             })?;
-            readback::verify(requested, inventory, &opened)?;
-            return Ok(opened);
+            return readback::verify(requested, inventory, opened);
         }
     }
 }

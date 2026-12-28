@@ -95,6 +95,12 @@ fn the_player_never_displaces_live_or_consumes_the_safety_margin() {
     assert_eq!(both.fit_web(needed, unlimited), (None, None));
     assert_eq!(both.player_bytes, 2048 << 20);
     assert_eq!(both.safety_margin_bytes, margin);
+    let counts = buffers(&settings, 10);
+    assert_eq!(Budget::for_session(&settings, &counts, true).unwrap(), both);
+    assert_eq!(
+        Budget::for_session(&settings, &counts, false).unwrap(),
+        live
+    );
     assert_eq!(both.peak_memory_bytes, u128::from(needed));
     assert_eq!(both.pool_slots(), live.pool_slots());
     assert_eq!(both.disk_total_bytes, live.disk_total_bytes);
@@ -649,6 +655,40 @@ impl System for Machine {
         assert_eq!(directory, Path::new("/srv"));
         self.disk.map_err(io::Error::from)
     }
+}
+
+#[test]
+fn the_file_size_limit_applies_to_one_recording_and_the_whole_aligned_pool() {
+    let small = budget(&two_cameras(64));
+    let recording = u64::try_from(small.recording_file_bytes).unwrap();
+    assert_eq!(small.file_size_shortage(recording), None);
+    assert_eq!(
+        small.file_size_shortage(recording - 1),
+        Some(Shortage::FileSize {
+            required_bytes: small.recording_file_bytes,
+            available_bytes: recording - 1,
+        })
+    );
+
+    let large = budget(&session(
+        "roi = [0, 0, 80, 60]",
+        "pre_trigger_frames = 4\npost_trigger_frames = 32\nrecording_capacity = 4",
+        "",
+    ));
+    // Two 4800-byte images occupy three pages in each slot.
+    let pool = (4 * 36 + 4 + 4) * 3 * 4096;
+    assert!(large.recording_file_bytes < u128::from(pool));
+    assert!(large.disk_total_bytes > u128::from(pool));
+    assert_eq!(large.file_size_shortage(pool), None);
+    let shortage = large.file_size_shortage(pool - 1).unwrap();
+    assert_eq!(
+        shortage.to_string(),
+        format!(
+            "shared image pool exceeds the limit for the size of a file \
+             ({pool} B required, {} B available)",
+            pool - 1
+        )
+    );
 }
 
 #[test]

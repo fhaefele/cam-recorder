@@ -655,13 +655,13 @@ fn the_reason_of_a_fault_names_the_cameras() {
     let reason = |cameras| fault(&Rig::at(200.0, cameras)).reason(&names);
     assert_eq!(
         reason(vec![steady(), skipping()]),
-        "imaWorx deliveries span different Frame Triggers: \
-         frames of right came too late for their group"
+        "imaWorx cannot verify Frame Trigger correspondence: \
+         frame times exceeded the tolerance for right"
     );
     assert_eq!(
         reason(vec![skipping(), skipping()]),
-        "imaWorx deliveries contain an unexplained Frame Trigger interval: \
-         frames of left, right came too late for their group"
+        "imaWorx deliveries contain an unexplained Frame Trigger interval. \
+         Late transfers for left, right do not show which cameras, if any, skipped a pulse"
     );
     // Both are late from the start on, and the right one is the first on time.
     let late = |groups| steady().delayed(0, vec![4_700_000; groups]);
@@ -1605,6 +1605,32 @@ fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
             "{early}"
         );
         assert_eq!(judge(early..early + 1, &run), SegmentProof::Refuted);
+    }
+}
+
+/// At 200 Hz some readings repeat a count. At 700 Hz pulses come faster than readings.
+#[test]
+fn time_until_the_reading_queue_fills_without_groups() {
+    for (hz, expected_ms) in [(200, 5120), (700, 2367)] {
+        let rig = without_readings(Rig::at(hz as f64, vec![Camera::steady(6 * hz)]));
+        let shown = rig.shown_ns();
+        let interval = PulseRun::reading_interval(rig.rate()).as_nanos() as usize;
+        let mut run = rig.begin();
+        let mut readings = (0..=*shown.last().unwrap()).step_by(interval);
+        let (elapsed, error) = readings
+            .find_map(|ns| {
+                let count = shown.partition_point(|&at| at <= ns);
+                run.try_to_read(&Reading::at(ns), count)
+                    .err()
+                    .map(|error| (ns, error))
+            })
+            .expect("the counter should be lost within six seconds");
+        assert_eq!(
+            error,
+            PulseCountError::GroupsTooFarBehind { readings: 1024 }
+        );
+        assert_eq!((elapsed + MS / 2) / MS, expected_ms);
+        assert!(run.is_counter_lost());
     }
 }
 
@@ -2719,6 +2745,84 @@ fn no_camera_is_blamed_if_a_common_skip_gives_the_same_times() {
             assert_eq!(fault.groups.last().unwrap().group as usize, last);
         }
     }
+}
+
+/// Both cameras catch up over sixteen frames, then skip the pulse that would
+/// have established the expected time. Only the right camera looks late.
+#[test]
+fn a_common_skip_after_a_delayed_start_does_not_identify_one_camera() {
+    let delays = (0..16).rev().map(|n| 3_250_000 + n * 300_000);
+    let left = Camera::steady(24).delayed(0, delays).skipping(&[16]);
+    let right = left.clone().delayed(17, [1_500_000; 7]);
+    let rig = Rig::at(200.0, vec![left, right]);
+    let (run, _, fault) = play(&rig);
+    let fault = fault.unwrap();
+    assert!((0..=17).all(|group| !rig.is_torn(group)));
+    assert_eq!(fault.first_group(), 16);
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(judge(START..18, &run), SegmentProof::Refuted);
+}
+
+/// The left camera skipped the first pulse. The right camera answers every
+/// pulse, but starts a period late and falls another period behind.
+#[test]
+fn a_long_delay_does_not_blame_the_camera_that_skipped_nothing() {
+    let left = Camera::steady(30).skipping(&[0]);
+    let right = Camera::steady(30)
+        .delayed(0, [5 * MS; 20])
+        .delayed(20, [10 * MS; 10]);
+    let rig = Rig::at(200.0, vec![left, right]);
+    let (run, _, fault) = play(&rig);
+    let fault = fault.unwrap();
+    assert_eq!((rig.pulse(0, 20), rig.pulse(1, 20)), (21, 20));
+    assert_eq!(fault.first_group(), 20);
+    assert_eq!(fault.cause, PairingFaultCause::UnexplainedInterval);
+    assert_eq!(fault.kind(), "frame-trigger-correspondence");
+    assert!(
+        fault
+            .reason(&["left", "right"])
+            .contains("Late transfers for right do not show")
+    );
+    assert_eq!(fault.groups[0].frames[1].interval_ns, Some(10 * MS));
+    assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
+}
+
+/// A camera can deliver every image one period later than expected. Before
+/// the final counts this looks just like skipping the first late pulse.
+#[test]
+fn a_sustained_transfer_delay_does_not_prove_a_skipped_pulse() {
+    let delayed = Camera::steady(30).delayed(20, [5 * MS; 10]);
+    let rig = Rig::at(200.0, vec![Camera::steady(30), delayed]);
+    let late = fault(&rig);
+    let skip = Camera::steady(30).skipping(&[20]);
+    let missed = fault(&Rig::at(200.0, vec![Camera::steady(30), skip]));
+    assert!((0..30).all(|group| !rig.is_torn(group)));
+    assert_eq!(late.groups, missed.groups);
+    assert_eq!(late.cause, different(&[1]));
+    let reason = late.reason(&["left", "right"]);
+    assert!(
+        reason.contains("cannot verify Frame Trigger correspondence"),
+        "{reason}"
+    );
+    assert!(reason.contains("right"), "{reason}");
+}
+
+/// The same relative timestamps are possible when the right camera skipped
+/// pulse 20. A comparison with the counter distinguishes the two runs.
+#[test]
+fn naming_a_camera_needs_evidence_for_the_other_frames() {
+    let cameras = vec![Camera::steady(30), Camera::steady(30).skipping(&[20])];
+    let rig = Rig::at(200.0, cameras);
+    let known = fault(&rig);
+    assert_eq!(known.cause, different(&[1]));
+    let (mut run, _, uncertain) = play(&without_readings(rig));
+    let uncertain = uncertain.unwrap();
+    assert_eq!(uncertain.first_group(), known.first_group());
+    assert_eq!(uncertain.cause, PairingFaultCause::UnexplainedInterval);
+    // A delayed reading cannot change a fault that has already been reported.
+    run.read(&Reading::at(114 * MS), 23);
+    assert_eq!(run.fault(), Some(&uncertain));
+    assert_eq!(judge(START..21, &run), SegmentProof::Refuted);
 }
 
 /// Camera 1 may have skipped the same pulse if its last frame has no timestamp, even if it was

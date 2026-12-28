@@ -2,7 +2,7 @@
 
 #[path = "../../../../preview/tests/live/page.rs"]
 #[allow(dead_code, reason = "the preview tests use the other requests")]
-mod page;
+pub(super) mod page;
 
 use super::*;
 use page::Page;
@@ -37,8 +37,27 @@ fn warning(rig: &Rig, mut child: Child, reason: &str) {
         }
         thread::sleep(Duration::from_millis(5));
     }
+    // Take the snapshot during capture. Shutdown would hide leaked workers.
+    let threads = fs::read_dir(format!("/proc/{}/task", child.id()))
+        .unwrap()
+        .filter_map(|task| {
+            match fs::read_to_string(task.unwrap().path().join("comm")) {
+                Ok(name) => Some(name),
+                // A short-lived worker can exit during the scan.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("{error}"),
+            }
+        })
+        .collect::<Vec<_>>();
     signal(&child, Signal::INT);
     verified(rig, child);
+    for name in threads {
+        assert!(
+            !matches!(name.trim(), "apply-check" | "tuning files" | "tuning-pool"),
+            "Live failed but {} is running",
+            name.trim()
+        );
+    }
     let log = rig.log();
     let message = &one(&log, "preview-failure")["message"];
     assert!(message.as_str().unwrap().contains(reason), "{message}");
@@ -335,13 +354,27 @@ fn low_task_capacity_costs_only_the_preview() {
     warning(&rig, with_spare_tasks(&rig, 0), "cgroup task limit");
 }
 
+// Writer helpers, listener and connections, image worker, tuning workers,
+// and room for the rest of the recording.
+const LIVE_TASKS: u64 = 8 + 33 + 1 + 3 + 32;
+
+#[test]
+fn live_must_leave_room_for_all_three_tuning_workers() {
+    let mut rig = configured("port = 0");
+    rig.trigger();
+    warning(
+        &rig,
+        with_spare_tasks(&rig, LIVE_TASKS - 1),
+        "cgroup task limit",
+    );
+}
+
 #[test]
 fn enough_tasks_for_live_but_not_the_player_reader() {
     drop(TcpListener::bind("127.0.0.1:0").unwrap());
     let mut rig = configured("port = 0");
     rig.trigger();
-    // Writer helpers, listener and connections, Live images, recording reserve.
-    let child = with_spare_tasks(&rig, 8 + 33 + 1 + 32);
+    let child = with_spare_tasks(&rig, LIVE_TASKS);
     let log = live_without_player(&rig, child);
     let notice = player_notice(&log);
     if one(&log, "resource-preflight")["player_bytes"] == 0 {

@@ -92,17 +92,26 @@ impl<G: FrameGrabber> Reader<'_, G> {
             reverse_vertical: self.read(p::REVERSE_Y),
         };
         let limits = driver::limits(&settings.exposure_time_us, |parameter| self.read(parameter));
-        let sensor_width = self.read(p::SENSOR_WIDTH);
-        let sensor_height = self.read(p::SENSOR_HEIGHT);
+        let pixel_formats = self.pixel_formats();
+        let (offset_x, width) = self.pixel_ranges(
+            p::WIDTH_MAX,
+            (p::OFFSET_X, &settings.offset_x),
+            (p::WIDTH, &settings.width),
+        );
+        let (offset_y, height) = self.pixel_ranges(
+            p::HEIGHT_MAX,
+            (p::OFFSET_Y, &settings.offset_y),
+            (p::HEIGHT, &settings.height),
+        );
         CameraState {
             settings,
-            pixel_formats: self.pixel_formats(),
+            pixel_formats,
             limits,
             ranges: SettingRanges {
-                offset_x: self.pixel_range(p::OFFSET_X, &sensor_width, 1),
-                offset_y: self.pixel_range(p::OFFSET_Y, &sensor_height, 1),
-                width: self.pixel_range(p::WIDTH, &sensor_width, 0),
-                height: self.pixel_range(p::HEIGHT, &sensor_height, 0),
+                offset_x,
+                offset_y,
+                width,
+                height,
                 exposure_time_us: self.range(p::EXPOSURE_TIME),
                 gain_db: self.range(p::GAIN),
                 black_level: self.range(p::BLACK_LEVEL),
@@ -159,7 +168,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
         self.read(parameter).map(|value| value.to_string())
     }
 
-    fn pixels(&self, parameter: Parameter<i64>) -> Fact<u64> {
+    fn pixels<A>(&self, parameter: Parameter<i64, A>) -> Fact<u64> {
         let pixels = self.read(parameter)?;
         u64::try_from(pixels).map_err(|_| {
             let (name, serial) = (parameter.name(), &self.camera.serial);
@@ -171,17 +180,47 @@ impl<G: FrameGrabber> Reader<'_, G> {
         self.limits(parameter, |number| number)
     }
 
-    /// The current region takes a part of the sensor away from the highest value, so it comes
-    /// from the size of the sensor.
-    fn pixel_range(
+    /// WidthMax and HeightMax account for binning and include the current offsets.
+    /// The limits of Width and Height alone exclude those offsets.
+    fn pixel_ranges(
         &self,
-        parameter: Parameter<i64>,
-        sensor: &Fact<i64>,
-        less: i64,
-    ) -> Fact<SettingRange> {
-        let highest = (sensor.clone()? - less) as f64;
-        let range = self.limits(parameter, |pixels| pixels as f64)?;
-        Ok(SettingRange { highest, ..range })
+        maximum: Parameter<i64, p::ReadOnly>,
+        (offset, start): (Parameter<i64>, &Fact<u64>),
+        (size, length): (Parameter<i64>, &Fact<u64>),
+    ) -> (Fact<SettingRange>, Fact<SettingRange>) {
+        let reject = |error: CameraError| (Err(error.clone()), Err(error));
+        let extent = match self.pixels(maximum) {
+            Ok(extent) => extent,
+            Err(error) => return reject(error),
+        };
+        let offset = self.limits(offset, |pixels| pixels as f64);
+        let size = self.limits(size, |pixels| pixels as f64);
+        // Even when a current value is missing, its minimum must fit.
+        let required = |value: &Fact<u64>, range: &Fact<SettingRange>| {
+            let lowest = range.as_ref().map_or(0, |range| range.lowest as u64);
+            value.as_ref().copied().unwrap_or(0).max(lowest)
+        };
+        let minimum = required(start, &offset).saturating_add(required(length, &size).max(1));
+        let reason = if extent < minimum {
+            format!("the current region needs at least {minimum} pixels")
+        } else if extent >= 1 << f64::MANTISSA_DIGITS {
+            // Comparing the end of a region must distinguish even one pixel beyond it.
+            "too large to check the end of a region exactly".to_owned()
+        } else {
+            let offset = offset.map(|range| SettingRange {
+                highest: (extent - 1) as f64,
+                ..range
+            });
+            let size = size.map(|range| SettingRange {
+                highest: extent as f64,
+                ..range
+            });
+            return (offset, size);
+        };
+        let (name, serial) = (maximum.name(), &self.camera.serial);
+        reject(CameraError::failed(format_args!(
+            "camera {serial} reports {name} {extent}, {reason}"
+        )))
     }
 
     fn limits<T: Number + 'static>(

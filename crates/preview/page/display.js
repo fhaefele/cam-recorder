@@ -9,7 +9,9 @@ const DEFAULTS = {
 const HISTOGRAM_COLOUR = '#9ccdf5';
 
 export class DisplayPanel {
-  /** `send(camera, settings)` returns the version of the state that has them. */
+  authority = {};
+
+  /** `send(camera, settings, authority)` returns the version of the state that has them. */
   constructor({form, camera, histogram, problem, progress, autoHdr, autoClahe, reset}, send) {
     Object.assign(this, {form, cameraName: camera, histogram, problem, progress, autoHdr, autoClahe, send});
     this.camera = null;
@@ -24,7 +26,19 @@ export class DisplayPanel {
     this.clip = form.elements.clipNumber;
     this.clip.addEventListener('blur', () => this.write());
     form.addEventListener('submit', event => event.preventDefault());
+    // A native slider can still be held when a different lease takes effect.
+    form.addEventListener('pointerdown', event => {
+      if (event.target.type === 'range') this.drag = {control: event.target, id: event.pointerId};
+    });
+    const release = event => {
+      if (event.pointerId === this.drag?.id) this.drag = null;
+    };
+    for (const name of ['pointerup', 'pointercancel']) window.addEventListener(name, release, true);
     form.addEventListener('input', event => {
+      if (!this.authority || (this.drag?.cancelled && this.drag.control === event.target)) {
+        this.write();
+        return;
+      }
       if (event.target === this.clip) {
         const value = this.clip.valueAsNumber;
         if (!Number.isFinite(value)) return;
@@ -42,16 +56,35 @@ export class DisplayPanel {
     reset.addEventListener('click', () => this.change({...DEFAULTS}));
   }
 
-  clear() {
-    this.clip.blur();
+  authorize(authority) {
+    if (authority === this.authority) return;
+    this.authority = authority;
+    this.cancelChanges();
+    for (const control of this.form.querySelectorAll('input, select, button')) {
+      control.disabled = !authority;
+    }
+    this.updateAutoButtons();
+    this.write();
+  }
+
+  cancelChanges() {
     this.wanted.clear();
-    this.source(null);
+    if (this.drag) this.drag.cancelled = true;
+    if (this.form.contains(document.activeElement)) document.activeElement.blur();
     this.problem.textContent = '';
+  }
+
+  clear() {
+    this.cancelChanges();
+    this.source(null);
     this.accepted = this.shown = 0;
   }
 
   select(camera) {
     if (this.camera === camera) return;
+    // Another viewer can change cameras during a drag without taking control.
+    // Keep edits already queued for the original camera.
+    if (this.drag) this.drag.cancelled = true;
     this.clip.blur();
     this.camera = camera;
     this.cameraName.textContent = camera;
@@ -69,8 +102,8 @@ export class DisplayPanel {
   }
 
   change(settings) {
-    if (!this.camera) return;
-    this.wanted.set(this.camera, settings);
+    if (!this.camera || !this.authority) return;
+    this.wanted.set(this.camera, {settings, authority: this.authority});
     this.write();
     this.sendAll();
   }
@@ -81,19 +114,20 @@ export class DisplayPanel {
     this.isSending = true;
     this.problem.textContent = '';
     while (this.wanted.size) {
-      const [camera, settings] = this.wanted.entries().next().value;
+      const [camera, change] = this.wanted.entries().next().value;
+      const {settings, authority} = change;
       try {
-        const version = await this.send(camera, settings);
-        // A replacement discards pending edits, even for the same camera name.
-        if (this.wanted.get(camera) !== settings) continue;
+        const version = await this.send(camera, settings, authority);
+        // A takeover or camera replacement also discards the outstanding reply.
+        if (this.wanted.get(camera) !== change) continue;
         // The live answers may already have brought another page's later change.
         this.update({...this.known, [camera]: settings}, version);
       } catch (error) {
-        if (this.wanted.get(camera) === settings) {
+        if (this.wanted.get(camera) === change) {
           this.problem.textContent = `The change was not accepted: ${error.message}`;
         }
       }
-      if (this.wanted.get(camera) === settings) this.wanted.delete(camera);
+      if (this.wanted.get(camera) === change) this.wanted.delete(camera);
     }
     this.isSending = false;
     this.write();
@@ -118,7 +152,7 @@ export class DisplayPanel {
 
   write() {
     const {elements} = this.form;
-    const settings = {...DEFAULTS, ...(this.wanted.get(this.camera) ?? this.known[this.camera])};
+    const settings = {...DEFAULTS, ...(this.wanted.get(this.camera)?.settings ?? this.known[this.camera])};
     for (const [name, value] of Object.entries(settings)) {
       if (typeof value === 'boolean') elements[name].checked = value;
       else elements[name].value = value;
@@ -128,12 +162,16 @@ export class DisplayPanel {
     this.showProgress();
   }
 
+  updateAutoButtons() {
+    this.autoHdr.disabled = this.autoClahe.disabled = !this.authority || !this.counts;
+  }
+
   source(image) {
     const counts = image?.name === this.camera ? image.histogram : null;
-    this.autoHdr.disabled = this.autoClahe.disabled = !counts;
     this.recommendation = counts ? image.auto_clahe : null;
     if (!counts && !this.counts) return;
     this.counts = counts;
+    this.updateAutoButtons();
     const {width, height} = this.histogram;
     const context = this.histogram.getContext('2d');
     context.clearRect(0, 0, width, height);
