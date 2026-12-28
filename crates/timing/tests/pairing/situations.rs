@@ -1576,20 +1576,29 @@ fn rounding_does_not_weaken_the_upper_limit() {
     );
 }
 
-/// The reading at 105 ms counts only when the one at 114 ms confirms it. Until then group 21
-/// has come, or also one more reading that confirms an unsharp one.
+/// The reading just before 105 ms counts only when the one at 114 ms confirms it. By then
+/// group 21 has come. In the last case even group 20 precedes the sharp reading in the queue.
 #[test]
 fn a_reading_is_compared_with_all_groups_since_the_one_before_it() {
-    let sharp = [104_999_000, 114_000_000];
-    for (early, readings) in [
-        (20, sharp.to_vec()),
-        (19, [&[96 * MS], &sharp[..]].concat()),
+    let weak = Reading::at(96 * MS);
+    let sharp = Reading::at(104_999_000);
+    let late = Reading {
+        passed: 110 * MS,
+        ..sharp
+    };
+    let confirming = Reading::at(114 * MS);
+    for (early, readings, groups_before_sharp) in [
+        (20, vec![sharp, confirming], 20),
+        (19, vec![weak, sharp, confirming], 20),
+        (19, vec![weak, late, confirming], 21),
     ] {
         let mut rig = Rig::at(200.0, vec![Camera::steady(24); 2]);
         rig.early_ns = vec![0; 24];
         rig.early_ns[early] = 1_000_000;
-        rig.host.readings = Some(readings.into_iter().map(Reading::at).collect());
+        rig.host.readings = Some(readings);
         let (run, _, _) = play(&rig);
+        let reading = run.taken().iter().find(|r| r.pulses == 21).unwrap();
+        assert_eq!(reading.groups, groups_before_sharp);
         assert!(
             matches!(run.contradiction(), Some(Contradiction::FrameBeforePulse { group, .. })
                 if *group == early as u64),
