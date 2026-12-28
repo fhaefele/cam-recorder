@@ -59,6 +59,7 @@ pub struct State {
     pub unreadable: Vec<(u32, &'static str)>,
     values: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
     ranges: BTreeMap<(u32, &'static str), Box<dyn Any + Send>>,
+    pub last_wait: Option<(u32, Instant, Duration)>,
     pub images: BTreeMap<u32, VecDeque<Frame>>,
     /// For the next image, once.
     pub image_error: Option<Error>,
@@ -186,6 +187,7 @@ impl Fake {
             unreadable: Vec::new(),
             values: BTreeMap::new(),
             ranges: BTreeMap::new(),
+            last_wait: None,
             images: BTreeMap::new(),
             image_error: None,
             on_acquisition: None,
@@ -586,8 +588,14 @@ impl FrameGrabber for Fake {
         Ok(())
     }
 
-    fn wait_image(&self, channel: u32, _: Instant) -> Result<Option<FakeImage<'_>>> {
+    fn wait_image(
+        &self,
+        channel: u32,
+        deadline: Instant,
+        period: Duration,
+    ) -> Result<Option<FakeImage<'_>>> {
         let mut state = self.state();
+        state.last_wait = Some((channel, deadline, period));
         if !state.acquiring.contains_key(&channel) {
             return Err(Error::NotAcquiring { channel });
         }

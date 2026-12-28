@@ -115,7 +115,8 @@ impl<I: Installation> CameraDriver for Driver<I> {
         let channels = Channels::new(&grabber, request);
         match driver.set_up(&grabber, &channels, request, &bank) {
             Ok((opened, generator, buffers)) => {
-                let cameras = RealCameras::new(grabber, channels, generator, buffers);
+                let period = Duration::from_nanos((1e9 / opened.applied.frame_rate_hz) as u64);
+                let cameras = RealCameras::new(grabber, channels, generator, buffers, period);
                 Ok((cameras, opened))
             }
             Err(OpenRefusal { error, readback }) => Err(OpenFailure {

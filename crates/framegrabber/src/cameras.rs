@@ -1,6 +1,9 @@
 //! Open cameras while they are used.
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use basler_framegrabber::{
     Count, Counter, Error, ImageLayout,
@@ -31,12 +34,21 @@ pub struct RealCameras<G> {
     /// The channel whose generator all cameras listen to.
     generator: u32,
     buffers: Buffers,
+    /// Expected time between frames, from the generator readback.
+    period: Duration,
 }
 
 impl<G: FrameGrabber> RealCameras<G> {
-    pub fn new(grabber: G, channels: Channels, generator: u32, buffers: Buffers) -> Self {
+    pub fn new(
+        grabber: G,
+        channels: Channels,
+        generator: u32,
+        buffers: Buffers,
+        period: Duration,
+    ) -> Self {
         Self {
             buffers,
+            period,
             grabber,
             channels,
             generator,
@@ -104,7 +116,9 @@ impl<G: FrameGrabber> Cameras for RealCameras<G> {
         camera: CameraName,
         deadline: Instant,
     ) -> Result<Option<Self::Image<'_>>, FailedImage> {
-        let image = self.grabber.wait_image(self.channel(camera)?, deadline);
+        let image = self
+            .grabber
+            .wait_image(self.channel(camera)?, deadline, self.period);
         let image = image.map_err(|error| self.channels.failed_image(error))?;
         Ok(image.map(|image| RealImage {
             image,
