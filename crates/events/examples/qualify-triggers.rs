@@ -1026,6 +1026,21 @@ mod tests {
     }
 
     #[test]
+    fn camera_stops_cannot_report_unoccupied_slots_as_outstanding() {
+        let mut session = trial_after("keyboard", true, Recorder::recover);
+        time_through(&mut session, "recovery-complete");
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+
+        // Recovery precedes the acceptance. The final stop follows release.
+        for event in ["recovery-acquisition-stopped", "acquisition-stopped"] {
+            let at = session.place(event);
+            session.events[at]["outstanding_segments"] = json!(1);
+            fails(&session);
+            session.events[at]["outstanding_segments"] = json!(0);
+        }
+    }
+
+    #[test]
     fn stopping_requires_low_but_can_precede_writer_completion() {
         let mut session = trial("keyboard", true);
         let stopped = session.place("acquisition-stopped");
@@ -1037,9 +1052,13 @@ mod tests {
         }
         audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
 
+        let stopped = session.place("acquisition-stopped");
+        session.events[stopped]["outstanding_segments"] = json!(0);
+        fails(&session);
+        session.events[stopped]["outstanding_segments"] = json!(1);
+
         // The last low report must already be in the log at camera closure,
         // even if both events are stamped on the same clock tick.
-        let stopped = session.place("acquisition-stopped");
         session.events[stopped]["monotonic_ns"] = json!(LOW_DONE);
         session.move_before("acquisition-stopped", "acknowledgement");
         fails(&session);
