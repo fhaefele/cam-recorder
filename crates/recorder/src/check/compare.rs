@@ -3,9 +3,9 @@
 use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
-    BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US, Fact, FoundCamera,
-    Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz, check_camera_link,
-    check_camera_model, driver_buffers,
+    BLACK_LEVEL_STEP, BOARD_MODELS, BoardConnection, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US,
+    Fact, FoundCamera, Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz,
+    check_camera_link, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
@@ -16,6 +16,16 @@ use std::collections::BTreeMap;
 /// Makes all [required comparisons](super::required_comparisons) that this hardware allows.
 /// Unreadable settings fail. An unknown PCIe connection only warns, as at startup.
 pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFindings {
+    compare_for_record(settings, found, |_| {})
+}
+
+/// When the board is wrong, recording stops before the camera program can warn
+/// about slow links at startup. Show those warnings separately from the refusal.
+pub(crate) fn compare_for_record(
+    settings: &Settings,
+    found: &Inventory,
+    mut warn: impl FnMut(&str),
+) -> HardwareFindings {
     let rate_hz = settings.hardware.frame_rate_hz;
     let shape =
         |camera: &Camera| ImageShape::new(camera.settings.readout_region, settings.pixel_format);
@@ -37,7 +47,8 @@ pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFinding
             .map(|camera| camera.serial.as_str())
             .collect();
         let id = format!("{name}.hardware_id");
-        let is_found = Comparison::new(id, camera.hardware_id.as_str(), serials, second.is_none());
+        let mut is_found =
+            Comparison::new(id, camera.hardware_id.as_str(), serials, second.is_none());
         let Some(first) = first else {
             let connected = found.cameras.iter().map(|camera| camera.serial.as_str());
             let connected: Vec<_> = connected.collect();
@@ -49,12 +60,20 @@ pub(crate) fn compare(settings: &Settings, found: &Inventory) -> HardwareFinding
             comparisons.push(is_found.refused(note));
             continue;
         };
-        comparisons.push(is_found);
         let one = OneCamera {
             name,
             camera,
             settings,
         };
+        if is_found.passed
+            && let Some(note) = one.link_warning(first)
+        {
+            if !is_board {
+                warn(&note);
+            }
+            is_found.note = Some(note);
+        }
+        comparisons.push(is_found);
         comparisons.extend(one.compare(first, found, is_board));
     }
     if is_board {
@@ -129,11 +148,7 @@ fn board_rate(
     };
     let Some(connection) = &found.connection else {
         return Comparison {
-            note: Some(
-                "the PCIe connection of the frame grabber is unknown. Check the slot speed and \
-                 lane count before recording to make sure it can carry all images"
-                    .into(),
-            ),
+            note: Some(BoardConnection::UNKNOWN_WARNING.into()),
             ..Comparison::new(name, rate_hz, (), true)
         };
     };
@@ -167,15 +182,12 @@ impl OneCamera<'_> {
                 Ok(()) => model,
                 Err(error) => model.refused(error),
             },
-            Comparison {
-                note: self.link_warning(found),
-                ..Comparison::new(
-                    name("board"),
-                    expected_board,
-                    interface_id(&board.model, &board.serial),
-                    is_board,
-                )
-            },
+            Comparison::new(
+                name("board"),
+                expected_board,
+                interface_id(&board.model, &board.serial),
+                is_board,
+            ),
             Comparison::new(
                 name("internal_generator"),
                 true,
@@ -337,6 +349,13 @@ impl OneCamera<'_> {
                 let reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
                 match limits.check(self.name, rate_hz) {
                     Ok(()) => reported,
+                    // `record` disables the camera's rate limit only after this check passes.
+                    Err(error) if limits.check_readings(self.name).is_ok() => {
+                        reported.refused(format!(
+                            "{error}. If another program left the camera's frame rate limit on, \
+                             disable AcquisitionFrameRateEnable and run `check` again"
+                        ))
+                    }
                     Err(error) => reported.refused(error),
                 }
             }
