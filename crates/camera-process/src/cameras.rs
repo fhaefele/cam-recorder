@@ -18,7 +18,7 @@ pub trait CameraDriver: Send + 'static {
 
     /// Opens the actual board and reads its full inventory without applying any
     /// settings to the cameras. The outputs must be known to be low on success.
-    fn survey(self, request: &OpenRequest) -> Result<(Self::Survey, Inventory), OpenFailure>;
+    fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure>;
 
     /// Completes an opening after the recorder approved the original request.
     /// On failure, returns the release report for the board that was held.

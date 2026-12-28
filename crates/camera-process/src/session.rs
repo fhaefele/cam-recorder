@@ -431,13 +431,14 @@ impl<D: CameraDriver> Session<D> {
     }
 
     fn survey(&mut self, request: OpenRequest) -> Result<Inventory, CameraError> {
-        check(&request)?;
+        // Even a request with an impossible image size must ground outputs
+        // left on by an earlier process. Only Open passes settings to the driver.
         let State::Unopened(driver) = mem::replace(&mut self.state, State::Released(None)) else {
             unreachable!("only the first request may survey the board");
         };
         // A surveyed board stays under the opening watchdog until Open or Close.
         self.shared.outputs.opening();
-        match driver.survey(&request) {
+        match driver.survey() {
             Ok((board, inventory)) => match crate::report::survey(inventory) {
                 Ok(inventory) => {
                     self.state = State::Surveyed { request, board };
@@ -475,7 +476,7 @@ impl<D: CameraDriver> Session<D> {
                 board,
             } => {
                 let allowed = if request == &original {
-                    self.shared.check_start()
+                    check(request).and_then(|()| self.shared.check_start())
                 } else {
                     Err(not_now("the open request differs from the survey"))
                 };

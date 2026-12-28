@@ -85,7 +85,7 @@ impl CameraDriver for SimulatedDriver {
         hardware.open(request, None)
     }
 
-    fn survey(self, _request: &OpenRequest) -> Result<(Self::Survey, Inventory), OpenFailure> {
+    fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure> {
         let hardware = Hardware::connect(self.script).map_err(untouched)?;
         let (safe, found) = hardware.search();
         let board = SimulatedSurvey { hardware, safe };
