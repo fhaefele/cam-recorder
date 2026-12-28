@@ -472,7 +472,7 @@ impl PulseRun {
     /// and more than 32766 periods (163 s at 200 Hz) after the last good value it may have
     /// wrapped unnoticed. Then the [counter is lost](Self::is_counter_lost): every later reading
     /// is an error, and nothing more is proven. The same follows if more than 1024 readings with
-    /// different counts wait for groups that were not passed on, about 5 s at 200 Hz.
+    /// different counts wait for groups or reliable receipt times, about 5 s at 200 Hz.
     pub fn read_pulses(
         &mut self,
         reading: PulseReading,
@@ -510,8 +510,8 @@ impl PulseRun {
     ///   again,
     /// - after more than 32766 periods without a value that can be true, because it may have
     ///   wrapped unnoticed, as soon as it is read again, whatever it shows,
-    /// - if the groups are more than 1024 readings with different counts behind, because no
-    ///   more are kept to be compared with them, and
+    /// - if more than 1024 readings with different counts need to be kept for comparison
+    ///   with later groups or their receipt times, and
     /// - from the start if the value of the baseline does not fit the counter.
     ///
     /// A single value that cannot be true is only left out. A count that rises too slowly or not

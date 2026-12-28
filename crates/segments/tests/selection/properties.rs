@@ -8,7 +8,7 @@ use crate::rig::*;
 use cam_recorder_events::{Decision, DeviceNanos, Fault, FaultEvidence, HostNanos};
 use cam_recorder_model::SegmentWindow;
 use cam_recorder_segments::*;
-use cam_recorder_timing::{CaptureId, PulseReading, Refused};
+use cam_recorder_timing::{CaptureId, PulseCountError, PulseReading, Refused};
 use proptest::prelude::*;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -217,10 +217,12 @@ struct Incidents {
     stuck: bool,
     /// The last count could not be true.
     refused: bool,
-    /// Two counts in a row could not be true, which is a fault.
+    /// The counter is lost after two impossible counts or a full comparison queue.
     lost: bool,
     /// The counter has shown a count that can be true.
     was_read: bool,
+    /// A reversed receipt makes all later receipt times unknown to pairing.
+    reversed_receipt: bool,
     /// A receive time went back before that, so no reading can prove anything.
     unprovable: bool,
     /// Pulses and frames cannot both be right.
@@ -559,6 +561,7 @@ impl Session {
         let incidents = self.incidents();
         incidents.pulses.push(pulses);
         // Only the readings before it can still prove something while pulses run.
+        incidents.reversed_receipt |= !went_back.is_empty();
         incidents.unread |= !went_back.is_empty();
         incidents.unprovable |= !went_back.is_empty() && !incidents.was_read;
         if local > 0 || !silent.is_empty() || !untimed.is_empty() || !went_back.is_empty() {
@@ -596,7 +599,21 @@ impl Session {
         };
         let faults = &observed.faults;
         let found = faults.iter().filter(is_local).count();
-        let others = faults.len() - found - usize::from(is_impossible);
+        let mut others = faults.len() - found - usize::from(is_impossible);
+        // After a receipt goes back the selector closes admission. The simulation
+        // can keep feeding it groups whose receipt times no longer resolve readings.
+        if others > 0 && self.incidents().reversed_receipt {
+            let full = PulseCountError::GroupsTooFarBehind { readings: 1024 };
+            if faults
+                .iter()
+                .any(|fault| fault.reason.ends_with(&full.to_string()))
+            {
+                assert!(self.closed && !self.usable && self.rig.reads && index >= 1024);
+                assert!(!self.incidents().lost);
+                self.lose_counter();
+                others -= 1;
+            }
+        }
         if self.usable {
             assert_eq!(found, local, "{faults:?}");
             for camera in &silent {
@@ -683,6 +700,10 @@ impl Session {
         }
         let fault = self.rig.try_reading(count).unwrap().unwrap();
         assert!(fault.reason.contains("can no longer be counted"));
+        self.lose_counter();
+    }
+
+    fn lose_counter(&mut self) {
         self.rig.reads = false;
         let incidents = self.incidents();
         (incidents.lost, incidents.stuck, incidents.unread) = (true, true, true);
@@ -1437,10 +1458,16 @@ fn readings_can_fill_up_after_receive_times_go_back() {
     old[0] = Incident::OldReceiveTime { is_far: false };
     session.group(&old);
     assert!(session.closed && !session.usable);
-    for _ in 0..1100 {
+    // The first two readings still await a trustworthy receipt.
+    for _ in 2..1024 {
         session.group(&ordinary);
     }
+    assert!(!session.incidents().lost);
+    session.group(&ordinary);
     assert!(session.incidents().lost);
+    for _ in 0..75 {
+        session.group(&ordinary);
+    }
     session.stuck_counter();
     assert!(!session.rig.selector.is_eligible());
 }
