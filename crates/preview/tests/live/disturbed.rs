@@ -436,10 +436,13 @@ fn images_without_the_last_display_settings_are_named() {
          (function look() {
            const isOn = document.querySelector('[name=hdrEnabled]').checked;
            const isNamed = document.querySelector('#display-progress').textContent !== '';
-           const sample = document.querySelector('canvas:not(#histogram)').getContext('2d')
+           const sample = document.querySelector('#stage .card[aria-label=camera1] canvas').getContext('2d')
              .getImageData(5, 5, 1, 1).data[0];
            if (isNamed) window.named += 1;
-           else if (isOn !== sample > 5) window.wrong += 1;
+           else {
+             if (isOn ? sample <= 5 : sample !== 5) window.wrong += 1;
+             window.sampledHdr = isOn;
+           }
            requestAnimationFrame(look);
          })(); 0",
     );
@@ -458,7 +461,10 @@ fn images_without_the_last_display_settings_are_named() {
             "{progress} !== '' && document.querySelector('[name=hdrEnabled]').checked === {is_on}"
         ));
         recorder.stall(false);
-        browser.wait_for(&format!("{progress} === ''"));
+        // Clearing the progress message can precede the next animation frame.
+        browser.wait_for(&format!(
+            "{progress} === '' && window.sampledHdr === {is_on}"
+        ));
         assert_eq!(browser.run("window.wrong"), 0);
     }
 
