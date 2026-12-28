@@ -118,9 +118,13 @@ impl Recovery {
         let candidate = match result {
             Ok(facts) => facts,
             Err(failure) => {
-                let cancel_open = matches!(failure, Failure::Stopped)
-                    && process.opened().is_none()
-                    && process.refusal().is_none();
+                let stopping = matches!(failure, Failure::Stopped);
+                if !stopping {
+                    // Retirement can be clean even though the candidate failed.
+                    attempt.session.sink_mut().opening_failed();
+                }
+                let cancel_open =
+                    stopping && process.opened().is_none() && process.refusal().is_none();
                 match failure {
                     Failure::Unsafe(reason) => fail(attempt.session, reason),
                     Failure::Refused(reason) if attempt.purpose == RestartPurpose::Apply => {
