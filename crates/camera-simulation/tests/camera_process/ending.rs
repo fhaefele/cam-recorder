@@ -590,7 +590,11 @@ fn another_version_is_refused_even_when_stderr_is_full() {
             ..Hello::of_this_process()
         };
         recorder.write(&hello.into_bytes());
-        assert_eq!(recorder.reason(), Some(ExitReason::OtherVersion), "{role:?}");
+        assert_eq!(
+            recorder.reason(),
+            Some(ExitReason::OtherVersion),
+            "{role:?}"
+        );
     }
     assert!(bench.board().log.is_empty());
 }
