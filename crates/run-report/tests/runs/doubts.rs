@@ -1083,6 +1083,8 @@ fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
         "still missing",
         "no baseline",
         "too late",
+        "published after recovery",
+        "new acquisition only",
     ] {
         let mut run = counter_run();
         if case != "no baseline" {
@@ -1118,12 +1120,26 @@ fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
         if case == "also rose" {
             run.event("integrity-fault", transport(1))["camera_id"] = json!("SYN-C");
         }
-        if case != "too late" {
+        if !matches!(case, "too late" | "new acquisition only") {
             let fresh = run.read_counters();
             fresh["sampled_at_ns"] = json!(LAST_RECEIVED + 2);
             if case == "still missing" {
                 fresh["unavailable"]["SYN-C"] = json!(["overflow_count"]);
             }
+        }
+        if matches!(case, "published after recovery" | "new acquisition only") {
+            run.recover();
+            for event in &mut run.events[writer..] {
+                if matches!(
+                    event["event"].as_str(),
+                    Some("writer-complete" | "capacity-released")
+                ) {
+                    event["acquisition_index"] = json!(run.acquisition);
+                } else if event.get("outstanding_segments").is_some() {
+                    event["outstanding_segments"] = json!(1);
+                }
+            }
+            run.read_counters();
         }
         // Move writer-complete and capacity-released after the reports,
         // keeping all the original event times in order.
@@ -1134,6 +1150,9 @@ fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
             .collect();
         queued.rotate_left(2);
         for (event, time) in queued.iter_mut().zip(times) {
+            if event["event"] == "integrity-counters" && event["acquisition_index"] == 2 {
+                event["sampled_at_ns"] = time.clone();
+            }
             event["monotonic_ns"] = time;
         }
         if case == "too late" {
@@ -1141,7 +1160,7 @@ fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
         }
         run.stop();
         let report = run.report();
-        let expected = if case == "other camera" {
+        let expected = if matches!(case, "other camera" | "published after recovery") {
             Valid
         } else {
             Doubtful
