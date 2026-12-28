@@ -42,7 +42,8 @@ enum Worker {
 
 fn worker(operation: Operation) -> Worker {
     match operation {
-        Operation::Open
+        Operation::Survey
+        | Operation::Open
         | Operation::Start
         | Operation::Stop
         | Operation::ReturnPool

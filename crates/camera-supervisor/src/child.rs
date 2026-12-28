@@ -237,6 +237,10 @@ impl Child {
         self.output.output()
     }
 
+    pub fn take_output(&self) -> Output {
+        self.output.take_output()
+    }
+
     /// Waits for the end, and then ends what the process has started and left.
     pub fn wait(&mut self, limit: Duration) -> Exit {
         if let Some(exit) = self.exit {
