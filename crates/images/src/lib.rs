@@ -88,6 +88,7 @@ pub use layout::{ImageShape, SlotLayout, TooLarge};
 pub use ledger::Usage;
 pub use mapping::WRITABLE_MEMORY_EXIT_CODE;
 pub use pool::{
-    AllocateError, CameraImage, FreeError, Image, ImageLease, ImagePool, PageResidence,
+    AllocateError, CameraImage, FreeError, Image, ImageLease, ImagePool, LeaseIdentity,
+    PageResidence,
 };
 pub use pool_id::PoolId;
