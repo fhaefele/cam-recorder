@@ -521,11 +521,17 @@ fn named_bank(line: &str) -> Option<(&str, &str)> {
         None => name,
     };
     // Its label can follow, such as "Front GPIO".
-    let number = name
-        .trim_start()
-        .strip_prefix("bank ")?
-        .split_whitespace()
-        .next()?;
+    let bank = name.trim_start().strip_prefix("bank ")?.trim_start();
+    let number = match bank.split_once(char::is_whitespace) {
+        Some((number, label)) => {
+            let label = label.trim().strip_prefix('"')?.strip_suffix('"')?;
+            if label.contains('"') {
+                return None;
+            }
+            number
+        }
+        None => bank,
+    };
     is_number(number).then_some((number, rest))
 }
 
@@ -605,6 +611,11 @@ mod tests {
             parse_bank(3, "Board 3, bank 0: DS, pd, in").unwrap(),
             bank("ds", "pd", "in")
         );
+        let current = "Board 0 is a frame grabber\nBank 0 \"Front GPIO\":\n\
+                       \tOutputs are not-inverted; set to not-inverted\n\
+                       \tInputs have pull-ups; set to pull-ups\n\
+                       \tInputs are single-ended; set to single-ended\n";
+        assert_eq!(parse(current), Some(GpioBank::REQUIRED));
         // The tool of SDK 5.11.5 shows them like this. What they were set to does not count.
         let long = "Board 0 is a imaWorx CXP-12 Quad\nBank 0 \"Front GPIO\":\n\
                     \tOutputs are not-inverted; set to inverted\n\
@@ -621,8 +632,8 @@ mod tests {
             "Board 3, bank 0: se,pu,ni",
             "Board 3 is a frame grabber\nBank 0: se,pu,ni",
             "Board 0, bank 0: se,pu,ni\nBoard 3: something else",
-            "Board\\t3\\nBank 0: se,pu,ni",
-            "Board3\\nBank 0: se,pu,ni",
+            "Board\t3\nBank 0: se,pu,ni",
+            "Board3\nBank 0: se,pu,ni",
             "Board 0x3\n0: se,pu,ni",
         ] {
             assert_eq!(parse(text), None, "{text}");
@@ -646,6 +657,7 @@ mod tests {
             "echo '0: se,pu,ni'; echo '0 : se,pu,in'",
             "echo '0: se,pu,ni'; echo 'Bank 00: se,pu,in'",
             "echo '0: se,pu,ni'; echo 'Outputs are inverted (bank 0)'",
+            "echo '0: se,pu,ni'; echo 'Bank 0 Outputs are inverted'",
             "echo '0: se,pu,ni'; echo 'Outputs are not-inverted; Outputs are inverted'",
             "echo '0: se,pu,ni'; echo 'Outputs are not-inverted; set to inverted; Outputs are inverted'",
             "echo '0: se,pu,ni'; echo 'Board 0 , bank 0: se,pu,in'",
