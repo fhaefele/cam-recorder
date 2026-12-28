@@ -1006,6 +1006,263 @@ fn a_located_skip_cannot_have_later_numbers_than_the_final_images() {
     }
 }
 
+/// With no losses, 900 images need at least numbers 0 through 899.
+/// The first doubtful group must follow nine settling and five saved
+/// groups, so at most 885 more numbers can follow its number 41.
+#[test]
+fn the_final_dma_numbers_must_allow_the_observed_images_on_both_sides_of_a_skip() {
+    for (last_a, last_c, state) in [
+        (899, 899, Valid),
+        (926, 926, Valid),
+        (899, 926, Doubtful),
+        (926, 899, Doubtful),
+        (41, 41, Doubtful),
+        (898, 899, Doubtful),
+        (899, 898, Doubtful),
+        (940, 940, Doubtful),
+        (927, 926, Doubtful),
+        (926, 927, Doubtful),
+        (u64::MAX, u64::MAX, Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        run.shut_down();
+        let report = run.report();
+        assert_eq!(states(&report), [("one", state)], "{last_a} {last_c}");
+        if state == Doubtful {
+            assert!(
+                !report.text().contains("camera SYN-C skipped"),
+                "{}",
+                report.text()
+            );
+        }
+    }
+}
+
+#[test]
+fn different_initial_dma_numbers_can_locate_the_same_group() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    let mut fault = corroborated(41);
+    fault["frame_ids"]["SYN-C"] = json!(68);
+    run.event("integrity-fault", fault);
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 926});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+#[test]
+fn the_common_position_must_fit_the_count_even_without_the_last_observation() {
+    for (delivered, state) in [(15, Doubtful), (16, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "integrity-fault",
+            json!({"kind": "skipped-frame-triggers", "reason": "one skipped pulse",
+                "camera_id": "SYN-C", "generated_frame_triggers": delivered + 1,
+                "delivered_frames": delivered}),
+        );
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 41});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number"});
+        stopped["observed_counts"] = json!({"SYN-A": 16});
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{delivered}");
+    }
+}
+
+#[test]
+fn an_observation_loss_cannot_increase_the_final_delivery_count() {
+    for (last_a, last_c, state) in [(926, 927, Doubtful), (927, 926, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event("integrity-fault", acquisition_error());
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": last_a, "SYN-C": last_c});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(1);
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{last_a} {last_c}");
+    }
+}
+
+#[test]
+fn the_only_observation_loss_cannot_account_for_another_cameras_missing_number() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.event(
+        "frame-loss",
+        json!({"phase": "observed", "camera_id": "SYN-A", "frame_id": 650,
+        "timestamp_ns": null, "status": "dropped", "source": "framegrabber_sdk",
+        "error_code": null, "error_description": null}),
+    );
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    stopped["observation_losses"] = json!(1);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Doubtful)]);
+}
+
+#[test]
+fn a_repeated_stop_cannot_erase_or_change_final_camera_numbers() {
+    for (first, last, state) in [
+        (927, None, Doubtful),
+        (926, None, Valid),
+        (926, Some(926), Valid),
+        (926, Some(925), Doubtful),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        skipped(&mut run, "SYN-C", 1);
+        for id in [Some(first), last] {
+            let stopped = run.stop_acquisition();
+            if let Some(id) = id {
+                stopped["frame_ids"] = json!({"SYN-A": id, "SYN-C": id});
+                stopped["frame_id_sources"] =
+                    json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+            }
+        }
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{first} {last:?}");
+    }
+}
+
+#[test]
+fn only_an_unnumbered_failure_can_explain_an_extra_observation() {
+    for (camera, ids, also_fault, state) in [
+        ("SYN-A", vec![Some(650), Some(651)], false, Doubtful),
+        ("SYN-A", vec![], true, Doubtful),
+        ("SYN-C", vec![Some(650)], false, Doubtful),
+        ("SYN-C", vec![None], false, Valid),
+        ("SYN-C", vec![None], true, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        if also_fault {
+            run.event("integrity-fault", json!({"kind":"failed-observation","reason":"damaged",
+                "camera_id":camera,"previous_frame_id":649,"frame_id":ids.first().copied().unwrap_or(Some(650)),
+                "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"corrupt",
+                "error_code":null,"error_description":null}));
+        }
+        for id in &ids {
+            run.event(
+                "frame-loss",
+                json!({"phase":"observed","camera_id":camera,"frame_id":id,
+                "timestamp_ns":null,"status":"corrupt","source":"framegrabber_sdk",
+                "error_code":null,"error_description":null}),
+            );
+        }
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(ids.len().max(1));
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{camera} {ids:?} {also_fault}"
+        );
+    }
+}
+
+#[test]
+fn two_reports_of_one_image_loss_have_to_agree_on_the_number() {
+    for (fault_id, observed_id, budget, state) in [
+        (650, 651, 2, Doubtful),
+        (650, 650, 1, Doubtful),
+        (650, 650, 2, Valid),
+    ] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "integrity-fault",
+            json!({"kind":"failed-observation","reason":"damaged",
+            "camera_id":"SYN-A","previous_frame_id":649,"frame_id":fault_id,
+            "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"corrupt",
+            "error_code":null,"error_description":null}),
+        );
+        run.event(
+            "frame-loss",
+            json!({"phase":"observed","camera_id":"SYN-A","frame_id":observed_id,
+            "timestamp_ns":null,"status":"corrupt","source":"framegrabber_sdk",
+            "error_code":null,"error_description":null}),
+        );
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 898});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observation_losses"] = json!(budget);
+        run.shut_down();
+        assert_eq!(
+            states(&run.report()),
+            [("one", state)],
+            "{fault_id} {observed_id} {budget}"
+        );
+    }
+}
+
+#[test]
+fn a_forward_number_gap_accounts_for_the_missing_image() {
+    let mut run = Run::start();
+    run.record("one", End::Valid);
+    run.event("integrity-fault", corroborated(41));
+    run.event(
+        "integrity-fault",
+        json!({"kind":"delivery-id-discontinuity","reason":"skipped a number",
+        "camera_id":"SYN-A","previous_frame_id":650,"frame_id":652,
+        "source":"framegrabber_sdk","frame_id_source":"sdk-dma-number","status":"accepted",
+        "error_code":null,"error_description":null}),
+    );
+    skipped(&mut run, "SYN-C", 1);
+    let stopped = run.stop_acquisition();
+    stopped["frame_ids"] = json!({"SYN-A": 927, "SYN-C": 926});
+    stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+    stopped["observation_losses"] = json!(1);
+    run.shut_down();
+    assert_eq!(states(&run.report()), [("one", Valid)]);
+}
+
+#[test]
+fn a_numbered_drop_consumes_a_delivery_without_an_observation() {
+    for (observed, state) in [(900, Doubtful), (899, Valid)] {
+        let mut run = Run::start();
+        run.record("one", End::Valid);
+        run.event("integrity-fault", corroborated(41));
+        run.event(
+            "frame-loss",
+            json!({"phase":"observed","camera_id":"SYN-C","frame_id":650,
+            "timestamp_ns":null,"status":"dropped","source":"framegrabber_sdk",
+            "error_code":null,"error_description":null}),
+        );
+        skipped(&mut run, "SYN-C", 1);
+        let stopped = run.stop_acquisition();
+        stopped["frame_ids"] = json!({"SYN-A": 899, "SYN-C": 899});
+        stopped["frame_id_sources"] = json!({"SYN-A": "sdk-dma-number", "SYN-C": "sdk-dma-number"});
+        stopped["observed_counts"]["SYN-C"] = json!(observed);
+        stopped["observation_losses"] = json!(1);
+        run.shut_down();
+        assert_eq!(states(&run.report()), [("one", state)], "{observed}");
+    }
+}
+
 /// Nine settling groups and a valid five-frame window precede this
 /// fault. Its first possible delivery number is 14 when numbering from zero.
 #[test]
