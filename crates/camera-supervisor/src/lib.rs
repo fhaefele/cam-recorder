@@ -982,6 +982,14 @@ mod tests {
                 }
                 assert_eq!(supervisor.settle(), Some(&failure));
                 assert!(supervisor.recheck().is_err());
+                if cleanup {
+                    // A subsequent manual launch which never reached its
+                    // greeting cannot replace evidence about the last user.
+                    let blocked = gate.lock().unwrap();
+                    assert!(supervisor.start().is_err());
+                    assert_eq!(supervisor.settle(), Some(&failure));
+                    drop(blocked);
+                }
                 drop(supervisor);
             }
             wait_for_unlock(device.as_file());
