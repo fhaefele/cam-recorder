@@ -52,6 +52,25 @@ fn is_started_as_a_camera_process() {
         assert!(matches!(next(), ToCameras::Start(1, _)));
     };
     match case.as_str() {
+        "unsolicited survey" | "duplicate survey" | "survey denies the board" | "skips survey" => {
+            if case == "unsolicited survey" {
+                assert!(matches!(next(), ToCameras::Open(_)));
+            } else {
+                assert!(matches!(next(), ToCameras::Survey(_)));
+            }
+            let answer = || FromCameras::Surveyed(Ok(cam_recorder_camera_simulation::inventory()));
+            if case != "skips survey" {
+                send(answer());
+            }
+            assert_eq!(next(), ToCameras::Close);
+            if case == "duplicate survey" {
+                send(answer());
+                send(FromCameras::Closed(Some(safe())));
+            } else {
+                send(FromCameras::Closed(None));
+            }
+            return;
+        }
         "closes unasked and hangs" => {
             assert!(matches!(next(), ToCameras::Open(_)));
             send(FromCameras::Opened(Ok(opened())));
@@ -629,6 +648,34 @@ fn a_pipelined_start_can_only_succeed_after_the_cameras_opened() {
 }
 
 /// None of the reports counts then.
+#[test]
+fn a_wrong_survey_reply_or_a_missing_release_invalidates_the_board_state() {
+    for case in [
+        "unsolicited survey",
+        "duplicate survey",
+        "survey denies the board",
+        "skips survey",
+    ] {
+        let bench = Bench::new();
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        if case == "unsolicited survey" {
+            process.open(request(2)).unwrap();
+        } else {
+            process.survey(request(2)).unwrap();
+        }
+        // Drain even if the answer and release arrive together.
+        let end = process.finish();
+        assert!(
+            matches!(end.failure, Some(Failure::WrongMessage(_))),
+            "{case}"
+        );
+        assert_eq!(end.outputs, Outputs::Unknown, "{case}");
+        assert!(end.release.is_none());
+        assert!(supervisor.settle().is_some());
+    }
+}
+
 #[test]
 fn contradictory_last_messages_leave_the_outputs_unknown() {
     let bench = Bench::new();
