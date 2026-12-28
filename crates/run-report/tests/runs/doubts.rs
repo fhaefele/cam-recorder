@@ -1263,6 +1263,10 @@ fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
         "reset",
         "early fault",
         "late stale sample",
+        "backward before fault",
+        "backward fault sample",
+        "future fault sample",
+        "delayed ordered fault sample",
         "only first camera covered",
         "conflicting file timestamps",
     ] {
@@ -1304,6 +1308,9 @@ fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
         if case == "late stale sample" {
             run.read_counters()["sampled_at_ns"] = json!(received);
         }
+        if case == "backward before fault" {
+            run.read_counters()["sampled_at_ns"] = json!(logged - 2);
+        }
         let fault = if case == "reset" {
             overflow_reset()
         } else {
@@ -1313,9 +1320,24 @@ fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
         if case == "early fault" {
             line["monotonic_ns"] = json!(received - 1);
         }
+        // The fault precedes its own report in the log. Only the sample
+        // timestamps have to follow each other, even across that fault.
+        let fault_sample = match case {
+            "backward fault sample" => Some(LAST_RECEIVED - 1),
+            "future fault sample" => Some(u64::MAX),
+            "delayed ordered fault sample" => Some(logged),
+            _ => None,
+        };
+        if let Some(sampled) = fault_sample {
+            run.read_counters()["sampled_at_ns"] = json!(sampled);
+        }
         run.stop();
         let report = run.report();
-        let expected = if case == "covered" { Valid } else { Doubtful };
+        let expected = if matches!(case, "covered" | "delayed ordered fault sample") {
+            Valid
+        } else {
+            Doubtful
+        };
         assert_eq!(
             states(&report),
             [("one", expected)],
