@@ -164,6 +164,20 @@ fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) -> Rec
 }
 
 #[test]
+fn recording_checks_the_inventory_and_configures_without_reopening_the_board() {
+    let rig = Rig::recording();
+    let child = rig.start();
+    wait_for(&rig.session, "trigger-eligibility");
+    signal(&child, Signal::INT);
+    rig.finish(child, 0);
+    let board = rig.board();
+    assert_eq!(board.calls(Step::Discover), 1);
+    assert_eq!(board.calls(Step::Open), 1);
+    assert_eq!(board.calls(Step::MakeSafe), 1, "{board:?}");
+    assert!(board.closed);
+}
+
+#[test]
 fn record_uses_readback_and_inspect_confirms_every_recording() {
     let mut rig = Rig::recording();
     rig.trigger();

@@ -301,6 +301,7 @@ fn a_different_executable_cannot_receive_a_capture_greeting() {
         "{last}"
     );
     let board = rig.board();
-    assert!(board.has_begun(Step::Discover));
+    // The verified capture process now also performs the initial survey.
+    assert!(!board.has_begun(Step::Discover));
     assert!(!board.has_begun(Step::Open));
 }
