@@ -279,6 +279,12 @@ fn other_camera_arrives_during_wait(after: Duration) {
         camera: Camera1,
         taken: 0,
     };
+    // Let the fifth wait begin before the receiver is asked to pause.
+    let queue = Step::ReadWaitingImages { camera: Camera1 };
+    let fourth = PlannedFault::new(queue, Fault::Slow(ms(60)))
+        .after_effect()
+        .after(3)
+        .times(1);
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
         // After the quiet readings, the fourth wait ends at about 1000 ms
@@ -287,7 +293,7 @@ fn other_camera_arrives_during_wait(after: Duration) {
             camera: Camera2,
             after,
         }],
-        faults: vec![PlannedFault::new(step, Fault::Slow(ms(250)))],
+        faults: vec![PlannedFault::new(step, Fault::Slow(ms(250))), fourth],
         ..bench.script()
     });
     let start = StartCapture {
@@ -307,7 +313,7 @@ fn other_camera_arrives_during_wait(after: Duration) {
 /// taken before the driver has answered for all cameras.
 #[test]
 fn an_image_that_is_taken_during_the_last_question_refuses_the_start() {
-    stray_during_last_question(Vec::new());
+    stray_during_last_question(3, Vec::new());
 }
 
 /// The driver has removed the image from its queue, but the call that took it
@@ -318,19 +324,29 @@ fn an_image_still_being_taken_after_the_last_question_refuses_the_start() {
         camera: Camera1,
         pulse: 0,
     };
-    stray_during_last_question(vec![PlannedFault::new(
-        take,
-        Fault::Slow(Duration::from_millis(500)),
-    )]);
+    stray_during_last_question(
+        3,
+        vec![PlannedFault::new(
+            take,
+            Fault::Slow(Duration::from_millis(500)),
+        )],
+    );
 }
 
-fn stray_during_last_question(mut faults: Vec<PlannedFault>) {
+/// Camera 1 reports an empty queue, but a stray image arrives before the
+/// answer reaches the caller. The paused receiver cannot take it.
+#[test]
+fn a_stale_queue_reading_while_the_receiver_is_paused_cannot_start_pulses() {
+    stray_during_last_question(4, Vec::new());
+}
+
+fn stray_during_last_question(before: u32, mut faults: Vec<PlannedFault>) {
     let ms = Duration::from_millis;
-    // Two readings of the counts come before, until 300 ms, and the last look asks twice. Only
-    // about the second camera does the thread that takes the images ask as well.
+    // Two readings of the counts come before, until 300 ms. The last look
+    // asks twice with the reader running, then once with it paused.
     let step = Step::ReadWaitingImages { camera: Camera1 };
     let slow = PlannedFault::new(step, Fault::Slow(ms(500))).after_effect();
-    faults.push(slow.after(3).times(1));
+    faults.push(slow.after(before).times(1));
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
         incidents: vec![Incident::StrayImage {
@@ -351,7 +367,34 @@ fn stray_during_last_question(mut faults: Vec<PlannedFault>) {
         "images or pulses arrive although the generator is stopped"
     );
     close(recorder);
-    assert!(!bench.board().log.contains(&"pulses on".to_owned()));
+    assert!(!bench.board().has_begun(Step::StartTriggers));
+}
+
+#[test]
+fn the_final_queue_check_can_retry_only_until_the_start_deadline() {
+    let step = Step::ReadWaitingImages { camera: Camera1 };
+    let stale = PlannedFault::new(step, Fault::Slow(Duration::from_millis(25)))
+        .after_effect()
+        .after(4);
+    for recovers in [true, false] {
+        let bench = Bench::new();
+        let fault = if recovers {
+            stale.clone().times(1)
+        } else {
+            stale.clone()
+        };
+        let mut recorder = with_faults(&bench, [fault]);
+        let _pool = recorder.default_capture(&request(2));
+        if recovers {
+            recorder.wait_until_started();
+        } else {
+            let error = start_error(&mut recorder);
+            assert!(error.contains("did not return in time"), "{error}");
+        }
+        assert!(bench.board().calls(step) >= 6);
+        close(recorder);
+        assert_eq!(bench.board().has_begun(Step::StartTriggers), recovers);
+    }
 }
 
 /// The board was opened, so what an earlier process left on is off.
