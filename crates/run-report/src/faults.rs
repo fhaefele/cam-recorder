@@ -7,6 +7,7 @@ use crate::{
     clock::Position,
     counters::{self, Counter, Level, Moment, Reading, Told},
     history::MAX_ID_BYTES,
+    logged_settings::Corroboration,
     problems::{plural, shortened},
     timing::Totals,
 };
@@ -123,8 +124,12 @@ struct Acquisition {
     /// Cameras with a corroborated skip at the first correspondence fault.
     /// None until there has been such a fault, even an unexplained one.
     located: Option<BTreeSet<Camera>>,
-    /// The cameras that a count named, whether or not the skips are located.
-    counted: BTreeSet<Camera>,
+    /// There is one final pulse count for the whole acquisition.
+    generated: Option<u64>,
+    /// Final deliveries of cameras named by a skip count, including
+    /// images that the driver lost.
+    counted: BTreeMap<Camera, u64>,
+    conflicting_counts: bool,
     /// The recordings without a doubt that ended before the first rise. Each has
     /// the latest end up to it, because two threads can write lines in another
     /// order than their times.
@@ -223,7 +228,7 @@ impl Faults {
         let last = acquisition.unwrap_or(NonZeroU64::MAX);
         let meant = self.acquisitions.range(first..=last);
         let cameras =
-            meant.flat_map(|(_, one)| one.counted.iter().chain(one.located.iter().flatten()));
+            meant.flat_map(|(_, one)| one.counted.keys().chain(one.located.iter().flatten()));
         self.names(cameras)
     }
 
@@ -423,6 +428,7 @@ impl Faults {
     /// tells that the session stops for it.
     pub(crate) fn finish(&mut self) {
         for acquisition in self.acquisitions.values_mut() {
+            acquisition.check_skip_counts();
             // The first contradictory date can come in the report of
             // the rise itself, after its effect was provisionally judged.
             if let Some(at) = acquisition.first
@@ -582,7 +588,7 @@ impl Faults {
         record: &Record,
         fault: &Fault,
         place: Place,
-        corroborated: &[String],
+        corroborated: Corroboration<'_>,
     ) -> bool {
         let index = record.acquisition_index;
         let is_new = self.is_new(index, fault, place);
@@ -630,8 +636,9 @@ impl Faults {
     /// Pairing stops at the first fault. Repeated reports of that fault
     /// have already been recognised by `is_new`. A different group cannot
     /// prove another skip or make an earlier uncertainty go away.
-    fn locate(&mut self, at: Position, index: NonZeroU64, corroborated: &[String]) {
+    fn locate(&mut self, at: Position, index: NonZeroU64, corroborated: Corroboration<'_>) {
         let cameras: BTreeSet<_> = corroborated
+            .cameras
             .iter()
             .filter_map(|name| self.camera(name))
             .collect();
@@ -639,13 +646,17 @@ impl Faults {
             return;
         };
         if let Some(first) = &mut acquisition.located {
-            if !cameras.is_empty() || !first.is_disjoint(&acquisition.counted) {
+            if !cameras.is_empty() || first.iter().any(|id| acquisition.counted.contains_key(id)) {
                 acquisition.everywhere.get_or_insert_with(|| format!(
                     "{at} gives conflicting evidence about skipped Frame Triggers in acquisition {index}"
                 ));
             }
             first.clear();
         } else {
+            for &camera in &cameras {
+                let totals = acquisition.totals.entry(camera).or_default();
+                totals.go_on(Totals::of_frames(corroborated.minimum_frames));
+            }
             acquisition.located = Some(cameras);
         }
     }
@@ -660,27 +671,27 @@ impl Faults {
         let Some(acquisition) = self.acquisition(index) else {
             return;
         };
-        acquisition.counted.insert(camera);
-        let missing = counts
-            .generated_frame_triggers
-            .checked_sub(counts.delivered_frames);
+        let generated = counts.generated_frame_triggers;
+        let delivered = counts.delivered_frames;
+        let earlier = acquisition.generated.get_or_insert(generated);
+        let before = acquisition.counted.entry(camera).or_insert(delivered);
+        if *earlier != generated || *before != delivered || delivered >= generated {
+            acquisition.conflicting_counts = true;
+            return;
+        }
+        let missing = generated - delivered;
         let located = acquisition
             .located
             .as_ref()
             .is_some_and(|set| set.contains(&camera));
-        let doubt = match missing {
-            // It contradicts the fault itself, which is no reason for trust.
-            None | Some(0) => format!(
-                "{at} says that camera {name} skipped Frame Triggers in acquisition \
-                 {index}, but its counts do not show it"
-            ),
-            Some(1) if located => return,
-            Some(missing) => format!(
-                "camera {name} skipped {} in acquisition {index}, as {at} counts, and \
-                 nothing tells which recordings that affects",
-                plural(missing, "Frame Trigger", "Frame Triggers")
-            ),
-        };
+        if missing == 1 && located {
+            return;
+        }
+        let doubt = format!(
+            "camera {name} skipped {} in acquisition {index}, as {at} counts, and \
+             nothing tells which recordings that affects",
+            plural(missing, "Frame Trigger", "Frame Triggers")
+        );
         acquisition.everywhere.get_or_insert(shortened(doubt));
     }
 
@@ -739,6 +750,30 @@ impl Faults {
 }
 
 impl Acquisition {
+    /// A final count can be repeated in a summary before or after the
+    /// observed totals. The driver can have lost additional images, but
+    /// the frames already observed must fit in the count.
+    fn check_skip_counts(&mut self) {
+        let Some(generated) = self.generated else {
+            return;
+        };
+        let impossible = self.totals.iter().any(|(camera, totals)| {
+            let limit = self.counted.get(camera).copied().unwrap_or(generated);
+            totals.observed_frames() > limit
+        });
+        if self.conflicting_counts || impossible {
+            // Withdraw even a provisional attribution. Keep the raw
+            // counts in the incidents for diagnosis.
+            self.counted.clear();
+            self.located = None;
+            self.everywhere = Some(
+                "the Frame Trigger and delivery counts are inconsistent, so the pairing of the \
+                 images is uncertain"
+                    .into(),
+            );
+        }
+    }
+
     fn gaps_explained(&self) -> bool {
         self.gappy.is_subset(&self.lossy)
     }
