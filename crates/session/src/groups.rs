@@ -1,6 +1,9 @@
 //! Groups of the camera process as the selector takes them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use cam_recorder_camera_protocol::{FailedImage, Frame, ImageStatus};
 use cam_recorder_camera_supervisor::Group;
@@ -19,6 +22,7 @@ use crate::plan::Cameras;
 /// What the images of an acquisition were like until now.
 pub(crate) struct Deliveries {
     cadences: Vec<CameraCadence>,
+    warned_about_lag: bool,
     /// The last known number of each camera.
     pub numbers: Vec<Option<u64>>,
     /// Images of each camera, with those that cannot be used.
@@ -40,6 +44,7 @@ impl Deliveries {
         let cadence = |_| CameraCadence::new(cameras.rate, cameras.deadline);
         Self {
             cadences: (0..count).map(cadence).collect(),
+            warned_about_lag: false,
             numbers: vec![None; count],
             counts: vec![0; count],
             losses: vec![0; count],
@@ -165,6 +170,19 @@ impl Deliveries {
             }
         }
         timings
+    }
+
+    /// Report once per acquisition even if every camera falls behind.
+    pub fn new_receipt_lag(&mut self) -> Option<Duration> {
+        if self.warned_about_lag {
+            return None;
+        }
+        let growth = self
+            .cadences
+            .iter()
+            .find_map(CameraCadence::receipt_lag_growth)?;
+        self.warned_about_lag = true;
+        Some(growth)
     }
 }
 

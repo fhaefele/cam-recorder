@@ -2227,6 +2227,74 @@ fn the_next_cameras_cannot_prove_a_window_after_process_loss() {
     }
 }
 
+/// The transfers stay on time. Only taking the images from the driver gets later.
+fn receipt_delays(delay_us: impl Fn(u64) -> u64) -> Vec<Trouble> {
+    let mut delays = Vec::new();
+    for pulse in 5..=42 {
+        let us = delay_us(pulse - 4);
+        for camera in 0..2 {
+            delays.push(Trouble::Late { camera, pulse, us });
+        }
+    }
+    delays
+}
+
+fn receipt_warnings(done: &Done) -> Vec<(u64, u64)> {
+    done.events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::Notice(n) if n.message.contains("falling behind") => {
+                Some((event.acquisition_index.get(), event.monotonic_ns.0))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sustained_receipt_lag_warns_early_once_per_capture_without_invalidating_images() {
+    let delayed = receipt_delays(|step| step * 1500);
+    let mut first = delayed.clone();
+    // Let this acquisition catch up, then force a fresh one.
+    first.push(Trouble::Skip {
+        camera: 1,
+        pulse: 130,
+    });
+    let done = play(&Story {
+        troubles: first,
+        replacements: vec![delayed],
+        stop_ms: 1900,
+        requests_ms: vec![400, 1500],
+        ..Story::default()
+    });
+    let warnings = receipt_warnings(&done);
+    assert_eq!(warnings.len(), 2, "{}", done.log());
+    assert_eq!((warnings[0].0, warnings[1].0), (1, 2));
+    assert!(warnings[0].1 < time_of(&done, "session-start") + 300 * MS);
+    assert_eq!(done.outcome.problem, None, "{}", done.log());
+    assert_eq!(done.outcome.summary.saved_valid, 2, "{}", done.log());
+}
+
+#[test]
+fn normal_timing_clock_skew_and_a_single_pause_do_not_warn_of_receipt_lag() {
+    for troubles in [
+        vec![],
+        // A 14% difference is possible between these clocks.
+        receipt_delays(|step| step * 700),
+        receipt_delays(|_| 45_000),
+        receipt_delays(|step| if step == 24 { 45_000 } else { 0 }),
+        vec![Trouble::SlowMessages { ms: 40 }],
+    ] {
+        let done = play(&Story {
+            troubles,
+            replacements: vec![vec![]],
+            ..Story::default()
+        });
+        assert_eq!(done.outcome.problem, None, "{}", done.log());
+        assert!(receipt_warnings(&done).is_empty(), "{}", done.log());
+    }
+}
+
 /// One image that came at once is enough to know the pulse of all later ones, however late
 /// they come.
 #[test]
