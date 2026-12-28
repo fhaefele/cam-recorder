@@ -9,7 +9,7 @@ mod tuning;
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
-use cam_recorder_recording::{Recording, Samples};
+use cam_recorder_recording::{CompletionState, Recording, Samples};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{fcntl_getfl, fcntl_setfl},
@@ -123,11 +123,11 @@ fn check_images(path: &str) {
     check_window(path, 0, None);
 }
 
-fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) {
-    check_window_after(path, u64::from(previous_opens) << 24, cut);
+fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) -> Recording {
+    check_window_after(path, u64::from(previous_opens) << 24, cut)
 }
 
-fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) {
+fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) -> Recording {
     let file = Recording::open(path.as_ref()).unwrap();
     assert_eq!(file.is_published(), cut.is_none());
     assert_eq!(file.contents().valid(), Some(cut.is_none()));
@@ -160,6 +160,7 @@ fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) {
             }
         }
     }
+    file
 }
 
 #[test]
@@ -901,14 +902,26 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
     let mut rig = Rig::recording();
     rig.without_recovery();
     rig.trigger();
+    // Hold the next group inside the simulated driver so the window cannot
+    // finish while the test waits to kill the camera process.
+    let blocked = Step::TakeImage {
+        camera: CameraName::ALL[0],
+        pulse: 80,
+    };
+    rig.script
+        .faults
+        .push(PlannedFault::new(blocked, Fault::Hang));
     let child = rig.start();
     // The acquisition error is primary only once the acknowledgement is
     // complete. A request alone can still be waiting for either edge.
     wait_for_all(&rig.session, "acknowledgement", 2);
     let camera = lifetime::watch(&child, CAMERAS).expect("camera process");
+    rig.wait_on_board(|board| board.has_begun(blocked));
     rustix::process::pidfd_send_signal(&camera, Signal::KILL).unwrap();
     let last = rig.finish(child, 1);
     assert_eq!(last["code"], "acquisition_failed");
+    assert_eq!(last["summary"]["accepted"], 1);
+    assert_eq!(last["summary"]["incomplete"], 1);
     assert_eq!(last["summary"]["saved_valid"], 0);
     assert!(rig.board().has_begun(Step::CleanUp));
     let log = rig.log();
@@ -917,6 +930,46 @@ fn killing_the_camera_process_finishes_with_a_fault_and_a_cleanup() {
         && e["phase"] == "completed"
         && e["failure"].is_null()));
     assert_eq!(log.last().unwrap()["acknowledgement_output"], "low");
+
+    let cut = one(&log, "segment-incomplete");
+    assert_eq!(cut["event_id"], one(&log, "request")["event_id"]);
+    let path = cut["path"].as_str().unwrap();
+    assert!(path.ends_with("/clip-0001.incomplete.h5"));
+    assert!(!rig.session.run_directory().join("clip-0001.h5").exists());
+    let file = check_window(path, 0, Some(&cut["frame_counts"]));
+    let contents = file.contents();
+    assert_eq!(
+        contents.completion_state(),
+        Some(CompletionState::Incomplete)
+    );
+
+    // check_window checks the pixels and consecutive IDs. Anchor both ends
+    // to the trigger and the last group actually received by the recorder.
+    let pre = one(&log, "startup")["pre_trigger_frames"].as_u64().unwrap() as usize;
+    let trigger = contents.trigger.as_ref().unwrap();
+    let names = trigger.boundary_cameras.as_ref().unwrap();
+    let boundaries = trigger.boundary_frame_ids.as_ref().unwrap();
+    let stopped = one(&log, "acquisition-stopped");
+    for id in ["synthetic-1", "synthetic-2"] {
+        let camera = contents
+            .cameras
+            .iter()
+            .find(|camera| camera.hardware_id.as_deref() == Some(id))
+            .unwrap();
+        let index = names.iter().position(|name| name == id).unwrap();
+        let frames = camera.frame_ids.as_ref().unwrap();
+        assert_eq!(
+            frames.len() as u64,
+            camera.stored_images.as_ref().unwrap().count
+        );
+        assert!(frames.len() > pre, "no post-trigger image for {id}");
+        assert_eq!(frames[pre - 1], boundaries[index]);
+        assert_eq!(stopped["frame_ids"][id], *frames.last().unwrap());
+    }
+    assert_eq!(one(&log, "shutdown-complete")["summary"], last["summary"]);
+    let report = rig.inspect();
+    assert_eq!(report["outcome"], "explained", "{report}");
+    assert_eq!(report["summary"]["request_states"]["incomplete"], 1);
 }
 
 #[test]
