@@ -249,14 +249,18 @@ impl Acquisition {
     }
 }
 
-fn occupancy(capacity: Capacity, limit: u64, pending: usize) -> Result<(), &'static str> {
-    if capacity.recording_capacity.get() != limit
-        || capacity.outstanding_segments != pending as u64
-        || capacity.outstanding_segments > limit
-    {
+fn outstanding(reported: u64, pending: usize) -> Result<(), &'static str> {
+    if reported != pending as u64 {
         return Err("slot counts disagree with acceptances and releases");
     }
     Ok(())
+}
+
+fn occupancy(capacity: Capacity, limit: u64, pending: usize) -> Result<(), &'static str> {
+    if capacity.recording_capacity.get() != limit || capacity.outstanding_segments > limit {
+        return Err("slot counts disagree with recording capacity");
+    }
+    outstanding(capacity.outstanding_segments, pending)
 }
 
 // The recorder logs writer-start before dispatch and writer-complete after the
@@ -339,10 +343,16 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             EventBody::SessionStart(_) => start = Some(now),
             // Failed opens can report GPIO and retry under the same index.
             EventBody::RecoveryRetry(_) => acquisition = Acquisition::default(),
-            // Capture closure reports the last low before acquisition-stopped.
-            // Writers may still have outstanding segments at this point.
-            EventBody::AcquisitionStopped(_) if low_since.is_none() => {
-                return Err("acquisition stopped without a confirmed low");
+            // Both stops report the slots still occupied at that instant.
+            // Writers can release slots between the two reports or later.
+            EventBody::AcquisitionStopped(stopped) => {
+                if low_since.is_none() {
+                    return Err("acquisition stopped without a confirmed low");
+                }
+                outstanding(stopped.outstanding_segments, pending.len())?;
+            }
+            EventBody::RecoveryAcquisitionStopped(stopped) => {
+                outstanding(stopped.outstanding_segments, pending.len())?;
             }
             EventBody::FrontGpioStartup(gpio) => {
                 if gpio.signal_mode != "single-ended"
@@ -460,9 +470,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 segment.captured = true;
             }
             EventBody::WriterStart(writer) => {
-                if writer.outstanding_segments != pending.len() as u64 {
-                    return Err("writer slot count disagrees with accepted requests");
-                }
+                outstanding(writer.outstanding_segments, pending.len())?;
                 let segment = pending
                     .get_mut(&writer.segment.event_id)
                     .ok_or("orphan writer start")?;
