@@ -890,6 +890,82 @@ pub fn read_counters(run: &mut Run, error: Value, missing: &[(&str, &str)]) {
     }
 }
 
+/// Counter messages can reach the session after the window goes to its
+/// writer. A report that detects a fault always follows that fault in the log.
+#[test]
+fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
+    for case in ["late fresh sample", "missing camera", "faulting sample"] {
+        let mut run = Run::start();
+        run.wait(time_of("one"));
+        run.accept("one");
+        run.finish("one", End::Valid);
+        let complete = run
+            .events
+            .iter_mut()
+            .find(|e| e["event"] == "capture-complete")
+            .unwrap();
+        let logged = complete["monotonic_ns"].as_u64().unwrap();
+        complete["last_received_ns"] = json!(logged - 5);
+        if case == "faulting sample" {
+            run.event("integrity-fault", transport(2));
+        }
+        let sample = run.read_counters();
+        sample["sampled_at_ns"] = json!(logged - 1);
+        assert!(sample["monotonic_ns"].as_u64().unwrap() > logged);
+        if case == "missing camera" {
+            sample["unavailable"] = json!({"SYN-A": []});
+        }
+        if case != "faulting sample" {
+            run.event("integrity-fault", transport(2));
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if case == "late fresh sample" {
+            Valid
+        } else {
+            Doubtful
+        };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
+    }
+}
+
+/// The snapshots of the second recording still show the reading from
+/// before the last image of the first. Only the stop reveals the rise.
+#[test]
+fn counter_coverage_does_not_redate_a_cached_value_before_an_unexplained_rise() {
+    let mut run = Run::start();
+    run.wait(time_of("one").max(time_of("two")));
+    run.record("one", End::Valid);
+    let first = run
+        .events
+        .iter_mut()
+        .find(|e| e["event"] == "capture-complete")
+        .unwrap();
+    let received = first["monotonic_ns"].as_u64().unwrap() - 3;
+    first["last_received_ns"] = json!(received);
+    run.read_counters()["sampled_at_ns"] = json!(received - 1);
+    run.record("two", End::Valid);
+    run.about(
+        "two",
+        "publication-continuity",
+        handed_over(&json!(0), &json!(0)),
+    );
+    run.stop_acquisition()["transport_counters"]["SYN-C"]["overflow_count"] = json!(1);
+    run.shut_down();
+    let report = run.report();
+    assert_eq!(
+        states(&report),
+        [("one", Doubtful), ("two", Doubtful)],
+        "{}",
+        report.text()
+    );
+}
+
 #[test]
 fn counter_coverage_needs_dated_evidence_in_the_same_acquisition() {
     for case in [
