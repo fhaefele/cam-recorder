@@ -337,7 +337,9 @@ impl<C: Cameras> Capture<C> {
     }
 
     fn read_counts(&self) -> Counts {
-        self.context.read_counts(false, || self.has_call_returned())
+        self.context.read_counts(false, || {
+            self.call_returned_by(Instant::now() + self.context.quiet)
+        })
     }
 
     /// Only an image call that returned late and empty permits a fresh start. The
@@ -396,9 +398,10 @@ impl<C: Cameras> Capture<C> {
     /// so this asks again until it is known, and fails only after `limit`.
     fn has_image(&self, limit: Duration) -> Result<bool, CameraError> {
         let give_up = Instant::now() + limit;
+        let returned = || self.call_returned_by(give_up.min(Instant::now() + self.context.quiet));
         loop {
             self.check()?;
-            let images = self.context.read_images(false, || self.has_call_returned());
+            let images = self.context.read_images(false, returned);
             let mut has_come = false;
             // The late call can be for one camera while the image is from another. It can have
             // come after the driver was asked, so this asks once more.
@@ -407,11 +410,12 @@ impl<C: Cameras> Capture<C> {
             for waiting in images.waiting.into_values().chain(now) {
                 has_come |= waiting? > 0;
             }
-            // While the driver answers for one camera, an image of another can come and be taken.
-            // So the numbers from before the last question do not count.
+            // A new call can take an image during the second round of questions.
+            // Wait for that call too, before trusting the receiver's counts.
+            let has_all = images.has_all && returned();
             let is_taken = |camera: &Delivered| camera.reported + camera.in_hand > 0;
             has_come |= self.context.sent().images.values().any(is_taken);
-            if has_come || images.has_all {
+            if has_come || has_all {
                 return Ok(has_come);
             }
             if self.context.ending() || Instant::now() >= give_up {
@@ -423,9 +427,9 @@ impl<C: Cameras> Capture<C> {
     /// Waits until the call that was looking for an image has returned, but not for long.
     ///
     /// Until then it can have an image that is neither in the driver nor in a count.
-    fn has_call_returned(&self) -> bool {
+    fn call_returned_by(&self, deadline: Instant) -> bool {
         let calls = self.context.calls.load(SeqCst);
-        wait_until(Instant::now() + self.context.quiet, || {
+        wait_until(deadline, || {
             self.context.calls.load(SeqCst) != calls || self.has_delivered()
         })
     }
