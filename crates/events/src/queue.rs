@@ -344,3 +344,36 @@ fn contained(work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     catch_unwind(AssertUnwindSafe(work))
         .unwrap_or_else(|_| Err(io::Error::other("the writer thread panicked")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn closing_before_the_first_write_does_not_blame_the_reader() {
+        struct Delayed(mpsc::Receiver<()>);
+        impl Sink for Delayed {
+            fn start(&mut self) {
+                let _ = self.0.recv();
+            }
+
+            fn write_line(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, wait) = mpsc::channel();
+        let limits = Limits {
+            lines: 1,
+            bytes: 32,
+        };
+        let queue = LineQueue::start("delayed", limits, Delayed(wait)).unwrap();
+        queue.offer(b"refusal\n".to_vec()).unwrap();
+        let closed = queue.close(Duration::ZERO);
+        release.send(()).unwrap();
+        assert_eq!(closed.written, 0);
+        let loss = closed.loss().unwrap();
+        assert!(loss.contains("still queued"), "{loss}");
+        assert!(!loss.contains("reader"), "{loss}");
+    }
+}

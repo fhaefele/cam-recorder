@@ -237,6 +237,12 @@ const STALLED_SYSTEM: &str = r#"
     }
     int pthread_setname_np(pthread_t thread, const char *name) {
         if (is_stalled(name)) stall();
+        // Thread names can be truncated to 15 bytes.
+        if (is_stalled("board check") && !strncmp(name, "check board ", 12)) stall();
+        if (is_stalled("late status") && !strcmp(name, "status-output")) {
+            close(creat(getenv("WAITING"), 0600));
+            sleep(1);
+        }
         return prctl(PR_SET_NAME, name);
     }
     static int path_contains(int file, const char *part);
