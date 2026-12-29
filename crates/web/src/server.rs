@@ -40,9 +40,10 @@ const CUT_TIME: Duration = Duration::from_millis(500);
 ///   that reads too slowly keeps its connection.
 ///
 /// A gateway can read the server's identifier from `GET /api/instance` once,
-/// then send it in `X-Cam-Instance` on every request. A new server on the same
-/// port will refuse those requests. Check for the same header on the answer
-/// before forwarding it. The identifier grants no access.
+/// then prefix each path with `/remote` and send `X-Cam-Instance` with that
+/// identifier. A new server on the same port will refuse those requests.
+/// Check for the same header before forwarding the answer. The identifier
+/// grants no access.
 pub struct Server {
     listener: TcpListener,
     port: u16,

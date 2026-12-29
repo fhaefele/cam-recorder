@@ -104,18 +104,22 @@ fn only_requests_for_this_instance_reach_the_routes() {
         let request = format!("{route} HTTP/1.1\r\nHost: localhost:9000\r\n{headers}\r\n{body}");
         answer(send(port, &request))
     };
-    let tuning = "POST /api/tuning";
+    let tuning = "POST /remote/api/tuning";
     let json = "Content-Type: application/json\r\nContent-Length: 2\r\n";
     let stale = format!("X-Cam-Instance: {other}\r\n");
     let bound = format!("X-Cam-Instance: {current}\r\n");
     for response in [
-        send_to("GET /", &stale, ""),
-        send_to("GET /api/instance", &stale, ""),
+        send_to("GET /remote/", &stale, ""),
+        send_to("GET /remote/api/instance", &stale, ""),
         send_to(tuning, &format!("{stale}{json}"), "{}"),
     ] {
         assert!(response.starts_with("HTTP/1.1 410 Gone\r\n"), "{response}");
         assert!(!response.contains("X-Cam-Instance:"));
     }
+    let untagged = send_to(tuning, json, "{}");
+    assert!(untagged.starts_with("HTTP/1.1 400 "));
+    let direct = send_to("POST /api/tuning", &format!("{bound}{json}"), "{}");
+    assert!(direct.starts_with("HTTP/1.1 400 "));
     let repeated = send_to(tuning, &format!("{bound}{bound}{json}"), "{}");
     assert!(repeated.starts_with("HTTP/1.1 400 "));
     assert!(!repeated.contains("X-Cam-Instance:"));
@@ -123,14 +127,14 @@ fn only_requests_for_this_instance_reach_the_routes() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     for response in [
-        send_to("GET /api/instance", &bound, ""),
-        send_to("GET /", &bound, ""),
+        send_to("GET /remote/api/instance", &bound, ""),
+        send_to("GET /remote/", &bound, ""),
         send_to(tuning, &format!("{bound}{json}"), "{}"),
     ] {
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
         assert_eq!(response.matches(&bound).count(), 1);
     }
-    let direct = send_to(tuning, json, "{}");
+    let direct = send_to("POST /api/tuning", json, "{}");
     assert!(direct.ends_with("\r\n\r\n2"));
     assert!(!direct.contains("X-Cam-Instance:"));
     assert_eq!(calls.load(Ordering::SeqCst), 3);

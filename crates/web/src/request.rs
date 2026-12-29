@@ -144,10 +144,14 @@ fn parse_for(head: &[u8], instance: &str) -> Result<Option<Incoming>, Refusal> {
         httparse::Error::TooManyHeaders => TOO_LONG,
         _ => MALFORMED,
     })?;
-    if parsed
-        .path
-        .is_some_and(|path| path.len() > MAX_TARGET_BYTES)
-    {
+    // Older servers ignore the instance header. A separate path keeps
+    // forwarded commands out of their routes if one reuses this port.
+    let target = parsed.path.unwrap_or_default();
+    let forwarded = target
+        .strip_prefix("/remote")
+        .filter(|path| path.starts_with('/'));
+    let target = forwarded.unwrap_or(target);
+    if target.len() > MAX_TARGET_BYTES {
         return Err(Refusal::Status(414, "address is too long"));
     }
     let length = match status {
@@ -179,7 +183,7 @@ fn parse_for(head: &[u8], instance: &str) -> Result<Option<Incoming>, Refusal> {
         |value: Option<&str>, name| value.is_some_and(|value| value.eq_ignore_ascii_case(name));
     let opens_page = parsed.method == Some("GET")
         && is(header("sec-fetch-dest")?, "document")
-        && !parsed.path.unwrap_or_default().starts_with("/api/");
+        && !target.starts_with("/api/");
     // Another port on this machine is same-site, but a different origin.
     let site = header("sec-fetch-site")?;
     let foreign = is(site, "cross-site") || is(site, "same-site");
@@ -193,7 +197,9 @@ fn parse_for(head: &[u8], instance: &str) -> Result<Option<Incoming>, Refusal> {
     if expected.is_some_and(|expected| expected != instance) {
         return Err(Refusal::Status(410, "the viewer instance changed"));
     }
-    let target = parsed.path.unwrap_or_default();
+    if expected.is_some() != forwarded.is_some() {
+        return Err(MALFORMED);
+    }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let size = header("content-length")?.unwrap_or("0");
     let refused = Refusal::Status(413, "request body not allowed");
@@ -275,26 +281,57 @@ mod tests {
     #[test]
     fn the_instance_must_match_once_and_never_grants_access() {
         let valid = "X-Cam-Instance: ca12\r\n";
-        assert!(get("/", valid).unwrap().is_some());
+        let (root, _) = get("/remote/", valid).unwrap().unwrap();
+        assert_eq!(root.path, "/");
+        assert_eq!(status(get("/", valid)), 400);
+        assert_eq!(status(get("/remote/", "")), 400);
+        assert_eq!(status(get("/remote-other/", valid)), 400);
         for value in ["", "CA12", "ca12, ca12", "ca13"] {
             let header = format!("X-Cam-Instance: {value}\r\n");
-            assert_eq!(status(get("/api/instance", &header)), 410);
+            assert_eq!(status(get("/remote/api/instance", &header)), 410);
         }
         let duplicate = format!("{valid}x-cam-instance: ca12\r\n");
-        assert_eq!(status(get("/", &duplicate)), 400);
+        assert_eq!(status(get("/remote/", &duplicate)), 400);
         let foreign = format!("{valid}Origin: http://example.org\r\n");
-        assert_eq!(status(get("/api/instance", &foreign)), 403);
-        let foreign = format!("{valid}Sec-Fetch-Site: cross-site\r\n");
-        assert_eq!(status(get("/api/instance", &foreign)), 403);
-        let head = format!("GET /api/instance HTTP/1.1\r\nHost: example.org\r\n{valid}\r\n");
+        assert_eq!(status(get("/remote/api/instance", &foreign)), 403);
+        let foreign = format!("{valid}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: document\r\n");
+        assert_eq!(status(get("/remote/api/instance", &foreign)), 403);
+        let head = format!("GET /remote/api/instance HTTP/1.1\r\nHost: example.org\r\n{valid}\r\n");
         assert_eq!(status(parse(head.as_bytes())), 403);
     }
 
     #[test]
     fn an_instance_change_refuses_tuning_before_waiting_for_the_body() {
-        let head = b"POST /api/tuning HTTP/1.1\r\nHost: localhost\r\nX-Cam-Instance: ca13\r\n\
+        let head =
+            b"POST /remote/api/tuning HTTP/1.1\r\nHost: localhost\r\nX-Cam-Instance: ca13\r\n\
                      Content-Type: application/json\r\nContent-Length: 32768\r\n\r\n";
         assert_eq!(status(parse(head)), 410);
+    }
+
+    #[test]
+    fn the_instance_prefix_is_removed_once_before_checking_the_route_and_size() {
+        let header = "X-Cam-Instance: ca12\r\n";
+        let path = "/remote/a?x=";
+        let value = "b".repeat(MAX_TARGET_BYTES - path.len());
+        let target = format!("/remote{path}{value}");
+        let (request, _) = get(&target, header).unwrap().unwrap();
+        assert_eq!(request.path, "/remote/a");
+        assert_eq!(request.query.get("x"), Some(value.as_str()));
+        assert_eq!(status(get(&format!("{target}b"), header)), 414);
+
+        let post = |target, size| {
+            let head = format!(
+                "POST {target} HTTP/1.1\r\nHost: localhost\r\n{header}\
+                Content-Type: application/json\r\nContent-Length: {size}\r\n\r\n"
+            );
+            parse(head.as_bytes())
+        };
+        let (request, size) = post("/remote/api/tuning", 32768).unwrap().unwrap();
+        assert_eq!(request.path, "/api/tuning");
+        assert_eq!(size, 32768);
+        assert_eq!(status(post("/remote/api/tuning", 32769)), 413);
+        assert_eq!(status(post("/remote/remote/api/tuning", 2)), 413);
+        assert_eq!(status(post("/remote/api/tuning?field=1", 2)), 413);
     }
 
     #[test]
