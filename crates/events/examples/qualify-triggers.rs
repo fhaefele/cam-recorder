@@ -860,6 +860,40 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_sensor_preview_keeps_the_earlier_trigger_evidence() {
+        let mut run = trial("keyboard", true);
+        let after_release = run.place("shutdown-requested");
+        run.events.truncate(after_release);
+        run.emit("tuning-unlocked", json!({"explicit_restarts": true}));
+        run.close(false);
+        run.emit("tuning-restarting", json!({"next_acquisition_index": 2}));
+        run.acquisition = 2;
+        run.emit("front-gpio-startup", json!({"front_gpo1_source": "GND"}));
+        let mut temporary = run.last("startup")["resolved_configuration"].clone();
+        temporary["hardware"] = json!({"frame_rate_hz": 25.0});
+        temporary["camera1"]["roi"] = json!([0, 0, 1920, 1080]);
+        run.emit(
+            "tuning-roi-context",
+            json!({"camera_id": "SYN-LEFT", "temporary_configuration": temporary}),
+        );
+        run.emit("hardware-configuration", json!({}));
+        let details = run.last("acknowledgement-startup")["details"].clone();
+        run.emit("acknowledgement-startup", json!({"details": details}));
+        let mut run = run.stop();
+        for (i, event) in run.events[after_release..].iter_mut().enumerate() {
+            event["monotonic_ns"] = json!(STORED + i as u64 + 1);
+        }
+
+        let mut totals = Matrix::default();
+        audit(run.log().as_bytes(), &mut totals).unwrap();
+        assert!(totals.keyboard.covered());
+
+        let route = run.place("acknowledgement-startup");
+        run.events[route]["details"]["front_gpi1_high"] = json!(false);
+        fails(&run);
+    }
+
+    #[test]
     fn lock_requires_fresh_gpio_and_arming_on_the_same_revision() {
         let mut session = trial_after("keyboard", true, |run| {
             run.emit("tuning-unlocked", json!({"explicit_restarts": true}));
