@@ -574,11 +574,43 @@ proptest! {
                 }
                 check_draft(&applied(&started), &better, &limits()).unwrap();
                 let left = conflict_of(&better);
-                // Before a trial the readout is not known.
-                prop_assert!(
-                    left.is_none() || (before_the_trial && !left.as_ref().unwrap().0),
-                    "{:?} leaves {:?}", suggestion, left
-                );
+                // Before a trial the readout and connection are unknown.
+                prop_assert!(!matches!(left, Some((true, _))), "{:?} leaves {:?}", suggestion, left);
+                if before_the_trial {
+                    continue;
+                }
+                if let Suggestion::ShorterExposure(shortened) = &suggestion {
+                    // With no transfer limit the suggestion must work on its own.
+                    let revised = started.with_tuned_values(&better).unwrap();
+                    prop_assert_eq!(conflict_after(&revised, &trial(&revised)), None);
+
+                    // With the original link, refuse exactly the cameras whose
+                    // exposure hid a transfer that cannot fit. Allow 0.01 us
+                    // for the camera's rounding of the reported period.
+                    let original = started.with_tuned_values(&values).unwrap();
+                    let first = trial(&original);
+                    let available_us = 1e6 / rate / (1.0 + limits().rate_margin);
+                    let mut hidden = Vec::new();
+                    for (name, report) in first.cameras {
+                        let settings = report.unwrap().readback.settings;
+                        let link_us = settings.readout_region.height() as f64 * link_us_per_row;
+                        if link_us > available_us {
+                            prop_assert!(shortened.contains_key(&name));
+                            prop_assert!(link_us <= settings.exposure_time_us + 263.0 + 0.01);
+                            hidden.push(name);
+                        }
+                    }
+                    let errors = left.map(|(_, conflict)| conflict.errors).unwrap_or_default();
+                    prop_assert_eq!(errors.len(), hidden.len());
+                    for (error, name) in errors.into_iter().zip(hidden) {
+                        prop_assert!(
+                            matches!(error.problem, Problem::CameraTooSlow { camera, .. } if camera == name),
+                            "expected a slow link on {:?}, got {:?}", name, error
+                        );
+                    }
+                } else {
+                    prop_assert!(left.is_none(), "{:?} leaves {:?}", suggestion, left);
+                }
             }
         }
     }

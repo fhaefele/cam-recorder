@@ -46,7 +46,8 @@ pub struct Conflict {
     pub errors: Vec<FieldError>,
     /// The highest rate for all other settings, if it is known.
     pub highest_rate_hz: Option<f64>,
-    /// Each one is meant to be enough on its own.
+    /// Each should resolve the known limits on its own. Applying it can reveal
+    /// another limit, such as a slow connection hidden by a long exposure.
     pub suggestions: Vec<Suggestion>,
 }
 
@@ -239,9 +240,12 @@ pub fn check_rate(
         ));
         let ranges = limits.cameras.get(name);
         let exposure_us = camera.settings.exposure_time_us;
-        // A camera can count its connection in both rates. So a shorter exposure only
-        // helps if the exposure explains the whole period.
-        let region_is_the_reason = speed.link_hz < speed.sensor_hz
+        // Different rates reveal a separate transfer limit, even when the
+        // sensor is slower still. With equal rates the camera can be counting
+        // the exposure in both. Only another Apply can then reveal a slow link.
+        let transfer_too_slow = speed.link_hz < speed.sensor_hz
+            || (speed.link_hz > speed.sensor_hz && rate > speed.link_hz / share);
+        let region_is_the_reason = transfer_too_slow
             || period_us < speed.readout_us
             || exposure_us + AFTER_EXPOSURE_US + PERIOD_NOISE_US < shortest_us;
         let exposure = (!region_is_the_reason)
