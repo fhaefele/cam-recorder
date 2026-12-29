@@ -98,12 +98,18 @@ export class Playhead {
     this.changed();
   }
 
+  /** Drop pending images. History waits until the page returns to reload. */
+  stopAtShown({outdated = false} = {}) {
+    cancelAnimationFrame(this.clock?.timer);
+    this.clock = null;
+    if (outdated) this.look += 1;
+    this.restart();
+    if (!this.failure) this.wanted = this.shown ?? this.wanted;
+  }
+
   pause() {
     if (!this.isPlaying) return;
-    cancelAnimationFrame(this.clock.timer);
-    this.clock = null;
-    this.restart();
-    this.wanted = this.shown ?? this.wanted;
+    this.stopAtShown();
     this.request();
     this.changed();
   }

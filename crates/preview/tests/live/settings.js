@@ -3,6 +3,7 @@
 (() => {
   const limits = {
     pixel_formats: ['Mono8', 'Mono12'],
+    exposure_time_us: {lowest: 10, highest: 10000, step: 1},
     offset_x: {lowest: 0, highest: 119, step: 4},
     offset_y: {lowest: 0, highest: 79, step: 4},
     width: {lowest: 4, highest: 120, step: 4},
@@ -23,7 +24,10 @@
     cameras: {state: 'Verified'}, revision: 1, file: {state: 'Known'},
     applied: values, saved: values, draft: values, has_unapplied_changes: false, has_unsaved_changes: false,
     rounded: [], invalid: [], conflict: null, waiting_for_input: false, operation: null, last_apply: null,
-    limits: {cameras: {camera1: limits, camera2: limits}},
+    limits: {
+      cameras: {camera1: limits, camera2: limits},
+      frame_rate_hz: {lowest: 1, highest: 500, step: null}, max_window_frames: 100000,
+    },
   };
   window.advance = () => state.version = {run, number: String(BigInt(state.version.number) + 1n)};
   window.sent = [];

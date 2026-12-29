@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, marker::PhantomData};
 
 use cam_recorder_config::{TunedCamera, TunedValues};
-use cam_recorder_model::CameraName;
+use cam_recorder_model::{CameraName, SegmentWindow};
 use cam_recorder_tuning::{
     Accepted, CameraState, Command, Field, FieldError, FileState, Lease, Operation, OperationState,
     Refusal, Request, RunId, Status, Suggestion, SuggestionKind, Version,
@@ -329,5 +329,9 @@ pub(crate) fn limits(limits: &cam_recorder_tuning::Limits) -> Value {
             "black_level": range(c.black_level), "gamma": range(c.gamma)
         }))
     }).collect();
-    json!({"frame_rate_hz": range(limits.frame_rate_hz), "cameras": cameras})
+    json!({
+        "frame_rate_hz": range(limits.frame_rate_hz),
+        "max_window_frames": SegmentWindow::MAX_FRAMES,
+        "cameras": cameras
+    })
 }
