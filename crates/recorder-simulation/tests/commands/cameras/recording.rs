@@ -101,7 +101,10 @@ impl Rig {
         assert!(board.is_safe(), "{}", self.diagnostics(&board));
         let shown = lines(self.output("stdout").as_bytes());
         let last = shown.last().unwrap_or_else(|| {
-            panic!("missing final event ({status})\n{}", self.diagnostics(&board))
+            panic!(
+                "missing final event ({status})\n{}",
+                self.diagnostics(&board)
+            )
         });
         assert_eq!(last["exit_code"], code, "{}", self.diagnostics(&board));
         last.clone()
