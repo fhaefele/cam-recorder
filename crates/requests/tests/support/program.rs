@@ -222,13 +222,17 @@ fn sessions() {
 fn reopen(signals: &StopSignals) -> Result<(), Box<dyn Error>> {
     let files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
     let before = files();
+    let mut statuses = Vec::new();
     for _ in 0..3 {
         let open = || Keyboard::open(io::stdin(), &binding("Ctrl+R"), signals);
         let keyboard = open()?;
         assert!(open().is_err());
+        statuses.push(keyboard.status());
         keyboard.close()?;
     }
     report(format!("further files: {}", files() - before));
+    // Keeping the status readable must not keep the wake descriptor open.
+    assert!(statuses.iter().all(|status| !status.detached()));
     Ok(())
 }
 
