@@ -210,13 +210,42 @@ fn tells_counters_alone(events: &[Value], line: usize) -> bool {
             .any(|one| one["event"] == "publication-continuity")
 }
 
-/// A rise of these alone is no fault, whatever a later line tells.
-fn hint_rose(place: &str, old: &Value, new: &Value) -> bool {
+/// Replace one value and tell whether the other evidence has to contradict it.
+fn change(events: &mut [Value], line: usize, place: &str, new: Value) -> Option<String> {
+    let is_alone = tells_counters_alone(events, line);
+    let has_recording = events.iter().any(|one| one["decision"] == "accepted");
+    let event = &mut events[line];
+    let old = event.pointer_mut(place).unwrap();
+    let says_something = !matches!(new, Value::Null) && new != json!({});
+    let is_other = new != *old && (new.as_f64().is_none() || new.as_f64() != old.as_f64());
+    let change = format!("{place} from {old} to {new}");
+    let is_rise = new.as_f64() > old.as_f64();
+    *old = new;
     let key = place.rsplit('/').next().unwrap();
-    new.as_f64() > old.as_f64()
+    // Only recordings have them too.
+    let is_requested = place.starts_with("/requested_configuration");
+    let can_fall = place.starts_with("/transport_counters_before")
+        && ["period_limit_violations", "missing_camera_response_count"].contains(&key);
+    // No file has a request that was rejected at the end.
+    let is_of_rejected = event["event"] == "request"
+        && event["decision"] != "accepted"
+        && ["detected_ns", "configured_input", "decision_timestamp_ns"].contains(&key);
+    // A rise of these alone is no fault, whatever a later line tells.
+    let is_hint = is_rise
         && HINTS.contains(&key)
         && (place.starts_with("/transport_counters_after/")
-            || place.starts_with("/transport_counters/"))
+            || place.starts_with("/transport_counters/"));
+    // The output was not switched back yet.
+    let is_early = event["phase"] == "command-issued" && key.starts_with("low_");
+    let is_told_once = TOLD_ONCE.contains(&key)
+        || is_of_rejected
+        || is_early
+        || !has_recording && place.starts_with("/details/")
+        || can_fall
+        || is_hint
+        || is_alone && place.starts_with("/transport_counters/");
+    let is_told_twice = says_something && is_other && !is_requested && !is_told_once;
+    is_told_twice.then(|| format!("{change} in {event}"))
 }
 
 #[test]
@@ -225,21 +254,26 @@ fn a_missing_acknowledgement_before_handover_does_not_prove_loss() {
         ("overflow_count", Outcome::Doubtful),
         ("trigger_ack_missing_count", Outcome::Complete),
     ] {
-        let mut run = session(&[Step::Tune, Step::Record(End::Valid), Step::HandOver]);
-        assert_eq!(run.report().outcome(), Outcome::Complete);
-        let handover = run
-            .events
-            .iter_mut()
-            .find(|event| event["event"] == "publication-continuity")
-            .unwrap();
-        let place = format!("/transport_counters_before/SYN-C/{counter}");
-        let old = handover.pointer_mut(&place).unwrap();
-        assert_eq!(*old, json!(0));
-        let new = json!(1_000_000_000);
-        let is_hint = hint_rose(&place, old, &new);
-        *old = new;
-        assert_eq!(run.report().outcome(), expected, "{counter}");
-        assert_eq!(is_hint, expected == Outcome::Complete, "{counter}");
+        for value in [1_000_000_000, 1] {
+            let mut run = session(&[Step::Tune, Step::Record(End::Valid), Step::HandOver]);
+            assert_eq!(run.report().outcome(), Outcome::Complete);
+            let line = run
+                .events
+                .iter()
+                .position(|event| event["event"] == "publication-continuity")
+                .unwrap();
+            let place = format!("/transport_counters_before/SYN-C/{counter}");
+            assert_eq!(run.events[line].pointer(&place), Some(&json!(0)));
+            let contradiction = change(&mut run.events, line, &place, json!(value));
+            let after = &run.events[line]["transport_counters_after"]["SYN-C"];
+            assert_eq!(after[counter], json!(0));
+            assert_eq!(run.report().outcome(), expected, "{counter} {value}");
+            assert_eq!(
+                contradiction.is_some(),
+                expected == Outcome::Doubtful,
+                "{counter} {value}"
+            );
+        }
     }
 }
 
@@ -248,40 +282,12 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
     match damage {
         Damage::Changed(line, place, value) => {
             let line = line.index(events.len());
-            let is_alone = tells_counters_alone(events, line);
-            let has_recording = events.iter().any(|one| one["decision"] == "accepted");
-            let event = &mut events[line];
+            let event = &events[line];
             let mut found = Vec::new();
             places(event, "", &mut found);
             let place = place.get(&found);
-            let old = event.pointer_mut(place).unwrap();
-            let values = other_values(old);
-            let new = value.get(&values).clone();
-            let says_something = !matches!(new, Value::Null) && new != json!({});
-            let is_other = new != *old && (new.as_f64().is_none() || new.as_f64() != old.as_f64());
-            let change = format!("{place} from {old} to {new}");
-            let is_hint = hint_rose(place, old, &new);
-            *old = new;
-            let key = place.rsplit('/').next().unwrap();
-            // Only recordings have them too.
-            let is_requested = place.starts_with("/requested_configuration");
-            let can_fall = place.starts_with("/transport_counters_before")
-                && ["period_limit_violations", "missing_camera_response_count"].contains(&key);
-            // No file has a request that was rejected at the end.
-            let is_of_rejected = event["event"] == "request"
-                && event["decision"] != "accepted"
-                && ["detected_ns", "configured_input", "decision_timestamp_ns"].contains(&key);
-            // The output was not switched back yet.
-            let is_early = event["phase"] == "command-issued" && key.starts_with("low_");
-            let is_told_once = TOLD_ONCE.contains(&key)
-                || is_of_rejected
-                || is_early
-                || !has_recording && place.starts_with("/details/")
-                || can_fall
-                || is_hint
-                || is_alone && place.starts_with("/transport_counters/");
-            let is_told_twice = says_something && is_other && !is_requested && !is_told_once;
-            is_told_twice.then(|| format!("{change} in {event}"))
+            let values = other_values(event.pointer(place).unwrap());
+            change(events, line, place, value.get(&values).clone())
         }
         Damage::Repeated(line, to) => {
             let again = line.get(events).clone();
