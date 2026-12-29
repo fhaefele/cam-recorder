@@ -863,6 +863,31 @@ impl Rig {
 }
 
 #[test]
+fn check_and_record_explain_an_enabled_rate_limit_before_changing_settings() {
+    let rig = Rig::with(changed_state(|state| {
+        state.settings.acquisition_frame_rate_enable = Ok(true);
+        let limits = state.limits.as_mut().unwrap();
+        limits.sensor_hz = 100.0;
+        limits.link_hz = 100.0;
+    }));
+    rig.session.change(
+        "roi = [16, 32, 800, 600]",
+        "roi = [0, 0, 2448, 2048]\nexposure_time_us = 1000",
+    );
+    rig.session
+        .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
+    rig.session
+        .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+    let (code, reasons, failed) = rig.check();
+    assert_eq!(code, 3);
+    assert_eq!(failed, ["camera1.data_rate_hz"]);
+    let reason = "AcquisitionFrameRateEnable is on";
+    assert!(reasons.contains(reason), "{reasons}");
+    rig.refused(3, reason);
+    assert!(rig.board().is_safe());
+}
+
+#[test]
 fn record_refuses_rate_exposure_and_format_before_creating_a_run() {
     fn refuse_after_survey(rig: &Rig, reason: &str) {
         // The recorder can reserve the image pool during the survey. A full
