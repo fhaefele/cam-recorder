@@ -1,6 +1,7 @@
 //! The program against a frame grabber without hardware.
 
 mod layout;
+mod neutral;
 mod survey;
 
 use std::{
@@ -1028,7 +1029,9 @@ fn a_search_shows_the_supported_ones_of_the_described_pixel_formats() {
         let expected = "cannot use the description of camera 32: ";
         assert!(error.starts_with(expected), "{error}");
     }
-    let found = Driver::new(installed()).discover().found.unwrap();
+    let missing = installed();
+    missing.state().xml.remove(&2);
+    let found = Driver::new(missing).discover().found.unwrap();
     let state = found.cameras[0].state.as_ref().unwrap();
     let error = state.pixel_formats.as_ref().unwrap_err().to_string();
     assert!(error.starts_with("camera 32 (DMA channel 2): "), "{error}");

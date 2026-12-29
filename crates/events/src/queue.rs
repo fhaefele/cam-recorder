@@ -120,6 +120,8 @@ impl Waiting {
 pub(crate) struct Closed {
     pub offered: u64,
     pub written: u64,
+    /// Excludes the line, if any, already taken by the writer.
+    queued: u64,
     pub stop: Option<Stop>,
     /// Nothing if the writer thread was still busy.
     pub finished: Option<Result<(), Arc<io::Error>>>,
@@ -133,6 +135,9 @@ impl Closed {
             (Some(Stop::Full), _) => "the reader was too slow".into(),
             (Some(Stop::Refused), _) => "a line was too long".into(),
             (None, None) if self.written == self.offered => return None,
+            (None, None) if self.queued == self.offered - self.written => {
+                "the remaining messages were still queued at shutdown".into()
+            }
             (None, None) => "the reader did not take the rest in time".into(),
             (None, Some(Ok(()))) => return None,
         };
@@ -161,16 +166,21 @@ impl Shared {
 }
 
 impl LineQueue {
-    pub fn start(name: &str, limits: Limits, mut sink: impl Sink) -> io::Result<Self> {
+    pub fn start(name: &str, limits: Limits, sink: impl Sink) -> io::Result<Self> {
+        let (queue, write) = Self::prepare(limits, sink);
+        thread::Builder::new().name(name.into()).spawn(write)?;
+        Ok(queue)
+    }
+
+    pub fn prepare(limits: Limits, mut sink: impl Sink) -> (Self, impl FnOnce()) {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
         });
         let writer = Arc::clone(&shared);
-        thread::Builder::new()
-            .name(name.into())
-            .spawn(move || write_lines(&writer, &mut sink))?;
-        Ok(Self { shared, limits })
+        (Self { shared, limits }, move || {
+            write_lines(&writer, &mut sink)
+        })
     }
 
     /// The longest line that would be accepted now, unless too many wait.
@@ -266,6 +276,7 @@ impl LineQueue {
         Closed {
             offered: state.offered,
             written: state.written,
+            queued: state.lines.lines as u64,
             stop: state.stop.clone(),
             finished: state.ended.clone(),
         }
@@ -343,4 +354,37 @@ fn write_lines(shared: &Shared, sink: &mut impl Sink) {
 fn contained(work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     catch_unwind(AssertUnwindSafe(work))
         .unwrap_or_else(|_| Err(io::Error::other("the writer thread panicked")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn closing_before_the_first_write_does_not_blame_the_reader() {
+        struct Delayed(mpsc::Receiver<()>);
+        impl Sink for Delayed {
+            fn start(&mut self) {
+                let _ = self.0.recv();
+            }
+
+            fn write_line(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, wait) = mpsc::channel();
+        let limits = Limits {
+            lines: 1,
+            bytes: 32,
+        };
+        let queue = LineQueue::start("delayed", limits, Delayed(wait)).unwrap();
+        queue.offer(b"refusal\n".to_vec()).unwrap();
+        let closed = queue.close(Duration::ZERO);
+        release.send(()).unwrap();
+        assert_eq!(closed.written, 0);
+        let loss = closed.loss().unwrap();
+        assert!(loss.contains("still queued"), "{loss}");
+        assert!(!loss.contains("reader"), "{loss}");
+    }
 }

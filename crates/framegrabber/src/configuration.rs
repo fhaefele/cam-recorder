@@ -1,5 +1,8 @@
 //! The settings of the cameras and the board, in the order that they need.
 
+mod neutral;
+
+use neutral::Features;
 use std::fmt::Display;
 
 use basler_framegrabber::{
@@ -31,6 +34,10 @@ pub fn apply(
     cameras: &[Connected<'_>],
     generator: Generator,
 ) -> Result<Readback> {
+    let features = cameras
+        .iter()
+        .map(|camera| Features::read(grabber, camera.observed.dma))
+        .collect::<Result<Vec<_>>>()?;
     let run = |run| {
         let settings = |channel| Settings {
             grabber,
@@ -42,9 +49,9 @@ pub fn apply(
             pulse_width_us: hardware.pulse_width_us,
             cameras: [].into(),
         };
-        for camera in cameras {
+        for (camera, features) in cameras.iter().zip(&features) {
             let readback =
-                settings(camera.observed.dma).camera(format, &camera.request.settings)?;
+                settings(camera.observed.dma).camera(format, &camera.request.settings, features)?;
             let hardware_id = camera.observed.serial.clone();
             applied.cameras.insert(hardware_id, readback);
         }
@@ -80,10 +87,17 @@ struct Settings<'a, G> {
 }
 
 impl<G: FrameGrabber> Settings<'_, G> {
-    fn camera(&self, format: PixelFormat, settings: &CameraSettings) -> Result<CameraReadback> {
+    fn camera(
+        &self,
+        format: PixelFormat,
+        settings: &CameraSettings,
+        features: &Features,
+    ) -> Result<CameraReadback> {
         self.text(p::TRIGGER_SELECTOR, "FrameStart")?;
         self.for_now(p::TRIGGER_MODE, "Off".to_owned())?;
         self.text(p::EXPOSURE_MODE, "Timed")?;
+        // Binning changes the coordinates and limits of the requested layout.
+        self.binning(features)?;
         // Rewriting even an unchanged layout can delay acquisition. Only
         // skip the entire group after a fresh, exact match. The final pass
         // still checks it after all the other settings have been applied.
@@ -96,6 +110,7 @@ impl<G: FrameGrabber> Settings<'_, G> {
         }
         self.text(p::EXPOSURE_AUTO, "Off")?;
         self.text(p::GAIN_AUTO, "Off")?;
+        self.processing(features)?;
         // All others must be exactly as requested.
         let applied = CameraSettings {
             exposure_time_us: self.number(p::EXPOSURE_TIME, settings.exposure_time_us)?,
@@ -114,6 +129,7 @@ impl<G: FrameGrabber> Settings<'_, G> {
             Err(error) => return Err(error),
         }
         self.text(p::TRIGGER_MODE, "On")?;
+        self.delay(features)?;
         Ok(CameraReadback {
             pixel_format: format,
             settings: applied,

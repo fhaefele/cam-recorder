@@ -42,10 +42,29 @@ pub struct Step<T>(Receiver<thread::Result<T>>);
 impl<T: Send + 'static> Step<T> {
     /// Install the [`StopSignals`] before, because threads inherit how signals are treated.
     pub fn start(name: &str, work: impl FnOnce() -> T + Send + 'static) -> io::Result<Self> {
+        Self::start_then(name, move || (work(), || ()))
+    }
+
+    /// Like [`Self::start`], but the same thread continues working after it
+    /// sends the result. For example, it can send a queue and then drain it.
+    /// If nobody is waiting, both values are dropped. A continuation must
+    /// also handle the receiver dropping the result just after the send.
+    pub fn start_then<F: FnOnce()>(
+        name: &str,
+        prepare: impl FnOnce() -> (T, F) + Send + 'static,
+    ) -> io::Result<Self> {
         let (sender, result) = mpsc::sync_channel(1);
         thread::Builder::new().name(name.into()).spawn(move || {
-            // Nobody waits for the result any more if this fails.
-            let _ = sender.send(catch_unwind(AssertUnwindSafe(work)));
+            match catch_unwind(AssertUnwindSafe(prepare)) {
+                Ok((result, run)) => {
+                    if sender.send(Ok(result)).is_ok() {
+                        run();
+                    }
+                }
+                Err(panic) => {
+                    let _ = sender.send(Err(panic));
+                }
+            }
         })?;
         Ok(Self(result))
     }
@@ -79,6 +98,46 @@ impl<T: Send + 'static> Step<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_continuation_does_not_run_if_setup_was_abandoned() {
+        let (release, wait) = mpsc::channel();
+        let (ran, observed) = mpsc::channel();
+        let step = Step::start_then("setup", move || {
+            wait.recv().unwrap();
+            ((), move || ran.send(()).unwrap())
+        })
+        .unwrap();
+        drop(step);
+        release.send(()).unwrap();
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn dropping_an_unread_result_releases_the_running_continuation() {
+        let (progress, observed) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let step = Step::start_then("setup", move || {
+            // The result owns the only sender, like a stream owning its queue.
+            let (stream, lines) = mpsc::channel::<()>();
+            (stream, move || {
+                progress.send("running").unwrap();
+                assert_eq!(
+                    lines.recv_timeout(limit),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
+                progress.send("finished").unwrap();
+            })
+        })
+        .unwrap();
+        // Wait for delivery, but never take the result out of the step.
+        assert_eq!(observed.recv_timeout(limit), Ok("running"));
+        drop(step);
+        assert_eq!(observed.recv_timeout(limit), Ok("finished"));
+    }
 
     #[test]
     fn a_step_gives_its_result_or_its_panic() {

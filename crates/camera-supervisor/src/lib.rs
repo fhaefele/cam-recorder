@@ -636,7 +636,8 @@ impl fmt::Display for DeviceError {
             ),
             DeviceProblem::Check(error) => write!(
                 f,
-                "cannot verify exclusive access to the frame grabber {path}: {error}"
+                "cannot verify exclusive access to the frame grabber {path}: {error}{}",
+                launch_advice(error)
             ),
             DeviceProblem::InUse => write!(
                 f,
