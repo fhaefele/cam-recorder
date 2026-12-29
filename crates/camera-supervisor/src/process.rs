@@ -491,8 +491,10 @@ impl<'a> CameraProcess<'a> {
         Ok(())
     }
 
-    /// The initial pool, once the helper has confirmed the mapping. The camera
-    /// settings may still be pending. Inspect the layout before accepting it.
+    /// Inspect only the initial pool's metadata once the helper confirms the
+    /// mapping. Camera settings may still be pending. This grants no slots or
+    /// permission to write. Callers must not call [`ImagePool::grant`] here.
+    /// Verify the layout before calling [`Self::accept_pool`].
     pub fn prepared_pool(&self) -> Option<&ImagePool> {
         self.staged
             .as_ref()
