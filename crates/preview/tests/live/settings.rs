@@ -20,6 +20,39 @@ fn page(setup: &str) -> (Recorder, Chromium) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn run_details_are_literal_and_copyable_without_claiming_control() {
+    let (_recorder, mut tab) = page(
+        "fixture.session_file = '/examples/<trial> & lights.toml';
+         Object.defineProperty(navigator, 'clipboard', {value: {
+           async writeText(text) { window.copied = text; }
+         }});",
+    );
+    tab.wait_for("!byId('session-source').hidden && !byId('run-files').hidden");
+    click(&mut tab, "show-run");
+    assert_eq!(tab.run("byId('filename-template').childElementCount"), 0);
+    assert_eq!(
+        tab.run("byId('filename-template').textContent"),
+        "cam-<timestamp>-<recording:06>"
+    );
+    assert_eq!(tab.run("byId('writer-workers').textContent"), "1");
+    assert_eq!(tab.run("byId('session-file').childElementCount"), 0);
+    tab.run("byId('copy-session').focus()");
+    tab.press(" ");
+    tab.wait_for("window.copied === '/examples/<trial> & lights.toml'");
+    click(&mut tab, "copy-directory");
+    tab.wait_for("window.copied === '/runs/run-7'");
+    tab.run("navigator.clipboard.writeText = async () => { throw Error('unavailable'); }; 0");
+    click(&mut tab, "copy-session");
+    tab.wait_for("byId('copy-result').textContent.includes('Clipboard unavailable')");
+    assert_eq!(
+        tab.run("getSelection().toString()"),
+        "/examples/<trial> & lights.toml"
+    );
+    assert_eq!(tab.run("sent.length"), 0);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_early_page_can_use_settings_after_the_controller_starts() {
     let (_recorder, mut tab) = page("window.starting = true;");
     tab.wait_for("window.probed === true");
@@ -44,6 +77,63 @@ fn open() -> (Recorder, Chromium) {
 fn click(tab: &mut Chromium, id: &str) {
     tab.wait_for(&format!("!byId('{id}').hidden && !byId('{id}').disabled"));
     tab.run(&format!("byId('{id}').click()"));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn timing_guidance_separates_local_draft_and_applied_frames() {
+    let (_recorder, mut tab) = open();
+    assert_eq!(
+        tab.run("byId('hardware.frame_rate_hz-range').textContent"),
+        "Board 1–500"
+    );
+    assert_eq!(
+        tab.run(
+            "field('camera1.exposure_time_us').getAttribute('aria-describedby')
+            .split(' ').map(id => byId(id).textContent)[0]"
+        ),
+        "Camera 10–10000 · step 1"
+    );
+    assert_eq!(
+        tab.run("byId('recording.post_trigger_frames-help').textContent.includes('including the Trigger Frame')"),
+        true
+    );
+    let applied = "Last applied · 25 ms before · 25 ms from trigger";
+    assert_eq!(tab.run("byId('applied-window').textContent"), applied);
+    for (field, invalid) in [
+        ("hardware.frame_rate_hz", ""),
+        ("hardware.frame_rate_hz", "0"),
+        ("recording.post_trigger_frames", "0"),
+        ("recording.pre_trigger_frames", "2.5"),
+        ("recording.pre_trigger_frames", "99996"),
+    ] {
+        tab.run(&format!("edit('{field}', '{invalid}')"));
+        assert_eq!(
+            tab.run("byId('draft-window').textContent.startsWith('Local · Check')"),
+            true
+        );
+        click(&mut tab, "undo-edits");
+        assert_eq!(tab.run("field('hardware.frame_rate_hz').value"), "200");
+    }
+    tab.run(
+        "edit('recording.pre_trigger_frames', 0);
+         edit('recording.post_trigger_frames', 125);
+         edit('hardware.frame_rate_hz', 100)",
+    );
+    assert_eq!(
+        tab.run("byId('draft-window').textContent"),
+        "Local · 0 ms before · 1.25 s from trigger"
+    );
+    assert_eq!(tab.run("sent.length"), 2);
+    click(&mut tab, "stage-edits");
+    tab.wait_for(
+        "byId('draft-window').textContent === 'Draft · 0 ms before · 1.25 s from trigger'",
+    );
+    assert_eq!(tab.run("byId('applied-window').textContent"), applied);
+    click(&mut tab, "apply");
+    tab.wait_for(
+        "byId('applied-window').textContent === 'Last applied · 0 ms before · 1.25 s from trigger'",
+    );
 }
 
 #[test]
@@ -80,6 +170,8 @@ fn a_lost_answer_repeats_the_same_draft_and_lock_waits_for_history() {
 #[ignore = "needs a Chromium"]
 fn stale_settings_and_takeover_cannot_submit_local_edits() {
     let (_recorder, mut tab) = open();
+    tab.run("fixture.session_file = '/examples/original.toml'; advance()");
+    tab.wait_for("byId('session-file').textContent === '/examples/original.toml'");
     tab.run("edit('camera1.gain_db', -1)");
     click(&mut tab, "stage-edits");
     tab.wait_for("byId('field-errors').textContent.includes('Gain must be positive')");
@@ -96,8 +188,19 @@ fn stale_settings_and_takeover_cannot_submit_local_edits() {
     assert_eq!(tab.run("byId('lock').disabled"), true);
     tab.run("offline = false");
     tab.wait_for("!byId('lock').disabled");
-    tab.run("fixture.version.run = '1'.repeat(32)");
+    tab.run(
+        "window.delayRead = true;
+         fixture.session_file = '/other/session.toml';
+         fixture.version.run = '1'.repeat(32)",
+    );
+    tab.wait_for("typeof window.resumeRead === 'function'");
+    tab.run("delayRead = false; resumeRead()");
     tab.wait_for("byId('settings-link').textContent.includes('run changed')");
+    assert_eq!(tab.run("byId('session-source').hidden"), false);
+    assert_eq!(
+        tab.run("byId('session-file').textContent"),
+        "/examples/original.toml"
+    );
     assert_eq!(tab.run("byId('lock').disabled"), true);
     assert_eq!(tab.run("sent.length"), 4);
 }

@@ -45,6 +45,23 @@ const display = new DisplayPanel({
   problem: $('display-problem'), progress: $('display-progress'),
   autoHdr: $('auto-hdr'), autoClahe: $('auto-clahe'), reset: $('reset-display'),
 }, sendDisplay);
+
+function copyPath(button, path, what) {
+  $(button).addEventListener('click', async () => {
+    const result = $('copy-result');
+    result.textContent = '';
+    try {
+      await navigator.clipboard.writeText($(path).textContent);
+      result.textContent = what + ' copied.';
+    } catch {
+      window.getSelection()?.selectAllChildren($(path));
+      result.textContent = 'Clipboard unavailable. Use the browser’s Copy command on the selected path.';
+    }
+  });
+}
+copyPath('copy-directory', 'run-directory', 'Run directory');
+copyPath('copy-session', 'session-file', 'Session path');
+
 function endComparison() {
   // A slow connection may leave this image on screen well past keyup.
   const held = comparison;
@@ -87,6 +104,12 @@ const connection = new Connection({
     };
   },
   changed(newState) {
+    if (!state) {
+      $('run-directory').textContent = newState.run_directory;
+      $('filename-template').textContent = newState.filename_template;
+      $('writer-workers').textContent = newState.writer_workers;
+      $('run-files').hidden = false;
+    }
     if (state?.generation !== newState.generation) {
       endComparison();
       const selected = stage.selected;
@@ -319,7 +342,7 @@ const updateSettings = () => settings?.update(
 const linked = location.hash === '#settings';
 const showPanel = setUpView(stage, {
   adjustments: $('display'), focus: $('show-focus'),
-  settings: $('show-settings'), warnings: $('show-warnings'),
+  settings: $('show-settings'), run: $('show-run'), warnings: $('show-warnings'),
 }, name => {
   focus.render();
   if (name !== 'settings' && location.hash === '#settings') {
