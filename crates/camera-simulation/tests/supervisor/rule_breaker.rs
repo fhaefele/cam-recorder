@@ -14,14 +14,16 @@ use cam_recorder_camera_protocol::{
     CounterReport, Frame, FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos,
     OpenRequest, Opened, QuietBoundaries, ReleaseReport, ToCameras, encode, send_all,
 };
-use cam_recorder_camera_supervisor::{CameraProgram, Event, Exit, Failure, Limits, Outputs};
+use cam_recorder_camera_supervisor::{
+    CameraProgram, Event, Exit, Failure, Limits, Operation, Outputs, RequestError,
+};
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::{CameraPool, SlotLayout};
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
     session::{capture_into, long_limits, next, open},
-    support::{Bench, START, STOP, pool, request},
+    support::{Bench, PATIENCE, START, STOP, pool, request},
 };
 
 const CASE: &str = "SYNTHETIC_CASE";
@@ -52,6 +54,42 @@ fn is_started_as_a_camera_process() {
         assert!(matches!(next(), ToCameras::Start(1, _)));
     };
     match case.as_str() {
+        "mapped first" | "opened first" | "wrong mapping" | "refused after mapping" => {
+            let ToCameras::Open(request) = next() else {
+                panic!("expected Open")
+            };
+            assert_eq!(next(), ToCameras::TakePool { handover: 1 });
+            let _pool = CameraPool::receive_from(&socket).unwrap();
+            let cameras = Opened {
+                applied: synthetic_readback(&request),
+                ..opened()
+            };
+            if case == "opened first" || case == "wrong mapping" {
+                send(FromCameras::Opened(Ok(cameras)));
+                let handover = if case == "wrong mapping" { 2 } else { 1 };
+                send(FromCameras::PoolTaken { handover });
+                if case == "wrong mapping" {
+                    return;
+                }
+            } else {
+                send(FromCameras::PoolTaken { handover: 1 });
+                if case == "refused after mapping" {
+                    send(FromCameras::Opened(Err(
+                        cameras.refused(CameraError::failed("rate refused"))
+                    )));
+                    assert_eq!(next(), ToCameras::Close);
+                    send(FromCameras::Closed(Some(safe())));
+                    return;
+                }
+                send(FromCameras::Opened(Ok(cameras)));
+            }
+            assert!(matches!(next(), ToCameras::Grants(_)));
+            assert!(matches!(next(), ToCameras::Start(1, _)));
+            send(started(1));
+            assert_eq!(next(), ToCameras::Close);
+            send(FromCameras::Closed(Some(safe())));
+            return;
+        }
         "unsolicited survey" | "duplicate survey" | "survey denies the board" | "skips survey" => {
             if case == "unsolicited survey" {
                 assert!(matches!(next(), ToCameras::Open(_)));
@@ -443,6 +481,81 @@ fn rule_breaker(case: &str) -> CameraProgram {
         .into(),
         environment: vec![(CASE.into(), case.into())],
     }
+}
+
+#[test]
+fn preparing_a_pool_requires_both_replies_and_explicit_acceptance_before_grants() {
+    for (case, waiting) in [
+        ("mapped first", Operation::Open),
+        ("opened first", Operation::TakePool),
+    ] {
+        let bench = Bench::new();
+        let mut supervisor = bench.supervisor(rule_breaker(case), limits());
+        let mut process = supervisor.start().unwrap();
+        process.open(request(2)).unwrap();
+        process.prepare_pool(pool(layout(), 3)).unwrap();
+        assert!(process.hand_over(pool(layout(), 2)).is_err());
+        for reply in 0..2 {
+            let event = process.next(Instant::now() + PATIENCE).unwrap();
+            if (case == "mapped first") == (reply == 0) {
+                assert!(event.is_none());
+                assert_eq!(process.prepared_pool().unwrap().usage().granted, 0);
+            } else {
+                assert!(matches!(event, Some(Event::Opened(Ok(_)))));
+            }
+            assert!(process.pool().is_none());
+            assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
+            if reply == 0 {
+                assert_eq!(
+                    process.accept_pool(),
+                    Err(RequestError::NotAnsweredYet(waiting))
+                );
+            }
+        }
+        assert!(process.next(Instant::now()).unwrap().is_none());
+        assert_eq!(process.prepared_pool().unwrap().usage().granted, 0);
+        process.accept_pool().unwrap();
+        process.start_capture(START).unwrap();
+        assert_eq!(process.pool().unwrap().usage().granted, 3);
+        assert!(matches!(next(&mut process).unwrap(), Event::Started(Ok(_))));
+        let end = process.finish();
+        assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+        assert_eq!(end.pool.unwrap().usage().free, 3);
+    }
+}
+
+#[test]
+fn preparing_a_pool_keeps_a_refusal_and_its_readback_without_granting_slots() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(rule_breaker("refused after mapping"), limits());
+    let mut process = supervisor.start().unwrap();
+    process.open(request(2)).unwrap();
+    process.prepare_pool(pool(layout(), 3)).unwrap();
+    assert!(process.next(Instant::now() + PATIENCE).unwrap().is_none());
+    assert!(matches!(next(&mut process).unwrap(), Event::Opened(Err(_))));
+    assert!(process.refusal().unwrap().readback.is_some());
+    assert!(process.accept_pool().is_err());
+    assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
+    let end = process.finish();
+    assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
+    assert_eq!(end.pool.unwrap().usage().free, 3);
+}
+
+#[test]
+fn preparing_a_pool_rejects_confirmation_of_another_mapping() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(rule_breaker("wrong mapping"), limits());
+    let mut process = supervisor.start().unwrap();
+    process.open(request(2)).unwrap();
+    process.prepare_pool(pool(layout(), 3)).unwrap();
+    assert!(matches!(next(&mut process).unwrap(), Event::Opened(Ok(_))));
+    assert!(matches!(next(&mut process), Err(Failure::WrongMessage(_))));
+    assert!(process.accept_pool().is_err());
+    assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
+    let end = process.finish();
+    assert_eq!(end.outputs, Outputs::Unknown);
+    assert_eq!(end.pool.unwrap().usage().free, 3);
+    assert!(supervisor.settle().is_some());
 }
 
 #[test]
