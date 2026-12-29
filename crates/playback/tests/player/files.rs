@@ -947,16 +947,48 @@ fn many_broken_files_are_counted_and_do_not_block_the_images() {
     for number in 0..1500 {
         fs::write(directory.path().join(format!("{number}.h5")), "broken").unwrap();
     }
-    let mut slowest = Duration::ZERO;
-    wait_until("all files are checked", || {
+    // A slow filesystem can keep making progress for longer than the
+    // usual wait. Bound both a stalled scan and the entire test loop.
+    let started = Instant::now();
+    let mut progress = started;
+    let mut checked = 0;
+    loop {
         let start = Instant::now();
         assert_eq!(shade(&browser, &id), Ok(1));
-        slowest = slowest.max(start.elapsed());
+        let latency = start.elapsed();
+        assert!(latency < Duration::from_secs(2), "{latency:?}");
+
         let list = browser.list();
-        list["omitted_failures"] == 1500 - 512
-    });
-    assert_eq!(browser.names().len(), 513);
-    assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+        let entries = list["entries"].as_array().unwrap();
+        let failed = entries.iter().filter(|e| e["state"] == "failed").count();
+        let omitted = list["omitted_failures"].as_u64().unwrap();
+        let total = failed as u64 + omitted;
+        let elapsed = started.elapsed();
+        let stalled = progress.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(90) && stalled < Duration::from_secs(20),
+            "after {elapsed:?}, no progress for {stalled:?}, {failed} visible failures, \
+             {omitted} omitted, {} entries, directory error {}",
+            entries.len(),
+            list["directory_error"]
+        );
+        if total == 1500 {
+            assert_eq!(failed, 512);
+            assert_eq!(omitted, 988);
+            assert_eq!(entries.len(), 513);
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e["id"] == id && e["state"] == "ready")
+            );
+            break;
+        }
+        if total > checked {
+            checked = total;
+            progress = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]
