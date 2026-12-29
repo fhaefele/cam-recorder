@@ -81,6 +81,63 @@ fn click(tab: &mut Chromium, id: &str) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn timing_guidance_separates_local_draft_and_applied_frames() {
+    let (_recorder, mut tab) = open();
+    assert_eq!(
+        tab.run("byId('hardware.frame_rate_hz-range').textContent"),
+        "Board 1–500"
+    );
+    assert_eq!(
+        tab.run(
+            "field('camera1.exposure_time_us').getAttribute('aria-describedby')
+            .split(' ').map(id => byId(id).textContent)[0]"
+        ),
+        "Camera 10–10000 · step 1"
+    );
+    assert_eq!(
+        tab.run("byId('recording.post_trigger_frames-help').textContent.includes('including the Trigger Frame')"),
+        true
+    );
+    let applied = "Last applied · 25 ms before · 25 ms from trigger";
+    assert_eq!(tab.run("byId('applied-window').textContent"), applied);
+    for (field, invalid) in [
+        ("hardware.frame_rate_hz", ""),
+        ("hardware.frame_rate_hz", "0"),
+        ("recording.post_trigger_frames", "0"),
+        ("recording.pre_trigger_frames", "2.5"),
+        ("recording.pre_trigger_frames", "99996"),
+    ] {
+        tab.run(&format!("edit('{field}', '{invalid}')"));
+        assert_eq!(
+            tab.run("byId('draft-window').textContent.startsWith('Local · Check')"),
+            true
+        );
+        click(&mut tab, "undo-edits");
+        assert_eq!(tab.run("field('hardware.frame_rate_hz').value"), "200");
+    }
+    tab.run(
+        "edit('recording.pre_trigger_frames', 0);
+         edit('recording.post_trigger_frames', 125);
+         edit('hardware.frame_rate_hz', 100)",
+    );
+    assert_eq!(
+        tab.run("byId('draft-window').textContent"),
+        "Local · 0 ms before · 1.25 s from trigger"
+    );
+    assert_eq!(tab.run("sent.length"), 2);
+    click(&mut tab, "stage-edits");
+    tab.wait_for(
+        "byId('draft-window').textContent === 'Draft · 0 ms before · 1.25 s from trigger'",
+    );
+    assert_eq!(tab.run("byId('applied-window').textContent"), applied);
+    click(&mut tab, "apply");
+    tab.wait_for(
+        "byId('applied-window').textContent === 'Last applied · 0 ms before · 1.25 s from trigger'",
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn a_lost_answer_repeats_the_same_draft_and_lock_waits_for_history() {
     let (_recorder, mut tab) = open();
     tab.run("dropAnswer = true; edit('camera1.exposure_time_us', '4000.4999999999995')");

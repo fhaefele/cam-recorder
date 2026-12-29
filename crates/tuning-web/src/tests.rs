@@ -199,6 +199,7 @@ fn a_retry_after_takeover_finds_both_the_receipt_and_the_result() {
     r.finish_apply(None);
     let status = r.status("apply");
     assert_eq!(status["revision"], 7);
+    assert_eq!(status["limits"]["max_window_frames"], 100_000);
     assert_eq!(
         status["applied"]["cameras"]["camera1"]["exposure_time_us"],
         4000.0

@@ -49,6 +49,18 @@ function describe([kind, values]) {
   return kind === 'shorter-exposure' ? `Shorter exposure (µs) · ${cameras}` : `Smaller region · ${cameras}`;
 }
 
+function durations({frame_rate_hz: rate, pre_trigger_frames: pre, post_trigger_frames: post}, maximum) {
+  if (!(rate > 0) || !Number.isFinite((pre + post) / rate)
+      || !Number.isSafeInteger(pre) || pre < 0 || !Number.isSafeInteger(post) || post < 1
+      || pre + post > maximum) return 'Check the frame rate and frame counts.';
+  const duration = frames => {
+    const seconds = frames / rate;
+    return seconds >= 1 ? Number(seconds.toPrecision(5)) + ' s'
+      : Number((seconds * 1000).toPrecision(5)) + ' ms';
+  };
+  return `${duration(pre)} before · ${duration(post)} from trigger`;
+}
+
 export class SettingsPanel {
   constructor(stage, controlChanged) {
     this.stage = stage;
@@ -130,6 +142,11 @@ export class SettingsPanel {
     const {fields} = this;
     fields.select(this.stage.selected);
     fields.sync(status);
+    const maximum = status.limits.max_window_frames;
+    const source = fields.dirty ? 'Local' : 'Draft';
+    say('draft-window', source + ' · ' + durations(fields.commonValues, maximum));
+    say('applied-window', 'Last applied · ' + durations(status.applied, maximum));
+    say('window-limit', maximum ? `Up to ${maximum} frames in total, before and from the trigger combined.` : '');
 
     const other = status.controller && status.controller !== commands.client;
     const verified = status.cameras.state === 'Verified';
