@@ -82,6 +82,24 @@ fn names_that_differ_only_in_case_are_equal() {
 }
 
 #[test]
+fn reservations_see_changed_names_in_the_original_directory() {
+    let (_guard, mut run) = new_run();
+    let first = run.reserve("clip").unwrap();
+    run.release(first);
+
+    let moved = run.path().with_file_name("moved");
+    fs::rename(run.path(), &moved).unwrap();
+    fs::create_dir(run.path()).unwrap();
+    fs::write(run.path().join("CLIP-002.H5"), "").unwrap();
+    fs::write(moved.join("CLIP.H5"), "").unwrap();
+    fs::write(moved.join("Clip-001.Incomplete.H5"), "").unwrap();
+    assert_eq!(reserved(&mut run, "clip"), "clip-002.h5");
+
+    fs::rename(moved.join("CLIP.H5"), moved.join("other.h5")).unwrap();
+    assert_eq!(reserved(&mut run, "clip"), "clip.h5");
+}
+
+#[test]
 fn every_kind_of_existing_entry_takes_a_name() {
     let (_guard, mut run) = new_run();
     let path = run.path().to_owned();
