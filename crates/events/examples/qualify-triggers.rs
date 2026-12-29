@@ -618,6 +618,7 @@ mod tests {
                 event["front_gpo1_source"] = json!("GND");
             }
             if event["event"] == "acknowledgement-startup" {
+                event["details"]["adapter"] = json!("syn-board");
                 event["details"]["front_gpo1_source"] = json!("GND");
             }
             if event["event"] == "startup" {
@@ -790,6 +791,44 @@ mod tests {
         let mut session = trial("keyboard", true);
         let announcement = session.place("acknowledgement-startup");
         session.events.remove(announcement);
+        fails(&session);
+    }
+
+    #[test]
+    fn a_shutdown_closes_admission_before_the_cameras_stop() {
+        let mut session = trial("keyboard", true);
+        let mut shutdown = session.events.remove(session.place("shutdown-requested"));
+        shutdown["monotonic_ns"] = json!(ARMED + 1);
+        let after_arming = session.place("trigger-eligibility") + 1;
+        session.events.insert(after_arming, shutdown);
+        fails(&session);
+    }
+
+    #[test]
+    fn each_acknowledgement_route_must_name_the_board_that_opened() {
+        let mut session = trial_after_lock();
+        let startup = session.place("acknowledgement-startup");
+        session.events[startup]["details"]["adapter"] = json!("another-board");
+        fails(&session);
+
+        let mut session = trial_after_lock();
+        session.events.remove(session.place("hardware-configuration"));
+        fails(&session);
+    }
+
+    #[test]
+    fn a_publication_monitor_must_account_for_released_slots() {
+        let mut session = trial("keyboard", true);
+        let at = session.place("publication-monitor");
+        session.events[at]["outstanding_segments"] = json!(1);
+        fails(&session);
+    }
+
+    #[test]
+    fn eligibility_cannot_postdate_the_next_acceptance() {
+        let mut session = trial("keyboard", true);
+        let at = session.place("trigger-eligibility");
+        session.events[at]["monotonic_ns"] = json!(COMMIT + 1);
         fails(&session);
     }
 
