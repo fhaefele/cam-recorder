@@ -68,6 +68,74 @@ fn get(port: u16, path: &str) -> TcpStream {
     send(port, &request)
 }
 
+fn instance(port: u16) -> String {
+    let response = answer(get(port, "/api/instance"));
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains("Content-Type: application/json\r\n"));
+    assert!(!head.contains("X-Cam-Instance:"));
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    let id = value["instance"].as_str().unwrap();
+    assert!(!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(value, serde_json::json!({ "instance": id }));
+    id.into()
+}
+
+#[test]
+fn only_requests_for_this_instance_reach_the_routes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = Server::bind(0).unwrap();
+    let port = server.port();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handled = Arc::clone(&calls);
+    thread::spawn(move || {
+        server.serve(move |request| {
+            handled.fetch_add(1, Ordering::SeqCst);
+            Response::json(&request.body.len())
+        })
+    });
+    let current = instance(port);
+    assert_eq!(instance(port), current);
+    let other = instance(start(&Arc::default(), &Arc::default()));
+    assert_ne!(other, current);
+
+    let send_to = |route: &str, headers: &str, body: &str| {
+        let request = format!("{route} HTTP/1.1\r\nHost: localhost:9000\r\n{headers}\r\n{body}");
+        answer(send(port, &request))
+    };
+    let tuning = "POST /api/tuning";
+    let json = "Content-Type: application/json\r\nContent-Length: 2\r\n";
+    let stale = format!("X-Cam-Instance: {other}\r\n");
+    let bound = format!("X-Cam-Instance: {current}\r\n");
+    for response in [
+        send_to("GET /", &stale, ""),
+        send_to("GET /api/instance", &stale, ""),
+        send_to(tuning, &format!("{stale}{json}"), "{}"),
+    ] {
+        assert!(response.starts_with("HTTP/1.1 410 Gone\r\n"), "{response}");
+        assert!(!response.contains("X-Cam-Instance:"));
+    }
+    let repeated = send_to(tuning, &format!("{bound}{bound}{json}"), "{}");
+    assert!(repeated.starts_with("HTTP/1.1 400 "));
+    assert!(!repeated.contains("X-Cam-Instance:"));
+    assert!(send_to("POST /api/instance", "", "").starts_with("HTTP/1.1 405 "));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    for response in [
+        send_to("GET /api/instance", &bound, ""),
+        send_to("GET /", &bound, ""),
+        send_to(tuning, &format!("{bound}{json}"), "{}"),
+    ] {
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert_eq!(response.matches(&bound).count(), 1);
+    }
+    let direct = send_to(tuning, json, "{}");
+    assert!(direct.ends_with("\r\n\r\n2"));
+    assert!(!direct.contains("X-Cam-Instance:"));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
 #[test]
 fn answers_carry_their_status_length_and_protection() {
     let port = start(&Arc::default(), &Arc::default());

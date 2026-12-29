@@ -94,20 +94,28 @@ pub(crate) enum Refusal {
 const MALFORMED: Refusal = Refusal::Status(400, "malformed request");
 const TOO_LONG: Refusal = Refusal::Status(431, "request is too long");
 
-pub(crate) fn read(stream: &TcpStream) -> Result<Request, Refusal> {
+/// Transport details stay out of the application's request.
+pub(crate) struct Incoming {
+    pub request: Request,
+    pub bound: bool,
+    size: usize,
+}
+
+pub(crate) fn read(stream: &TcpStream, instance: &str) -> Result<Incoming, Refusal> {
     let end = Instant::now() + READ_TIME;
     let mut head = Vec::new();
     loop {
         let mut block = [0; 4096];
         let count = read_before(stream, &mut block, end)?;
         head.extend_from_slice(&block[..count]);
-        if let Some((mut request, size)) = parse(&head)? {
-            let mut used = request.body.len();
-            request.body.resize(size, 0);
-            while used < size {
-                used += read_before(stream, &mut request.body[used..], end)?;
+        if let Some(mut incoming) = parse_for(&head, instance)? {
+            let body = &mut incoming.request.body;
+            let mut used = body.len();
+            body.resize(incoming.size, 0);
+            while used < body.len() {
+                used += read_before(stream, &mut body[used..], end)?;
             }
-            return Ok(request);
+            return Ok(incoming);
         }
     }
 }
@@ -129,7 +137,7 @@ fn read_before(mut stream: &TcpStream, block: &mut [u8], end: Instant) -> Result
 }
 
 /// The complete head, any body bytes already read and the expected body size.
-fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
+fn parse_for(head: &[u8], instance: &str) -> Result<Option<Incoming>, Refusal> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut parsed = httparse::Request::new(&mut headers);
     let status = parsed.parse(head).map_err(|error| match error {
@@ -181,6 +189,10 @@ fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
             "only pages from this machine may use the viewer",
         ));
     }
+    let expected = header("x-cam-instance")?;
+    if expected.is_some_and(|expected| expected != instance) {
+        return Err(Refusal::Status(410, "the viewer instance changed"));
+    }
     let target = parsed.path.unwrap_or_default();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let size = header("content-length")?.unwrap_or("0");
@@ -211,8 +223,8 @@ fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
     } else {
         return Err(refused);
     };
-    Ok(Some((
-        Request {
+    Ok(Some(Incoming {
+        request: Request {
             body,
             method: match parsed.method {
                 Some("GET") => Method::Get,
@@ -222,8 +234,9 @@ fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
             path: path.to_owned(),
             query: Query::parse(query).ok_or(Refusal::Status(400, "malformed address"))?,
         },
+        bound: expected.is_some(),
         size,
-    )))
+    }))
 }
 
 /// Closing a connection with unread data can discard the answer on its way.
@@ -243,6 +256,10 @@ pub(crate) fn discard_rest(mut stream: &TcpStream) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn parse(head: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
+        Ok(parse_for(head, "ca12")?.map(|head| (head.request, head.size)))
+    }
+
     fn get(target: &str, headers: &str) -> Result<Option<(Request, usize)>, Refusal> {
         let head = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:80\r\n{headers}\r\n");
         parse(head.as_bytes())
@@ -253,6 +270,31 @@ mod tests {
             Err(Refusal::Status(status, _)) => status,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_instance_must_match_once_and_never_grants_access() {
+        let valid = "X-Cam-Instance: ca12\r\n";
+        assert!(get("/", valid).unwrap().is_some());
+        for value in ["", "CA12", "ca12, ca12", "ca13"] {
+            let header = format!("X-Cam-Instance: {value}\r\n");
+            assert_eq!(status(get("/api/instance", &header)), 410);
+        }
+        let duplicate = format!("{valid}x-cam-instance: ca12\r\n");
+        assert_eq!(status(get("/", &duplicate)), 400);
+        let foreign = format!("{valid}Origin: http://example.org\r\n");
+        assert_eq!(status(get("/api/instance", &foreign)), 403);
+        let foreign = format!("{valid}Sec-Fetch-Site: cross-site\r\n");
+        assert_eq!(status(get("/api/instance", &foreign)), 403);
+        let head = format!("GET /api/instance HTTP/1.1\r\nHost: example.org\r\n{valid}\r\n");
+        assert_eq!(status(parse(head.as_bytes())), 403);
+    }
+
+    #[test]
+    fn an_instance_change_refuses_tuning_before_waiting_for_the_body() {
+        let head = b"POST /api/tuning HTTP/1.1\r\nHost: localhost\r\nX-Cam-Instance: ca13\r\n\
+                     Content-Type: application/json\r\nContent-Length: 32768\r\n\r\n";
+        assert_eq!(status(parse(head)), 410);
     }
 
     #[test]
