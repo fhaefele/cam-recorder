@@ -20,6 +20,71 @@ const FOREIGN: &[u8] = b"another file";
 const LINKED: (Step, &str) = (Step::Link, "s.h5");
 const REMOVED: (Step, &str) = (Step::RemoveFile, "s.incomplete.h5");
 
+#[cfg(target_os = "linux")]
+#[test]
+fn reservation_scans_try_noatime_and_can_open_normally() {
+    use crate::directory::reservation_scan;
+
+    let scene = Scene::new();
+    let ordinary = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let preferred = ordinary | OFlags::NOATIME;
+    for refusal in [None, Some(Errno::PERM), Some(Errno::OPNOTSUPP)] {
+        let mut attempts = Vec::new();
+        let found = reservation_scan(|flags| {
+            attempts.push(flags);
+            if flags.contains(OFlags::NOATIME)
+                && let Some(error) = refusal
+            {
+                return Err(error);
+            }
+            // Use an ordinary descriptor to exercise the listing even on a
+            // file system that cannot open with NOATIME.
+            Ok(fs::File::open(scene.elsewhere()).unwrap().into())
+        })
+        .unwrap();
+        assert_eq!(found, [std::ffi::OsString::from("precious")]);
+        if refusal.is_some() {
+            assert_eq!(attempts, [preferred, ordinary]);
+        } else {
+            assert_eq!(attempts, [preferred]);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reservation_scans_report_open_and_read_errors() {
+    use crate::directory::reservation_scan;
+
+    let denied = reservation_scan(|flags| {
+        if flags.contains(OFlags::NOATIME) {
+            Err(Errno::PERM)
+        } else {
+            Err(Errno::ACCESS)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(Errno::from_io_error(&denied), Some(Errno::ACCESS));
+
+    let io_error = reservation_scan(|flags| {
+        assert!(flags.contains(OFlags::NOATIME));
+        Err(Errno::IO)
+    })
+    .unwrap_err();
+    assert_eq!(Errno::from_io_error(&io_error), Some(Errno::IO));
+
+    // A regular file opens successfully, then fails on directory iteration.
+    let scene = Scene::new();
+    let mut attempts = 0;
+    let failed = reservation_scan(|_| {
+        attempts += 1;
+        Ok(fs::File::open(scene.precious()).unwrap().into())
+    })
+    .unwrap_err();
+    assert_eq!(Errno::from_io_error(&failed), Some(Errno::NOTDIR));
+    assert_eq!(attempts, 1);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
     Replace,

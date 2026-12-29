@@ -660,8 +660,22 @@ impl Directory {
     }
 
     pub fn names(&self) -> io::Result<Vec<OsString>> {
+        Self::read_names(Dir::read_from(&self.handle)?)
+    }
+
+    /// Start a fresh listing at the held directory even if its path has changed.
+    pub fn reservation_names(&self) -> io::Result<Vec<OsString>> {
+        #[cfg(target_os = "linux")]
+        {
+            reservation_scan(|flags| open_at(&self.handle, OsStr::new("."), flags))
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.names()
+    }
+
+    fn read_names(entries: Dir) -> io::Result<Vec<OsString>> {
         let mut names = Vec::new();
-        for entry in Dir::read_from(&self.handle)? {
+        for entry in entries {
             let name = entry?.file_name().to_bytes().to_owned();
             if name != b"." && name != b".." {
                 names.push(OsStr::from_bytes(&name).to_owned());
@@ -704,6 +718,22 @@ const READ_DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+/// Updating the directory access time can wait for disk writes while a
+/// Recording Trigger is pending. If the owner or file system disallows
+/// NOATIME, open normally. Never retry a failed or partial listing.
+#[cfg(target_os = "linux")]
+pub(crate) fn reservation_scan(
+    mut open: impl FnMut(OFlags) -> Result<OwnedFd, Errno>,
+) -> io::Result<Vec<OsString>> {
+    let fd = match open(READ_DIRECTORY | OFlags::NOATIME) {
+        Err(Errno::PERM | Errno::ACCESS | Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {
+            open(READ_DIRECTORY)?
+        }
+        result => result?,
+    };
+    Directory::read_names(Dir::new(fd)?)
+}
 
 /// A path that leads to an open file or directory of this process, whatever
 /// happened to its names.
