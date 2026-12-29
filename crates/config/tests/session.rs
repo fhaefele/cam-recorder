@@ -627,7 +627,7 @@ fn camera() -> impl Strategy<Value = String> {
 prop_compose! {
     fn session_file()(
         rate in 1.0..10_000.0_f64,
-        cameras in prop::collection::vec(camera(), 2..=4),
+        cameras in prop::collection::vec(camera(), 1..=4),
         serial in any::<String>().prop_filter("not empty", |text| !text.is_empty()),
         directory in "(/[^/\u{0}]{1,4}){1,3}".prop_filter("normal form", |path| {
             !path.split('/').any(|part| matches!(part, "." | ".."))
