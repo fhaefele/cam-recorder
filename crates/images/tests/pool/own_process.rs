@@ -178,3 +178,73 @@ fn a_recorder_that_cannot_free_its_pool_goes_on() {
         drop(error);
     });
 }
+
+#[test]
+fn phase_times_follow_the_last_reference_to_each_mapping() {
+    use cam_recorder_images::phases;
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+
+    if env::var_os(ALONE).is_some() {
+        phases::init();
+        let pool = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 1).unwrap();
+        let camera_side = connect(&pool);
+        camera_side.add_grant(pool.grant().unwrap()).unwrap();
+        let last = pool.accept(fill(&camera_side, 6, &[Camera1])).unwrap();
+        drop(camera_side);
+        drop(pool);
+        assert_holds(&last, 6);
+        let error = phases::measure("test-failure", Some(3), || Err::<(), _>("private text"));
+        assert_eq!(error, Err("private text"));
+        drop(last);
+        return;
+    }
+
+    let name = format!("cam-recorder-pool-test-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(&name).unwrap();
+    let input = UnixDatagram::bind_addr(&address).unwrap();
+    input.set_nonblocking(true).unwrap();
+    let result = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "own_process::phase_times_follow_the_last_reference_to_each_mapping",
+        ])
+        .env(ALONE, "1")
+        .env("CAM_RECORDER_TIMING", name)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let mut bytes = [0; 128];
+    let mut previous = 0;
+    let mut events = Vec::new();
+    while let Ok(n) = input.recv(&mut bytes) {
+        let line = std::str::from_utf8(&bytes[..n]).unwrap();
+        let mut fields = line.strip_suffix('\n').unwrap().splitn(3, '\t');
+        let start = fields.next().unwrap().parse::<u64>().unwrap();
+        let end = fields.next().unwrap().parse::<u64>().unwrap();
+        assert!(start > 0 && start >= previous && end >= start);
+        previous = end;
+        events.push(fields.next().unwrap().to_owned());
+    }
+    if cfg!(cam_recorder_timing) {
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0], "recorder-populate\t-\tok");
+        assert!(matches!(
+            events[1].as_str(),
+            "recorder-mlock\t-\tok" | "recorder-mlock\t-\terror"
+        ));
+        assert_eq!(
+            events[2..],
+            [
+                "helper-populate\t-\tok",
+                "helper-unmap\t-\tok",
+                "test-failure\t3\terror",
+                "recorder-unmap\t-\tok"
+            ]
+        );
+    } else {
+        assert!(events.is_empty());
+    }
+}

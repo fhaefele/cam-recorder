@@ -106,7 +106,11 @@ impl Mapping {
         // A forked child would otherwise keep write access to an open slot after
         // this process has ended and the slot has been granted again.
         mapping.advise(Advice::LinuxDontFork)?;
-        mapping.reserve_pages()?;
+        let phase = match side {
+            Side::Recorder => "recorder-populate",
+            Side::Camera => "helper-populate",
+        };
+        crate::phases::measure(phase, None, || mapping.reserve_pages())?;
         Ok(mapping)
     }
 
@@ -233,8 +237,16 @@ impl Mapping {
     ///
     /// After success, the mapping and words borrowed from it must not be used.
     unsafe fn unmap_in_place(&self) -> io::Result<()> {
+        let phase = match self.side {
+            Side::Recorder => "recorder-unmap",
+            Side::Camera => "helper-unmap",
+        };
+        let timing = crate::phases::Phase::start();
         // SAFETY: The range was mapped by `new`. The caller ensures the rest.
-        Ok(unsafe { mm::munmap(self.start.as_ptr().cast(), self.bytes) }?)
+        unsafe { mm::munmap(self.start.as_ptr().cast(), self.bytes) }?;
+        // Never report from the failure path that must exit immediately.
+        timing.end(phase, None, Some(true));
+        Ok(())
     }
 
     fn address(&self, part: &Range<usize>) -> *mut std::ffi::c_void {
