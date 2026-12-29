@@ -558,6 +558,62 @@ fn a_loss_that_a_counter_shows_only_after_it_was_unreadable_concerns_the_recordi
     }
 }
 
+/// Camera 1 covered the last image before publication. Its rise at the
+/// 300 ms report makes inspect check camera 0's earlier readings too.
+#[test]
+fn inspect_is_conservative_when_another_camera_has_no_baseline_before_a_rise() {
+    let mut story = Story {
+        capacity: 1,
+        pre: 1,
+        post: 1,
+        report_every_us: 100_000,
+        auto_recovery: false,
+        requests_ms: vec![107],
+        stop_ms: 637,
+        pauses_us: vec![200; 4],
+        disk: vec![DiskTurn {
+            before_ms: 0,
+            after_ms: 0,
+            fate: Fate::Written,
+        }],
+        ..Story::default()
+    };
+    for (until_ms, loss, state, outcome) in [
+        // First value in the very report that found the rise.
+        (190, true, RequestState::Doubtful, RunOutcome::Doubtful),
+        // First value in the preceding report.
+        (100, true, RequestState::Valid, RunOutcome::Explained),
+        (9000, true, RequestState::Doubtful, RunOutcome::Doubtful),
+        (9000, false, RequestState::Valid, RunOutcome::Explained),
+    ] {
+        story.troubles = vec![Trouble::Unreadable {
+            camera: 0,
+            ms: 0,
+            until_ms,
+        }];
+        if loss {
+            story
+                .troubles
+                .push(Trouble::BoardLoss { camera: 1, ms: 189 });
+        }
+        let done = play(&story);
+        if loss {
+            assert!(time_of(&done, "writer-complete") < time_of(&done, "integrity-fault"));
+        } else {
+            assert_eq!(done.count("integrity-fault"), 0);
+        }
+        assert_eq!(done.outcome.summary.saved_valid, 1);
+        check(&story, &done);
+        assert_eq!(
+            done.report.requests()[0].state,
+            state,
+            "{}",
+            done.report.text()
+        );
+        assert_eq!(done.report.outcome(), outcome, "{}", done.report.text());
+    }
+}
+
 // The writer gets permission at about 510 ms. Delay its publication or its answer.
 fn fault_during_publication(publication: DiskTurn) -> Story {
     Story {

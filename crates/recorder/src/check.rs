@@ -48,6 +48,7 @@ use std::{
 /// The trigger input, acknowledgement output and terminal still need to
 /// be checked when recording.
 #[derive(Args)]
+#[command(after_long_help = crate::session::CAPACITY_HELP)]
 pub(crate) struct Arguments {
     /// The session TOML with all camera and recording settings
     #[arg(long, value_name = "PATH", value_parser = path())]

@@ -141,6 +141,20 @@ impl Mapping {
     }
 
     fn reserve_part(&self, part: Range<usize>) -> io::Result<()> {
+        // A single call for a large part can hold up other changes to the
+        // helper's address space while the camera worker configures the board.
+        // Leave the recorder's initial reservation unchanged.
+        let chunk = match self.side {
+            Side::Camera => 2048 * PAGE_BYTES,
+            Side::Recorder => part.len(),
+        };
+        for from in (part.start..part.end).step_by(chunk) {
+            self.populate(from..part.end.min(from.saturating_add(chunk)))?;
+        }
+        Ok(())
+    }
+
+    fn populate(&self, part: Range<usize>) -> io::Result<()> {
         let start = self.address(&part);
         loop {
             // Populating for writing would need a writable mapping, and stray

@@ -19,6 +19,7 @@ use std::{
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -78,6 +79,7 @@ impl Live {
                 },
                 publishing: 0,
                 last_decline: None,
+                timing: None,
                 warnings: Vec::new(),
                 omitted_warnings: 0,
             },
@@ -267,6 +269,18 @@ impl Live {
         }
         self.guard(|live| {
             live.apply(&event.body);
+            // A counter report brings the current camera timings about once a
+            // second. Reuse it even if the browser skipped most of the images.
+            if let EventBody::CameraTiming(timing) = &event.body
+                && !live.retiring
+                && live.staged.is_none()
+                && live.committed.is_none()
+            {
+                let emitted = MonotonicNanos(event.monotonic_ns.0);
+                let at = Instant::now().checked_sub(MonotonicNanos::now().since(emitted));
+                live.status.timing = at.map(|at| (live.generation, at, Arc::new(timing.clone())));
+                live.changed = true;
+            }
             if let Some(feed) = &mut live.publications {
                 feed.pause(
                     live.failed
@@ -424,6 +438,7 @@ impl Live {
             }
             EventBody::RecoveryRestarting(_) | EventBody::TuningRestarting(_) => {
                 self.retiring = true;
+                status.timing = None;
                 self.staged = None;
                 if matches!(event, EventBody::RecoveryRestarting(_)) {
                     self.phase = Phase::Recovering;
@@ -508,6 +523,7 @@ impl Live {
                 feed.pause(true);
             }
             live.retiring = true;
+            live.status.timing = None;
             live.status.state = match disposition {
                 Disposition::Recovering => "recovering",
                 Disposition::Replacing(_) => "tuning",
@@ -702,6 +718,46 @@ mod tests {
             .map(|entry| entry.content.unwrap().into_event().unwrap())
             .find(|event| event.body.name() == name)
             .unwrap()
+    }
+
+    #[test]
+    fn camera_timing_follows_the_hardware_and_expires_on_restart() {
+        let (mut live, mut page) = watching();
+        page.ask();
+        let mut sample = event("camera-timing");
+        let EventBody::CameraTiming(timing) = &mut sample.body else {
+            unreachable!()
+        };
+        // The first camera has only receipt times. The fourth slot has no
+        // report, even though its identity sorts before the other two.
+        let mut left = timing.cameras["SYN-LEFT"].clone();
+        left.receive_rate_hz = Some(96.0);
+        left.observed_rate_hz = None;
+        timing.cameras.insert("cam-left".into(), left);
+        let right = timing.cameras["SYN-RIGHT"].clone();
+        timing.cameras.insert("cam-right".into(), right);
+        sample.monotonic_ns.0 = MonotonicNanos::now().0;
+        live.observe(&sample);
+        live.report();
+        page.ask();
+        let cameras = &page.state["cameras"];
+        assert_eq!(cameras[0]["timing"]["receive_rate_hz"], 96.0);
+        assert!(cameras[0]["timing"]["observed_rate_hz"].is_null());
+        assert!(cameras[0]["timing"]["interval_stddev_ns"].is_null());
+        assert_eq!(cameras[1]["timing"]["observed_rate_hz"], 99.75);
+        assert_eq!(cameras[1]["timing"]["clock_source"], "sdk-dma-transfer");
+        assert_eq!(cameras[1]["timing"]["interval_stddev_ns"], 812.5);
+        assert!(cameras[2].get("timing").is_none());
+        assert!(!page.state.to_string().contains("SYN-"));
+        assert!(!page.state.to_string().contains("observed_frames"));
+
+        // A restart can reach a page before the status of the new acquisition.
+        live.started.as_mut().unwrap().preview.restart();
+        page.ask();
+        assert!(page.state["cameras"][1].get("timing").is_none());
+        live.retiring(Disposition::Recovering);
+        live.observe(&sample);
+        assert!(live.status.timing.is_none());
     }
 
     fn candidate() -> AppliedSession {

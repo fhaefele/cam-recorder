@@ -415,3 +415,68 @@ fn powershell_gets_code_too() {
     assert!(code.status.success());
     assert!(text(&code.stdout).contains("'--effective-toml'"));
 }
+
+#[test]
+fn legacy_update_help_names_the_supported_command() {
+    let canonical = recorder(&["self", "update", "--help"]);
+    assert!(canonical.status.success());
+    for words in [
+        &["update", "--help"][..],
+        &["--", "update", "--help"],
+        &["update", "help"],
+        &["help", "update"],
+        &["help", "--color", "never", "update"],
+        &["help", "--color=never", "update"],
+        &["help", "--", "update"],
+    ] {
+        let reply = recorder(words);
+        assert!(reply.status.success(), "{words:?}");
+        assert!(reply.stderr.is_empty());
+        assert_eq!(text(&reply.stdout), text(&canonical.stdout), "{words:?}");
+    }
+}
+
+#[test]
+fn session_help_explains_the_capacity_rename_and_writers() {
+    for topic in ["check", "record"] {
+        let reply = recorder(&["help", topic]);
+        let help = text(&reply.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in [
+            "[recording].recording_capacity",
+            "writer_workers",
+            "Rename boost_mode to recording_capacity",
+        ] {
+            assert!(help.contains(phrase), "{topic} is missing {phrase}");
+        }
+    }
+}
+
+#[test]
+fn abbreviated_json_is_refused_in_the_requested_format() {
+    for topic in ["list", "check", "record", "inspect"] {
+        let output = recorder(&[topic, "--j", "--color=always", "--unknown"]);
+        assert_eq!(output.status.code(), Some(2));
+        let report = json_of(&output.stdout);
+        assert_eq!(report["code"], "usage_error");
+        assert!(report["error"]["message"].as_str().unwrap().contains("--j"));
+        assert_eq!(
+            report["event"].as_str(),
+            (topic == "record").then_some("error")
+        );
+        assert!(!output.stderr.contains(&0x1b));
+    }
+    refused(&["inspect", "--effective-toml", "--j", "file.h5"]);
+    refused(&["inspect", "--", "--j", "extra"]);
+    refused(&["self", "status", "--j"]);
+    refused(&["update", "record", "--j"]);
+    refused(&["record", "help", "--j"]);
+    for raw in ["--eff", "--effective-toml=x"] {
+        refused(&["inspect", "--j", raw, "file.h5"]);
+    }
+    let report = recorder(&["record", "--j=x", "--color=always"]);
+    assert_eq!(json_of(&report.stdout)["event"], "error");
+    assert!(!report.stderr.contains(&0x1b));
+}

@@ -114,6 +114,7 @@ pub fn status(state: &'static str) -> Status {
             outstanding_segments: 2,
         },
         last_decline: None,
+        timing: None,
         omitted_warnings: 0,
         warnings: Vec::new(),
     }

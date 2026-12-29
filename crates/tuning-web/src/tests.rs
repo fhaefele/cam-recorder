@@ -10,6 +10,22 @@ use super::*;
 #[allow(dead_code, reason = "shared camera simulation")]
 pub(super) mod support;
 
+#[test]
+fn settings_identify_the_opened_file_without_revealing_the_link_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.toml");
+    let link = directory.path().join("session.toml");
+    fs::write(&path, support::SESSION).unwrap();
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let file = cam_recorder_config::load(&link).unwrap();
+    let (routes, _owner) = connect(&support::Rig::unlocked().tuning, file).unwrap();
+    let request = request(Method::Get, "/api/tuning", vec![]);
+    let body = routes.answer(&request).unwrap().body();
+    let status: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["session_file"], link.to_str().unwrap());
+    assert!(!status.to_string().contains("source.toml"));
+}
+
 struct Recorder {
     _directory: tempfile::TempDir,
     path: PathBuf,
@@ -183,6 +199,7 @@ fn a_retry_after_takeover_finds_both_the_receipt_and_the_result() {
     r.finish_apply(None);
     let status = r.status("apply");
     assert_eq!(status["revision"], 7);
+    assert_eq!(status["limits"]["max_window_frames"], 100_000);
     assert_eq!(
         status["applied"]["cameras"]["camera1"]["exposure_time_us"],
         4000.0

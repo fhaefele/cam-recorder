@@ -6,6 +6,11 @@ use num_bigint::BigInt;
 use serde::Serialize;
 use std::path::Path;
 
+pub(crate) const CAPACITY_HELP: &str = "\
+[recording].recording_capacity limits how many recordings can be capturing, waiting for a writer
+or being saved at once. writer_workers limits how many can be written at the same time.
+Rename boost_mode to recording_capacity in older session files.";
+
 /// A failure in a JSON document that has more to say.
 #[derive(Serialize)]
 pub(crate) struct Message<'a> {
