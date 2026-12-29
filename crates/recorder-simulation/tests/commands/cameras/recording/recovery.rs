@@ -197,6 +197,7 @@ fn one_camera_rebuilds_history_for_the_same_camera_after_recovery() {
         ..Script::default()
     });
     let mut recorder = Recorder(Some(rig.start()));
+    wait_for(&rig.session, "recovery-started");
     rig.wait_for_event(recorder.child(), "capacity-released", 1);
     signal(recorder.child(), Signal::INT);
     let last = rig.finish(recorder.into_child(), 0);
