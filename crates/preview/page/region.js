@@ -73,6 +73,15 @@ class View {
     $('region-pixels').addEventListener('click', () => this.zoom(1 / this.fit));
     $('region-in').addEventListener('click', () => this.zoom(this.factor * 2));
     $('region-out').addEventListener('click', () => this.zoom(this.factor / 2));
+    // A zoom button can lose focus when it reaches its limit. Keep the
+    // shortcut here even then, before it bubbles to the Live stage.
+    document.addEventListener('keydown', event => {
+      if (event.key !== '+' && event.key !== '-') return;
+      if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      if (!this.dialog.open && !$('region-editor').contains(event.target)) return;
+      event.preventDefault();
+      this.zoom(this.factor * (event.key === '+' ? 2 : 0.5));
+    });
     canvas.addEventListener('wheel', event => {
       if (event.ctrlKey || (!this.dialog.open && document.activeElement !== canvas)) return;
       event.preventDefault();
@@ -214,11 +223,20 @@ export class Region {
       const box = this.canvas.getBoundingClientRect();
       const a = event.clientX - box.left;
       const b = event.clientY - box.top;
+      // A small region can put several handles within reach of the pointer.
+      let nearest = Infinity, corner;
       for (const [i, [x, y]] of corners(this.draft).entries()) {
         const [u, v] = this.screen([x, y, 0, 0]);
         if (Math.abs(u - a) > 8 || Math.abs(v - b) > 8) continue;
-        const diagonal = (i === 0 || i === 3) === (this.turn % 180 === 0);
-        return {corner: i, cursor: diagonal ? 'nwse-resize' : 'nesw-resize'};
+        const distance = Math.hypot(u - a, v - b);
+        if (distance < nearest) {
+          nearest = distance;
+          corner = i;
+        }
+      }
+      if (corner !== undefined) {
+        const diagonal = (corner === 0 || corner === 3) === (this.turn % 180 === 0);
+        return {corner, cursor: diagonal ? 'nwse-resize' : 'nesw-resize'};
       }
       // A full sensor cannot move. Dragging inside it starts a new region.
       if ((this.draft[2] < this.width || this.draft[3] < this.height)
@@ -277,11 +295,6 @@ export class Region {
     if (event.code === 'Space') {
       event.preventDefault();
       this.space = true;
-      return;
-    }
-    if (event.key === '+' || event.key === '-') {
-      event.preventDefault();
-      this.view.zoom(this.view.factor * (event.key === '+' ? 2 : 0.5));
       return;
     }
     const direction = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];

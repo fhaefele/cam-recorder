@@ -522,3 +522,36 @@ fn expanded_readout_zoom_and_pan_do_not_change_live_or_bypass_control() {
     assert_eq!(tab.run("field('camera1.roi.width').value"), "120");
     assert_eq!(tab.run("sent.length"), 2);
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn readout_zoom_stays_in_the_dialog_and_small_handles_use_the_nearest_corner() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    click(&mut tab, "expand-region");
+    click(&mut tab, "region-pixels");
+    tab.run(
+        "window.zoomKey = key => document.activeElement.dispatchEvent(
+             new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
+         byId('region-fit').focus();
+         zoomKey('+')",
+    );
+    assert_eq!(tab.run("byId('region').clientWidth"), 160);
+    tab.run("zoomKey('-')");
+    assert_eq!(tab.run("byId('region').clientWidth"), 80);
+    assert_eq!(
+        tab.run("byId('region-dialog').open && byId('fit').ariaPressed === 'true'"),
+        true
+    );
+    // All four handles of a 4 × 4 region overlap at this scale. Pull the
+    // bottom left handle of the turned view to extend both sensor axes.
+    tab.run(
+        "pointer('pointerdown', .5, .2); pointer('pointerup', .55, 28/120);
+         pointer('pointerdown', .5, 28/120); pointer('pointerup', .45, 32/120)",
+    );
+    assert_eq!(
+        tab.run("['x','y','width','height'].map(k => Number(field('camera1.roi.' + k).value))"),
+        json!([24, 36, 8, 8])
+    );
+    assert_eq!(tab.run("sent.length"), 2);
+}
