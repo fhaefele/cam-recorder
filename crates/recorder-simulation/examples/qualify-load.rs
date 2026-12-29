@@ -183,8 +183,10 @@ mod tests {
             let argument = prepare(&dir, count, seconds, preview, keyboard).unwrap();
             let script = Script::from_argument(&argument).unwrap();
             assert_eq!(script.pace, Pace::Measured);
-            assert_eq!(script.front_input.len(), requests * 2);
-            for (index, pair) in script.front_input.chunks_exact(2).enumerate() {
+            let (pairs, remainder) = script.front_input.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            assert_eq!(pairs.len(), requests);
+            for (index, &pair) in pairs.iter().enumerate() {
                 let expected = if seconds == 20 {
                     5
                 } else {
