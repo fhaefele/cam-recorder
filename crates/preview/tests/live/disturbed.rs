@@ -283,22 +283,48 @@ fn an_answer_that_stops_is_given_up_and_a_slow_one_is_not() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "");
     browser.run(NOTE_LINKS);
-    // Every answer takes 2.4 seconds, but something of it comes all the time.
+    // Disturb only Live. A Settings probe can run at the same time and
+    // must not count as one of the slow image packets.
+    browser.run(
+        "window.progress = [];
+         window.note = what => progress.push([Math.round(performance.now()), what]);
+         window.liveOnly = answer => (url, next, options) =>
+           url.startsWith('/api/live?') ? answer(next, options) : next();
+         import('/live/connection.js').then(({Connection}) => {
+           const ask = Connection.prototype.ask;
+           Connection.prototype.ask = async function () {
+             try { return await ask.call(this); }
+             catch (error) { note(String(error)); throw error; }
+           };
+         })",
+    );
+    // Each successful answer takes 2.4 seconds, with a chunk every 300 ms.
+    // Passing through a refusal keeps its status and the page's retry logic.
     browser.run(
         "window.slow = 0;
-         window.answer = async (url, next) => {
-           const bytes = new Uint8Array(await (await next()).arrayBuffer());
+         window.answer = liveOnly(async next => {
+           note('request');
+           const answer = await next();
+           note(answer.status);
+           if (!answer.ok) return answer;
+           const bytes = new Uint8Array(await answer.arrayBuffer());
            const size = Math.ceil(bytes.length / 8);
            let start = 0;
            return new Response(new ReadableStream({async pull(stream) {
              await wait(300);
+             note('chunk');
              stream.enqueue(bytes.slice(start, start += size));
              if (start >= bytes.length) { window.slow += 1; stream.close(); }
-           }}));
-         }; 0",
+           }}), {status: answer.status});
+         }); 0",
     );
     browser.wait_for("window.slow >= 3");
-    assert_eq!(browser.run("[...window.links]"), json!(["connected"]));
+    assert_eq!(
+        browser.run("[...window.links]"),
+        json!(["connected"]),
+        "Live events in milliseconds: {}",
+        browser.run("window.progress")
+    );
     let gaps = browser.run(GAPS);
     let gap = gaps[0].as_str().unwrap();
     assert!(gap.starts_with("Not live · no new images"), "{gap}");
@@ -306,11 +332,11 @@ fn an_answer_that_stops_is_given_up_and_a_slow_one_is_not() {
     // One that stops in the middle holds up nothing for long.
     browser.run(
         "window.ended = 0;
-         window.answer = async (url, next, {signal}) => new Response(new ReadableStream({start(stream) {
+         window.answer = liveOnly((next, {signal}) => new Response(new ReadableStream({start(stream) {
            stream.enqueue(new Uint8Array(9));
            const start = performance.now();
            signal.addEventListener('abort', () => { window.ended ||= performance.now() - start; stream.error(signal.reason); });
-         }})); 0",
+         }}))); 0",
     );
     browser.wait_for(&link("lost"));
     browser.wait_for("window.ended > 0");
