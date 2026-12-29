@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · cam-recorder</title>
+  <link rel="stylesheet" href="/login.css">
+</head>
+<body>
+  <main>
+    <p class="product">cam-recorder</p>
+    <h1>Remote access</h1>
+    <p>Use your viewing code to watch. An operator code also lets you change settings.</p>
+    <form method="post" action="{action}" autocomplete="off">
+      <label for="code">Access code</label>
+      <input id="code" name="code" type="password" required autofocus
+             autocomplete="off" autocapitalize="none" spellcheck="false"
+             pattern="[0-9a-f]{64}" title="Paste the 64 lowercase hexadecimal characters from the code file.">
+      <p role="alert">{message}</p>
+      <button type="submit">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>
