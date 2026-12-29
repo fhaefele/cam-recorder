@@ -20,7 +20,7 @@ use std::{
 
 const LIMIT: Duration = Duration::from_secs(2);
 
-/// Take this just before each handover. Only locked pages are certain
+/// Record this for each pool before it becomes active. Only locked pages are certain
 /// to remain resident until the worker measures free memory.
 #[derive(Clone, Copy)]
 pub(super) struct ActivePool {

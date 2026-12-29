@@ -273,6 +273,8 @@ pub struct CameraProcess<'a> {
     life: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Present while the process can write to it.
     pool: Option<ImagePool>,
+    /// Mapped during the initial open, kept out of the grant and start paths.
+    staged: Option<ImagePool>,
     /// How many pools were handed over. This is the number of the last handover.
     handovers: u64,
     /// Whether [`Self::end`] was called.
@@ -341,6 +343,7 @@ impl<'a> CameraProcess<'a> {
             reader: Some(reader),
             life: Some((life, showing)),
             pool: None,
+            staged: None,
             handovers: 0,
             is_ending: false,
             expected: Expectations::default(),
@@ -450,7 +453,7 @@ impl<'a> CameraProcess<'a> {
     /// Lets the process fill the slots of the pool until it is requested back.
     /// [`Self::start_capture`] and [`Self::next`] grant those that are free.
     pub fn hand_over(&mut self, pool: ImagePool) -> Result<(), HandOverRefused> {
-        let reason = if self.pool.is_some() {
+        let reason = if self.pool.is_some() || self.staged.is_some() {
             Some("the camera process has image slots already")
         } else if pool.usage().granted > 0 {
             Some("another camera process has slots of this pool")
@@ -470,6 +473,50 @@ impl<'a> CameraProcess<'a> {
         });
         self.stopped_cleanly = false;
         self.pool = Some(pool);
+        Ok(())
+    }
+
+    /// Ask the reader to map the initial image pool while the camera worker
+    /// opens the cameras. No slots are granted until [`Self::accept_pool`].
+    /// Drive [`Self::next`] for both [`Event::Opened`] and [`Self::prepared_pool`].
+    pub fn prepare_pool(&mut self, pool: ImagePool) -> Result<(), HandOverRefused> {
+        if self.handovers != 0 || !self.expected.has(Operation::Open) {
+            return Err(HandOverRefused {
+                pool,
+                reason: "image memory can only be prepared during the initial open",
+            });
+        }
+        self.hand_over(pool)?;
+        self.staged = self.pool.take();
+        Ok(())
+    }
+
+    /// Inspect only the initial pool's metadata once the helper confirms the
+    /// mapping. Camera settings may still be pending. This grants no slots or
+    /// permission to write. Callers must not call [`ImagePool::grant`] here.
+    /// Verify the layout before calling [`Self::accept_pool`].
+    pub fn prepared_pool(&self) -> Option<&ImagePool> {
+        self.staged
+            .as_ref()
+            .filter(|_| !self.expected.has(Operation::TakePool))
+    }
+
+    /// Enable normal grants and capture after verifying the applied settings
+    /// against [`Self::prepared_pool`]. Both requests must have succeeded.
+    pub fn accept_pool(&mut self) -> Result<(), RequestError> {
+        if self.staged.is_none() || self.failure.is_some() {
+            return Err(RequestError::NoPool);
+        }
+        if self.expected.has(Operation::Open) {
+            return Err(RequestError::NotAnsweredYet(Operation::Open));
+        }
+        if self.opened().is_none() {
+            return Err(RequestError::NoPool);
+        }
+        if self.expected.has(Operation::TakePool) {
+            return Err(RequestError::NotAnsweredYet(Operation::TakePool));
+        }
+        self.pool = self.staged.take();
         Ok(())
     }
 
@@ -586,8 +633,8 @@ impl<'a> CameraProcess<'a> {
         self.child.as_ref().map(Child::output).unwrap_or_default()
     }
 
-    /// The next event, or `None` when a survey answer is ready for
-    /// [`Self::take_survey`] or there is no event until then.
+    /// The next event, or `None` when [`Self::take_survey`] or
+    /// [`Self::prepared_pool`] becomes ready or there is no event until then.
     ///
     /// The recorder has to call this all the time. It also grants the free slots, and it
     /// notices requests that are not answered in time. Whatever has arrived by then counts,
@@ -598,11 +645,13 @@ impl<'a> CameraProcess<'a> {
     /// After a failure this returns the same one again.
     pub fn next(&mut self, until: Instant) -> Result<Option<Event>, Failure> {
         while let Some(arrival) = self.receive(until)? {
-            let surveyed = matches!(&arrival.message, Ok(FromCameras::Surveyed(_)));
+            let ready = matches!(&arrival.message, Ok(FromCameras::Surveyed(_)))
+                || (self.staged.is_some()
+                    && matches!(&arrival.message, Ok(FromCameras::PoolTaken { .. })));
             if let Some(event) = self.handle(arrival) {
                 return Ok(Some(event));
             }
-            if surveyed && self.failure.is_none() {
+            if ready && self.failure.is_none() {
                 return Ok(None);
             }
         }
@@ -1101,7 +1150,7 @@ impl<'a> CameraProcess<'a> {
             self.supervisor.last_clean_up = None;
         }
         let output = child.output();
-        let mut pool = self.pool.take();
+        let mut pool = self.pool.take().or_else(|| self.staged.take());
         if exit == Exit::StillRunning {
             pool = None;
             self.supervisor.stuck = Some(crate::child::Stuck::Running(child));

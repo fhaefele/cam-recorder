@@ -992,6 +992,52 @@ fn the_page_fits_a_narrow_window_and_keeps_its_theme() {
     );
 }
 
+fn href(tab: &mut Chromium, selector: &str) -> Value {
+    tab.run(&format!(
+        "document.querySelector({selector:?}).getAttribute('href')"
+    ))
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn modified_layout_clicks_leave_the_current_view_alone() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = open(
+        &recorder,
+        "?layout=constructor&panel=toString&lease=private#private",
+    );
+    wait_for_images(&mut tab);
+    assert_eq!(href(&mut tab, "[data-page=Live]"), "/?layout=grid");
+    tab.click("#show-focus");
+    assert_eq!(href(&mut tab, "a#large"), "/?layout=large&panel=focus");
+    // Intercept the browser's default action after the layout handler, so
+    // this checks each modifier without actually opening five more viewers.
+    let handled = tab.run(
+        "(() => {
+           const link = document.querySelector('#large');
+           const handled = [];
+           for (const modifier of [{ctrlKey:true}, {metaKey:true}, {shiftKey:true}, {altKey:true}, {button:1}]) {
+             document.addEventListener('click', event => {
+               handled.push(event.defaultPrevented);
+               event.preventDefault();
+             }, {once:true});
+             link.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, ...modifier}));
+           }
+           return handled;
+         })()"
+    );
+    assert_eq!(handled, json!([false, false, false, false, false]));
+    let layout = "document.querySelector('#stage').dataset.layout";
+    assert_eq!(tab.run(layout), "grid");
+    tab.run("document.querySelector('#large').focus()");
+    tab.press("Enter");
+    assert_eq!(tab.run(layout), "large");
+    assert_eq!(href(&mut tab, "#grid"), "/?layout=grid&panel=focus");
+    tab.click("#focus .close");
+    assert_eq!(href(&mut tab, "#grid"), "/?layout=grid");
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn opening_player_keeps_the_live_tab_and_its_view() {
@@ -1019,15 +1065,41 @@ fn opening_player_keeps_the_live_tab_and_its_view() {
         .ok()
         .unwrap();
     let mut browser = Chromium::start();
-    browser.open(&format!("{}player", started.preview.url()));
+    browser.open(&format!(
+        "{}player?layout=large&panel=session&recording_id=private#private",
+        started.preview.url()
+    ));
     ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
-    browser.click("a[href='/']");
+    browser.run("history.replaceState({...history.state, marker: 1}, '')");
+    browser.click("#grid");
+    assert_eq!(browser.run("history.state.marker"), 1);
+    assert_eq!(
+        href(&mut browser, "#large"),
+        "/player?layout=large&panel=session"
+    );
+    browser.click("#large");
+    assert_eq!(href(&mut browser, "a[data-page=Live]"), "/?layout=large");
+    browser.click("#adjust");
+    browser.click("a[data-page=Live]");
     browser
         .wait_for("location.pathname === '/' && document.querySelectorAll('.card').length === 2");
+    assert_eq!(
+        browser.run("location.search"),
+        "?layout=large&panel=adjustments"
+    );
+    assert_eq!(
+        browser.run("document.querySelector('#stage').dataset.layout"),
+        "large"
+    );
     browser.click("#native");
+    browser.click("#show-focus");
+    assert_eq!(
+        href(&mut browser, "a[data-page=Player]"),
+        "/player?layout=large"
+    );
     browser.click("#display");
     browser.run("window.original = document.querySelector('.card'); 0");
-    browser.click("a[href='/player']");
+    browser.click("a[href='/player?layout=large&panel=adjustments']");
     ready.recv_timeout(crate::recorder::PATIENCE).unwrap();
     assert_eq!(browser.run("location.pathname === '/' && window.original.isConnected &&
         !document.querySelector('#adjustments').hidden && document.querySelector('#native').ariaPressed === 'true'"), true);
@@ -1174,7 +1246,7 @@ fn the_embedded_player_shows_recorder_state_and_a_lost_connection() {
     browser.open(&format!("{}player", started.preview.url()));
     browser
         .wait_for("document.querySelector('#recorder-status').textContent === 'Recorder · armed'");
-    assert_eq!(text(&mut browser, "a[href='/']"), "Live");
+    assert_eq!(text(&mut browser, "a[data-page=Live]"), "Live");
     publications.pause(true);
     started.reporter.report(status("recording"));
     browser.wait_for(

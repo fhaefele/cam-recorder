@@ -68,6 +68,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--accent); }
   border-right: 1px solid var(--line);
   background: var(--surface);
 }
+#layouts { display: flex; flex-direction: column; gap: inherit; }
 #rail hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--line); }
 #rail .spring { flex: 1; }
 .action {

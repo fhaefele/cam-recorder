@@ -19,10 +19,10 @@ const PAUSE_AFTER_END_MS = 1000;
 
 export class Connection {
   /**
-   * `wish()` returns the fields that say what to show. `changed(state)` is called
-   * when the state changes. `draw(images, displayVersion, captureRateHz, viewport, hold)` is
-   * called with new images, and with the version of the state whose display
-   * settings they have and the measured source rate of their group.
+   * `wish()` returns the fields that say what to show. `changed(state, made)` gives
+   * the state and a conservative time for its readings.
+   * `draw(images, displayVersion, captureRateHz, viewport, hold)` gives new images,
+   * the version of their display settings and the source rate of their group.
    */
   constructor({wish, changed, draw}) {
     Object.assign(this, {wish, changed, draw});
@@ -66,7 +66,7 @@ export class Connection {
       try {
         const answer = await this.ask();
         this.viewportRevision = answer.header.viewport?.revision;
-        if (answer.header.state) this.take(answer.header.state);
+        if (answer.header.state) this.take(answer.header.state, answer.made);
         if (answer.header.number !== null && !this.isStuck) {
           // The next images are on their way while these are drawn, but no more.
           // A drawing that is stuck holds up neither the state nor the requests.
@@ -154,7 +154,7 @@ export class Connection {
     }
   }
 
-  take(state) {
+  take(state, made) {
     if (!Number.isSafeInteger(state.version)) throw Error('the state has no version');
     if (state.generation !== this.generation) {
       this.seen = 0;
@@ -162,7 +162,7 @@ export class Connection {
       if (!this.isStuck) this.imageProblem = null;
     }
     this.generation = state.generation;
-    this.changed(state);
+    this.changed(state, made);
     this.cameras = state.cameras;
     this.focus = state.focus;
     this.isOver = state.is_over;
