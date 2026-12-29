@@ -389,18 +389,25 @@ fn exclude_conflicts(keys: &mut [Key]) {
 fn exclude_crowded(keys: &mut [Key], grid: &Grid, within: &Range<Vec<u64>>, total: u64) {
     let first = grid.place(within.start.iter().copied()).unwrap_or(0);
     let end = grid.place(within.end.iter().copied()).unwrap_or(total);
+    let minimum = i128::from(first);
+    let maximum = i128::from(end) - keys.len() as i128;
     let margin = |index: usize, key: &Key| {
         let place = grid.place(key.position.iter().copied())?;
-        Some(i128::from(place) - index as i128)
+        let value = i128::from(place) - index as i128;
+        // An impossible position has already counted against duplicates
+        // and out-of-order keys. It cannot constrain the remaining space.
+        (minimum..=maximum).contains(&value).then_some(value)
     };
-    let mut lower = i128::from(first);
+    let mut lower = minimum;
     for (index, key) in keys.iter_mut().enumerate() {
-        if let Some(value) = margin(index, key) {
-            key.usable &= value >= lower;
-            lower = lower.max(value);
-        }
+        let Some(value) = margin(index, key) else {
+            key.usable = false;
+            continue;
+        };
+        key.usable &= value >= lower;
+        lower = lower.max(value);
     }
-    let mut upper = i128::from(end) - keys.len() as i128;
+    let mut upper = maximum;
     for (index, key) in keys.iter_mut().enumerate().rev() {
         if let Some(value) = margin(index, key) {
             key.usable &= value <= upper;
