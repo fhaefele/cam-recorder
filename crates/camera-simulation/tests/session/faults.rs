@@ -391,7 +391,8 @@ fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
             counters: Duration::from_millis(1200),
             ..Limits::default()
         };
-        let hang = PlannedFault::new(Step::ReadPulseCount, Fault::Hang).after(40);
+        const GOOD_READS: u32 = 40;
+        let hang = PlannedFault::new(Step::ReadPulseCount, Fault::Hang).after(GOOD_READS);
         let setups = [
             with(base, vec![Incident::NoPulseCount]),
             Setup {
@@ -405,15 +406,24 @@ fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
             },
         ];
         for setup in setups {
+            let hangs = !setup.faults.is_empty();
+            // At 20 Hz the ten driver buffers cover a 500 ms scheduling pause.
+            // Pulse reads are 0.618 periods apart. Keep the recording open
+            // through the first 40 reads and the subsequent 1.2 s timeout.
             let done = fails(Setup {
+                rate_hz: 20,
+                post: 100,
                 limits: limits.clone(),
                 ..setup
             });
+            if hangs {
+                assert!(done.board.calls(Step::ReadPulseCount) > GOOD_READS as usize);
+            }
             assert_eq!(done.outcome.summary.saved_valid, 0);
-            let problem = done.outcome.problem.as_ref().unwrap();
-            // The hanging call can also hold up the other counters.
-            let is_named = problem.message.contains("could not be read for 1.2 s");
-            assert!(is_named, "{}", problem.message);
+            // The board report also reads the pulse counter. Either can time out.
+            let message = &done.outcome.problem.as_ref().unwrap().message;
+            assert!(message.contains("could not be read for 1.2 s"), "{message}");
+            assert!(!message.contains("front input"), "{message}");
         }
     });
 }
