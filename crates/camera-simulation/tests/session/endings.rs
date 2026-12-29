@@ -19,8 +19,13 @@ fn every_reason_to_stop_finishes_the_open_recording_and_is_logged_as_itself() {
         (StopCause::TerminalClosed, StopReason::TerminalClosed),
     ];
     for (cause, reason) in causes {
+        // Ten driver buffers cover a second of scheduling delay at 10 Hz.
+        // Keep three post-trigger frames so the stop can arrive during capture
+        // even if the first frame arrives immediately.
         let setup = Setup {
-            post: 60,
+            rate_hz: 10,
+            pre: 2,
+            post: 3,
             ..Setup::default()
         };
         let done = setup.run(move |operator| {
@@ -32,7 +37,13 @@ fn every_reason_to_stop_finishes_the_open_recording_and_is_logged_as_itself() {
             operator.stop(StopCause::CtrlC);
         });
         done.assert_sound();
-        assert_eq!(done.outcome.summary.saved_valid, 1);
+        assert_eq!(
+            done.outcome.summary.saved_valid,
+            1,
+            "{cause:?}, summary={:?}, problem={:?}",
+            done.outcome.summary,
+            done.outcome.problem.as_ref().map(|problem| &problem.kind)
+        );
         assert_eq!(done.outcome.problem, None);
         let reasons = done.events.iter().filter_map(|event| match &event.body {
             EventBody::ShutdownRequested(event) => Some(event.reason.clone()),

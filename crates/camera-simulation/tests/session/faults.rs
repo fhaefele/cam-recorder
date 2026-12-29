@@ -536,7 +536,12 @@ fn a_recording_that_was_complete_before_the_camera_process_was_killed_is_kept() 
 #[test]
 fn a_mistake_in_the_session_leaves_a_fault_in_the_log_and_the_outputs_safe() {
     both(|base| {
+        // Give the driver a second of buffering so a scheduling delay does
+        // not cause frame loss before the deliberate panic.
         let setup = Setup {
+            rate_hz: 10,
+            pre: 2,
+            post: 3,
             panic_at: Some("capture-complete"),
             ..base.clone()
         };
@@ -552,7 +557,8 @@ fn a_mistake_in_the_session_leaves_a_fault_in_the_log_and_the_outputs_safe() {
         let problem = done.outcome.problem.unwrap();
         assert!(
             problem.message.contains("a synthetic mistake"),
-            "{}",
+            "auto_recovery={}: {}",
+            base.auto_recovery,
             problem.message
         );
     });
