@@ -355,22 +355,39 @@ impl OneCamera<'_> {
             let readout = readout.filter(|us| same_image && us.is_finite() && *us > 0.0);
             return self.estimated_rate(&name, shape, readout, link_hz);
         }
-        match &state.limits {
-            Ok(limits) => {
-                let reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
-                match limits.check(self.name, rate_hz) {
-                    Ok(()) => reported,
-                    // `record` disables the camera's rate limit only after this check passes.
-                    Err(error) if limits.check_readings(self.name).is_ok() => {
-                        reported.refused(format!(
-                            "{error}. If another program left the camera's frame rate limit on, \
-                             disable AcquisitionFrameRateEnable and run `check` again"
-                        ))
-                    }
-                    Err(error) => reported.refused(error),
+        let limits = match &state.limits {
+            Ok(limits) => limits,
+            Err(error) => return unknown(error),
+        };
+        let mut reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
+        let switch = &state.settings.acquisition_frame_rate_enable;
+        let result = limits.check(self.name, rate_hz);
+        // Both rates can include the same limit. Only a new measurement
+        // can establish the maximum with the switch off.
+        match result {
+            Ok(()) => {
+                if *switch == Ok(true) {
+                    reported.note = Some(format!(
+                        "{} reports this maximum with AcquisitionFrameRateEnable on. \
+                         `record` switches it off and checks the rate again during setup",
+                        self.name
+                    ));
                 }
+                reported
             }
-            Err(error) => unknown(error),
+            Err(error) if limits.check_readings(self.name).is_err() => reported.refused(error),
+            Err(error) => match switch {
+                Ok(true) => reported.refused(format!(
+                    "{} cannot confirm {rate_hz} Hz while AcquisitionFrameRateEnable is on. \
+                     Disable it and run `check` again",
+                    self.name
+                )),
+                Ok(false) => reported.refused(error),
+                Err(_) => reported.refused(format!(
+                    "{error}. Could not read AcquisitionFrameRateEnable. If it is on, \
+                     disable it and run `check` again"
+                )),
+            },
         }
     }
 

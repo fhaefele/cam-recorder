@@ -102,41 +102,31 @@ impl<G: FrameGrabber> Reader<'_, G> {
         let offset_y = self.pixels(p::OFFSET_Y);
         let width = self.pixels(p::WIDTH);
         self.unanswered = offset_x.is_err() && offset_y.is_err() && width.is_err();
-        let settings = CurrentSettings {
-            offset_x,
-            offset_y,
-            width,
-            height: self.pixels(p::HEIGHT),
-            pixel_format: self.name(p::PIXEL_FORMAT),
-            exposure_time_us: self.read(p::EXPOSURE_TIME),
-            gain_db: self.read(p::GAIN),
-            black_level: self.read(p::BLACK_LEVEL),
-            gamma: self.read(p::GAMMA),
-            reverse_horizontal: self.read(p::REVERSE_X),
-            reverse_vertical: self.read(p::REVERSE_Y),
-            acquisition_frame_rate_enable: self.read(p::ACQUISITION_FRAME_RATE_ENABLE),
-        };
-        let limits = driver::limits(&settings.exposure_time_us, |parameter| self.read(parameter));
+        let height = self.pixels(p::HEIGHT);
+        let pixel_format = self.name(p::PIXEL_FORMAT);
+        let exposure_time_us = self.read(p::EXPOSURE_TIME);
+        let gain_db = self.read(p::GAIN);
+        let black_level = self.read(p::BLACK_LEVEL);
+        let gamma = self.read(p::GAMMA);
+        let reverse_horizontal = self.read(p::REVERSE_X);
+        let reverse_vertical = self.read(p::REVERSE_Y);
+        let limits = driver::limits(&exposure_time_us, |parameter| self.read(parameter));
         let pixel_formats = self.pixel_formats();
-        let (offset_x, width) = self.pixel_ranges(
-            p::WIDTH_MAX,
-            (p::OFFSET_X, &settings.offset_x),
-            (p::WIDTH, &settings.width),
-        );
-        let (offset_y, height) = self.pixel_ranges(
+        let (x_range, width_range) =
+            self.pixel_ranges(p::WIDTH_MAX, (p::OFFSET_X, &offset_x), (p::WIDTH, &width));
+        let (y_range, height_range) = self.pixel_ranges(
             p::HEIGHT_MAX,
-            (p::OFFSET_Y, &settings.offset_y),
-            (p::HEIGHT, &settings.height),
+            (p::OFFSET_Y, &offset_y),
+            (p::HEIGHT, &height),
         );
         CameraState {
-            settings,
             pixel_formats,
             limits,
             ranges: SettingRanges {
-                offset_x,
-                offset_y,
-                width,
-                height,
+                offset_x: x_range,
+                offset_y: y_range,
+                width: width_range,
+                height: height_range,
                 exposure_time_us: self.range(p::EXPOSURE_TIME),
                 gain_db: self.range(p::GAIN),
                 black_level: self.range(p::BLACK_LEVEL),
@@ -149,6 +139,21 @@ impl<G: FrameGrabber> Reader<'_, G> {
                 link_trigger_source: self.name(p::LINK_TRIGGER_SOURCE),
                 trigger_state: self.name(p::TRIGGER_STATE),
                 pulse_width_us: self.read(p::PULSE_GENERATOR_WIDTH),
+            },
+            settings: CurrentSettings {
+                offset_x,
+                offset_y,
+                width,
+                height,
+                pixel_format,
+                exposure_time_us,
+                gain_db,
+                black_level,
+                gamma,
+                reverse_horizontal,
+                reverse_vertical,
+                // A slow diagnostic read must not consume the time needed for required settings.
+                acquisition_frame_rate_enable: self.read(p::ACQUISITION_FRAME_RATE_ENABLE),
             },
         }
     }
