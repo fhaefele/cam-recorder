@@ -562,8 +562,29 @@ fn display_settings_of_one_page_appear_on_the_other() {
     assert_eq!(first.run(&brightest.replace("CAMERA", "camera1")), 7);
     assert_eq!(recorder.state()["display"]["camera1"], Value::Null);
 
+    for (name, value) in [
+        ("edgeMode", "only"),
+        ("edgeColor", "magenta"),
+        ("edgeSensitivity", "high"),
+    ] {
+        second.run(&format!(
+            "(() => {{ const select = document.querySelector('[name={name}]');
+             select.value = '{value}'; select.dispatchEvent(new Event('input', {{bubbles:true}})); }})()"
+        ));
+        first.wait_for(&format!("{} === '{value}'", field(name, "value")));
+    }
+    let peak = brightest.replace("CAMERA", "camera2");
+    first.wait_for(&format!("{peak} === 255"));
+    second.click("[name=edges]");
+    first.wait_for(&format!("!{}", field("edges", "checked")));
+    first.wait_for(&format!("{peak} < 255"));
+    second.click("[name=edges]");
+    first.wait_for(&format!("{peak} === 255"));
+    assert_eq!(first.run(&field("edgeSensitivity", "value")), "high");
     second.click("#reset-display");
     first.wait_for(&format!("!{}", field("edges", "checked")));
+    assert_eq!(first.run(&field("edgeMode", "value")), "overlay");
+    assert_eq!(first.run(&field("edgeColor", "value")), "green");
     assert_eq!(text(&mut first, "#display-problem"), "");
 }
 

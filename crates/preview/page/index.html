@@ -61,7 +61,7 @@
   <p class="note"><strong id="adjusted-camera"></strong> · Shared by all live viewers. Recordings are unchanged.</p>
   <section>
     <label><input id="low-bandwidth" type="checkbox" aria-describedby="bandwidth-help" disabled> Low bandwidth (JPEG)</label>
-    <small id="bandwidth-help">For all cameras and viewers. JPEG can hide fine detail in reduced images. Native 1:1, Clipping and Edges use PNG to preserve 8-bit display values. Recordings keep their original precision.</small>
+    <small id="bandwidth-help">For all cameras and viewers. JPEG can hide fine detail in reduced images. Native 1:1, Clipping and Focus Peaking use PNG to preserve 8-bit display values. Recordings keep their original precision.</small>
     <p id="bandwidth-problem" role="alert"></p>
   </section>
   <form id="display-settings">
@@ -98,7 +98,18 @@
     <section>
       <h3>Overlays</h3>
       <label><input type="checkbox" name="clipping"> Clipping</label>
-      <label><input type="checkbox" name="edges"> Edges</label>
+      <label><input type="checkbox" name="edges"> Focus Peaking</label>
+      <label>Sensitivity <select name="edgeSensitivity" data-switch="edges">
+        <option value="auto">Auto</option><option value="low">Low</option><option value="high">High</option>
+      </select></label>
+      <label>Colour <select name="edgeColor" data-switch="edges">
+        <option value="green">Green</option><option value="cyan">Cyan</option>
+        <option value="magenta">Magenta</option><option value="yellow">Yellow</option>
+      </select></label>
+      <label>View <select name="edgeMode" data-switch="edges">
+        <option value="overlay">Overlay</option><option value="only">Edges only</option>
+      </select></label>
+      <small>Peaking uses 8-bit display samples before contrast adjustments. Use 1:1 for fine detail.</small>
     </section>
     <button type="button" id="reset-display">Reset adjustments</button>
   </form>

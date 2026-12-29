@@ -788,6 +788,53 @@ fn an_adjustment_shows_the_same_position_in_another_way() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn peaking_keeps_native_detail_in_fit_and_comparison_is_temporary() {
+    // A width eight above a multiple of 256 gives a vertical step of eight
+    // at the first pixel. Fit normally fetches a reduced image.
+    let mut camera = Camera::new(1, 0..4);
+    (camera.width, camera.height) = (2568, 64);
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera])]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let width = "document.querySelector('.card canvas').width";
+    browser.wait_for(&format!("{width} < 2568"));
+    browser.click("#adjust");
+    browser.run(
+        "for (const [id, value] of [['edgeColor','cyan'], ['edgeMode','only']]) {
+        const field = document.getElementById(id);
+        field.value = value;
+        field.dispatchEvent(new Event('input', {bubbles:true}));
+    }",
+    );
+    let sample = "document.querySelector('.card canvas').getContext('2d')
+                   .getImageData(0, 0, 1, 1).data.join()";
+    let marked = format!("{width} === 2568 && {sample} === '0,255,255,255'");
+    browser.wait_for(&marked);
+    for release in [
+        "document.body.dispatchEvent(new KeyboardEvent('keyup', {key:'p', bubbles:true}))",
+        "window.dispatchEvent(new Event('blur'))",
+    ] {
+        browser.run(
+            "document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'p', bubbles:true}))",
+        );
+        browser.wait_for(&format!(
+            "{width} === 2568 && {sample} === '101,101,101,255'"
+        ));
+        assert_eq!(
+            browser.run("document.querySelector('#edges').checked"),
+            true
+        );
+        browser.run(release);
+        browser.wait_for(&marked);
+    }
+    browser.click("#edges");
+    browser.wait_for(&format!("{width} < 2568"));
+    browser.click("#edges");
+    browser.wait_for(&marked);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn native_pixels_are_not_scaled_and_each_camera_keeps_its_place() {
     let mut cameras = vec![Camera::new(1, 0..4), Camera::new(2, 0..4)];
     for camera in &mut cameras {

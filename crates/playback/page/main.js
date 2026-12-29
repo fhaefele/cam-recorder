@@ -50,6 +50,7 @@ const collection = new Collection({
 // ---- The recording ----
 
 function openRecording(opened) {
+  comparing = false;
   attempts.end();
   changes.end();
   change = null;
@@ -94,7 +95,10 @@ function source(order) {
     first,
     needsDetail: () => needsDetail(stage.shownReductions),
     load(position, signal) {
-      const reductions = requested = stage.reductions();
+      // Marked PNGs always have sensor dimensions. Keep those dimensions
+      // during comparison so that holding P changes only the marks.
+      const native = $('edges').checked || $('clipping').checked;
+      const reductions = requested = native ? cameras.map(() => 1) : stage.reductions();
       const settings = JSON.stringify(adjustments());
       const fields = {collection_id, recording_id, position, alignment: order, settings};
       const triggerRelative = first === null ? null : first + position;
@@ -292,13 +296,18 @@ function complain(text) {
 
 // ---- Controls ----
 
+let comparing = false;
+
 function adjustments() {
   return {
     hdrEnabled: $('hdr').checked,
     hdrLevel: Number($('hdr-level').value),
     claheEnabled: $('clahe').checked,
     clipping: $('clipping').checked,
-    edges: $('edges').checked,
+    edges: $('edges').checked && !comparing,
+    edgeSensitivity: $('edgeSensitivity').value,
+    edgeColor: $('edgeColor').value,
+    edgeMode: $('edgeMode').value,
   };
 }
 
@@ -317,12 +326,41 @@ for (const name of ['try-again', 'align-again']) $(name).addEventListener('click
 $('show-recorded').addEventListener('click', () => changeOrder('recorded'));
 $('align').addEventListener('change', event => changeOrder(event.target.checked ? 'timestamps' : 'recorded'));
 $('hdr-level').addEventListener('input', () => { $('hdr').checked = true; });
-$('adjustments').addEventListener('input', refresh);
+$('adjustments').addEventListener('input', event => {
+  if (event.target.matches('select')) $('edges').checked = true;
+  comparing = false;
+  refresh();
+});
+
+function endComparison() {
+  if (!comparing) return;
+  comparing = false;
+  refresh();
+}
+
+addEventListener('keyup', event => {
+  if (event.key.toLowerCase() === 'p') endComparison();
+});
+addEventListener('blur', endComparison);
+addEventListener('pagehide', endComparison);
+addEventListener('offline', endComparison);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) endComparison();
+});
 
 addEventListener('keydown', event => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === 'Escape') return showPanel(null);
   // The keys can do no more than the buttons.
+  if (event.key.toLowerCase() === 'p' && $('edges').checked && playhead.source
+      && !event.target.closest('input:not([type=checkbox]), select')) {
+    if (!event.repeat && !comparing) {
+      comparing = true;
+      refresh();
+    }
+    event.preventDefault();
+    return;
+  }
   if ($('play').disabled || event.target.closest('input, select')) return;
   if (event.key === ' ') {
     // Here the space bar has a meaning already.

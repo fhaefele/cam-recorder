@@ -88,7 +88,15 @@ pub fn png(image: &Image, settings: &Settings, reduction: Reduction) -> Vec<u8> 
         );
     }
     let source = eight_bits(image.samples);
-    let mut shown = grayscale(&source, image.width, image.height, settings);
+    // Edges only uses the source for both marks. No background needs adjusting.
+    let mut shown = if settings
+        .peaking
+        .is_some_and(|p| p.mode == settings::Mode::Only)
+    {
+        Cow::Borrowed(source.as_ref())
+    } else {
+        grayscale(&source, image.width, image.height, settings)
+    };
     if settings.has_overlay() {
         let colours = overlay::draw(&source, &shown, image.width, settings);
         return encode(

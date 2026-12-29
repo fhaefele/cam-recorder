@@ -10,8 +10,41 @@ pub struct Settings {
     pub(crate) local_contrast: Option<LocalContrast>,
     /// Marks samples at the upper end.
     pub(crate) clipping: bool,
-    /// Marks sharp edges.
-    pub(crate) edges: bool,
+    pub(crate) peaking: Option<Peaking>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Peaking {
+    pub(crate) sensitivity: Sensitivity,
+    pub(crate) colour: Colour,
+    pub(crate) mode: Mode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Sensitivity {
+    Low,
+    #[default]
+    Auto,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Colour {
+    #[default]
+    Green,
+    Cyan,
+    Magenta,
+    Yellow,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    #[default]
+    Overlay,
+    Only,
 }
 
 /// Contrast-limited adaptive histogram equalization.
@@ -46,6 +79,9 @@ struct Fields {
     tile_grid_size: u16,
     clipping: bool,
     edges: bool,
+    edge_sensitivity: Sensitivity,
+    edge_color: Colour,
+    edge_mode: Mode,
 }
 
 impl Default for Fields {
@@ -58,6 +94,9 @@ impl Default for Fields {
             tile_grid_size: 8,
             clipping: false,
             edges: false,
+            edge_sensitivity: Sensitivity::default(),
+            edge_color: Colour::default(),
+            edge_mode: Mode::default(),
         }
     }
 }
@@ -84,7 +123,11 @@ impl Settings {
                     tiles: fields.tile_grid_size,
                 }),
                 clipping: fields.clipping,
-                edges: fields.edges,
+                peaking: fields.edges.then_some(Peaking {
+                    sensitivity: fields.edge_sensitivity,
+                    colour: fields.edge_color,
+                    mode: fields.edge_mode,
+                }),
             });
         };
         Err(InvalidSettings(problem.into()))
@@ -92,7 +135,15 @@ impl Settings {
 
     /// Clipping and edges mark individual pixels in colour.
     pub fn has_overlay(&self) -> bool {
-        self.clipping || self.edges
+        self.clipping || self.peaking.is_some()
+    }
+
+    /// The same view during a temporary comparison. Clipping still applies.
+    pub fn without_peaking(&self) -> Self {
+        Self {
+            peaking: None,
+            ..*self
+        }
     }
 
     pub(crate) fn changes_image(&self) -> bool {
@@ -106,16 +157,20 @@ mod tests {
 
     #[test]
     fn values_count_only_while_their_switch_is_on() {
-        let off = r#"{"hdrLevel": 2, "clipLimit": 9, "tileGridSize": 64}"#;
+        let off = r#"{"hdrLevel": 2, "clipLimit": 9, "tileGridSize": 64,
+                      "edgeSensitivity": "high", "edgeColor": "cyan", "edgeMode": "only"}"#;
         assert_eq!(Settings::from_json(off).unwrap(), Settings::default());
         let on = r#"{"hdrEnabled": true, "claheEnabled": true, "clipLimit": 9, "edges": true}"#;
         let expected = Settings {
             hdr_level: Some(5),
             local_contrast: Some(LocalContrast { limit: 9, tiles: 8 }),
             clipping: false,
-            edges: true,
+            peaking: Some(Peaking::default()),
         };
         assert_eq!(Settings::from_json(on).unwrap(), expected);
+        let both = Settings::from_json(r#"{"edges":true,"clipping":true}"#).unwrap();
+        let clipping = Settings::from_json(r#"{"clipping":true}"#).unwrap();
+        assert_eq!(both.without_peaking(), clipping);
     }
 
     #[test]
@@ -131,6 +186,9 @@ mod tests {
             r#"{"clipLimit": 65}"#,
             r#"{"clipLimit": 300}"#,
             r#"{"tileGridSize": 9}"#,
+            r#"{"edgeMode": "other"}"#,
+            r#"{"edgeSensitivity": 1}"#,
+            r#"{"edgeColor": "red"}"#,
         ] {
             assert!(Settings::from_json(text).is_err(), "{text}");
         }

@@ -172,11 +172,93 @@ fn clipping_and_edges_follow_the_source() {
 
     let data = shown(&eight(&samples, 8), r#"{"edges": true}"#).data;
     let pixels = data.as_chunks::<3>().0;
-    // A change of 1 is no edge, one of 12 is just none and 80 is a strong one.
+    // Both faint and strong edges get the selected colour.
     assert_eq!(pixels[0], [253; 3]);
-    assert_eq!(pixels[4], [100; 3]);
-    assert_eq!(pixels[6], [168, 96, 87]);
+    assert_eq!(pixels[4], [25, 217, 25]);
+    assert_eq!(pixels[6], [25, 217, 25]);
     assert_eq!(pixels[7], [180; 3]);
+}
+
+#[test]
+fn peaking_sees_the_same_dark_steps_before_contrast_at_each_depth() {
+    let view = r#"{"edges":true,"edgeMode":"only","edgeColor":"cyan"}"#;
+    let adjusted = r#"{"edges":true,"edgeMode":"only","edgeColor":"cyan",
+                       "hdrEnabled":true,"claheEnabled":true}"#;
+    let row = [1_u8, 2, 4, 7, 7, 13];
+    let pixels = row.repeat(16);
+    let image = eight(&pixels, row.len());
+    let expected = shown(&image, view).data;
+    let cyan = [0, 255, 255];
+    let black = [0; 3];
+    let line = [black, black, cyan, black, cyan, black];
+    assert_eq!(expected.as_chunks::<3>().0, line.repeat(16));
+    for bits in [10, 12, 16] {
+        let shift = bits - 8;
+        let deep: Vec<_> = pixels.iter().map(|&v| u16::from(v) << shift).collect();
+        let image = Image {
+            samples: Samples::Sixteen {
+                samples: &deep,
+                bits,
+            },
+            ..image
+        };
+        assert_eq!(shown(&image, adjusted).data, expected);
+    }
+
+    let sensitive = |level| {
+        let settings = format!(r#"{{"edges":true,"edgeSensitivity":"{level}","edgeMode":"only"}}"#);
+        let file = shown(&image, &settings);
+        file.data
+            .chunks_exact(3)
+            .filter(|pixel| pixel[1] > 0)
+            .count()
+    };
+    assert_eq!(sensitive("low"), 16);
+    assert_eq!(sensitive("auto"), 32);
+    assert_eq!(sensitive("high"), 64);
+}
+
+#[test]
+fn clipping_wins_over_peaking_even_with_no_background() {
+    let image = eight(&[254, 0, 255, 255], 1);
+    let settings = r#"{"clipping":true,"edges":true,"edgeColor":"magenta",
+                      "edgeMode":"only","hdrEnabled":true}"#;
+    let clipped = [255, 40, 40];
+    let data = shown(&image, settings).data;
+    assert_eq!(
+        data.as_chunks::<3>().0,
+        [clipped, [255, 0, 255], clipped, clipped]
+    );
+}
+
+#[test]
+fn automatic_peaking_rejects_noise_and_keeps_detail_in_the_same_image() {
+    let mut state = 1_u32;
+    let samples: Vec<_> = (0..128 * 128)
+        .map(|index| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 28) as u8 + if index % 128 < 64 { 0 } else { 40 }
+        })
+        .collect();
+    let image = eight(&samples, 128);
+    let data = shown(
+        &image,
+        r#"{"edges":true,"edgeMode":"only","edgeColor":"yellow"}"#,
+    )
+    .data;
+    let mut detected = 0;
+    let mut noise = 0;
+    for (index, &pixel) in data.as_chunks::<3>().0.iter().enumerate() {
+        if pixel == [255, 255, 0] {
+            if index % 128 == 63 {
+                detected += 1;
+            } else {
+                noise += 1;
+            }
+        }
+    }
+    assert_eq!(detected, 128);
+    assert_eq!(noise, 0);
 }
 
 #[test]
