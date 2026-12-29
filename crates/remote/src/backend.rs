@@ -158,7 +158,10 @@ impl Backend {
                 .try_acquire_many_owned(length.max(1) as u32)
                 .map_err(|_| BUSY)?;
             let (parts, body) = reply.into_parts();
-            let mut data = read(body, length).await?;
+            let mut reserved = Reserved {
+                data: read(body, length).await?,
+                _permit: permit,
+            };
             // Finish reading and release the local image before doing any
             // optional work for the remote browser. Never queue encoding jobs.
             if parts.status.is_success()
@@ -166,20 +169,19 @@ impl Backend {
                 && let Some(factor) = overview_factor(target)
                 && let Ok(slot) = self.encoders.clone().try_acquire_owned()
             {
-                data = tokio::task::spawn_blocking(move || {
+                // A cancelled request does not stop a running blocking task.
+                // Keep both budgets until the encoder has let go of the input.
+                reserved = tokio::task::spawn_blocking(move || {
                     let _slot = slot;
-                    crate::reduce::overview(&data, factor).unwrap_or(data)
+                    if let Some(smaller) = crate::reduce::overview(&reserved.data, factor) {
+                        reserved.data = smaller;
+                    }
+                    reserved
                 })
                 .await
                 .map_err(|_| BAD)?;
             }
-            Ok((
-                parts,
-                Bytes::from_owner(Reserved {
-                    data,
-                    _permit: permit,
-                }),
-            ))
+            Ok((parts, Bytes::from_owner(reserved)))
         })
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
