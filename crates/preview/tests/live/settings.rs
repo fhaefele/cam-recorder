@@ -20,6 +20,39 @@ fn page(setup: &str) -> (Recorder, Chromium) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn run_details_are_literal_and_copyable_without_claiming_control() {
+    let (_recorder, mut tab) = page(
+        "fixture.session_file = '/examples/<trial> & lights.toml';
+         Object.defineProperty(navigator, 'clipboard', {value: {
+           async writeText(text) { window.copied = text; }
+         }});",
+    );
+    tab.wait_for("!byId('session-source').hidden && !byId('run-files').hidden");
+    click(&mut tab, "show-run");
+    assert_eq!(tab.run("byId('filename-template').childElementCount"), 0);
+    assert_eq!(
+        tab.run("byId('filename-template').textContent"),
+        "cam-<timestamp>-<recording:06>"
+    );
+    assert_eq!(tab.run("byId('writer-workers').textContent"), "1");
+    assert_eq!(tab.run("byId('session-file').childElementCount"), 0);
+    tab.run("byId('copy-session').focus()");
+    tab.press(" ");
+    tab.wait_for("window.copied === '/examples/<trial> & lights.toml'");
+    click(&mut tab, "copy-directory");
+    tab.wait_for("window.copied === '/runs/run-7'");
+    tab.run("navigator.clipboard.writeText = async () => { throw Error('unavailable'); }; 0");
+    click(&mut tab, "copy-session");
+    tab.wait_for("byId('copy-result').textContent.includes('Clipboard unavailable')");
+    assert_eq!(
+        tab.run("getSelection().toString()"),
+        "/examples/<trial> & lights.toml"
+    );
+    assert_eq!(tab.run("sent.length"), 0);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_early_page_can_use_settings_after_the_controller_starts() {
     let (_recorder, mut tab) = page("window.starting = true;");
     tab.wait_for("window.probed === true");
@@ -96,8 +129,9 @@ fn stale_settings_and_takeover_cannot_submit_local_edits() {
     assert_eq!(tab.run("byId('lock').disabled"), true);
     tab.run("offline = false");
     tab.wait_for("!byId('lock').disabled");
-    tab.run("fixture.version.run = '1'.repeat(32)");
+    tab.run("fixture.session_file = '/other/session.toml'; fixture.version.run = '1'.repeat(32)");
     tab.wait_for("byId('settings-link').textContent.includes('run changed')");
+    assert_eq!(tab.run("byId('session-source').hidden"), true);
     assert_eq!(tab.run("byId('lock').disabled"), true);
     assert_eq!(tab.run("sent.length"), 4);
 }

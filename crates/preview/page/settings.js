@@ -117,6 +117,11 @@ export class SettingsPanel {
       : commands.issue || (!commands.fresh ? 'Checking current settings…' : '');
     say('settings-link', warning);
     if (!status) return;
+    // Commands checks both the tuning run and Live session before publishing a reply.
+    if (commands.fresh && status.session_file) {
+      say('session-file', status.session_file);
+      $('session-source').hidden = false;
+    }
     $('settings-content').hidden = false;
     this.fields ??= new Fields({
       commonFields: $('common-fields'), cameraFields: $('camera-fields'),
