@@ -1097,3 +1097,51 @@ fn only_a_timeout_partway_through_an_online_auto_image_reduces_the_grid() {
     );
     assert_eq!(report, json!([1, 1, 2, 1]));
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_late_reduced_https_image_cannot_replace_the_original_grid() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    let report = tab.run(
+        r#"import('/live/connection.js').then(async ({Connection}) => {
+          const wish = {quality: 'auto'};
+          const requests = [], states = [], widths = [];
+          const live = new Connection({wish: () => wish,
+            changed: state => states.push(state.version),
+            draw: ([image]) => widths.push(image.bitmap.width)});
+          live.remote = true;
+          live.retry = Infinity; // HTTPS fallback
+          live.receive = async url => {
+            const step = Number(new URL(url, location).searchParams.get('quality')) || 1;
+            requests.push(step);
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 8 / step;
+            const png = await new Promise(done => canvas.toBlob(done));
+            const name = 'camera1', number = requests.length;
+            const state = {generation: '1', version: number, cameras: [{name, width: 8, height: 8}]};
+            const region = {x: 0, y: 0, width: 8, height: 8};
+            const header = new TextEncoder().encode(JSON.stringify({
+              session: 'a-b', generation: '1', waited_ms: 0, number, display_version: 1,
+              state, parts: [png.size], cameras: [{name, step, image: 0, age_ms: 0, region}]
+            }));
+            const prefix = new Uint8Array(4);
+            new DataView(prefix.buffer).setUint32(0, header.length);
+            return new Blob([prefix, header, png]).arrayBuffer();
+          };
+          const poll = async () => {
+            const answer = await live.ask();
+            live.take(answer.header.state, answer.made);
+            await live.show(answer);
+          };
+          await poll();
+          live.quality.factor = 2;
+          const pending = poll();
+          wish.quality = 'original';
+          await pending;
+          await poll();
+          return [requests, states, widths, live.imageProblem];
+        })"#,
+    );
+    assert_eq!(report, json!([[1, 2, 1], [1, 2, 3], [8, 8], null]));
+}

@@ -182,7 +182,10 @@ export class Connection {
     const earliest = Math.max(asked, this.stream?.made ?? asked);
     const made = Math.min(this.answered, earliest + header.waited_ms);
     if (this.stream) this.stream.made = made;
-    return {header, parts, wish, hold, made, grid: this.stream ? grid : null};
+    // A reduced HTTPS image can also arrive after leaving Auto. The first
+    // request uses the original size and establishes the grid's identity.
+    const checkGrid = this.stream || (wish.quality && session);
+    return {header, parts, wish, hold, made, grid: checkGrid ? grid : null};
   }
 
   /** The whole answer. Ends if nothing comes any more, or no end. */
