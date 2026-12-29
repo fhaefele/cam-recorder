@@ -910,8 +910,7 @@ mod tests {
         fails(&run);
     }
 
-    #[test]
-    fn lock_requires_fresh_gpio_and_arming_on_the_same_revision() {
+    fn trial_after_lock() -> Recorder {
         let mut session = trial_after("keyboard", true, |run| {
             run.emit("tuning-unlocked", json!({"explicit_restarts": true}));
             run.close(false);
@@ -926,6 +925,26 @@ mod tests {
             run.emit("lifecycle", json!({"state": "armed"}));
         });
         time_through(&mut session, "tuning-locked");
+        session
+    }
+
+    #[test]
+    fn tuning_gate_changes_cannot_postdate_the_next_acceptance() {
+        for event in ["tuning-locked", "tuning-unlocked"] {
+            let mut session = trial_after_lock();
+            let at = session.place(event);
+            session.events[at]["monotonic_ns"] = json!(COMMIT + 1);
+            assert_eq!(
+                audit(session.log().as_bytes(), &mut Matrix::default()),
+                Err("session event time went backwards"),
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_requires_fresh_gpio_and_arming_on_the_same_revision() {
+        let mut session = trial_after_lock();
         let accepted = session
             .events
             .iter()
@@ -1085,13 +1104,31 @@ mod tests {
     }
 
     #[test]
-    fn camera_stops_cannot_report_unoccupied_slots_as_outstanding() {
+    fn capture_cannot_finish_before_the_last_image_arrives() {
+        let mut session = trial("keyboard", true);
+        let at = session.place("capture-complete");
+        // Older recordings omit the receipt time.
+        assert!(session.events[at].get("last_received_ns").is_none());
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        session.events[at]["last_received_ns"] = json!(WRITE);
+        audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
+        session.events[at]["last_received_ns"] = json!(WRITE + 1);
+        fails(&session);
+    }
+
+    #[test]
+    fn recovery_and_stop_cannot_report_unoccupied_slots_as_outstanding() {
         let mut session = trial_after("keyboard", true, Recorder::recover);
         time_through(&mut session, "recovery-complete");
         audit(session.log().as_bytes(), &mut Matrix::default()).unwrap();
 
         // Recovery precedes the acceptance. The final stop follows release.
-        for event in ["recovery-acquisition-stopped", "acquisition-stopped"] {
+        for event in [
+            "recovery-acquisition-stopped",
+            "recovery-history-ready",
+            "recovery-complete",
+            "acquisition-stopped",
+        ] {
             let at = session.place(event);
             session.events[at]["outstanding_segments"] = json!(1);
             fails(&session);
