@@ -106,7 +106,8 @@ fn errors(discovery: &mut Discovery) -> Vec<&mut CameraError> {
             black_level,
             gamma,
             reverse_horizontal,
-            reverse_vertical
+            reverse_vertical,
+            acquisition_frame_rate_enable
         );
         collect!(
             state.ranges,

@@ -359,6 +359,7 @@ fn inventory() -> Inventory {
             gamma: Err(CameraError::Failed("no gamma".to_owned())),
             reverse_horizontal: Ok(false),
             reverse_vertical: Ok(true),
+            acquisition_frame_rate_enable: Err(CameraError::failed("no rate switch")),
         },
         pixel_formats: Ok(vec![PixelFormat::Mono8, PixelFormat::Mono12]),
         limits: Ok(CameraLimits {

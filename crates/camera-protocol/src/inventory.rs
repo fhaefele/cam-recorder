@@ -112,6 +112,8 @@ pub struct CurrentSettings {
     pub gamma: Fact<f64>,
     pub reverse_horizontal: Fact<bool>,
     pub reverse_vertical: Fact<bool>,
+    /// Whether the camera's own acquisition rate limit is enabled before setup.
+    pub acquisition_frame_rate_enable: Fact<bool>,
 }
 
 /// The limits of each setting independent of the current region. Offsets end at the
@@ -201,6 +203,7 @@ wire_struct!(CurrentSettings {
     gamma,
     reverse_horizontal,
     reverse_vertical,
+    acquisition_frame_rate_enable,
 });
 wire_struct!(SettingRanges {
     offset_x,

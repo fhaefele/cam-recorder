@@ -63,6 +63,7 @@ fn camera(connector: u8) -> FoundCamera {
                 gamma: Ok(1.0),
                 reverse_horizontal: Ok(false),
                 reverse_vertical: Ok(false),
+                acquisition_frame_rate_enable: Ok(false),
             },
             pixel_formats: Ok(PixelFormat::ALL.into()),
             limits: Ok(CameraLimits {

@@ -203,6 +203,7 @@ impl Fake {
             closed: false,
         })));
         for channel in 0..4 {
+            fake.put(channel, p::ACQUISITION_FRAME_RATE_ENABLE, false);
             fake.put(channel, p::RESULTING_ACQUISITION_FRAME_RATE, 260.0);
             fake.put(channel, p::RESULTING_TRANSFER_FRAME_RATE, 240.0);
             fake.put(channel, p::SENSOR_READOUT_TIME, 4_700.0);

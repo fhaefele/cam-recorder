@@ -743,6 +743,7 @@ fn identity_scan_keeps_the_release_report_even_on_failure() {
 #[test]
 fn a_search_reads_all_cameras_and_changes_none() {
     let fake = installed();
+    fake.put(2, p::ACQUISITION_FRAME_RATE_ENABLE, true);
     // Another program left 2 by 2 binning on. The region starts at (16, 32).
     fake.put(2, p::WIDTH_MAX, 1224);
     fake.put(2, p::HEIGHT_MAX, 1024);
@@ -790,6 +791,7 @@ fn a_search_reads_all_cameras_and_changes_none() {
         gamma: Ok(531.0),
         reverse_horizontal: Ok(false),
         reverse_vertical: Ok(true),
+        acquisition_frame_rate_enable: Ok(true),
     };
     assert_eq!(state.settings, expected);
     let limits = state.limits.as_ref().unwrap();
@@ -805,7 +807,9 @@ fn a_search_reads_all_cameras_and_changes_none() {
     assert_eq!(shown(&ranges.offset_y), (0.0, 1023.0, Some(2.0)));
     assert_eq!(shown(&ranges.width), (8.0, 1224.0, Some(4.0)));
     assert_eq!(shown(&ranges.height), (6.0, 1024.0, Some(2.0)));
-    let unbinned = &inventory.cameras[1].state.as_ref().unwrap().ranges;
+    let other = inventory.cameras[1].state.as_ref().unwrap();
+    assert_eq!(other.settings.acquisition_frame_rate_enable, Ok(false));
+    let unbinned = &other.ranges;
     assert_eq!(shown(&unbinned.width), (8.0, 2448.0, Some(4.0)));
     assert_eq!(shown(&unbinned.height), (6.0, 2048.0, Some(2.0)));
     for (range, lowest) in [
@@ -1073,6 +1077,13 @@ fn a_fact_that_cannot_be_read_hides_no_other() {
         camera.state.unwrap()
     };
     let good = look(installed());
+
+    let fake = installed();
+    fake.state().unreadable = vec![(2, p::ACQUISITION_FRAME_RATE_ENABLE.name())];
+    let mut state = look(fake);
+    assert!(state.settings.acquisition_frame_rate_enable.is_err());
+    state.settings.acquisition_frame_rate_enable = Ok(false);
+    assert_eq!(state, good);
 
     let fake = installed();
     fake.state().unreadable = vec![(2, p::GAMMA.name())];

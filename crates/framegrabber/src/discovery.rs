@@ -114,6 +114,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
             gamma: self.read(p::GAMMA),
             reverse_horizontal: self.read(p::REVERSE_X),
             reverse_vertical: self.read(p::REVERSE_Y),
+            acquisition_frame_rate_enable: self.read(p::ACQUISITION_FRAME_RATE_ENABLE),
         };
         let limits = driver::limits(&settings.exposure_time_us, |parameter| self.read(parameter));
         let pixel_formats = self.pixel_formats();
