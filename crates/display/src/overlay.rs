@@ -46,6 +46,53 @@ fn threshold(noise: u16, sensitivity: Sensitivity) -> u16 {
     }
 }
 
+/// A lone outlier changes just one diagonal of each square around it. A
+/// slanted edge can do the same, but continues across the next square along
+/// the edge. Look for a second contrast measurement sharing neither pixel.
+fn supported(
+    source: &[u8],
+    size: (usize, usize),
+    x: usize,
+    y: usize,
+    diagonals: (u8, u8),
+    minimum: u16,
+) -> bool {
+    let (width, height) = size;
+    if width == 1 || height == 1 {
+        return true;
+    }
+    let (down, up) = diagonals;
+    let needed = minimum.div_ceil(2).max(u16::from(down.max(up)) / 4);
+    let sample = |x, y| source[y * width + x];
+    let confirms = |a: u8, b| u16::from(a.abs_diff(b)) >= needed;
+    // At a repeated boundary both measurements came from the same pair.
+    if x + 1 == width {
+        return y + 1 < height && confirms(sample(x - 1, y), sample(x - 1, y + 1));
+    }
+    if y + 1 == height {
+        return confirms(sample(x, y - 1), sample(x + 1, y - 1));
+    }
+    if u16::from(down.min(up)) >= needed {
+        return true;
+    }
+    if down > up {
+        (y > 0 && x + 2 < width && confirms(sample(x + 1, y - 1), sample(x + 2, y)))
+            || (x > 0 && y + 2 < height && confirms(sample(x - 1, y + 1), sample(x, y + 2)))
+    } else {
+        (x > 0 && y > 0 && confirms(sample(x, y - 1), sample(x - 1, y)))
+            || (x + 2 < width
+                && y + 2 < height
+                && confirms(sample(x + 2, y + 1), sample(x + 1, y + 2)))
+    }
+}
+
+/// Fade from half to three-quarters ink over eight display levels of step.
+fn tint(ink: Rgb, grey: u8, excess: u16) -> Rgb {
+    let opacity = 128 + 4 * excess.min(16);
+    let base = (u16::from(grey) * (256 - opacity)) >> 8;
+    ink.map(|channel| (if channel == 0 { base } else { base + opacity }) as u8)
+}
+
 /// Marks what `source` has and draws it over `shown`, the same image after other
 /// settings. The result has three bytes per pixel.
 pub(crate) fn draw(source: &[u8], shown: &[u8], width: usize, settings: &Settings) -> Vec<u8> {
@@ -68,6 +115,7 @@ pub(crate) fn draw(source: &[u8], shown: &[u8], width: usize, settings: &Setting
         Colour::Yellow => [255, 255, 0],
     };
     let only = peaking.mode == Mode::Only;
+    let size = (width, source.len() / width);
     for (y, (row, background)) in source
         .chunks_exact(width)
         .zip(shown.chunks_exact(width))
@@ -79,15 +127,16 @@ pub(crate) fn draw(source: &[u8], shown: &[u8], width: usize, settings: &Setting
             // the larger absolute gradient along x or y, each smoothed across
             // its two neighbours. Repeat the boundary to handle thin crops.
             let next = (x + 1).min(width - 1);
-            let change =
-                u16::from(sample.abs_diff(below[next])) + u16::from(row[next].abs_diff(below[x]));
+            let down = sample.abs_diff(below[next]);
+            let up = row[next].abs_diff(below[x]);
+            let change = u16::from(down) + u16::from(up);
             let pixel = if settings.clipping && sample >= CLIPPED_FROM {
                 CLIPPED
-            } else if change >= minimum {
+            } else if change >= minimum && supported(source, size, x, y, (down, up), minimum) {
                 if only {
                     ink
                 } else {
-                    ink.map(|channel| channel - channel / 4 + grey / 4)
+                    tint(ink, grey, change - minimum)
                 }
             } else if only {
                 [0; 3]

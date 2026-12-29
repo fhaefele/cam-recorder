@@ -232,6 +232,57 @@ fn clipping_wins_over_peaking_even_with_no_background() {
 }
 
 #[test]
+fn isolated_pixels_in_a_dark_field_have_no_peaking_halo_even_at_the_border() {
+    let edges = r#"{"edges":true,"edgeMode":"only","edgeSensitivity":"high","clipping":true}"#;
+    for spot in [0, 1, 4, 8, 9, 40, 44, 71, 72, 76, 80] {
+        for value in [0, 10, 255] {
+            let mut field = [4; 81];
+            field[spot] = value;
+            let data = shown(&eight(&field, 9), edges).data;
+            let mut expected = [[0; 3]; 81];
+            if value == 255 {
+                expected[spot] = [255, 40, 40];
+            }
+            assert_eq!(
+                data.as_chunks::<3>().0,
+                expected,
+                "spot {spot} value {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_faint_diagonal_edge_has_support_on_both_slopes() {
+    for rising in [false, true] {
+        let pixels: Vec<_> = (0..9)
+            .flat_map(|y| {
+                (0..9).map(move |x| {
+                    let boundary = if rising { 8 - y } else { y };
+                    if x > boundary { 8 } else { 2 }
+                })
+            })
+            .collect();
+        let data = shown(&eight(&pixels, 9), r#"{"edges":true,"edgeMode":"only"}"#).data;
+        let marks = data.as_chunks::<3>().0;
+        for y in 1..8 {
+            let x = if rising { 8 - y } else { y };
+            assert_eq!(marks[9 * y + x], [0, 255, 0]);
+        }
+    }
+}
+
+#[test]
+fn weaker_steps_get_a_lighter_tint_in_overlay_mode() {
+    let samples = [2, 5, 2, 35].repeat(8);
+    let data = shown(&eight(&samples, 4), r#"{"edges":true}"#).data;
+    for row in data.as_chunks::<3>().0.chunks_exact(4) {
+        assert_eq!(row[0], [1, 129, 1]);
+        assert_eq!(row[2], [0, 192, 0]);
+    }
+}
+
+#[test]
 fn automatic_peaking_rejects_noise_and_keeps_detail_in_the_same_image() {
     let mut state = 1_u32;
     let samples: Vec<_> = (0..128 * 128)
