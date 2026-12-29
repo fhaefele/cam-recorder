@@ -275,7 +275,10 @@ fn one_camera_still_detects_a_skipped_pulse_with_consecutive_frame_numbers() {
     assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
     let log = rig.log();
     assert!(one(&log, "integrity-fault")["reason"].is_string());
-    assert_eq!(one(&log, "shutdown-complete")["frame_triggers_stopped"], true);
+    assert_eq!(
+        one(&log, "shutdown-complete")["frame_triggers_stopped"],
+        true
+    );
 }
 
 #[test]
