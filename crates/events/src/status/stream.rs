@@ -87,23 +87,45 @@ impl StatusTarget {
     }
 
     pub fn start(self) -> StatusStream {
+        let (stream, write) = self.prepare();
+        if stream.lines.is_ok()
+            && let Err(error) = thread::Builder::new()
+                .name("status-output".into())
+                .spawn(write)
+        {
+            return StatusStream::unavailable(error);
+        }
+        stream
+    }
+
+    /// For a caller already on a dedicated thread. Send the stream to the
+    /// producer and run the writer here. It returns on close or when the
+    /// last copy of the stream is dropped.
+    pub fn prepare(self) -> (StatusStream, impl FnOnce()) {
         let limits = Limits {
             lines: MAX_WAITING_LINES,
             bytes: MAX_WAITING_BYTES,
         };
-        let queue = self.file.and_then(|file| {
+        let mut writer = None;
+        let lines = self.file.map(|file| {
             let destination = Destination {
                 file,
                 left_out: 0,
                 is_stalled: false,
             };
-            LineQueue::start("status-output", limits, destination)
-                .map_err(|error| error.to_string())
+            let (queue, write) = LineQueue::prepare(limits, destination);
+            writer = Some(write);
+            Arc::new(queue)
         });
-        StatusStream {
-            lines: queue.map(Arc::new).map_err(Some),
+        let stream = StatusStream {
+            lines: lines.map_err(Some),
             line_limit: self.line_limit,
-        }
+        };
+        (stream, move || {
+            if let Some(write) = writer {
+                write();
+            }
+        })
     }
 }
 
@@ -111,6 +133,14 @@ impl StatusStream {
     /// Waits until the system tells what kind of file this is.
     pub fn new(file: File) -> Self {
         StatusTarget::of(Ok(file)).start()
+    }
+
+    /// The caller expected a stream but could not start its writer.
+    pub fn unavailable(error: io::Error) -> Self {
+        Self {
+            lines: Err(Some(format!("could not start the output thread: {error}"))),
+            line_limit: None,
+        }
     }
 
     /// A stream that drops everything.
