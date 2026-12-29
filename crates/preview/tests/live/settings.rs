@@ -20,6 +20,39 @@ fn page(setup: &str) -> (Recorder, Chromium) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn run_details_are_literal_and_copyable_without_claiming_control() {
+    let (_recorder, mut tab) = page(
+        "fixture.session_file = '/examples/<trial> & lights.toml';
+         Object.defineProperty(navigator, 'clipboard', {value: {
+           async writeText(text) { window.copied = text; }
+         }});",
+    );
+    tab.wait_for("!byId('session-source').hidden && !byId('run-files').hidden");
+    click(&mut tab, "show-run");
+    assert_eq!(tab.run("byId('filename-template').childElementCount"), 0);
+    assert_eq!(
+        tab.run("byId('filename-template').textContent"),
+        "cam-<timestamp>-<recording:06>"
+    );
+    assert_eq!(tab.run("byId('writer-workers').textContent"), "1");
+    assert_eq!(tab.run("byId('session-file').childElementCount"), 0);
+    tab.run("byId('copy-session').focus()");
+    tab.press(" ");
+    tab.wait_for("window.copied === '/examples/<trial> & lights.toml'");
+    click(&mut tab, "copy-directory");
+    tab.wait_for("window.copied === '/runs/run-7'");
+    tab.run("navigator.clipboard.writeText = async () => { throw Error('unavailable'); }; 0");
+    click(&mut tab, "copy-session");
+    tab.wait_for("byId('copy-result').textContent.includes('Clipboard unavailable')");
+    assert_eq!(
+        tab.run("getSelection().toString()"),
+        "/examples/<trial> & lights.toml"
+    );
+    assert_eq!(tab.run("sent.length"), 0);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_early_page_can_use_settings_after_the_controller_starts() {
     let (_recorder, mut tab) = page("window.starting = true;");
     tab.wait_for("window.probed === true");
@@ -44,6 +77,63 @@ fn open() -> (Recorder, Chromium) {
 fn click(tab: &mut Chromium, id: &str) {
     tab.wait_for(&format!("!byId('{id}').hidden && !byId('{id}').disabled"));
     tab.run(&format!("byId('{id}').click()"));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn timing_guidance_separates_local_draft_and_applied_frames() {
+    let (_recorder, mut tab) = open();
+    assert_eq!(
+        tab.run("byId('hardware.frame_rate_hz-range').textContent"),
+        "Board 1–500"
+    );
+    assert_eq!(
+        tab.run(
+            "field('camera1.exposure_time_us').getAttribute('aria-describedby')
+            .split(' ').map(id => byId(id).textContent)[0]"
+        ),
+        "Camera 10–10000 · step 1"
+    );
+    assert_eq!(
+        tab.run("byId('recording.post_trigger_frames-help').textContent.includes('including the Trigger Frame')"),
+        true
+    );
+    let applied = "Last applied · 25 ms before · 25 ms from trigger";
+    assert_eq!(tab.run("byId('applied-window').textContent"), applied);
+    for (field, invalid) in [
+        ("hardware.frame_rate_hz", ""),
+        ("hardware.frame_rate_hz", "0"),
+        ("recording.post_trigger_frames", "0"),
+        ("recording.pre_trigger_frames", "2.5"),
+        ("recording.pre_trigger_frames", "99996"),
+    ] {
+        tab.run(&format!("edit('{field}', '{invalid}')"));
+        assert_eq!(
+            tab.run("byId('draft-window').textContent.startsWith('Local · Check')"),
+            true
+        );
+        click(&mut tab, "undo-edits");
+        assert_eq!(tab.run("field('hardware.frame_rate_hz').value"), "200");
+    }
+    tab.run(
+        "edit('recording.pre_trigger_frames', 0);
+         edit('recording.post_trigger_frames', 125);
+         edit('hardware.frame_rate_hz', 100)",
+    );
+    assert_eq!(
+        tab.run("byId('draft-window').textContent"),
+        "Local · 0 ms before · 1.25 s from trigger"
+    );
+    assert_eq!(tab.run("sent.length"), 2);
+    click(&mut tab, "stage-edits");
+    tab.wait_for(
+        "byId('draft-window').textContent === 'Draft · 0 ms before · 1.25 s from trigger'",
+    );
+    assert_eq!(tab.run("byId('applied-window').textContent"), applied);
+    click(&mut tab, "apply");
+    tab.wait_for(
+        "byId('applied-window').textContent === 'Last applied · 0 ms before · 1.25 s from trigger'",
+    );
 }
 
 #[test]
@@ -80,6 +170,8 @@ fn a_lost_answer_repeats_the_same_draft_and_lock_waits_for_history() {
 #[ignore = "needs a Chromium"]
 fn stale_settings_and_takeover_cannot_submit_local_edits() {
     let (_recorder, mut tab) = open();
+    tab.run("fixture.session_file = '/examples/original.toml'; advance()");
+    tab.wait_for("byId('session-file').textContent === '/examples/original.toml'");
     tab.run("edit('camera1.gain_db', -1)");
     click(&mut tab, "stage-edits");
     tab.wait_for("byId('field-errors').textContent.includes('Gain must be positive')");
@@ -96,8 +188,19 @@ fn stale_settings_and_takeover_cannot_submit_local_edits() {
     assert_eq!(tab.run("byId('lock').disabled"), true);
     tab.run("offline = false");
     tab.wait_for("!byId('lock').disabled");
-    tab.run("fixture.version.run = '1'.repeat(32)");
+    tab.run(
+        "window.delayRead = true;
+         fixture.session_file = '/other/session.toml';
+         fixture.version.run = '1'.repeat(32)",
+    );
+    tab.wait_for("typeof window.resumeRead === 'function'");
+    tab.run("delayRead = false; resumeRead()");
     tab.wait_for("byId('settings-link').textContent.includes('run changed')");
+    assert_eq!(tab.run("byId('session-source').hidden"), false);
+    assert_eq!(
+        tab.run("byId('session-file').textContent"),
+        "/examples/original.toml"
+    );
     assert_eq!(tab.run("byId('lock').disabled"), true);
     assert_eq!(tab.run("sent.length"), 4);
 }
@@ -444,4 +547,151 @@ fn fit_waits_for_a_whole_image_before_showing_the_region_editor() {
     tab.wait_for(
         "!padded() && !byId('region').hidden && byId('region').hasAttribute('data-editable')",
     );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn readout_handles_and_keys_edit_only_the_local_turned_region() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    tab.run(
+        "window.roi = () => ['x','y','width','height'].map(k => Number(field('camera1.roi.' + k).value));
+         window.key = (key, shiftKey = false) => byId('region').dispatchEvent(
+             new KeyboardEvent('keydown', {key, shiftKey, bubbles: true, cancelable: true}));
+         pointer('pointerdown', .2, .2); pointer('pointerup', .7, .6)",
+    );
+    assert_eq!(tab.run("roi()"), json!([24, 24, 48, 40]));
+    // Right and down on screen mean up and right on the 90° sensor.
+    tab.run("pointer('pointerdown', .45, .4); pointer('pointerup', .55, .5)");
+    assert_eq!(tab.run("roi()"), json!([36, 16, 48, 40]));
+    // The top left handle moves the left and bottom sensor edges.
+    tab.run("pointer('pointerdown', .3, .3); pointer('pointerup', .4, .4)");
+    assert_eq!(tab.run("roi()"), json!([48, 16, 36, 32]));
+    tab.run("key('ArrowRight'); key('ArrowDown', true)");
+    assert_eq!(tab.run("roi()"), json!([48, 12, 40, 32]));
+    click(&mut tab, "cancel-region");
+    assert_eq!(tab.run("roi()"), json!([0, 0, 120, 80]));
+    assert_eq!(tab.run("byId('stage-edits').disabled"), true);
+    tab.run("key('ArrowUp', true)");
+    click(&mut tab, "stage-edits");
+    tab.wait_for("!byId('apply').disabled");
+    tab.run("edit('camera2.gain_db', '2')");
+    click(&mut tab, "applied-region");
+    assert_eq!(tab.run("roi()"), json!([0, 0, 120, 80]));
+    assert_eq!(
+        tab.run("fixture.draft.cameras.camera1.roi"),
+        json!([0, 0, 116, 80])
+    );
+    click(&mut tab, "cancel-region");
+    assert_eq!(tab.run("roi()"), json!([0, 0, 116, 80]));
+    assert_eq!(tab.run("field('camera2.gain_db').value"), "2");
+    assert_eq!(tab.run("byId('stage-edits').disabled"), false);
+    assert_eq!(tab.run("sent.length"), 3);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn expanded_readout_zoom_and_pan_do_not_change_live_or_bypass_control() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    click(&mut tab, "expand-region");
+    tab.wait_for("byId('region-dialog').open");
+    click(&mut tab, "region-in");
+    tab.run(
+        "window.pan = (kind, x) => {
+            const c = byId('region'), r = c.getBoundingClientRect();
+            c.setPointerCapture = () => {};
+            c.dispatchEvent(new PointerEvent(kind, {isPrimary:true, pointerId:7, button:1,
+                clientX:r.x + r.width * x, clientY:r.y + r.height / 2}));
+         };
+         pan('pointerdown', .7); pan('pointermove', .1); pan('pointerup', .1);
+         pointer('pointerdown', .25, .25); pointer('pointerup', .75, .75)",
+    );
+    // The right edge of the zoomed view is at the top of the sensor.
+    assert_eq!(tab.run("field('camera1.roi.y').value"), "12");
+    click(&mut tab, "cancel-region");
+    click(&mut tab, "region-fit");
+    tab.press("Escape");
+    assert_eq!(
+        tab.run("byId('region-dialog').open || byId('settings').hidden"),
+        false
+    );
+    tab.run("pointer('pointerdown', .25, .25); fixture.controller = 'other'; advance(); 0");
+    tab.wait_for("!byId('take-over').hidden");
+    tab.run(
+        "pointer('pointerup', .75, .75);
+         byId('region').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowUp', shiftKey:true}))",
+    );
+    assert_eq!(tab.run("field('camera1.roi.width').value"), "120");
+    assert_eq!(tab.run("sent.length"), 2);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn readout_zoom_stays_in_the_dialog_and_small_handles_use_the_nearest_corner() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    click(&mut tab, "expand-region");
+    click(&mut tab, "region-pixels");
+    tab.run(
+        "window.zoomKey = key => document.activeElement.dispatchEvent(
+             new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
+         byId('region-fit').focus();
+         zoomKey('+')",
+    );
+    assert_eq!(tab.run("byId('region').clientWidth"), 160);
+    tab.run("zoomKey('-')");
+    assert_eq!(tab.run("byId('region').clientWidth"), 80);
+    assert_eq!(
+        tab.run("byId('region-dialog').open && byId('fit').ariaPressed === 'true'"),
+        true
+    );
+    // All four handles of a 4 × 4 region overlap at this scale. Pull the
+    // bottom left handle of the turned view to extend both sensor axes.
+    tab.run(
+        "pointer('pointerdown', .5, .2); pointer('pointerup', .55, 28/120);
+         pointer('pointerdown', .5, 28/120); pointer('pointerup', .45, 32/120)",
+    );
+    assert_eq!(
+        tab.run("['x','y','width','height'].map(k => Number(field('camera1.roi.' + k).value))"),
+        json!([24, 36, 8, 8])
+    );
+    assert_eq!(tab.run("sent.length"), 2);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn readout_keys_stay_local_when_a_focused_button_becomes_disabled() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    click(&mut tab, "region-pixels");
+    click(&mut tab, "region-in");
+    // The Chromium helper sends a character for Space. Use native button
+    // activation so the browser also handles focus when the button disables.
+    tab.run("byId('region-out').focus()");
+    assert_eq!(tab.run("document.activeElement.id"), "region-out");
+    tab.press(" ");
+    assert_eq!(tab.run("byId('region-out').disabled"), true);
+    assert_eq!(tab.run("document.activeElement.id"), "region");
+    tab.run(
+        "document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+            {key: '+', bubbles: true, cancelable: true}))",
+    );
+    assert_eq!(tab.run("byId('region').clientWidth"), 160);
+    assert_eq!(tab.run("byId('fit').ariaPressed"), "true");
+
+    click(&mut tab, "expand-region");
+    tab.press_with("ArrowRight", true);
+    tab.wait_for("!byId('cancel-region').disabled");
+    tab.run("byId('cancel-region').focus()");
+    assert_eq!(tab.run("document.activeElement.id"), "cancel-region");
+    tab.press(" ");
+    assert_eq!(tab.run("byId('cancel-region').disabled"), true);
+    tab.wait_for("document.activeElement === document.body");
+    tab.press("Escape");
+    assert_eq!(
+        tab.run("byId('region-dialog').open || byId('settings').hidden"),
+        false
+    );
+    assert_eq!(tab.run("sent.length"), 2);
 }

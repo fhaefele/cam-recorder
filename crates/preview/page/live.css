@@ -41,6 +41,7 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 #display-problem, #bandwidth-problem { color: var(--problem); }
 #reset-display { margin: 4px 0 12px; }
 
+#run code { white-space: pre-wrap; user-select: all; }
 #show-warnings { position: relative; }
 #warning-count {
   position: absolute; top: 3px; right: 10px;
