@@ -20,10 +20,11 @@ embedded settings when available. Reports and settings can contain private
 identifiers and paths.
 
 1. In the session report, check `outcome` and match `requests` by `event_id`.
-   For an intact recording, look for `state` equal to `valid`. Read `reason`
-   for other states. A `doubtful` request can have a file marked valid.
-   An `explained` session can include invalid recordings. An `unknown`
-   outcome leaves results provisional. Check again after shutdown.
+   A `complete` session accounts for every accepted request as `valid`.
+   An `explained` session can include invalid recordings. A `doubtful`
+   request can have a file marked valid. Read `reason` and investigate any
+   `inconsistent` result. An `unknown` outcome leaves results provisional.
+   Check again after shutdown.
 2. In the file report, check `errors`, `warnings` and `camera_list_complete`.
    Require all three flags below for a complete, valid recording. Missing
    or null values leave the corresponding questions open.
@@ -40,8 +41,9 @@ identifiers and paths.
 **Never use a temporary `*.incomplete.h5` file as evidence.** The writer can
 mark it `complete` before publication. The standalone viewer skips
 temporary files in directory scans but can show images when given a file
-directly. **Damaged temporary files can return incorrect images** even
-when a read succeeds ([issue #78](https://github.com/fhaefele/cam-recorder/issues/78)).
+directly. A [damaged index](https://github.com/fhaefele/cam-recorder/issues/78)
+can hide images whose bytes are still present. Preserve the original file
+and log. Reading an image alone cannot confirm its position or timing.
 
 ## Find the data in HDF5
 

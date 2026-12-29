@@ -138,6 +138,16 @@ reference on Front GPI1. `check` leaves wiring, physical pulse timing,
 acknowledgement and terminal support unverified. Verify the signals on
 your setup. Treat unknown outputs as potentially active.
 
+### Capacity and writers
+
+Start with one slot and one writer. If a second request must be accepted
+while the previous recording is still saving, increase `recording_capacity`.
+For example, two slots with one writer let two recordings remain outstanding
+while their files are written in turn. Two writers can save both files
+concurrently and need additional memory. A spare slot alone does not mean
+the recorder is ready. Wait for the pre-trigger history and the readiness
+message. Run `check` again after changing either limit.
+
 ### Filename tags
 
 Time tags use UTC. Use `<timestamp>`, `<compact_timestamp>`, `<date>`,

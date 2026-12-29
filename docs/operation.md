@@ -9,16 +9,21 @@ before and after each trigger.
 
 Let other recordings and searches finish. Close any vendor tool using the
 frame grabber. Even `list` and `check` open the board, stop pulses and reset
-output routes. This can change a very short exposure. Make sure connected
+output routes. Outputs may briefly go high before they are grounded.
+An exposure below 121 µs can change to 121 µs. Make sure connected
 equipment can tolerate these changes before you start.
 
+For the board and camera identities and ports, run
+
 ```sh
-cam-recorder list --verbose
+cam-recorder list --identities
 ```
 
 Match the board and camera IDs to the session. Camera numbers in the list
-refer to CXP connectors. If the command fails, treat any inventory it prints
-as diagnostic information only.
+refer to CXP connectors. The identity scan skips camera settings and
+capabilities. Use `cam-recorder list --verbose` for trigger capabilities and
+routes. If either command fails, treat any inventory it prints as diagnostic
+information only.
 
 ```sh
 cam-recorder check --config session.toml
@@ -65,7 +70,9 @@ When preview is enabled, open the **Preview** URL printed by `record`.
 For remote viewing, run the displayed SSH forwarding command on your viewing
 computer first and keep it open. Use **Grid** to see all cameras and **Focus**
 to check detail. Live can skip updates or stop while recording continues.
-Check the recording result for evidence of frame loss.
+Check the recording result for evidence of frame loss. Confirm orientation
+and focus on an illuminated target before relying on the view. A preview
+cannot establish that different cameras exposed at the same instant.
 
 ## Tune cameras in Live
 
@@ -110,17 +117,24 @@ These affect Live only. With no controlling tab, viewers can adjust the view.
    fresh pre-trigger images, **Locked** and the terminal's **Ready for a
    Recording Trigger** before requesting a recording.
 
+If a reply is lost, **Retry identical request** resends the same operation
+with its original ID. Check the revision and camera state before making
+further changes. If another tab changed the settings, undo stale local
+edits and review the current draft.
+
 ## Recover or stop
 
 With `recording.auto_recovery` enabled, a recoverable acquisition fault pauses
 new requests. Pending writes can continue. The recorder checks for safe
 outputs before restarting acquisition and collecting a fresh pre-trigger
-window. Wait for readiness again. Recovery cannot restore missing frames.
+window. Tuning and recovery can both delay reopening the cameras. Wait for
+readiness again. Recovery cannot restore missing frames.
 
 Press **Ctrl+C** once to cancel recovery or finish the session. Let the recorder
 finish accepted recordings and wait for the summary. During the final save,
-another Ctrl+C asks for confirmation. Confirming abandons unfinished recordings
-and fails the command.
+another Ctrl+C asks for confirmation. **Confirming abandons unfinished
+recordings and fails the command.** To let saving finish, wait without
+pressing Ctrl+C again.
 
 **If outputs may still be on**, treat the Frame Trigger on Front GPO0 and the
 acknowledgement on Front GPO1 as potentially active. Switch off what they
@@ -139,3 +153,19 @@ summary. Keep `.incomplete.h5` files. Run `cam-recorder inspect` on the
 run directory and check each request's state. A later fault in the session
 log can cast doubt on an apparently valid file. Inspect individual files
 for details. See [recordings](recordings.md) for how to interpret both reports.
+
+## Read results in a script
+
+Use `--json` instead of `--verbose`. The `list` and `check` commands each print
+one document. During `record`, read JSON Lines continuously. A slow reader
+can miss status messages. Check for a final `finished` or `error` event and
+its `exit_code`. If it is missing, the stream alone cannot establish the
+outcome. Consult stderr and the run directory.
+
+| Exit code | Meaning for the recorder |
+| --- | --- |
+| 0 | Command succeeded. Inspect the recordings separately. |
+| 1 | Operation failed, resources unavailable or recording invalid or incomplete. |
+| 2 | Invalid arguments or session configuration. |
+| 3 | Discovery failed or hardware unavailable. |
+| 130 | Interrupted before the command could do its work. |
