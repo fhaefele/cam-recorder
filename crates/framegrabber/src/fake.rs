@@ -286,6 +286,18 @@ impl Fake {
                 .all(|output| state.get::<FrontOutput>(0, output.name()) == Some(ground.clone()))
     }
 
+    fn open_board(&self, call: String) -> std::result::Result<Self, OpenFailure> {
+        self.call(call);
+        let mut state = self.state();
+        thread::sleep(state.opening_takes);
+        if let Some((error, outputs)) = state.open_error.clone() {
+            return Err(OpenFailure { error, outputs });
+        }
+        state.stop_and_ground();
+        state.is_open = true;
+        Ok(self.clone())
+    }
+
     /// Notes a call and returns what goes wrong with it.
     fn call(&self, call: String) -> Option<Trouble> {
         assert!(!self.state().closed, "{call} after the end");
@@ -379,24 +391,20 @@ impl State {
 impl Installation for Fake {
     type Grabber = Self;
 
-    fn open(
+    fn open_parallel(
         &self,
         board_serial: Option<&str>,
         cameras: &[String],
     ) -> std::result::Result<Self, OpenFailure> {
-        self.call(format!("open {board_serial:?} {cameras:?}"));
-        let mut state = self.state();
-        thread::sleep(state.opening_takes);
-        if let Some((error, outputs)) = state.open_error.clone() {
-            return Err(OpenFailure { error, outputs });
-        }
-        state.stop_and_ground();
-        state.is_open = true;
-        Ok(self.clone())
+        self.open_board(format!("open parallel {board_serial:?} {cameras:?}"))
+    }
+
+    fn open_for_cleanup(&self) -> std::result::Result<Self, OpenFailure> {
+        self.open_board("open for cleanup".into())
     }
 
     fn scan(&self) -> std::result::Result<(Self, Vec<Camera>), OpenFailure> {
-        let board = self.open(None, &[])?;
+        let board = self.open_board("scan".into())?;
         // No camera settings or generators are accessible through the returned board.
         let cameras = std::mem::take(&mut self.state().cameras);
         Ok((board, cameras))

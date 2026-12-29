@@ -93,7 +93,10 @@ fn every_setting_is_written_in_the_order_that_the_camera_needs() {
     fake.put(1, p::TRIGGER_ACTIVATION, "AnyEdge".to_owned());
     let (_cameras, opened) = open(&fake).unwrap_or_else(|failure| panic!("{}", failure.error));
     let calls = fake.state().calls.clone();
-    assert_eq!(calls[1], r#"open Some("00ab12") ["9002", "10001"]"#);
+    assert_eq!(
+        calls[1],
+        r#"open parallel Some("00ab12") ["9002", "10001"]"#
+    );
     let writes = |channel: u32| {
         let start = format!("write {channel} ");
         let writes = calls.iter().filter_map(|call| call.strip_prefix(&start));
@@ -541,6 +544,51 @@ fn a_board_that_was_not_opened_reports_what_is_known_of_its_outputs() {
     }
 }
 
+#[test]
+fn both_connection_errors_survive_a_long_vendor_message_and_a_cleanup_failure() {
+    let connect = |reason| Fault {
+        operation: Operation::ConnectCamera,
+        ..fault(reason)
+    };
+    let cause = Error::CameraConnections {
+        failures: [
+            (1, connect(&format!("first {}", "€".repeat(1000)))),
+            (0, connect("second")),
+        ],
+    };
+    let cleanup = Error::Cleanup {
+        cause: Some(Box::new(cause)),
+        failures: vec![Error::Driver {
+            channel: None,
+            fault: fault("still open"),
+        }],
+    };
+    let fake = Fake::new(&SERIALS);
+    fake.state().open_error = Some((cleanup, OutputState::Grounded));
+    let failure = error(open(&fake));
+    let CameraError::Failed(text) = failure.error else {
+        panic!("expected a camera connection failure");
+    };
+    let (one, two) = text.split_once("DMA channel 0").unwrap();
+    assert!(
+        one.contains("DMA channel 1") && one.contains("first"),
+        "{text}"
+    );
+    assert!(
+        two.contains("second") && text.contains("cables of all cameras"),
+        "{text}"
+    );
+    let report = failure.released.unwrap();
+    assert!(report.outputs_are_safe());
+    assert!(
+        report
+            .released
+            .unwrap_err()
+            .to_string()
+            .contains("still open")
+    );
+}
+
 /// Two cameras whose channels and connectors are not in the same order.
 fn installed() -> Fake {
     let fake = Fake::new(&["31", "32"]);
@@ -703,7 +751,7 @@ fn identity_scan_skips_settings_but_grounds_and_checks_both_outputs() {
     assert_eq!(
         fake.state().calls,
         [
-            "open None []",
+            "scan",
             "write 0 TriggerOutSelectFrontGPO0 GND",
             "write 0 TriggerOutSelectFrontGPO1 GND",
             "close 0",
@@ -739,7 +787,7 @@ fn identity_scan_keeps_the_release_report_even_on_failure() {
     fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
     let search = Driver::new(fake.clone()).identities();
     assert!(search.found.is_err() && search.released.is_none());
-    assert_eq!(fake.state().calls, ["open None []"]);
+    assert_eq!(fake.state().calls, ["scan"]);
 }
 
 #[test]
@@ -757,6 +805,7 @@ fn a_search_reads_all_cameras_and_changes_none() {
     assert!(discovery.released.unwrap().outputs_are_safe());
     assert!(fake.is_given_back());
     let calls = fake.state().calls.clone();
+    assert_eq!(calls[0], "open parallel None []");
     let writes: Vec<_> = calls
         .iter()
         .filter(|call| call.starts_with("write"))
@@ -1173,7 +1222,7 @@ fn a_cleanup_tries_every_step_and_reports_each() {
     assert_eq!(
         calls,
         [
-            "open None []",
+            "open for cleanup",
             "write 0 TriggerState SyncStop",
             "write 1 TriggerState SyncStop",
             "write 0 TriggerOutSelectFrontGPO0 GND",

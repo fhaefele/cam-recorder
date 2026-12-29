@@ -13,6 +13,9 @@ use cam_recorder_model::CameraName;
 const REBUILD: &str = "Run the installed cam-recorder by its full path with `self update --cameras` \
                        to rebuild the camera program with the SDK";
 
+const CHECK_CABLES: &str =
+    "check the plugs and cables of all cameras and that no other program uses them";
+
 /// These belong to the whole board, whichever channel an error names.
 const FRONT_CONNECTOR: [&str; 3] = [
     FRONT_INPUTS.name(),
@@ -108,8 +111,21 @@ impl Channels {
                 fault,
             } if fault.operation == Operation::ConnectCamera => {
                 CameraError::failed(self.name_channels(format!(
-                    "the camera on DMA channel {channel} does not connect, check the plugs and \
-                     cables of all cameras and that no other program uses them ({fault})"
+                    "the camera on DMA channel {channel} does not connect, {CHECK_CABLES} ({fault})"
+                )))
+            }
+            Error::CameraConnections { mut failures } => {
+                // Both channel diagnostics must fit the 2000-byte protocol field.
+                for (_, fault) in &mut failures {
+                    let text = &mut fault.message;
+                    if text.len() > 800 {
+                        text.truncate(text.floor_char_boundary(800));
+                        text.push('…');
+                    }
+                }
+                let error = Error::CameraConnections { failures };
+                CameraError::failed(self.name_channels(format!(
+                    "the cameras do not connect, {CHECK_CABLES} ({error})"
                 )))
             }
             other => CameraError::failed(self.name_channels(other.to_string())),
