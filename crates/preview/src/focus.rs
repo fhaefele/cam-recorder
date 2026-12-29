@@ -123,6 +123,8 @@ impl Frame {
         let mut edges = 0_u64;
         let mut diagonal = 0_u64;
         let mut support = 0;
+        let mut squares = 0_usize;
+        let spike = i64::from(full / 8);
         let threshold = (u64::from(full + 1) / 128).pow(2);
         for rows in self.samples.windows(width * 2).step_by(width) {
             let (top, bottom) = rows.split_at(width);
@@ -131,22 +133,36 @@ impl Frame {
                 let x = a - b + c - d;
                 let y = a + b - c - d;
                 let cross = a - b - c + d;
+                // One hot pixel contributes its full squared intensity to
+                // the noise estimate. Ignore a square dominated by a lone
+                // extreme value, but keep edges (two samples on either side).
+                if cross.abs() > spike {
+                    let mut levels = [a, b, c, d];
+                    levels.sort_unstable();
+                    let [low, left, right, high] = levels;
+                    if left - low > 4 * (high - left) || high - right > 4 * (right - low) {
+                        continue;
+                    }
+                }
+                squares += 1;
                 let energy = (x * x + y * y) as u64;
                 edges += energy;
                 diagonal += (cross * cross) as u64;
                 support += usize::from(energy >= threshold);
             }
         }
-        let squares = (width - 1) * (self.area.0.height - 1);
-        // Ignore isolated defects, and require half as much energy again
-        // as the estimated noise could explain.
+        // Require an edge with spatial support even in a quiet patch.
         if support < squares.div_ceil(512).max(8) {
             return Err(Quality::LowDetail);
         }
-        if edges <= 3 * diagonal {
+        // For independent read noise the uncertainty of the mean energy
+        // falls as 1/sqrt(N). Leave a conservative margin for overlapping
+        // squares while allowing weak, consistent detail in a large area.
+        let excess = edges.saturating_sub(2 * diagonal) as f64;
+        if excess <= 24.0 * diagonal as f64 / (squares as f64).sqrt() {
             return Err(Quality::Noisy);
         }
-        let detail = (edges - 2 * diagonal) as f64 / squares as f64;
+        let detail = excess / squares as f64;
         Ok(detail.sqrt() / (2.0 * f64::from(full)))
     }
 }

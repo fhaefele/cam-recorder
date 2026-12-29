@@ -234,3 +234,52 @@ fn comparisons_restart_on_area_shape_and_format_changes() {
         assert!(meter.measure(Camera1, &frame).peak.is_some());
     }
 }
+
+fn dither(x: usize, y: usize) -> u16 {
+    let seed = (x * 64 + y) as u32;
+    let seed = (seed ^ (seed >> 5)).wrapping_mul(0x9e37_79b9);
+    let seed = (seed ^ (seed >> 16)).wrapping_mul(0x85eb_ca6b);
+    (seed >> 16) as u16
+}
+
+#[test]
+fn dim_detail_survives_read_noise_and_hot_pixels_but_a_flat_target_does_not() {
+    for format in PixelFormat::ALL {
+        let scale = 1 << (format.significant_bits() - 8);
+        let full = format.max_sample();
+        let image = |radius: usize, contrast: u16| {
+            patch(format, |x, y| {
+                if x % 13 == 4 && y % 13 == 5 {
+                    return full;
+                }
+                // Independent of the bars, identical for each blur level.
+                let noise = dither(x, y) % 5;
+                let span = x + 24 - radius..=x + 24 + radius;
+                let bright = span.filter(|column| column % 24 < 12).count() as u16;
+                scale * (4 + noise + contrast * bright / (2 * radius + 1) as u16)
+            })
+        };
+        assert_eq!(image(0, 0).score(), Err(Quality::Noisy));
+        let [sharp, mild, blurred] = [0, 1, 2].map(|r| image(r, 10).score().unwrap());
+        assert!(sharp > mild && mild > blurred && blurred > 0.0);
+    }
+}
+
+#[test]
+fn clipped_black_noise_is_not_structure_and_a_dim_subject_can_fill_little_of_the_area() {
+    for format in PixelFormat::ALL {
+        let scale = 1 << (format.significant_bits() - 8);
+        let black = patch(format, |x, y| {
+            scale * (dither(x, y) % 32).saturating_sub(16)
+        });
+        assert_eq!(black.score(), Err(Quality::Noisy));
+        let faint = patch(format, |x, y| {
+            if (20..28).contains(&x) && (22..30).contains(&y) {
+                5 * scale
+            } else {
+                scale
+            }
+        });
+        assert!(faint.score().is_ok());
+    }
+}
