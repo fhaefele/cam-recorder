@@ -178,6 +178,29 @@ impl Grid<'_> {
         product(&counts)
     }
 
+    /// Number of chunk positions strictly below a tree boundary. Unlike a
+    /// chunk's own key, the boundary need not be a position on the grid.
+    fn before(&self, boundary: &[u64], total: u64) -> u64 {
+        let mut offsets = boundary.iter();
+        let mut below = 0;
+        let mut stride = total;
+        for (all, one) in self.shape.iter().zip(self.chunk) {
+            let Some(&offset) = offsets.next() else {
+                return below;
+            };
+            let count = all.div_ceil(*one);
+            // The tree is only walked for a nonempty grid. Every smaller
+            // coordinate contributes all combinations of later coordinates.
+            stride /= count;
+            below += offset.div_ceil(*one).min(count) * stride;
+            if offset >= *all || offset % one != 0 {
+                return below;
+            }
+        }
+        // A nonzero byte offset follows the chunk at these coordinates.
+        below + u64::from(offsets.next().is_some_and(|&byte| byte > 0))
+    }
+
     /// The number of the place that starts at these offsets, if there is one.
     /// [`Self::places`] must fit in 64 bits.
     fn place(&self, mut offsets: impl Iterator<Item = u64>) -> Option<u64> {
@@ -250,11 +273,15 @@ fn walk_tree(
             }
             continue;
         }
-        let entries = &mut keys[..children];
         if recover {
-            exclude_crowded(entries, grid, &within, total);
+            let end = keys
+                .get(children)
+                .filter(|key| key.usable)
+                .map_or(&within.end, |key| (&key.position).min(&within.end));
+            let bounds = grid.before(&within.start, total)..grid.before(end, total);
+            exclude_crowded(&mut keys[..children], grid, bounds);
         }
-        for (index, key) in entries.iter().enumerate() {
+        for (index, key) in keys[..children].iter().enumerate() {
             let offsets = &key.position;
             let place = grid.place(offsets.iter().copied()).filter(|&place| {
                 key.usable && within.contains(offsets) && place >= listed.chunks.len() as u64
@@ -386,11 +413,9 @@ fn exclude_conflicts(keys: &mut [Key]) {
 /// A gap needs at least one distinct place for each missing slot. For
 /// positions p and q in slots i and j, q - p must be at least j - i.
 /// Thus place minus slot cannot decrease, even in a sparse leaf.
-fn exclude_crowded(keys: &mut [Key], grid: &Grid, within: &Range<Vec<u64>>, total: u64) {
-    let first = grid.place(within.start.iter().copied()).unwrap_or(0);
-    let end = grid.place(within.end.iter().copied()).unwrap_or(total);
-    let minimum = i128::from(first);
-    let maximum = i128::from(end) - keys.len() as i128;
+fn exclude_crowded(keys: &mut [Key], grid: &Grid, bounds: Range<u64>) {
+    let minimum = i128::from(bounds.start);
+    let maximum = i128::from(bounds.end) - keys.len() as i128;
     let margin = |index: usize, key: &Key| {
         let place = grid.place(key.position.iter().copied())?;
         let value = i128::from(place) - index as i128;
