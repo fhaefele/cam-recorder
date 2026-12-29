@@ -1,8 +1,11 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, Discovery, FailedImage, FrameFacts, Inventory, MonotonicNanos,
-    OpenRequest, Opened, RejectedSettings, ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, Frame, FrameFacts, Inventory,
+    MonotonicNanos, OpenRequest, Opened, RejectedSettings, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
@@ -108,6 +111,24 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     type Image<'a>: CapturedImage
     where
         Self: 'a;
+
+    /// Only the simulator can opt in. Keep its extra clock reads out of the driver.
+    const SUPPORTS_COPY_TIMING: bool = false;
+
+    fn measure_copies(&self) -> bool {
+        false
+    }
+
+    /// Runs on the delivery thread. Never wait for I/O or allocate here.
+    fn copied_group(
+        &self,
+        _capture: u64,
+        _slot_request: MonotonicNanos,
+        _start: MonotonicNanos,
+        _end: MonotonicNanos,
+        _frames: &BTreeMap<CameraName, Frame>,
+    ) {
+    }
 
     /// Starts acquisition on all cameras. Image numbers start again at 1. After an
     /// error [`Self::stop_acquisition`] is called.
