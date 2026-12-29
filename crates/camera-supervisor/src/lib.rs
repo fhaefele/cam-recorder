@@ -829,7 +829,10 @@ mod tests {
             let launch = StartError::Program(kind.into());
             for message in [device.to_string(), launch.to_string()] {
                 assert!(message.contains("system load"), "{message}");
-                assert!(message.contains("no program is using the board"), "{message}");
+                assert!(
+                    message.contains("no program is using the board"),
+                    "{message}"
+                );
                 assert!(message.contains("cam-recorder list"), "{message}");
             }
         }
