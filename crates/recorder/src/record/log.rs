@@ -13,7 +13,7 @@ use cam_recorder_events::{
     SessionLog, ShutdownComplete, StopReason,
 };
 use cam_recorder_output::{Removal, RunDirectory};
-use cam_recorder_requests::Step;
+use cam_recorder_requests::{KeyboardStatus, Step};
 use cam_recorder_session::EventSink;
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,7 +22,10 @@ use std::{
     io,
     num::NonZeroU64,
     path::Path,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
     time::Duration,
 };
 
@@ -157,6 +160,7 @@ impl LogStorage for Hashed {
 pub(super) struct Log<'a> {
     pub status: &'a mut RecordStatus,
     pub live: Live,
+    pub keyboard: Option<Arc<KeyboardStatus>>,
     log: SessionLog,
     saved: Receiver<[u8; 32]>,
     acquisition_index: NonZeroU64,
@@ -179,6 +183,7 @@ impl<'a> Log<'a> {
         Ok(Self {
             status,
             live: Live::new(),
+            keyboard: None,
             log,
             saved,
             acquisition_index: NonZeroU64::MIN,
@@ -203,6 +208,13 @@ impl<'a> Log<'a> {
         self.emit(EventBody::Notice(Notice {
             message: message.into(),
         }));
+    }
+
+    fn keyboard_notice(&mut self) -> Option<Notice> {
+        self.keyboard.take_if(|status| status.detached())?;
+        Some(Notice {
+            message: "Keyboard input ended because the recorder lost its terminal.".into(),
+        })
     }
 
     fn write(&mut self, event: &Event) {
@@ -352,6 +364,11 @@ impl<'a> Log<'a> {
 
     /// The notices of the session are known only after it has given us its totals.
     pub fn close(mut self, run: Option<RunDirectory>, outputs: Outputs) -> Result<bool> {
+        // The reader can finish after the session's last turn. It has been
+        // joined by now, so no later notice can follow shutdown-complete.
+        if let Some(notice) = self.keyboard_notice() {
+            self.emit(EventBody::Notice(notice));
+        }
         let shutdown = self.shutdown.take().unwrap_or_else(|| {
             let mut end = ShutdownComplete::without_hardware();
             (end.summary, end.stopped.outstanding_segments) = self.status.counts_so_far();
@@ -417,6 +434,10 @@ impl EventSink for &mut Log<'_> {
 
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
         self.live.update()
+    }
+
+    fn take_notice(&mut self) -> Option<Notice> {
+        self.keyboard_notice()
     }
 
     fn append(&mut self, event: &Event) {

@@ -48,7 +48,7 @@ mod terminal;
 mod time;
 
 pub use front_input::{FrontInput, InputSample};
-pub use keyboard::{Keyboard, KeyboardError};
+pub use keyboard::{Keyboard, KeyboardError, KeyboardStatus};
 pub use step::Step;
 pub use stop::StopSignals;
 pub use time::MonotonicNanos;

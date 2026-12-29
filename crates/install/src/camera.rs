@@ -191,7 +191,10 @@ pub(crate) fn build(
         find_built(&target)
     } else {
         Err(failed(format!(
-            "cargo ended with {status}. Its messages above say why"
+            "cargo ended with {status}. Read the build errors above. If the C compiler, \
+             linker or libclang is missing, install the development packages \
+             (on Ubuntu, build-essential and libclang-dev). For a custom libclang, \
+             set LIBCLANG_PATH to the directory containing its shared library"
         )))
     }
 }

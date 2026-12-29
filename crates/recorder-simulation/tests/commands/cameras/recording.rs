@@ -644,12 +644,13 @@ fn ctrl_c_ends_a_blocked_disk_or_allocation_during_startup() {
 }
 
 impl Rig {
-    fn keyboard(&self, terminal: &File) -> Command {
+    fn keyboard(&self, terminal: &File, ignored: &str) -> Command {
         self.session
             .change("keyboard_enabled = false", "keyboard_enabled = true");
-        let mut command = Command::new("setsid");
+        let mut command = with_signals(ignored);
         command
             .args([
+                "setsid",
                 "--ctty",
                 PROGRAM,
                 "record",
@@ -667,7 +668,7 @@ impl Rig {
 fn ctrl_c_ends_a_blocked_keyboard_open_after_the_cameras_opened() {
     let rig = Rig::recording();
     let (_screen, terminal) = terminal::terminal(80);
-    let child = rig.stall(rig.keyboard(&terminal), "open-keyboard");
+    let child = rig.stall(rig.keyboard(&terminal, ""), "open-keyboard");
     signal(&child, Signal::INT);
     rig.finish(child, 130);
     assert!(rig.board().has_begun(Step::Open));
@@ -752,9 +753,17 @@ impl Rig {
     }
 
     fn guarded_keyboard(&self, stall: Option<&str>) -> (File, File, Recorder, String) {
+        self.armed_with_signals(stall, "")
+    }
+
+    fn armed_with_signals(
+        &self,
+        stall: Option<&str>,
+        ignored: &str,
+    ) -> (File, File, Recorder, String) {
         let (mut screen, terminal) = terminal::terminal(80);
         let before = format!("{:?}", tcgetattr(&terminal).unwrap());
-        let command = self.keyboard(&terminal);
+        let command = self.keyboard(&terminal, ignored);
         let mut recorder = Recorder(Some(match stall {
             Some(what) => self.with_stall(command, what),
             None => self.spawn(command),
@@ -771,6 +780,36 @@ impl Rig {
         wait_for(&self.session, "trigger-eligibility");
         assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
         (screen, terminal, recorder, before)
+    }
+}
+
+#[test]
+fn ignored_hangup_logs_the_end_of_keyboard_input_once_during_capture_or_saving() {
+    for saving in [false, true] {
+        let rig = Rig::recording();
+        let (mut screen, _terminal, mut recorder, _) =
+            rig.armed_with_signals(Some("wait for release"), "HUP");
+        press(&mut screen);
+        rig.wait_for_message("writer-start", recorder.child());
+        if saving {
+            signal(recorder.child(), Signal::TERM);
+            rig.wait_for_message("Saving 1 recording", recorder.child());
+        }
+        drop(screen);
+        let message = "Keyboard input ended";
+        rig.wait_for_message(message, recorder.child());
+        if !saving {
+            signal(recorder.child(), Signal::TERM);
+        }
+        fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+        let last = rig.finish(recorder.into_child(), 0);
+        check_images(last["artifact_paths"][0].as_str().unwrap());
+        let log = rig.log();
+        assert_eq!(one(&log, "shutdown-requested")["reason"], "sigterm");
+        let notices = log.iter().filter(|event| {
+            event["event"] == "notice" && event["message"].as_str().unwrap().contains(message)
+        });
+        assert_eq!(notices.count(), 1);
     }
 }
 
@@ -1327,7 +1366,7 @@ fn an_unresponsive_keyboard_fails_before_pulses_and_closes_the_cameras() {
     let rig = Rig::recording();
     let (_screen, terminal) = terminal::terminal(80);
     let before = format!("{:?}", tcgetattr(&terminal).unwrap());
-    let last = rig.finish(rig.spawn(rig.keyboard(&terminal)), 2);
+    let last = rig.finish(rig.spawn(rig.keyboard(&terminal, "")), 2);
     assert_eq!(last["code"], "invalid_configuration");
     assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
     let log = rig.log();
