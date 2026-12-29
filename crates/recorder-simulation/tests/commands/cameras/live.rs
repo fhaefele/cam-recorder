@@ -174,6 +174,10 @@ pub(super) fn selection_paused(port: u16, id: &str) {
 }
 
 pub(super) fn select_first(port: u16, id: &str) -> Value {
+    select_first_for(port, id, &["camera1", "camera2"])
+}
+
+pub(super) fn select_first_for(port: u16, id: &str, cameras: &[&str]) -> Value {
     let start = Instant::now();
     let list = loop {
         let list = page::get(port, "/api/collection").json();
@@ -194,10 +198,19 @@ pub(super) fn select_first(port: u16, id: &str) -> Value {
     assert_eq!(selection["collection_id"], id);
     assert_eq!(selection["recording_id"], "1");
     assert_eq!(selection["valid"], true, "{selection}");
+    if cameras.len() == 1 {
+        assert_eq!(selection["alignment"], "recorded");
+    }
     let url = format!("/api/frame?collection_id={id}&recording_id=1&position=0&alignment=recorded");
     let (header, files) = page::get(port, &url).packet();
     assert_eq!(header["recording_id"], "1");
-    assert_eq!(files.len(), 2);
+    let names = header["cameras"].as_array().unwrap().iter();
+    assert!(
+        names
+            .map(|c| c["name"].as_str().unwrap())
+            .eq(cameras.iter().copied())
+    );
+    assert_eq!(files.len(), cameras.len());
     assert!(files.iter().all(|file| file.starts_with(b"\x89PNG")));
     list["entries"][0]["path"].clone()
 }

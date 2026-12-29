@@ -208,15 +208,15 @@ fn cameras(
         }
         cameras.insert(name, camera);
     }
-    if cameras.len() < 2 {
+    if cameras.is_empty() {
         let bounds = Bounds {
-            minimum: Some(2),
+            minimum: Some(1),
             maximum: Some(CameraName::ALL.len() as i64),
             ..Bounds::default()
         };
         return Err(ConfigError::with_message(
             "camera_count",
-            "a session needs two to four of the tables camera1 to camera4".to_owned(),
+            "a session needs one to four of the tables camera1 to camera4".to_owned(),
         )
         .measured(
             Actual::Integer(cameras.len().to_string()),
