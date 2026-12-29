@@ -17,6 +17,7 @@ still need physical verification.
 | I want to | Start here |
 | --- | --- |
 | Check the setup, record and stop safely | [Operator guide](docs/operation.md) |
+| View Live or Player from another device | [SSH tunnel](docs/operation.md#view-over-ssh) or [optional HTTPS gateway](docs/operation.md#share-over-https) |
 | Write a session file or choose a recording window | [Configuration reference](docs/configuration.md) |
 | Inspect a session, interpret timestamps or play a file | [Recording format and playback](docs/recordings.md) |
 | Build, test or understand the recorder | [Maintainer guide](docs/maintenance.md) |

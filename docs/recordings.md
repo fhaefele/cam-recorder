@@ -158,9 +158,18 @@ cam-recorder-viewer --directory session/ --watch
 
 Pass one or more files in the order you want them listed. Or scan a
 directory for `.h5` and `.hdf5` files. Add `--watch` to pick up new files
-and `--recursive` to include subdirectories. For a [remote browser](operation.md#view-over-ssh),
-add `--no-browser` and forward the printed port. Press **Ctrl+C** in the
+and `--recursive` to include subdirectories. Press **Ctrl+C** in the
 viewer terminal to stop the server.
+
+For another device, add `--no-browser` and use the printed port with an
+[SSH tunnel](operation.md#view-over-ssh) or the
+[optional HTTPS gateway](operation.md#share-over-https). The gateway opens
+the standalone Player directly after sign-in. When sharing a recorder,
+choose **Player** in Live if available. Both HTTPS roles choose recordings
+in their own tabs without changing the local selection. After an interrupted
+read, check the displayed position and select the desired position again.
+If Player cannot open the recording, choose **Try again**. After a server
+restart, reload and confirm the recording.
 
 Choose a recording in the bottom bar. With focus away from the controls,
 press **Space** to play or pause. **Left** and **Right** pause and step one
