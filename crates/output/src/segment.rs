@@ -46,7 +46,7 @@ impl SegmentNames {
             return Err(ReserveError::Unusable(stem.to_owned()));
         }
         let existing: HashSet<String> = directory
-            .names()
+            .reservation_names()
             .map_err(|source| ReserveError::Read {
                 directory: directory.current_path(),
                 source,
