@@ -86,7 +86,7 @@ const connection = new Connection({
       ...(!$('adjustments').hidden && stage.selected && {histogram: stage.selected}),
     };
   },
-  changed(newState) {
+  changed(newState, made) {
     if (state?.generation !== newState.generation) {
       endComparison();
       const selected = stage.selected;
@@ -96,6 +96,10 @@ const connection = new Connection({
       queueMicrotask(updateSettings);
     }
     state = newState;
+    for (const card of stage.cards) {
+      const camera = state.cameras.find(camera => camera.name === card.camera.name);
+      card.measurement(state.frame_rate_hz, camera?.timing, made);
+    }
     updatePresentation();
     focus.update(state);
     applyEncoding(state);

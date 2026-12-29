@@ -1,12 +1,14 @@
 //! What the recorder tells about itself.
 
-use cam_recorder_events::{Capacity, RecordingSummary};
+use crate::Generation;
+use cam_recorder_events::{CameraTiming, Capacity, RecordingSummary};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::time::Instant;
 
 /// A page has room for a few warnings. The session log has all of them.
 const MAX_WARNINGS: usize = 16;
@@ -26,6 +28,8 @@ pub struct Status {
     pub capacity: Capacity,
     /// Why the last request was declined, until one is accepted.
     pub last_decline: Option<String>,
+    /// Latest camera timing event, with its acquisition and emission time.
+    pub timing: Option<(Generation, Instant, Arc<CameraTiming>)>,
     /// In the order of their occurrence.
     pub warnings: Vec<Warning>,
     pub omitted_warnings: usize,
@@ -61,6 +65,32 @@ pub enum Ending {
 }
 
 impl Status {
+    /// Only send evidence for the cameras in this view. The event is keyed by
+    /// hardware identity, which can sort differently from the camera slots.
+    pub(crate) fn add_timing(&self, generation: Generation, cameras: &mut [Value]) {
+        let Some((source, at, event)) = &self.timing else {
+            return;
+        };
+        let age_ms = at.elapsed().as_secs_f64() * 1000.0;
+        if *source != generation || age_ms > 2000.0 {
+            return;
+        }
+        for camera in cameras {
+            let Some(id) = camera["hardware_id"].as_str() else {
+                continue;
+            };
+            if let Some(reading) = event.cameras.get(id) {
+                camera["timing"] = json!({
+                    "age_ms": age_ms,
+                    "observed_rate_hz": reading.observed_rate_hz,
+                    "receive_rate_hz": reading.receive_rate_hz,
+                    "clock_source": reading.clock_source,
+                    "interval_stddev_ns": reading.observed_rate_hz.and(reading.interval_stddev_ns),
+                });
+            }
+        }
+    }
+
     /// Keep a bounded history even during a long session. The page uses
     /// consecutive identifiers to keep the surviving rows in place.
     pub fn warn(&mut self, message: &str, context: &str) {
@@ -258,6 +288,7 @@ pub(crate) mod tests {
                 outstanding_segments: 0,
             },
             last_decline: None,
+            timing: None,
             warnings: Vec::new(),
             omitted_warnings: 0,
         }
