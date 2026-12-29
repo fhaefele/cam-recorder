@@ -598,6 +598,37 @@ fn a_single_image_is_not_played() {
     status(&mut browser, "Paused · position 1 · trigger-relative 0");
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_timeline_accepts_clicks_and_drags_on_the_trigger_mark() {
+    // The trigger is in the middle, exactly where click() presses the range.
+    let camera = Camera::new(1, 0..5);
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera.clone()])]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.resize(1280, 720);
+    let track = browser.run(
+        "(() => {
+           const mark = document.querySelector('#trigger');
+           const box = mark.getBoundingClientRect();
+           const x = box.x + box.width / 2, y = box.y + box.height / 2;
+           const range = document.querySelector('#timeline').getBoundingClientRect();
+           return [x, y, range.width, document.elementFromPoint(x, y).id, mark.ariaLabel];
+         })()",
+    );
+    let x = track[0].as_f64().unwrap();
+    let y = track[1].as_f64().unwrap();
+    let width = track[2].as_f64().unwrap();
+    assert_eq!(track[3], "timeline");
+    assert_eq!(track[4], "Trigger frame: position 3");
+    assert!(width >= 640.0, "{width}");
+    browser.click("#timeline");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    assert_eq!(browser.run(SHOWN), json!([image(&camera, 0, 2)]));
+    browser.drag([x, y], [x + width / 2.0 - 4.0, y]);
+    status(&mut browser, "Paused · position 5 · trigger-relative 2");
+    assert_eq!(browser.run(SHOWN), json!([image(&camera, 0, 4)]));
+}
+
 /// Only the newest of many wishes has to be fulfilled, and the last one is.
 #[test]
 #[ignore = "needs a Chromium"]
@@ -1283,6 +1314,179 @@ fn a_restored_tab_keeps_its_recording() {
     status(&mut browser, "Paused · position 1 · trigger-relative -2");
     let selections = "window.asked.filter(url => url.startsWith('/api/selection')).length";
     assert_eq!(browser.run(selections), 0);
+}
+
+// Keep one decoded bitmap alive across cancellation.
+const HOLD_DECODE: &str = "(() => {
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = async (...args) => {
+        window.createImageBitmap = decode;
+        const bitmap = await decode(...args);
+        window.held = bitmap;
+        return new Promise(done => { window.finishDecode = () => done(bitmap); });
+    };
+})()";
+
+fn return_from_history(browser: &mut Chromium) {
+    browser.run(
+        "dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+         dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))",
+    );
+}
+
+fn finish_after_return(browser: &mut Chromium) {
+    browser.wait_for("!!window.finishDecode");
+    return_from_history(browser);
+    browser.run("window.finishDecode()");
+    browser.wait_for("window.held.width === 0");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_keeps_the_last_displayed_position_paused() {
+    let recording = Recording::simple(0);
+    let (_directory, mut browser) = open(std::slice::from_ref(&recording));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    seek(&mut browser, &[2]);
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    let before = browser.run(SHOWN);
+    browser.run(HOLD_DECODE);
+    browser.click("#play");
+    status(&mut browser, "Playing · position 3 · trigger-relative 0");
+    finish_after_return(&mut browser);
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    assert_eq!(browser.run(SHOWN), before);
+    browser.click("[data-step='1']");
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    let expected = recording.cameras.iter().map(|camera| image(camera, 0, 3));
+    assert_eq!(browser.run(SHOWN), Value::Array(expected.collect()));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_cancels_a_paused_seek() {
+    let (_directory, mut browser) = open(&[Recording::simple(0)]);
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let before = browser.run(SHOWN);
+    browser.run(HOLD_DECODE);
+    seek(&mut browser, &[5]);
+    finish_after_return(&mut browser);
+    assert_eq!(text(&mut browser, "status"), paused);
+    assert_eq!(browser.run(SHOWN), before);
+    assert_eq!(
+        browser.run("document.querySelector('#timeline').value"),
+        "0"
+    );
+    browser.click("[data-step='1']");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_cancels_alignment_but_keeps_new_adjustments() {
+    let (_directory, mut browser) = open(&[Recording::simple(5)]);
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let plain = browser.run(SHOWN);
+    browser.run(HOLD_DECODE);
+    browser.run(
+        "document.querySelector('#align').click();
+         document.querySelector('#hdr').click()",
+    );
+    status(&mut browser, "Changing playback alignment…");
+    finish_after_return(&mut browser);
+    status(&mut browser, paused);
+    assert_ne!(browser.run(SHOWN), plain);
+    assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
+    assert_eq!(
+        browser.run(
+            "['#align', '#play', '#timeline'].every(id => !document.querySelector(id).disabled)
+             && document.querySelector('#align').checked && document.querySelector('#hdr').checked"
+        ),
+        true
+    );
+    browser.run("document.querySelector('#align').click()");
+    browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_cancels_an_alignment_retry_before_it_gets_the_log() {
+    let recording = Recording::new(vec![Camera::new(1, 0..10), Camera::new(2, 1..11)]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let mut browser = Chromium::start();
+    with_answers(
+        &mut browser,
+        "async (url, load) => {
+            const answer = await load();
+            if (url.startsWith('/api/recording?') && url.includes('recording_id') && !window.resumeRetry) {
+                const value = await answer.json();
+                answer.json = async () => {
+                    await new Promise(done => { window.resumeRetry = done; });
+                    return value;
+                };
+            }
+            return answer;
+        }",
+    );
+    browser.open(&serve(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    }));
+    browser.click("#show-recorded");
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let before = browser.run(SHOWN);
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    browser.click("#about");
+    browser.click("#align-again");
+    browser.wait_for("!!window.resumeRetry");
+    return_from_history(&mut browser);
+    assert_eq!(
+        browser.run("document.querySelector('#align-again').disabled"),
+        false
+    );
+    browser.run("window.resumeRetry(); new Promise(requestAnimationFrame)");
+    assert_eq!(text(&mut browser, "status"), paused);
+    assert_eq!(
+        text(&mut browser, "alignment"),
+        "Recorded positions · diagnostic"
+    );
+    assert_eq!(browser.run(SHOWN), before);
+
+    browser.click("#align-again");
+    browser.wait_for("document.querySelector('#alignment').textContent === 'Timestamp estimate'");
+    status(&mut browser, paused);
+    assert_ne!(browser.run(SHOWN), before);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_reloads_an_unfinished_first_frame_and_keeps_errors() {
+    let change = "(url, load) => url.includes('position=1&') ? failure('not now') : load()";
+    let (_directory, mut browser) = start(
+        |browser| {
+            with_answers(browser, change);
+            browser.prepare(HOLD_DECODE);
+        },
+        &[Recording::simple(0)],
+    );
+    finish_after_return(&mut browser);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let frames = "window.asked.filter(url => url.startsWith('/api/frame')).length";
+    assert_eq!(browser.run(frames), 2);
+
+    seek(&mut browser, &[1]);
+    let failed = "Cannot display position 2: not now";
+    status(&mut browser, failed);
+    return_from_history(&mut browser);
+    assert_eq!(text(&mut browser, "status"), failed);
+    assert_eq!(browser.run(frames), 3);
+    browser.click("[data-step='1']");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
 }
 
 /// Changes what the page gets. `change(url, load)` returns the answer.
