@@ -347,6 +347,7 @@ fn inventory() -> Inventory {
         })
     };
     let state = CameraState {
+        transfer_clock_hz: Ok(218),
         settings: CurrentSettings {
             offset_x: Ok(211),
             offset_y: Ok(212),
@@ -401,6 +402,7 @@ fn inventory() -> Inventory {
     };
     Inventory {
         board: board(),
+        front_reference_high: Ok(false),
         connection: Some(BoardConnection {
             current: link(4),
             highest: Some(link(16)),

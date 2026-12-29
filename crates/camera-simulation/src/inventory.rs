@@ -1,6 +1,7 @@
 use cam_recorder_camera_protocol::{
     BOARD_MODELS, BoardConnection, BoardFacts, CAMERA_MODEL, CameraLimits, CameraState,
-    CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges, TriggerRouting,
+    CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges,
+    TRANSFER_CLOCK_HZ, TriggerRouting,
 };
 use cam_recorder_config::Hardware;
 use cam_recorder_model::PixelFormat;
@@ -24,6 +25,7 @@ pub fn inventory() -> Inventory {
             applet: Hardware::APPLET.to_owned(),
             sdk_version: "0.0".to_owned(),
         },
+        front_reference_high: Ok(true),
         connection: Some(BoardConnection {
             current: link,
             highest: Some(link),
@@ -51,6 +53,7 @@ fn camera(connector: u8) -> FoundCamera {
         channel: connector - 1,
         link: Ok("simulated".to_owned()),
         state: Ok(CameraState {
+            transfer_clock_hz: Ok(TRANSFER_CLOCK_HZ),
             settings: CurrentSettings {
                 offset_x: Ok(0),
                 offset_y: Ok(0),

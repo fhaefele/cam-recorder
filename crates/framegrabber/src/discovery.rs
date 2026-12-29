@@ -30,6 +30,7 @@ pub fn identities(grabber: &impl FrameGrabber, mut cameras: Vec<Camera>) -> Inve
     Inventory {
         board: grabber.board(),
         connection: None,
+        front_reference_high: Err(unread()),
         cameras: cameras
             .into_iter()
             .map(|camera| FoundCamera {
@@ -64,6 +65,7 @@ pub fn inventory_at(
     Inventory {
         board,
         connection,
+        front_reference_high: driver::front_reference_high(grabber, &error::Channels::default()),
         cameras,
     }
 }
@@ -98,6 +100,11 @@ struct Reader<'a, G> {
 
 impl<G: FrameGrabber> Reader<'_, G> {
     fn state(mut self) -> CameraState {
+        let transfer_clock_hz = self.before_read().and_then(|()| {
+            self.grabber
+                .clock_hz(self.camera.dma)
+                .map_err(|error| self.error(error))
+        });
         let offset_x = self.pixels(p::OFFSET_X);
         let offset_y = self.pixels(p::OFFSET_Y);
         let width = self.pixels(p::WIDTH);
@@ -120,6 +127,7 @@ impl<G: FrameGrabber> Reader<'_, G> {
             (p::HEIGHT, &height),
         );
         CameraState {
+            transfer_clock_hz,
             pixel_formats,
             limits,
             ranges: SettingRanges {

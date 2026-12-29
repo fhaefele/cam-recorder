@@ -855,6 +855,7 @@ mod tests {
                 sdk_version: "test".into(),
             },
             connection: None,
+            front_reference_high: Ok(true),
             cameras: Vec::new(),
         };
         let crash = Exit::Signal(libc::SIGSEGV);

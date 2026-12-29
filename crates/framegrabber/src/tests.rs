@@ -710,6 +710,7 @@ fn identity_scan_skips_settings_but_grounds_and_checks_both_outputs() {
         ]
     );
     let inventory = discovery.found.unwrap();
+    assert!(inventory.front_reference_high.is_err());
     let cameras = inventory.cameras.iter().map(|camera| {
         assert!(camera.link.is_err() && camera.state.is_err());
         (camera.serial.as_str(), camera.connector, camera.channel)
@@ -925,6 +926,37 @@ fn a_search_shows_what_it_can() {
     fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
     let discovery = Driver::new(fake).discover();
     assert!(discovery.found.is_err() && discovery.released.is_none());
+}
+
+#[test]
+fn a_search_reports_the_reference_and_clock_independently_of_safe_release() {
+    for unreadable in [false, true] {
+        let fake = installed();
+        // Only the reference input is low.
+        fake.put(0, p::FRONT_INPUTS, 0b1101);
+        if unreadable {
+            fake.state().unreadable = vec![(0, p::FRONT_INPUTS.name())];
+        }
+        fake.state().clock_hz = 125_000_000;
+        let discovery = Driver::new(fake.clone()).discover();
+        let report = discovery.released.unwrap();
+        assert!(report.outputs_are_safe() && report.released.is_ok());
+        assert!(fake.is_given_back());
+
+        let found = discovery.found.unwrap();
+        if unreadable {
+            let error = found.front_reference_high.unwrap_err().to_string();
+            assert!(error.contains(p::FRONT_INPUTS.name()), "{error}");
+        } else {
+            assert_eq!(found.front_reference_high, Ok(false));
+        }
+        assert_eq!(found.cameras.len(), 2);
+        let calls = &fake.state().calls;
+        for camera in found.cameras {
+            assert!(calls.contains(&format!("clock {}", camera.channel)));
+            assert_eq!(camera.state.unwrap().transfer_clock_hz, Ok(125_000_000));
+        }
+    }
 }
 
 #[test]

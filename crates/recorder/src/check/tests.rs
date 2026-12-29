@@ -4,7 +4,7 @@ use super::{Comparison, compare};
 use cam_recorder_camera_protocol::{
     BOARD_MODELS, BoardConnection, BoardFacts, CAMERA_MODEL, CameraError, CameraLimits,
     CameraState, CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges,
-    TriggerRouting,
+    TRANSFER_CLOCK_HZ, TriggerRouting,
 };
 use cam_recorder_config::{DeclaredSession, Hardware, Settings};
 use cam_recorder_model::PixelFormat;
@@ -38,6 +38,7 @@ fn inventory() -> Inventory {
         channel,
         link: Ok("CXP12_X1".into()),
         state: Ok(CameraState {
+            transfer_clock_hz: Ok(TRANSFER_CLOCK_HZ),
             settings: CurrentSettings {
                 offset_x: Ok(0),
                 offset_y: Ok(0),
@@ -86,6 +87,7 @@ fn inventory() -> Inventory {
             applet: Hardware::APPLET.into(),
             sdk_version: "0".into(),
         },
+        front_reference_high: Ok(true),
         connection: Some(BoardConnection {
             current: link,
             highest: Some(link),

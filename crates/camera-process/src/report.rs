@@ -79,6 +79,7 @@ fn errors(discovery: &mut Discovery) -> Vec<&mut CameraError> {
             return errors;
         }
     };
+    errors.extend(inventory.front_reference_high.as_mut().err());
     for camera in &mut inventory.cameras {
         errors.extend(camera.link.as_mut().err());
         let state = match &mut camera.state {
@@ -93,7 +94,7 @@ fn errors(discovery: &mut Discovery) -> Vec<&mut CameraError> {
                 $(errors.extend($source.$field.as_mut().err());)+
             };
         }
-        collect!(state, pixel_formats, limits);
+        collect!(state, transfer_clock_hz, pixel_formats, limits);
         collect!(
             state.settings,
             offset_x,
@@ -159,6 +160,7 @@ mod tests {
                 sdk_version: "test".into(),
             },
             connection: None,
+            front_reference_high: Err(long.clone()),
             cameras: vec![camera; 4],
         });
         let released = Some(ReleaseReport {
@@ -195,7 +197,15 @@ mod tests {
     #[test]
     fn search_errors_fit_together_without_losing_the_other_answers() {
         let answer = received(search("link".into()));
-        let cameras = answer.found.unwrap().cameras;
+        let inventory = answer.found.unwrap();
+        assert!(
+            inventory
+                .front_reference_high
+                .unwrap_err()
+                .to_string()
+                .starts_with("bad cable")
+        );
+        let cameras = inventory.cameras;
         assert_eq!(cameras.len(), 4);
         for camera in cameras {
             assert_eq!(camera.link.unwrap(), "link");

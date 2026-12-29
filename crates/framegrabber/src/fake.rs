@@ -14,7 +14,9 @@ use basler_framegrabber::{
     OutputState, Parameter, Result, Value,
     parameter::{self as p, FrontOutput, Limits, Number, Reading, TriggerState},
 };
-use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError, PciLink};
+use cam_recorder_camera_protocol::{
+    BoardConnection, BoardFacts, CameraError, PciLink, TRANSFER_CLOCK_HZ,
+};
 
 use crate::{
     gpio_bank::GpioBank,
@@ -174,7 +176,7 @@ impl Fake {
         });
         let fake = Self(Arc::new(Mutex::new(State {
             cameras: cameras.collect(),
-            clock_hz: 1_000_000_000,
+            clock_hz: TRANSFER_CLOCK_HZ,
             bank: GpioBank::REQUIRED,
             longest_bank_read: Duration::ZERO,
             opening_takes: Duration::ZERO,
