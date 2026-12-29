@@ -1057,6 +1057,16 @@ fn focus_box_tracks_stored_pixels_in_fit_and_native_views() {
          })()",
     );
     let [x, y, scale] = [0, 1, 2].map(|i: usize| center[i].as_f64().unwrap());
+    // A click outside the selection moves its centre to the target.
+    // Moving up on a clockwise view moves left on the sensor.
+    let above = [x, y - 40.0 * scale];
+    tab.drag(above, above);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":16,"y":24,"width":48,"height":48}));
+    tab.drag([x, y], [x, y]);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":56,"y":24,"width":48,"height":48}));
+
     tab.drag([x, y], [x + 9.0 * scale, y + 12.0 * scale]);
     tab.wait_for(ready);
     assert_eq!(region(), json!({"x":68,"y":15,"width":48,"height":48}));

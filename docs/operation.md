@@ -76,12 +76,14 @@ cannot establish that different cameras exposed at the same instant.
 
 ### Focus a lens in low light
 
-1. Select the camera, open **Focus** and enable **Measure**. Click a detail at
-   the subject distance. Drag the box to move it or a corner to resize it.
+1. Select the camera, open **Focus** and enable **Measure**. Choose a detail
+   at the subject distance. Click outside the box to centre it there, or
+   drag the box. Drag a corner to resize it.
    The arrow keys move the selected box. Hold Shift to resize instead.
 2. Keep the scene, exposure, gain and light steady. The meter uses the
    original sensor values in the centre of the selection, up to 512 × 512
-   pixels. The magnifier shows that same area at 1×, 2× or 4× even in Fit.
+   pixels. The magnifier shows the centre of that area at 1×, 2× or 4×,
+   even in Fit.
    A reduced preview can miss fine detail.
 3. Turn the lens slowly through the sharpest point and a little beyond.
    The graph shows ten seconds of readings. The dashed line marks the best
