@@ -445,3 +445,80 @@ fn fit_waits_for_a_whole_image_before_showing_the_region_editor() {
         "!padded() && !byId('region').hidden && byId('region').hasAttribute('data-editable')",
     );
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn readout_handles_and_keys_edit_only_the_local_turned_region() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    tab.run(
+        "window.roi = () => ['x','y','width','height'].map(k => Number(field('camera1.roi.' + k).value));
+         window.key = (key, shiftKey = false) => byId('region').dispatchEvent(
+             new KeyboardEvent('keydown', {key, shiftKey, bubbles: true, cancelable: true}));
+         pointer('pointerdown', .2, .2); pointer('pointerup', .7, .6)",
+    );
+    assert_eq!(tab.run("roi()"), json!([24, 24, 48, 40]));
+    // Right and down on screen mean up and right on the 90° sensor.
+    tab.run("pointer('pointerdown', .45, .4); pointer('pointerup', .55, .5)");
+    assert_eq!(tab.run("roi()"), json!([36, 16, 48, 40]));
+    // The top left handle moves the left and bottom sensor edges.
+    tab.run("pointer('pointerdown', .3, .3); pointer('pointerup', .4, .4)");
+    assert_eq!(tab.run("roi()"), json!([48, 16, 36, 32]));
+    tab.run("key('ArrowRight'); key('ArrowDown', true)");
+    assert_eq!(tab.run("roi()"), json!([48, 12, 40, 32]));
+    click(&mut tab, "cancel-region");
+    assert_eq!(tab.run("roi()"), json!([0, 0, 120, 80]));
+    assert_eq!(tab.run("byId('stage-edits').disabled"), true);
+    tab.run("key('ArrowUp', true)");
+    click(&mut tab, "stage-edits");
+    tab.wait_for("!byId('apply').disabled");
+    tab.run("edit('camera2.gain_db', '2')");
+    click(&mut tab, "applied-region");
+    assert_eq!(tab.run("roi()"), json!([0, 0, 120, 80]));
+    assert_eq!(
+        tab.run("fixture.draft.cameras.camera1.roi"),
+        json!([0, 0, 116, 80])
+    );
+    click(&mut tab, "cancel-region");
+    assert_eq!(tab.run("roi()"), json!([0, 0, 116, 80]));
+    assert_eq!(tab.run("field('camera2.gain_db').value"), "2");
+    assert_eq!(tab.run("byId('stage-edits').disabled"), false);
+    assert_eq!(tab.run("sent.length"), 3);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn expanded_readout_zoom_and_pan_do_not_change_live_or_bypass_control() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    click(&mut tab, "expand-region");
+    tab.wait_for("byId('region-dialog').open");
+    click(&mut tab, "region-in");
+    tab.run(
+        "window.pan = (kind, x) => {
+            const c = byId('region'), r = c.getBoundingClientRect();
+            c.setPointerCapture = () => {};
+            c.dispatchEvent(new PointerEvent(kind, {isPrimary:true, pointerId:7, button:1,
+                clientX:r.x + r.width * x, clientY:r.y + r.height / 2}));
+         };
+         pan('pointerdown', .7); pan('pointermove', .1); pan('pointerup', .1);
+         pointer('pointerdown', .25, .25); pointer('pointerup', .75, .75)",
+    );
+    // The right edge of the zoomed view is at the top of the sensor.
+    assert_eq!(tab.run("field('camera1.roi.y').value"), "12");
+    click(&mut tab, "cancel-region");
+    click(&mut tab, "region-fit");
+    tab.press("Escape");
+    assert_eq!(
+        tab.run("byId('region-dialog').open || byId('settings').hidden"),
+        false
+    );
+    tab.run("pointer('pointerdown', .25, .25); fixture.controller = 'other'; advance(); 0");
+    tab.wait_for("!byId('take-over').hidden");
+    tab.run(
+        "pointer('pointerup', .75, .75);
+         byId('region').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowUp', shiftKey:true}))",
+    );
+    assert_eq!(tab.run("field('camera1.roi.width').value"), "120");
+    assert_eq!(tab.run("sent.length"), 2);
+}
