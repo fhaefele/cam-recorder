@@ -100,23 +100,30 @@ build and label each build's first measured launch separately.
    the default overview limits of 640 × 480 pixels and 30 Hz.
 2. Use an external monotonic clock. Time `list --json` from launch to exit.
    Time `record --json --config session.toml` from launch to the first
-   observed `armed` state. Read the stream continuously. Use one local
-   Live client that requests the next PNG pair 40 ms after each pair arrives.
-3. From that first Armed state, send **Ctrl+R** at 5.00 and 9.25 seconds.
-   At 20 seconds send **Ctrl+C** once and time it through process exit.
-   In `runtime.jsonl`, verify the first request was accepted. For idle
-   shutdown, every accepted request must have a `capacity-released` event
-   before `shutdown-requested`. Report stops during capture or saving
-   separately.
-4. Check exit status, [recordings and counters](recordings.md), stopped
+   observed `armed` state. Read the stream continuously. At `preview-ready`,
+   connect one local Live client in **Fit** mode. Log receipt times for
+   complete PNG pairs and request the next pair 40 ms after each arrival.
+3. From first Armed, send **Ctrl+R** at 5.00 and 9.25 seconds. At 20 seconds
+   send **Ctrl+C** once and time it through process exit. For idle shutdown,
+   match each accepted request by `event_id` to a `capacity-released` event
+   before `shutdown-requested` in `runtime.jsonl`. Verify PNG pairs arrived
+   before the first keypress and continued through the last save.
+4. In that log, require exactly two keyboard `request` events with
+   `detected_ns` values 4.25 s apart (±55 ms). The first decision must be
+   `accepted`, the second `accepted` or `writer_busy`. Compare only runs
+   with matching decisions. Report refusals, link warnings, failures and
+   reasons for exclusions.
+5. Check exit status, [recordings and counters](recordings.md), stopped
    Frame Triggers and low acknowledgement. Stop trials if outputs are
-   uncertain. Report refusals, link warnings, failures and reasons for
-   exclusions. Compare runs with the same number of accepted requests.
+   uncertain.
 
-For a separate stop during saving, replace the 20-second stop with one
-**Ctrl+C** about 150 ms after the second save starts. Wait for exit.
-Count this trial only if `runtime.jsonl` places `shutdown-requested`
-between `writer-start` and `writer-complete` for the second request.
+For a separate stop during saving, monitor `runtime.jsonl` for `writer-start`
+with the second request's `event_id`. The JSON status stream omits this event.
+Move the single **Ctrl+C** to about 150 ms after that start. If the event
+doesn't arrive in time, keep the 20-second stop and exclude the trial from
+this comparison. Wait for exit. Require PNG pairs only through the stop.
+Verify `shutdown-requested` falls between the second recording's
+`writer-start` and `writer-complete` in the log.
 
 Report the count, minimum, median and maximum per build. Compare with
 the reference times of **2.30 s** for listing,
