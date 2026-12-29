@@ -612,6 +612,15 @@ mod tests {
         ] {
             assert_eq!(ready(state, Some(&event)), Ready::Close);
         }
+        // A foreground key still counts, but a background key belongs to the shell.
+        assert_eq!(rustix::io::write(&writer, b"r").unwrap(), 1);
+        assert_eq!(ready(State::Reading, Some(&event)), Ready::Terminal);
+        assert_eq!(ready(State::Changing, Some(&event)), Ready::Terminal);
+        assert_eq!(ready(State::Background, Some(&event)), Ready::Close);
+        // Leave only the hangup alongside the close request.
+        let mut key = [0];
+        assert_eq!(rustix::io::read(&input, &mut key).unwrap(), 1);
+        assert_eq!(key, *b"r");
         drop(writer);
         assert_eq!(ready(State::Reading, Some(&event)), Ready::Terminal);
         assert_eq!(ready(State::Background, Some(&event)), Ready::Terminal);
