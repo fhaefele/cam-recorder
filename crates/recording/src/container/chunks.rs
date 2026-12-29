@@ -47,6 +47,12 @@ impl Chunk {
         Ok(Some(Self { address, bytes }))
     }
 
+    fn from_leaf(file: &Allocated, node: &TreeNode, index: usize) -> Result<Option<Self>> {
+        let key = node.key(index).ok_or(DAMAGED)?;
+        let (bytes, skipped) = (u32_at(key, 0)?, u32_at(key, 4)?);
+        Self::locate(file, node.child(index)?, bytes.into(), skipped)
+    }
+
     pub(crate) fn range(self) -> Range<u64> {
         self.address..self.address + u64::from(self.bytes.get())
     }
@@ -60,6 +66,9 @@ pub(crate) struct Listed {
     /// Where the blocks of the index are.
     pub(crate) index: Vec<Range<u64>>,
     pub(crate) damaged: bool,
+    /// Addresses still claimed by rejected entries, including those
+    /// whose size did not survive. At most one per place in this grid.
+    pub(crate) discarded: Vec<u64>,
 }
 
 /// How a file remembers its chunks.
@@ -205,9 +214,6 @@ fn walk_tree(
         nodes_left: 2 * total,
         entries_left: 3 * total,
     };
-    // A missing size can leave a claim on an address. Check it against
-    // both earlier and later chunks, including those in another leaf.
-    let mut discarded = Vec::new();
     let everything = Vec::new()..vec![u64::MAX];
     let mut pending = vec![(root, None, everything)];
     while let Some((address, level, within)) = pending.pop() {
@@ -215,7 +221,7 @@ fn walk_tree(
         let Some(node) = listed.accept(node, recover)? else {
             continue;
         };
-        let keys = listed.keys(&node, address, grid.chunk, recover)?;
+        let mut keys = listed.keys(&node, address, grid.chunk, recover)?;
         let children = node.children;
         if let Some(below) = node.level.checked_sub(1) {
             // Bound the stack even for a deep tree of very wide nodes.
@@ -244,49 +250,33 @@ fn walk_tree(
             }
             continue;
         }
-        let first = grid.place(within.start.iter().copied()).unwrap_or(0);
-        let end = grid.place(within.end.iter().copied()).unwrap_or(total);
-        for (index, key) in keys[..children].iter().enumerate() {
-            if !key.usable {
-                if let Ok(at) = node.child(index)
-                    && at != 0
-                {
-                    if discarded.len() as u64 >= total {
-                        return Err(DAMAGED.into());
-                    }
-                    discarded.push(at);
-                }
-                continue;
-            }
+        let entries = &mut keys[..children];
+        if recover {
+            exclude_crowded(entries, grid, &within, total);
+        }
+        for (index, key) in entries.iter().enumerate() {
             let offsets = &key.position;
             let place = grid.place(offsets.iter().copied()).filter(|&place| {
-                // Even a blank slot occupied a distinct position. Reject
-                // impossible positions without assigning one to the gap.
-                within.contains(offsets)
-                    && place >= listed.chunks.len() as u64
-                    && (!recover
-                        || (place >= first + index as u64
-                            && place + (children - index) as u64 <= end))
+                key.usable && within.contains(offsets) && place >= listed.chunks.len() as u64
             });
-            let Some(place) = listed.accept(place.ok_or_else(|| DAMAGED.into()), recover)? else {
-                continue;
-            };
-            let key = node.key(index).ok_or(DAMAGED)?;
-            let (bytes, skipped) = (u32_at(key, 0)?, u32_at(key, 4)?);
-            let chunk = node
-                .child(index)
-                .and_then(|at| Chunk::locate(file, at, bytes.into(), skipped));
-            if let Some(chunk) = listed.accept(chunk, recover)? {
+            if let Some(place) = listed.accept(place.ok_or_else(|| DAMAGED.into()), recover)?
+                && let Some(chunk) = listed.accept(Chunk::from_leaf(file, &node, index), recover)?
+            {
                 listed.chunks.resize(place as usize, None);
                 listed.chunks.push(chunk);
+                if chunk.is_some() {
+                    continue;
+                }
             }
-        }
-    }
-    if !discarded.is_empty() {
-        discarded.sort_unstable();
-        for entry in &mut listed.chunks {
-            if entry.is_some_and(|chunk| discarded.binary_search(&chunk.address).is_ok()) {
-                *entry = None;
+            // Every rejected entry can still dispute another image's
+            // address, regardless of which validation failed.
+            if let Ok(at) = node.child(index)
+                && at != 0
+            {
+                if listed.discarded.len() as u64 >= total {
+                    return Err(DAMAGED.into());
+                }
+                listed.discarded.push(at);
             }
         }
     }
@@ -393,6 +383,32 @@ fn exclude_conflicts(keys: &mut [Key]) {
     }
 }
 
+/// A gap needs at least one distinct place for each missing slot. For
+/// positions p and q in slots i and j, q - p must be at least j - i.
+/// Thus place minus slot cannot decrease, even in a sparse leaf.
+fn exclude_crowded(keys: &mut [Key], grid: &Grid, within: &Range<Vec<u64>>, total: u64) {
+    let first = grid.place(within.start.iter().copied()).unwrap_or(0);
+    let end = grid.place(within.end.iter().copied()).unwrap_or(total);
+    let margin = |index: usize, key: &Key| {
+        let place = grid.place(key.position.iter().copied())?;
+        Some(i128::from(place) - index as i128)
+    };
+    let mut lower = i128::from(first);
+    for (index, key) in keys.iter_mut().enumerate() {
+        if let Some(value) = margin(index, key) {
+            key.usable &= value >= lower;
+            lower = lower.max(value);
+        }
+    }
+    let mut upper = i128::from(end) - keys.len() as i128;
+    for (index, key) in keys.iter_mut().enumerate().rev() {
+        if let Some(value) = margin(index, key) {
+            key.usable &= value <= upper;
+            upper = upper.min(value);
+        }
+    }
+}
+
 struct Tree<'a> {
     file: &'a Allocated,
     key_bytes: u64,
@@ -467,7 +483,7 @@ fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Listed> {
         return Ok(Listed {
             chunks,
             index,
-            damaged: false,
+            ..Listed::default()
         });
     }
     let element_bytes = u64::from(header.element_size);
@@ -482,7 +498,7 @@ fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Listed> {
         return Ok(Listed {
             chunks,
             index,
-            damaged: false,
+            ..Listed::default()
         });
     }
     let pages = header.npages();
@@ -508,7 +524,7 @@ fn read_array(file: &Allocated, address: u64, total: u64) -> Result<Listed> {
     Ok(Listed {
         chunks,
         index,
-        damaged: false,
+        ..Listed::default()
     })
 }
 

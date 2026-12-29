@@ -5,7 +5,7 @@
 
 use crate::{
     container::{Chunk, Container, Dataset, Element, Filter, Storage, Unreadable, product},
-    layout::MAX_IMAGE_BYTES,
+    layout::{MAX_CHUNKS, MAX_IMAGE_BYTES},
 };
 use cam_recorder_model::PixelFormat;
 use flate2::{Decompress, FlushDecompress, Status};
@@ -127,15 +127,58 @@ pub(crate) struct Images {
     index: Arc<Vec<Range<u64>>>,
 }
 
+/// The limit and the address claims cover all cameras in one file.
+pub(crate) struct ChunkScan {
+    left: u64,
+    discarded: Vec<u64>,
+}
+
+impl ChunkScan {
+    pub(crate) fn new() -> Self {
+        Self {
+            left: MAX_CHUNKS,
+            discarded: Vec::new(),
+        }
+    }
+
+    /// The ordinary overlap check covers every pair of listed chunks.
+    /// A rejected entry can lack a size, so check even its starting byte
+    /// against those chunks before allowing any camera to show them.
+    pub(crate) fn exclude_disputed<'a>(mut self, images: impl Iterator<Item = &'a mut Images>) {
+        if self.discarded.is_empty() {
+            return;
+        }
+        self.discarded.sort_unstable();
+        for camera in images {
+            for entry in Arc::make_mut(&mut camera.chunks) {
+                let Some(chunk) = entry else { continue };
+                let bytes = chunk.range();
+                let next = self
+                    .discarded
+                    .partition_point(|&address| address < bytes.start);
+                if self
+                    .discarded
+                    .get(next)
+                    .is_some_and(|&address| address < bytes.end)
+                {
+                    *entry = None;
+                    camera.damaged_index = true;
+                }
+            }
+        }
+    }
+}
+
 impl Images {
-    /// `chunks_left` is the number of chunks that may still be listed.
     pub(crate) fn find(
         container: &Container,
         dataset: &Dataset,
-        chunks_left: &mut u64,
+        scan: &mut ChunkScan,
     ) -> Result<Self, Unreadable> {
         let mut images = Self::describe(dataset).map_err(Unreadable)?;
-        let listed = container.chunks(dataset, chunks_left)?;
+        let listed = container.chunks(dataset, &mut scan.left)?;
+        // Each list contributes at most the number of places charged to it.
+        scan.discarded.extend(listed.discarded);
         images.damaged_index = listed.damaged;
         images.chunks = Arc::new(listed.chunks);
         images.index = Arc::new(listed.index);
