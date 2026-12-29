@@ -467,6 +467,66 @@ fn a_connection_that_is_a_little_slower_than_the_exposure_is_the_reason() {
     assert_eq!(kinds(3364.0), [rate]);
 }
 
+#[test]
+fn a_shorter_exposure_can_reveal_a_limit_hidden_in_both_rates() {
+    // At 300 Hz there are 3316.7 us available. The exposure needs 3363 us.
+    let mut values = changed(|values| {
+        values.frame_rate_hz = 300.0;
+        camera(values, Camera1).exposure_time_us = 3100.0;
+    });
+    let requested = session().with_tuned_values(&values).unwrap();
+    let mut first = trial(&requested);
+    let initial = report(&mut first, Camera1).speed;
+    slow_down(&mut first, Camera1, 3330.0);
+    assert_eq!(report(&mut first, Camera1).speed, initial);
+    let conflict = conflict_after(&requested, &first).unwrap();
+    let Suggestion::ShorterExposure(shorter) = &conflict.suggestions[1] else {
+        panic!("{conflict:?}");
+    };
+    camera(&mut values, Camera1).exposure_time_us = shorter[&Camera1];
+    let revised = session().with_tuned_values(&values).unwrap();
+    let mut second = trial(&revised);
+    assert_eq!(conflict_after(&revised, &second), None);
+    // Only the second Apply can see the connection costs 3330 us.
+    slow_down(&mut second, Camera1, 3330.0);
+    let conflict = conflict_after(&revised, &second).unwrap();
+    assert_eq!(conflict.errors.len(), 1);
+    assert!(matches!(
+        conflict.errors[0].problem,
+        Problem::CameraTooSlow {
+            camera: Camera1,
+            ..
+        }
+    ));
+    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+    assert_eq!(
+        kinds,
+        [SuggestionKind::LowerRate, SuggestionKind::SmallerRegion]
+    );
+}
+
+#[test]
+fn a_separate_transfer_limit_can_rule_out_a_shorter_exposure() {
+    let values = changed(|values| {
+        values.frame_rate_hz = 300.0;
+        camera(values, Camera1).exposure_time_us = 3100.0;
+    });
+    let requested = session().with_tuned_values(&values).unwrap();
+    let mut trial = trial(&requested);
+    // Both connections are faster than the 3363 us exposure cycle. Only
+    // the second fits the available 3316.7 us on its own.
+    for (link_us, helps) in [(3330.0, false), (3310.0, true)] {
+        report(&mut trial, Camera1).speed.link_hz = 1e6 / link_us;
+        let conflict = conflict_after(&requested, &trial).unwrap();
+        let mut expected = vec![SuggestionKind::LowerRate];
+        if helps {
+            expected.push(SuggestionKind::ShorterExposure);
+        }
+        let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
+        assert_eq!(kinds, expected, "{link_us} us");
+    }
+}
+
 proptest! {
     #[test]
     fn every_suggestion_is_enough(
