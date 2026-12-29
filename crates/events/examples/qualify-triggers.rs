@@ -218,6 +218,8 @@ impl Settings {
 
 #[derive(Default)]
 struct Acquisition {
+    board_model: Option<String>,
+    shutdown_requested: bool,
     gpio: Option<FrontGpio>,
     started: bool,
     route: Option<AcknowledgementRoute>,
@@ -230,6 +232,9 @@ impl Acquisition {
         request: &Request,
         low_since: Option<HostNanos>,
     ) -> Result<(), &'static str> {
+        if self.shutdown_requested {
+            return Err("accepted request after shutdown was requested");
+        }
         // Core::commit can already have announced capturing_post. Use the
         // first arming of this acquisition, not the last lifecycle state.
         if self.armed.is_none_or(|armed| request.detected_ns < armed) {
@@ -326,6 +331,8 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                     | EventBody::FrontGpioStartup(_)
                     | EventBody::Startup(_)
                     | EventBody::AcknowledgementStartup(_)
+                    | EventBody::HardwareConfiguration(_)
+                    | EventBody::TriggerEligibility(_)
                     | EventBody::Lifecycle(_)
                     | EventBody::ConfigurationApplied(_)
                     | EventBody::Request(_)
@@ -345,6 +352,11 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
         let revision = event.configuration_revision;
         match event.body {
             EventBody::SessionStart(_) => start = Some(now),
+            // Stop admitting new requests, but allow accepted work to drain.
+            EventBody::ShutdownRequested(_) => acquisition.shutdown_requested = true,
+            EventBody::PublicationMonitor(monitor) => {
+                outstanding(monitor.outstanding_segments, pending.len())?;
+            }
             EventBody::TuningRestarting(restart) => {
                 tuning_restart = Some(restart.next_acquisition_index);
             }
@@ -405,9 +417,18 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 occupancy(startup.capacity, settings.limit, pending.len())?;
                 revisions.insert(revision, settings);
             }
+            EventBody::HardwareConfiguration(configuration) => {
+                acquisition.board_model = configuration
+                    .board
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.trim().is_empty())
+                    .map(str::to_owned);
+            }
             EventBody::AcknowledgementStartup(route) => {
                 if !acquisition.started
                     || !route.validated
+                    || acquisition.board_model.as_ref() != Some(&route.details.adapter)
                     || acquisition.gpio.as_ref() != Some(&route.details.gpio)
                 {
                     return Err("unsound acknowledgement route");
@@ -812,7 +833,9 @@ mod tests {
         fails(&session);
 
         let mut session = trial_after_lock();
-        session.events.remove(session.place("hardware-configuration"));
+        session
+            .events
+            .remove(session.place("hardware-configuration"));
         fails(&session);
     }
 
