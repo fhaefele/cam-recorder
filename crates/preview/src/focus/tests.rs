@@ -92,7 +92,9 @@ fn a_flat_dark_clipped_or_noisy_patch_cannot_set_a_peak() {
                 Reading {
                     score: None,
                     peak: None,
-                    quality
+                    quality,
+                    sweep: Sweep::Seeking,
+                    relative_percent: None,
                 }
             );
         }
@@ -198,6 +200,7 @@ fn peaks_require_consecutive_evidence_and_resets_are_independent() {
     assert_eq!(meter.measure(Camera1, &sharp).peak, None);
     assert_eq!(meter.measure(Camera1, &flat).peak, None);
     assert_eq!(meter.measure(Camera1, &sharp).peak, None);
+    assert_eq!(meter.measure(Camera1, &blurred).peak, None);
     assert_eq!(meter.measure(Camera1, &blurred).peak, lower);
     assert_eq!(meter.measure(Camera1, &sharp).peak, lower);
     assert_eq!(meter.measure(Camera1, &sharp).peak, best);
@@ -282,4 +285,48 @@ fn clipped_black_noise_is_not_structure_and_a_dim_subject_can_fill_little_of_the
         });
         assert!(faint.score().is_ok());
     }
+}
+
+#[test]
+fn feedback_requires_a_sustained_rise_and_two_readings_past_the_peak() {
+    let source = bands(PixelFormat::Mono8, 1);
+    let mut meter = Meter::default();
+    let mut observe = |score| meter.record(Camera1, source.area, source.shape, score);
+    for value in [
+        100., 100., 98., 101., 105., 101., 103., 102., 400., 100., 100.,
+    ] {
+        let reading = observe(Ok(value));
+        assert_eq!(reading.relative_percent, None);
+        assert!(reading.peak.is_none_or(|peak| peak <= 103.));
+    }
+    for value in [120., 150., 180., 200., 200., 180., 180., 110.] {
+        assert_eq!(observe(Ok(value)).relative_percent, None);
+    }
+    let passed = observe(Ok(110.));
+    assert_eq!(passed.sweep, Sweep::Confirmed);
+    assert_eq!(passed.peak, Some(200.));
+    assert!((passed.relative_percent.unwrap() - 55.).abs() < 1e-10);
+    assert_eq!(observe(Ok(200.)).relative_percent, None);
+    assert_eq!(observe(Ok(200.)).relative_percent, Some(100.));
+    let invalid = observe(Err(Quality::Clipped));
+    assert_eq!(invalid.peak, Some(200.));
+    assert_eq!(invalid.relative_percent, None);
+    for value in [100., 100., 100., 100.] {
+        let resumed = observe(Ok(value));
+        assert_eq!(resumed.sweep, Sweep::Seeking);
+        assert_eq!(resumed.relative_percent, None);
+    }
+}
+
+#[test]
+fn an_isolated_dip_or_alternating_scores_cannot_substitute_for_a_sweep() {
+    let mut pass = Pass::default();
+    let mut peak = None;
+    for score in [100., 100., 70., 100., 100., 80., 80.] {
+        assert_eq!(pass.observe(Some(score), &mut peak), Sweep::Seeking);
+    }
+    for score in [400., 80., 400., 80.] {
+        assert_eq!(pass.observe(Some(score), &mut peak), Sweep::Unstable);
+    }
+    assert_eq!(peak, Some(100.));
 }

@@ -6,7 +6,13 @@ use crate::configuration::Shown;
 use cam_recorder_images::{ImageLease, LeaseIdentity};
 use cam_recorder_model::CameraName;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+// Allow scheduling jitter at 1 Hz without pairing frames across a long pause.
+const MAX_GAP: Duration = Duration::from_millis(1250);
 
 pub(crate) const SCRATCH_BYTES: u64 = (MAX_SIDE * MAX_SIDE * 2 + MAX_ROW) as u64;
 
@@ -70,6 +76,7 @@ impl Sampler {
         self.last = Some((since, identity));
         Some(Pending {
             revision: choice.revision,
+            captured: since,
             frame,
         })
     }
@@ -77,6 +84,7 @@ impl Sampler {
 
 pub(crate) struct Pending<'a> {
     revision: u64,
+    captured: Instant,
     frame: &'a Frame,
 }
 
@@ -85,6 +93,7 @@ impl Pending<'_> {
     pub fn measure(self) -> Sample {
         Sample {
             revision: self.revision,
+            captured: self.captured,
             shape: self.frame.shape,
             result: self.frame.score(),
         }
@@ -93,6 +102,7 @@ impl Pending<'_> {
 
 pub(crate) struct Sample {
     revision: u64,
+    captured: Instant,
     shape: ImageShape,
     result: Result<f64, Quality>,
 }
@@ -102,6 +112,7 @@ pub(crate) struct Report {
     pub camera: CameraName,
     revision: u64,
     reading: Reading,
+    time_ms: u64,
 }
 
 impl Report {
@@ -111,6 +122,9 @@ impl Report {
             "score": self.reading.score,
             "peak": self.reading.peak,
             "quality": self.reading.quality,
+            "sweep": self.reading.sweep,
+            "relative_percent": self.reading.relative_percent,
+            "time_ms": self.time_ms,
         })
     }
 }
@@ -119,6 +133,8 @@ impl Report {
 pub(crate) struct Comparisons {
     regions: BTreeMap<CameraName, Region>,
     meter: Meter,
+    started: Option<Instant>,
+    previous: Option<Instant>,
     pub latest: Option<Report>,
 }
 
@@ -179,7 +195,7 @@ impl Comparisons {
     /// Keep a proven peak, but don't pair samples across a gap or camera switch.
     fn interrupt(&mut self, camera: CameraName) {
         if let Some(history) = self.meter.cameras.get_mut(&camera) {
-            history.previous = None;
+            history.pass = Default::default();
         }
     }
 
@@ -201,7 +217,17 @@ impl Comparisons {
         let Some(sample) = sample.filter(|s| s.revision == current.revision) else {
             return;
         };
+        if self
+            .previous
+            .replace(sample.captured)
+            .is_some_and(|last| sample.captured.duration_since(last) > MAX_GAP)
+        {
+            self.interrupt(target.camera);
+        }
+        // One clock for all viewers, even across a camera switch or reset.
+        let start = *self.started.get_or_insert(sample.captured);
         self.latest = Some(Report {
+            time_ms: sample.captured.duration_since(start).as_millis() as u64,
             camera: target.camera,
             revision: sample.revision,
             reading: self
@@ -219,7 +245,6 @@ mod tests {
         CameraName::{Camera1, Camera2},
         PixelFormat,
     };
-    use std::time::Duration;
 
     fn shown() -> Shown {
         Shown {
@@ -287,6 +312,55 @@ mod tests {
         let reading = comparisons.latest.unwrap().reading;
         assert!(reading.score.is_some());
         assert_eq!(reading.peak, reading.score);
+    }
+
+    #[test]
+    fn source_time_controls_the_sweep_at_slow_and_fast_preview_rates() {
+        let settings = settings(&[(1, 520, 16, 0)], PixelFormat::Mono12, 200, "");
+        let source = Cameras::new(&settings, 1);
+        for period in [33, 100, 1020] {
+            let mut sampler = Sampler::default();
+            let mut comparisons = Comparisons::default();
+            let selection = comparisons
+                .change(
+                    Selection::default(),
+                    Camera1,
+                    &shown(),
+                    Some(Region::whole(520, 16)),
+                    false,
+                )
+                .unwrap();
+            let start = selection.target.unwrap().since;
+            let mut sample = |millis, contrast: u16| {
+                let group = source
+                    .group(|_, x, _| if x < 260 { 1000 } else { 1000 + contrast })
+                    .unwrap();
+                let captured = start + Duration::from_millis(millis);
+                let patch = sampler.copy(selection, &group, captured).unwrap();
+                drop(group);
+                comparisons.publish(selection, &settings.cameras, Some(patch.measure()));
+                let document = comparisons.latest.unwrap().document();
+                assert_eq!(document["time_ms"], millis);
+                document
+            };
+            for i in 0..2 {
+                let flat = sample(i * period, 400);
+                assert_eq!(flat["sweep"], "seeking");
+                assert!(flat["relative_percent"].is_null());
+            }
+            assert_eq!(sample(2 * period, 800)["sweep"], "unstable");
+            let high = sample(3 * period, 800);
+            assert_eq!(high["sweep"], "rising");
+            assert!(high["relative_percent"].is_null());
+            assert!(sample(4 * period, 400)["relative_percent"].is_null());
+            let lower = sample(5 * period, 400);
+            assert_eq!(lower["sweep"], "confirmed");
+            assert_eq!(lower["relative_percent"], 50.0);
+            let resumed = sample(5 * period + 2000, 400);
+            assert_eq!(resumed["sweep"], "seeking");
+            assert_eq!(resumed["peak"], high["peak"]);
+            assert!(resumed["relative_percent"].is_null());
+        }
     }
 
     #[test]

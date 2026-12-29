@@ -178,6 +178,16 @@ pub enum Quality {
     Noisy,
 }
 
+/// Progress through one continuous adjustment of the lens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sweep {
+    Seeking,
+    Rising,
+    Confirmed,
+    Unstable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
     /// Root mean square change per pixel as a fraction of the sensor range.
@@ -186,13 +196,62 @@ pub struct Reading {
     /// Best score sustained for two successive reliable frames since reset.
     pub peak: Option<f64>,
     pub quality: Quality,
+    pub sweep: Sweep,
+    /// Available only after passing through a sustained maximum.
+    pub relative_percent: Option<f64>,
 }
 
 struct History {
     area: Area,
     shape: ImageShape,
-    previous: Option<f64>,
     peak: Option<f64>,
+    pass: Pass,
+}
+
+/// A pause breaks the evidence for movement, but leaves the best score
+/// available for comparison when the operator comes back to the camera.
+#[derive(Default)]
+struct Pass {
+    previous: Option<f64>,
+    low: Option<f64>,
+    crest: Option<f64>,
+    confirmed: bool,
+}
+
+impl Pass {
+    fn observe(&mut self, score: Option<f64>, peak: &mut Option<f64>) -> Sweep {
+        let Some(current) = score else {
+            *self = Self::default();
+            return Sweep::Seeking;
+        };
+        let Some(last) = self.previous.replace(current) else {
+            return Sweep::Seeking;
+        };
+        // Require two readings on the same side of each threshold.
+        // A single bright or dark frame cannot establish either extreme.
+        let lower = last.min(current);
+        let higher = last.max(current);
+        if higher > 1.5 * lower {
+            return Sweep::Unstable;
+        }
+        *peak = Some(peak.map_or(lower, |best| best.max(lower)));
+        let low = self.low.get_or_insert(higher);
+        *low = low.min(higher);
+        if *low < 0.9 * lower {
+            self.crest = Some(self.crest.map_or(lower, |best| best.max(lower)));
+        }
+        let Some(crest) = self.crest else {
+            return Sweep::Seeking;
+        };
+        if higher < 0.9 * crest {
+            self.confirmed = true;
+        }
+        if self.confirmed {
+            Sweep::Confirmed
+        } else {
+            Sweep::Rising
+        }
+    }
 }
 
 /// Independent comparisons for the four camera positions.
@@ -229,23 +288,27 @@ impl Meter {
         let fresh = || History {
             area,
             shape,
-            previous: None,
             peak: None,
+            pass: Pass::default(),
         };
         let history = self.cameras.entry(camera).or_insert_with(fresh);
         if history.area != area || history.shape != shape {
             *history = fresh();
         }
         let score = result.ok();
-        if let (Some(last), Some(current)) = (history.previous, score) {
-            let sustained = last.min(current);
-            history.peak = Some(history.peak.map_or(sustained, |best| best.max(sustained)));
-        }
-        history.previous = score;
+        let sweep = history.pass.observe(score, &mut history.peak);
+        let relative_percent = match (sweep, score, history.peak) {
+            (Sweep::Confirmed, Some(current), Some(best)) => {
+                Some(100.0 * (current / best).min(1.0))
+            }
+            _ => None,
+        };
         Reading {
             score,
             peak: history.peak,
             quality: result.err().unwrap_or(Quality::Reliable),
+            sweep,
+            relative_percent,
         }
     }
 }
