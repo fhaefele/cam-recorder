@@ -49,7 +49,14 @@ function endComparison() {
   // A slow connection may leave this image on screen well past keyup.
   const held = comparison;
   comparison = null;
-  if (held?.shown) stage.discard([held.card]);
+  if (!held) return;
+  if (held.shown) {
+    stage.discard([held.card]);
+    $('capture-rate').textContent = '—';
+    display.source(null);
+    focus.render();
+  }
+  showHeadline(connectionState());
 }
 
 window.addEventListener('keydown', event => {
@@ -60,6 +67,7 @@ window.addEventListener('keydown', event => {
   if (comparison || document.hidden || !display.known[camera]?.edges) return;
   event.preventDefault();
   comparison = {camera, card: stage.selectedCard, shown: false};
+  showHeadline(connectionState());
 });
 window.addEventListener('keyup', event => {
   if (event.key.toLowerCase() === 'p') endComparison();
@@ -100,7 +108,11 @@ const connection = new Connection({
     if (displayVersion < encodingVersion || !stage.draw(images, viewport)) return;
     if (hold) {
       const image = images.find(({name}) => name === hold.camera);
-      if (image) hold.shown = Boolean(image.compared);
+      const shown = Boolean(image?.compared);
+      if (hold.shown !== shown) {
+        hold.shown = shown;
+        showHeadline(connectionState());
+      }
     }
     $('capture-rate').textContent = hasLiveGroup() && Number.isFinite(captureRateHz) && captureRateHz > 0
       ? captureRateHz.toFixed(1) : '—';
@@ -224,7 +236,10 @@ function showState() {
   $('local-time').textContent = new Date().toTimeString().slice(0, 8);
   if (!stage.selectedCard?.isFresh) display.source(null);
   focus.select(reason);
+  showHeadline(link);
+}
 
+function showHeadline(link) {
   const {items, isProblem} = headline(link);
   $('status').toggleAttribute('data-problem', isProblem);
   const text = items.map(({text}) => text).join(' · ');

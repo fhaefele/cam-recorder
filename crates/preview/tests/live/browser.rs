@@ -606,6 +606,9 @@ fn holding_p_never_edits_peaking_or_paints_a_late_comparison() {
            0"#,
     );
     tab.wait_for("coloured()");
+    tab.click("#show-focus");
+    tab.click("#focus-enabled");
+    tab.wait_for("!document.querySelector('#focus-loupe').hidden");
     tab.run(
         r#"const request = window.fetch;
            window.edits = 0;
@@ -618,7 +621,7 @@ fn holding_p_never_edits_peaking_or_paints_a_late_comparison() {
     assert_eq!(tab.run("press(document.querySelector('select'))"), true);
     assert_eq!(tab.run("press(window, {ctrlKey:true})"), true);
     assert_eq!(tab.run("press()"), false);
-    tab.wait_for("!picture().hidden && !coloured()");
+    tab.wait_for("!picture().hidden && !coloured() && !document.querySelector('#focus-loupe').hidden && document.querySelector('#status').title.includes('Peaking hidden')");
     // Delay the next decode until keyup, then inspect the canvas just after
     // this bitmap closes, before another group can replace it.
     tab.run(
@@ -635,7 +638,12 @@ fn holding_p_never_edits_peaking_or_paints_a_late_comparison() {
     );
     tab.wait_for("!!window.resumeComparison");
     assert_eq!(
-        tab.run("window.dispatchEvent(new KeyboardEvent('keyup', {key:'p'})); resumeComparison(); picture().hidden"),
+        tab.run(
+            "window.dispatchEvent(new KeyboardEvent('keyup', {key:'p'})); resumeComparison();
+                  picture().hidden && document.querySelector('#focus-loupe').hidden
+                    && document.querySelector('#focus-score').textContent === '—'
+                    && !document.querySelector('#status').title.includes('Peaking hidden')"
+        ),
         true
     );
     tab.wait_for("window.stayedHidden === true && !picture().hidden && coloured()");
