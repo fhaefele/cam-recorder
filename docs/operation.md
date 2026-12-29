@@ -89,10 +89,10 @@ check that it passes Kitty key presses and releases. Send **Ctrl+R** and
 **Ctrl+C** there.
 
 On the viewing computer, open a separate terminal for the tunnel.
-Replace `<camera-host>` in the **SSH forwarding** suggestion with your
-SSH destination. You can choose a different local port. For example, if
-the printed URL uses port 8765 and your SSH destination is `camera-host`,
-forward local port 9000 with
+In the **SSH forwarding** command, use your SSH destination in place of
+the suggested hostname or `<camera-host>`. You can choose a different
+local port. For example, if the printed URL uses port 8765 and your SSH
+destination is `camera-host`, forward local port 9000 with
 
 ```sh
 ssh -N -L 127.0.0.1:9000:127.0.0.1:8765 camera-host
