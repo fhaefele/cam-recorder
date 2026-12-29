@@ -649,6 +649,7 @@ fn capture<'a, 'b>(
             None
         }
     };
+    session.sink_mut().keyboard = keyboard.as_ref().map(Keyboard::status);
     let ended = tuning.capture(&mut session, process, controls);
     Ok(FirstCapture {
         session,

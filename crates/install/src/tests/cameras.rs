@@ -19,7 +19,7 @@ if [ "$1" = --version ]; then echo 'cargo 1.99.0 (abc 2026-01-01)'; exit; fi
 echo "$PWD $*" >>LOG
 while [ "$1" != --manifest-path ]; do shift; done
 cd "${2%/Cargo.toml}" || exit 1
-[ -f fails ] && exit 101
+if [ -f fails ]; then cat fails >&2; exit 101; fi
 if [ -f waits ]; then echo $$ >"$(cat waits)"; exec sleep 600; fi
 if [ -f pauses ]; then
     pause=$(cat pauses)
@@ -466,8 +466,14 @@ fn a_version_without_its_camera_program_is_not_installed() {
     let good = ("rust-toolchain.toml", TOOLCHAIN);
     set_source(&online, NEW, OLD, &[good, ("version", NEW)]);
     refuse(online.computer(), "it is not that of commit");
-    set_source(&online, NEW, NEW, &[good, ("fails", "")]);
-    refuse(online.computer(), "exit status: 101");
+    for (diagnostic, advice) in [
+        ("error: cannot find type", "exit status: 101"),
+        ("error: linker `cc` not found", "build-essential"),
+        ("Unable to find libclang", "libclang-dev"),
+    ] {
+        set_source(&online, NEW, NEW, &[good, ("fails", diagnostic)]);
+        refuse(online.computer(), advice);
+    }
     set_source(&online, NEW, NEW, &[good, ("version", OLD)]);
     refuse(online.computer(), "it has version 1.0.0");
     let other = ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.98.0\"\n");
