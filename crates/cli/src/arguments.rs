@@ -182,7 +182,16 @@ pub(crate) fn help<P: CommandFactory>(topic: &[String], color: Color) -> ExitCod
     let mut root = fitted(command::<P>());
     // Tells every command its full name.
     root.build();
-    let mut shown = &mut root;
+    // The recorder keeps the old update spelling outside its command tree.
+    // The viewer still has a separate, advertised update command.
+    let mut shown = if topic.first().is_some_and(|part| part == "update")
+        && root.get_name() == "cam-recorder"
+    {
+        root.find_subcommand_mut("self")
+            .expect("recorder maintenance commands")
+    } else {
+        &mut root
+    };
     for (index, name) in topic.iter().enumerate() {
         match shown.find_subcommand_mut(name) {
             Some(command) => shown = command,
@@ -199,6 +208,17 @@ pub(crate) fn help<P: CommandFactory>(topic: &[String], color: Color) -> ExitCod
 /// Turns `COMMAND help` into `help COMMAND`.
 fn help_first(arguments: &[OsString], command: &Command) -> Vec<OsString> {
     let mut arguments = arguments.to_vec();
+    // Normalize only the recorder command. The viewer can take a path
+    // called update after a separator, and advertises its own shortcut.
+    if command.get_name() == "cam-recorder" {
+        match arguments.as_slice() {
+            [separator, command, ..] if separator == "--" && command == "update" => {
+                arguments[0] = "self".into();
+            }
+            [command, ..] if command == "update" => arguments.insert(0, "self".into()),
+            _ => {}
+        }
+    }
     let mut command = command;
     let mut depth = 0;
     while let Some(next) = arguments.get(depth)
@@ -252,9 +272,17 @@ impl Wish {
             let mut options = command.get_arguments();
             options.any(|option| option.get_long() == Some("effective-toml"))
         });
+        // Older scripts used unambiguous prefixes of --json. Keep rejecting
+        // shortened flags, but report that refusal in the format they read.
+        let legacy_json = (has("--j") || has("--js") || has("--jso"))
+            && command.is_some_and(|command| {
+                command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some("json"))
+            });
         let answer = if has_toml && has("--effective-toml") {
             Answer::ErrorsOnly
-        } else if !has("--json") {
+        } else if !has("--json") && !legacy_json {
             Answer::Text
         } else if streams {
             Answer::Event
