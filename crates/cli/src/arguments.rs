@@ -87,8 +87,8 @@ pub fn parse<P: Parser>(arguments: &[OsString]) -> Result<P, ExitCode> {
     if arguments.is_empty() {
         return Err(help::<P>(&[], Color::Auto));
     }
-    let wish = Wish::of(arguments, &command);
     let arguments = help_first(arguments, &command);
+    let wish = Wish::of(&arguments, &command);
     // Only an answer needs the width of the terminal, which can take long to
     // tell it. A command that can run must not wait for that.
     let read = |mut command: Command| {
@@ -182,7 +182,16 @@ pub(crate) fn help<P: CommandFactory>(topic: &[String], color: Color) -> ExitCod
     let mut root = fitted(command::<P>());
     // Tells every command its full name.
     root.build();
-    let mut shown = &mut root;
+    // The recorder keeps the old update spelling outside its command tree.
+    // The viewer still has a separate, advertised update command.
+    let mut shown = if topic.first().is_some_and(|part| part == "update")
+        && root.get_name() == "cam-recorder"
+    {
+        root.find_subcommand_mut("self")
+            .expect("recorder maintenance commands")
+    } else {
+        &mut root
+    };
     for (index, name) in topic.iter().enumerate() {
         match shown.find_subcommand_mut(name) {
             Some(command) => shown = command,
@@ -199,6 +208,17 @@ pub(crate) fn help<P: CommandFactory>(topic: &[String], color: Color) -> ExitCod
 /// Turns `COMMAND help` into `help COMMAND`.
 fn help_first(arguments: &[OsString], command: &Command) -> Vec<OsString> {
     let mut arguments = arguments.to_vec();
+    // Normalize only the recorder command. The viewer can take a path
+    // called update after a separator, and advertises its own shortcut.
+    if command.get_name() == "cam-recorder" {
+        match arguments.as_slice() {
+            [separator, command, ..] if separator == "--" && command == "update" => {
+                arguments[0] = "self".into();
+            }
+            [command, ..] if command == "update" => arguments.insert(0, "self".into()),
+            _ => {}
+        }
+    }
     let mut command = command;
     let mut depth = 0;
     while let Some(next) = arguments.get(depth)
@@ -245,16 +265,43 @@ impl Wish {
         let end = arguments.iter().position(|argument| argument == "--");
         let arguments = &arguments[..end.unwrap_or(arguments.len())];
         let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
-        let mut names = arguments.iter();
-        let command = names.find_map(|name| command.find_subcommand(name));
+        let invoked = arguments
+            .first()
+            .and_then(|name| command.find_subcommand(name));
+        // Older clients used option prefixes. Clap still rejects the option.
+        // Match their requested error format only within the invoked command.
+        let requests = |flag: &str| {
+            let Some(invoked) = invoked else { return false };
+            arguments.iter().skip(1).any(|word| {
+                let Some(word) = word.to_str().and_then(|s| s.strip_prefix("--")) else {
+                    return false;
+                };
+                let name = word.split('=').next().unwrap_or_default();
+                if name.is_empty() || !flag.starts_with(name) {
+                    return false;
+                }
+                let mut matches = invoked
+                    .get_arguments()
+                    .filter_map(Arg::get_long)
+                    .filter(|option| option.starts_with(name));
+                matches.next() == Some(flag) && matches.next().is_none()
+            })
+        };
+        // Keep exact --json diagnostics even when parsing fails before
+        // reaching a command, as older versions of the recorder did.
+        let command = arguments
+            .iter()
+            .find_map(|name| command.find_subcommand(name));
         let streams = command.is_some_and(|command| command.get_name() == "record");
-        let has_toml = command.is_some_and(|command| {
-            let mut options = command.get_arguments();
-            options.any(|option| option.get_long() == Some("effective-toml"))
-        });
-        let answer = if has_toml && has("--effective-toml") {
+        let exact_toml = has("--effective-toml")
+            && command.is_some_and(|command| {
+                command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some("effective-toml"))
+            });
+        let answer = if exact_toml || requests("effective-toml") {
             Answer::ErrorsOnly
-        } else if !has("--json") {
+        } else if !has("--json") && !requests("json") {
             Answer::Text
         } else if streams {
             Answer::Event
