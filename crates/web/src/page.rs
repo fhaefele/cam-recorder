@@ -56,6 +56,7 @@ impl Page {
             vec![
                 before.as_bytes().into(),
                 links.into_bytes().into(),
+                include_str!("../page/layout.html").as_bytes().into(),
                 after.as_bytes().into(),
             ],
         )
@@ -78,14 +79,14 @@ impl Page {
             "/"
         };
         let attributes = if self == current {
-            r#" aria-current="page""#
+            r#" aria-current="page" rel="noopener""#
         } else if self == Self::Player {
             r#" target="_blank" rel="noopener" title="Open Player in a new tab""#
         } else {
-            ""
+            r#" rel="noopener""#
         };
         format!(
-            r#"<a class="action" href="{path}"{attributes}><svg viewBox="0 0 24 24">{icon}</svg>{name}</a>"#
+            r#"<a class="action" data-page="{name}" href="{path}"{attributes}><svg viewBox="0 0 24 24">{icon}</svg>{name}</a>"#
         )
     }
 }

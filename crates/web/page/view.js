@@ -1,7 +1,4 @@
-// The buttons for the layout, the panels and the theme. The address keeps the
-// layout and the open panel.
-
-const LAYOUTS = {grid: false, large: true};
+// Shared navigation, sidebar panels and theme.
 
 const $ = id => document.getElementById(id);
 
@@ -11,10 +8,32 @@ const $ = id => document.getElementById(id);
  * function that opens a panel or, with `null`, closes it.
  */
 export function setUpView(stage, panels, shown = () => {}) {
-  function setLayout(layout) {
-    stage.setLayout({isLarge: LAYOUTS[layout]});
-    for (const name of Object.keys(LAYOUTS)) $(name).ariaPressed = String(name === layout);
-    remember('layout', layout);
+  const layouts = $('layouts').querySelectorAll('a');
+  const pages = $('rail').querySelectorAll('a[data-page]');
+  const wish = new URLSearchParams(location.search);
+  let layout = wish.get('layout') === 'large' ? 'large' : 'grid';
+  let panel = null;
+
+  function remember() {
+    // Keep the current tab's history entry, including the Player's selection.
+    const url = new URL(location.href);
+    url.searchParams.set('layout', layout);
+    if (panel) url.searchParams.set('panel', panel);
+    else url.searchParams.delete('panel');
+    history.replaceState(history.state, '', url);
+
+    // Build fresh addresses from the page paths. Only the adjustments panel
+    // exists on both pages. Other query values and fragments stay in this tab.
+    for (const link of layouts) link.href = address(link.pathname, link.id, panel);
+    for (const link of pages) {
+      const shared = link.pathname === location.pathname || panel === 'adjustments';
+      link.href = address(link.pathname, layout, shared ? panel : null);
+    }
+  }
+
+  function showLayout() {
+    stage.setLayout({isLarge: layout === 'large'});
+    for (const link of layouts) link.ariaCurrent = link.id === layout ? 'true' : null;
   }
 
   function setNative(isNative) {
@@ -30,11 +49,21 @@ export function setUpView(stage, panels, shown = () => {}) {
       $(name).hidden = name !== wanted;
       button.ariaExpanded = String(name === wanted);
     }
-    remember('panel', wanted);
+    panel = wanted;
+    remember();
     shown(wanted);
   }
 
-  for (const layout of Object.keys(LAYOUTS)) $(layout).addEventListener('click', () => setLayout(layout));
+  for (const link of layouts) {
+    link.addEventListener('click', event => {
+      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey
+          || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      layout = link.id;
+      showLayout();
+      remember();
+    });
+  }
   $('fit').addEventListener('click', () => setNative(false));
   $('native').addEventListener('click', () => setNative(true));
   for (const [name, button] of Object.entries(panels)) {
@@ -43,18 +72,17 @@ export function setUpView(stage, panels, shown = () => {}) {
   }
   $('theme').addEventListener('click', changeTheme);
 
-  const wish = new URL(location.href).searchParams;
-  setLayout(wish.get('layout') in LAYOUTS ? wish.get('layout') : 'grid');
+  showLayout();
   setNative(false);
-  showPanel(wish.get('panel') in panels ? wish.get('panel') : null);
+  const initial = wish.get('panel');
+  showPanel(Object.hasOwn(panels, initial) ? initial : null);
   return showPanel;
 }
 
-function remember(name, value) {
-  const url = new URL(location.href);
-  if (value) url.searchParams.set(name, value);
-  else url.searchParams.delete(name);
-  history.replaceState(history.state, '', url);
+function address(path, layout, panel) {
+  const query = new URLSearchParams({layout});
+  if (panel) query.set('panel', panel);
+  return `${path}?${query}`;
 }
 
 function changeTheme() {
