@@ -2,7 +2,7 @@
 
 use jpeg_encoder::{ColorType, Encoder};
 use serde_json::Value;
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Seek};
 
 const MAX_HEADER: usize = 128 << 10;
 const MAX_PIXELS: usize = 4 << 20;
@@ -11,6 +11,46 @@ const MAX_PIXELS: usize = 4 << 20;
 /// a crop starting at (0, 0) need not carry the full camera description.
 /// On any uncertainty keep the original packet, including all its images.
 pub(crate) fn overview(data: &[u8], factor: usize) -> Option<Vec<u8>> {
+    let (mut header, parts) = preflight(data, factor)?;
+
+    // Write into one bounded buffer, then make room for the updated header.
+    let mut packet = vec![0; data.len()];
+    let mut written = 0;
+    for (i, part) in parts.into_iter().enumerate() {
+        let size = jpeg(
+            part.png,
+            part.width,
+            part.height,
+            factor,
+            &mut packet[written..],
+        )?;
+        header["cameras"][i]["step"] = part.step.into();
+        header["parts"][i] = size.into();
+        written += size;
+    }
+    let json = serde_json::to_vec(&header).ok()?;
+    let start = 4 + json.len();
+    if json.len() > MAX_HEADER || start + written >= data.len() {
+        return None;
+    }
+    packet.copy_within(..written, start);
+    packet[..4].copy_from_slice(&(json.len() as u32).to_be_bytes());
+    packet[4..start].copy_from_slice(&json);
+    packet.truncate(start + written);
+    packet.shrink_to_fit();
+    Some(packet)
+}
+
+struct Part<'a> {
+    png: &'a [u8],
+    width: usize,
+    height: usize,
+    step: u32,
+}
+
+// A whole grid can fit the wire budget yet exceed the decoded pixel budget.
+// Check all parts before allocating the output or decoding a single row.
+fn preflight(data: &[u8], factor: usize) -> Option<(Value, Vec<Part<'_>>)> {
     if !matches!(factor, 2 | 4 | 8) || data.len() > crate::stream::MAX_PACKET {
         return None;
     }
@@ -20,7 +60,7 @@ pub(crate) fn overview(data: &[u8], factor: usize) -> Option<Vec<u8>> {
         return None;
     }
     let (json, mut images) = rest.split_at_checked(size)?;
-    let mut header: Value = serde_json::from_slice(json).ok()?;
+    let header: Value = serde_json::from_slice(json).ok()?;
     let count = header["cameras"].as_array()?.len();
     if !(1..=4).contains(&count)
         || header["parts"].as_array()?.len() != count
@@ -32,9 +72,7 @@ pub(crate) fn overview(data: &[u8], factor: usize) -> Option<Vec<u8>> {
         return None;
     }
 
-    // Write into one bounded buffer, then make room for the updated header.
-    let mut packet = vec![0; data.len()];
-    let mut written = 0;
+    let mut parts = Vec::with_capacity(count);
     let mut remaining = MAX_PIXELS;
     for i in 0..count {
         let camera = &header["cameras"][i];
@@ -79,25 +117,41 @@ pub(crate) fn overview(data: &[u8], factor: usize) -> Option<Vec<u8>> {
         let bytes = usize::try_from(header["parts"][i].as_u64()?).ok()?;
         let (png, rest) = images.split_at_checked(bytes)?;
         images = rest;
-        let size = jpeg(png, width, height, factor, &mut packet[written..])?;
-        header["cameras"][i]["step"] = step.checked_mul(factor as u32)?.into();
-        header["parts"][i] = size.into();
-        written += size;
+        parts.push(Part {
+            png,
+            width,
+            height,
+            step: step.checked_mul(factor as u32)?,
+        });
     }
     if !images.is_empty() {
         return None;
     }
-    let json = serde_json::to_vec(&header).ok()?;
-    let start = 4 + json.len();
-    if json.len() > MAX_HEADER || start + written >= data.len() {
+    // Read only the metadata here. Keep one decoder at a time even for
+    // packets with large ancillary chunks.
+    for part in &parts {
+        grayscale(Cursor::new(part.png), part.width, part.height)?;
+    }
+    Some((header, parts))
+}
+
+fn grayscale<R: BufRead + Seek>(source: R, width: usize, height: usize) -> Option<png::Reader<R>> {
+    let mut decoder = png::Decoder::new_with_limits(source, png::Limits { bytes: 4 << 20 });
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width as usize != width
+        || info.height as usize != height
+        || info.color_type != png::ColorType::Grayscale
+        || info.bit_depth != png::BitDepth::Eight
+        || info.interlaced
+        || info.animation_control.is_some()
+        || info.trns.is_some()
+    {
         return None;
     }
-    packet.copy_within(..written, start);
-    packet[..4].copy_from_slice(&(json.len() as u32).to_be_bytes());
-    packet[4..start].copy_from_slice(&json);
-    packet.truncate(start + written);
-    packet.shrink_to_fit();
-    Some(packet)
+    Some(reader)
 }
 
 /// Match Live's sampling grid, anchored at the first pixel on each axis.
@@ -110,21 +164,7 @@ fn jpeg(
     mut output: &mut [u8],
 ) -> Option<usize> {
     let mut source = Cursor::new(png);
-    let mut decoder = png::Decoder::new_with_limits(&mut source, png::Limits { bytes: 4 << 20 });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    let mut reader = decoder.read_info().ok()?;
-    let info = reader.info();
-    if info.width as usize != width
-        || info.height as usize != height
-        || info.color_type != png::ColorType::Grayscale
-        || info.bit_depth != png::BitDepth::Eight
-        || info.interlaced
-        || info.animation_control.is_some()
-        || info.trns.is_some()
-    {
-        return None;
-    }
+    let mut reader = grayscale(&mut source, width, height)?;
     let (columns, rows) = (width.div_ceil(factor), height.div_ceil(factor));
     let mut samples = Vec::with_capacity(columns * rows);
     for y in 0..height {
@@ -231,6 +271,43 @@ mod tests {
     }
 
     #[test]
+    fn preflight_counts_all_cameras_before_decoding_rows() {
+        let mut image = Vec::new();
+        let mut encoder = png::Encoder::new(&mut image, 1920, 1080);
+        encoder.set_compression(png::Compression::Fast);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![0; 1920 * 1080])
+            .unwrap();
+
+        let grid = |count: usize| {
+            let cameras: Vec<_> = (0..count)
+                .map(|i| {
+                    json!({
+                        "name":format!("camera{i}"),"image":i,"step":1,
+                        "region":{"x":0,"y":0,"width":1920,"height":1080}
+                    })
+                })
+                .collect();
+            packet(
+                &json!({"number":1,"cameras":cameras}),
+                vec![image.clone(); count],
+            )
+            .unwrap()
+            .concat()
+        };
+        // Two fit just under the limit. The third would exceed it even
+        // when the requested JPEGs would be much smaller.
+        let pair = grid(2);
+        let four = grid(4);
+        assert!(four.len() <= crate::stream::MAX_PACKET);
+        assert!(preflight(&pair, 8).is_some());
+        assert!(preflight(&four, 8).is_none());
+        assert!(overview(&four, 8).is_none());
+    }
+
+    #[test]
     fn special_views_keep_the_entire_original_packet() {
         for (field, value) in [
             ("/cameras/1/image", json!(0)),
@@ -260,6 +337,7 @@ mod tests {
             vec![png(65, 48, false, 11), png(121, 87, true, 143)],
         )
         .unwrap();
+        assert!(preflight(&rgb.concat(), 2).is_none());
         assert!(overview(&rgb.concat(), 2).is_none());
     }
 
