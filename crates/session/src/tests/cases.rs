@@ -558,6 +558,41 @@ fn a_loss_that_a_counter_shows_only_after_it_was_unreadable_concerns_the_recordi
     }
 }
 
+/// The second camera's counter covered the last image before publication.
+/// Its later rise is still a fault, even though the first camera only then
+/// supplied its first reading of the same counter.
+#[test]
+fn a_late_first_reading_on_another_camera_preserves_the_proven_recording() {
+    let story = Story {
+        capacity: 1,
+        pre: 1,
+        post: 1,
+        report_every_us: 100_000,
+        auto_recovery: false,
+        requests_ms: vec![107],
+        stop_ms: 637,
+        troubles: vec![
+            Trouble::BoardLoss { camera: 1, ms: 189 },
+            Trouble::Unreadable {
+                camera: 0,
+                ms: 0,
+                until_ms: 190,
+            },
+        ],
+        pauses_us: vec![200; 4],
+        disk: vec![DiskTurn {
+            before_ms: 0,
+            after_ms: 0,
+            fate: Fate::Written,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert!(time_of(&done, "writer-complete") < time_of(&done, "integrity-fault"));
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    check(&story, &done);
+}
+
 // The writer gets permission at about 510 ms. Delay its publication or its answer.
 fn fault_during_publication(publication: DiskTurn) -> Story {
     Story {
