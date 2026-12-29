@@ -17,7 +17,7 @@ use cam_recorder_camera_protocol::{
     MonotonicNanos, OpenRefusal, OpenRequest, Opened, PulseReading, ReadError, ReleaseReport,
     StartCapture, StopCapture, SwitchError, Switched, ToCameras, encode, send_all,
 };
-use cam_recorder_images::{ImageLease, ImagePool, SendError};
+use cam_recorder_images::{ImageLease, ImagePool, SendError, phases::Phase};
 use cam_recorder_model::CameraName;
 
 use crate::{
@@ -1015,6 +1015,7 @@ impl<'a> CameraProcess<'a> {
     }
 
     fn end(&mut self, ask: bool, release: Option<mpsc::Sender<ImagePool>>) -> End {
+        let closing = Phase::start();
         let limits = self.supervisor.limits.clone();
         let mut events = Vec::new();
         self.is_ending = true;
@@ -1114,6 +1115,8 @@ impl<'a> CameraProcess<'a> {
                 Outputs::Untouched => self.supervisor.untouched(),
             }
         }
+        // Includes the child wait, not a concurrent pool retirement worker.
+        closing.end("recorder-close", None, None);
         End {
             launch: self.launch.clone(),
             failure: self.failure.clone(),

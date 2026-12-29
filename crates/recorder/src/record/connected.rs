@@ -21,7 +21,7 @@ use cam_recorder_config::{KeyboardBinding, LoadedSession, RequestedSession};
 use cam_recorder_events::{
     CleanupFailure, CleanupStage, ErrorType, EventBody, RecordStatus, SessionStart, error_text,
 };
-use cam_recorder_images::PageResidence;
+use cam_recorder_images::{PageResidence, phases};
 use cam_recorder_output::RunDirectory;
 use cam_recorder_preview::Services;
 use cam_recorder_requests::{Input, Keyboard, MonotonicNanos, Step, StopCause};
@@ -337,7 +337,7 @@ pub(crate) fn record(
     log.live
         .retiring(cam_recorder_session::Disposition::Stopping);
     let live = std::mem::replace(&mut log.live, super::live::Live::new());
-    match log.close(run, outputs) {
+    match phases::measure("recorder-log-close", None, || log.close(run, outputs)) {
         Ok(true) => {
             if let Ok(session) = &mut finished {
                 session.run_directory = None;
@@ -349,7 +349,10 @@ pub(crate) fn record(
             Err(first) => first.reason.push_str(&format!("; {}", error.reason)),
         },
     }
-    if let Some(failure) = live.stop(status, &finished) {
+    let stopping = phases::Phase::start();
+    let failure = live.stop(status, &finished);
+    stopping.end("recorder-live-stop", None, Some(failure.is_none()));
+    if let Some(failure) = failure {
         // The last log event must remain shutdown-complete.
         status.warning(&failure.message);
     }

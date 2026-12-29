@@ -104,6 +104,7 @@ use std::{
 use cam_recorder_camera_protocol::{
     CameraError, Discovery, ExitReason, FromCameras, Inventory, Role, WrongHello,
 };
+use cam_recorder_images::phases;
 
 use crate::{
     child::{Child, GreetError, Stuck},
@@ -254,6 +255,7 @@ impl Supervisor {
             path: device.to_owned(),
             problem,
         };
+        phases::init();
         let file = File::options().read(true).write(true).open(device);
         let file = file.map_err(|error| failed(DeviceProblem::Open(error)))?;
         file.try_lock().map_err(|error| {
@@ -323,7 +325,8 @@ impl Supervisor {
     ///
     /// Waits for the cleanup after the previous process first.
     pub fn start(&mut self) -> Result<CameraProcess<'_>, StartError> {
-        let (child, socket) = self.launch(Role::Serve)?;
+        let (child, socket) =
+            phases::measure("recorder-launch", None, || self.launch(Role::Serve))?;
         CameraProcess::new(self, child, socket).map_err(StartError::Program)
     }
 
@@ -333,7 +336,8 @@ impl Supervisor {
     /// Call [`Self::settle`] afterwards, also if cameras were found. Only that tells whether
     /// the outputs are safe and the board was given back.
     pub fn discover(&mut self) -> Search {
-        let (mut child, socket) = match self.launch(Role::Discover) {
+        let launched = phases::measure("recorder-launch", None, || self.launch(Role::Discover));
+        let (mut child, socket) = match launched {
             Ok(launched) => launched,
             Err(mut error) => {
                 let output = match &mut error {
