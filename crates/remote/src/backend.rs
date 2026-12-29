@@ -71,16 +71,17 @@ impl Backend {
         body: Bytes,
         role: Role,
     ) -> Result<Response, StatusCode> {
-        let (path, limit) = match target.path() {
-            "/api/frame" | "/api/live" => (target.path(), 137 << 20),
-            p => (p, 8 << 20),
+        let path = target.path();
+        let limit = match path {
+            "/api/frame" | "/api/live" => 137 << 20,
+            // HTML gets a separate small copy to identify the role.
+            "/" | "/player" => 128 << 10,
+            _ => 8 << 20,
         };
         if target.as_str().len() > 4096 {
             return Err(StatusCode::URI_TOO_LONG);
         }
-        if !body.is_empty() && (path != "/api/tuning" || method != Method::POST) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+
         let (parts, mut bytes) = self.fetch(method, target, body, limit).await?;
         if parts.status.is_success() && matches!(path, "/" | "/player") {
             let marker = match role {

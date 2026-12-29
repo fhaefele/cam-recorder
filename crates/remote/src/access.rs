@@ -1,12 +1,12 @@
 //! Authenticate the browser here. The recorder never sees a login or a cookie.
 
+use aws_lc_rs::hmac;
 use axum::{
     body::to_bytes,
     extract::Request,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use ring::hmac;
 use std::fmt::Write;
 
 const COOKIE: &str = "__Host-cam-recorder=";

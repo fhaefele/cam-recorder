@@ -8,7 +8,7 @@ use access::Access;
 use axum::{
     Router,
     extract::{Request, State},
-    http::StatusCode,
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use backend::Backend;
@@ -125,7 +125,7 @@ impl Options {
         let key = PrivateKeyDer::from_pem_reader(io::BufReader::new(private_file(&self.key)?))
             .map_err(|_| "cannot read private key")?;
         let config = ServerConfig::builder_with_provider(
-            tokio_rustls::rustls::crypto::ring::default_provider().into(),
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_safe_default_protocol_versions()
         .map_err(|_| "cannot configure TLS")?
@@ -139,6 +139,20 @@ impl Options {
 struct Gateway {
     access: Access,
     backend: Backend,
+}
+
+// Only the tuning route accepts a body. Preserve the local server's exact
+// media contract before rebuilding the request with fresh headers.
+fn valid_tuning(request: &Request) -> bool {
+    let mut types = request.headers().get_all(header::CONTENT_TYPE).iter();
+    request.uri().query().is_none()
+        && !request.headers().contains_key(header::CONTENT_ENCODING)
+        && types.next().is_some_and(|v| {
+            v.as_bytes().eq_ignore_ascii_case(b"application/json")
+                || v.as_bytes()
+                    .eq_ignore_ascii_case(b"application/json; charset=utf-8")
+        })
+        && types.next().is_none()
 }
 
 async fn route(State(gateway): State<Arc<Gateway>>, mut request: Request) -> Response {
@@ -155,11 +169,18 @@ async fn route(State(gateway): State<Arc<Gateway>>, mut request: Request) -> Res
     if request.uri().path() == "/api/stream" {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let tuning = request.uri().path() == "/api/tuning" && request.method() == Method::POST;
+    if tuning && !valid_tuning(&request) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let (parts, body) = request.into_parts();
     let Ok(Ok(bytes)) = timeout(Duration::from_secs(5), axum::body::to_bytes(body, 32 << 10)).await
     else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    if (tuning && bytes.is_empty()) || (!tuning && !bytes.is_empty()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let Some(target) = parts.uri.path_and_query() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -201,7 +222,18 @@ async fn run(options: Options) -> Result<(), &'static str> {
             _=&mut monitor=>return Ok(()),
             accepted=listener.accept()=>accepted,
         };
-        let (tcp, _) = accepted.map_err(|_| "HTTPS accept failed")?;
+        let (tcp, _) = match accepted {
+            Ok(stream) => stream,
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                continue;
+            }
+        };
         let Ok(slot) = Arc::clone(&connections).try_acquire_owned() else {
             continue;
         };
@@ -222,7 +254,15 @@ async fn run(options: Options) -> Result<(), &'static str> {
             let connection = http
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades();
-            let _ = timeout(Duration::from_secs(300), connection).await;
+            tokio::pin!(connection);
+            if timeout(Duration::from_secs(300), &mut connection)
+                .await
+                .is_err()
+            {
+                // Retire keep-alive without interrupting an active operator command.
+                connection.as_mut().graceful_shutdown();
+                let _ = timeout(Duration::from_secs(30), connection).await;
+            }
         });
     }
 }
@@ -241,6 +281,31 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tuning_keeps_the_local_json_contract() {
+        let mut r = Request::post("/api/tuning")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!valid_tuning(&r));
+        r.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert!(valid_tuning(&r));
+        r.headers_mut()
+            .append(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        assert!(!valid_tuning(&r));
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        assert!(valid_tuning(&r));
+        r.headers_mut()
+            .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert!(!valid_tuning(&r));
+        r.headers_mut().remove(header::CONTENT_ENCODING);
+        *r.uri_mut() = "/api/tuning?field=1".parse().unwrap();
+        assert!(!valid_tuning(&r));
+    }
+
     #[test]
     fn canonical_https_origin() {
         assert_eq!(authority("Example.Org", 443).unwrap(), "example.org");
