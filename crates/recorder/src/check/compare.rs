@@ -327,17 +327,40 @@ impl OneCamera<'_> {
                 Err(error) => switch.refused(error),
             });
         }
-        for (setting, end, size) in [
-            ("roi_x_bounds", x.checked_add(width), &state.ranges.width),
-            ("roi_y_bounds", y.checked_add(height), &state.ranges.height),
+        for (setting, maximum, end, size) in [
+            (
+                "roi_x_bounds",
+                "WidthMax",
+                x.checked_add(width),
+                &state.ranges.width,
+            ),
+            (
+                "roi_y_bounds",
+                "HeightMax",
+                y.checked_add(height),
+                &state.ranges.height,
+            ),
         ] {
             let bounds = Comparison::new(name(setting), end, (), false);
             comparisons.push(match size {
-                Ok(size) => Comparison {
-                    actual: json!({"maximum": size.highest}),
-                    passed: end.is_some_and(|end| end as f64 <= size.highest),
-                    ..bounds
-                },
+                Ok(size) => {
+                    let limit = size.highest;
+                    let mut bounds = Comparison {
+                        actual: json!({"maximum": limit}),
+                        passed: end.is_some_and(|end| end as f64 <= limit),
+                        ..bounds
+                    };
+                    if let Some(end) = end && !bounds.passed {
+                        // This survey runs before setup. A physical sensor
+                        // dimension cannot prove a larger region is usable.
+                        bounds.note = Some(format!(
+                            "{} needs {end} pixels including the offset, but {maximum} is currently {limit}. \
+                             Check the region and disable any camera binning before running `check` again",
+                            self.name
+                        ));
+                    }
+                    bounds
+                }
                 Err(error) => bounds.refused(error),
             });
         }
