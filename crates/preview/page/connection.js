@@ -27,6 +27,11 @@ export class Connection {
   constructor({wish, changed, draw}) {
     Object.assign(this, {wish, changed, draw});
     this.client = crypto.randomUUID();
+    this.remote = location.protocol === 'https:'
+      && ['viewer', 'operator'].includes(document.documentElement.dataset.remote);
+    this.stream = null;
+    this.retry = 0;
+    this.quality = new Quality();
     this.session = '';
     this.generation = '0';
     this.version = 0;
@@ -48,8 +53,11 @@ export class Connection {
     let left = null;
     document.addEventListener('visibilitychange', () => {
       const now = performance.now();
-      if (document.hidden) left = now;
-      else if (left !== null && this.answered !== null) this.answered += now - Math.max(left, this.answered);
+      if (document.hidden) {
+        left = now;
+        this.disconnect();
+        this.quality.reset();
+      } else if (left !== null && this.answered !== null) this.answered += now - Math.max(left, this.answered);
     });
   }
 
@@ -74,6 +82,8 @@ export class Connection {
           if (!this.isDrawing) drawing = this.show(answer);
         }
       } catch (error) {
+        if (this.stream) this.retry = performance.now() + 10_000;
+        this.disconnect();
         this.problem = error.fromRecorder ?? null;
         await pause(this.isOver ? PAUSE_AFTER_END_MS : PAUSE_MS);
         continue;
@@ -83,18 +93,64 @@ export class Connection {
     }
   }
 
+  disconnect() {
+    this.stream?.close();
+    this.stream = null;
+  }
+
+  // A change that needs other images must not consume any answers already
+  // on the way. Use ordinary requests for individual controls and native pixels.
+  grid({hold, crop, histogram, independent, quality}) {
+    if (!this.remote || hold || crop || histogram || this.native || this.focus?.camera
+        || this.isOver || this.isStuck || this.imageProblem || document.hidden) return null;
+    return [this.client, this.session, this.generation, independent, quality].join(':');
+  }
+
   async ask() {
     const {client, session, generation, seen, version} = this;
     // A hold identifies this particular press, even if the same camera is
     // selected again by the time decoding finishes. Only send its name.
-    const {hold, ...wish} = this.wish();
+    const request = this.wish();
+    const {hold, quality, ...wish} = request;
     if (hold) wish.compare = hold.camera;
+    const grid = this.grid(request);
+    if (grid && quality === 'auto') wish.quality = this.quality.factor;
+    else this.quality.reset();
     const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
-    const asked = performance.now();
-    const {header, parts} = unpack(await this.receive(`/api/live?${fields}`));
+    let asked = performance.now();
+    let data;
+    // Slow sources don't need queued packets. Avoid charging their long
+    // pauses to the browser or buffering several seconds of older groups.
+    const slow = this.targetRate < 10 || this.captureRate < 10;
+    const key = grid && session && !slow && `${grid}:${wish.quality}`;
+    if (this.stream && this.stream.key !== key) {
+      this.disconnect();
+      // The previous loopback request can still own the page until it finishes.
+      this.retry = asked + 500;
+    }
+    if (key && asked >= this.retry && typeof WebSocket === 'function') {
+      try {
+        this.stream ??= new Stream(key, fields);
+        ({data, asked} = await this.stream.next());
+      } catch {
+        // Retry over HTTPS, using only the last state the browser accepted.
+        this.disconnect();
+        this.retry = performance.now() + 10_000;
+        this.quality.last = null;
+        throw Error('the live stream ended');
+      }
+      if (grid !== this.grid(this.wish())) {
+        this.disconnect();
+        throw Error('the view changed');
+      }
+    } else {
+      data = await this.receive(`/api/live?${fields}`, wish.quality && grid);
+    }
+    const {header, parts} = unpack(data);
     if (typeof header.session !== 'string' || !isTime(header.waited_ms)) throw Error('the answer is incomplete');
     if (session && header.session !== session) {
       // Nothing of the old session may stay, and the recorder can be a newer one.
+      this.disconnect();
       this.generation = null;
       location.reload();
       await new Promise(() => {});
@@ -109,16 +165,36 @@ export class Connection {
     this.session = header.session;
     this.answered = performance.now();
     this.problem = null;
-    // How long the answer was on its way is not known, only how long at most.
-    const onItsWay = this.answered - asked - header.waited_ms;
-    return {header, parts, wish, hold, made: this.answered - Math.max(0, onItsWay)};
+    this.native = header.viewport?.mode === 'native';
+    if (next !== generation) {
+      this.captureRate = undefined;
+      this.quality.reset();
+    }
+    if (Number.isFinite(header.capture_rate_hz)) this.captureRate = header.capture_rate_hz;
+    if (wish.quality) {
+      // A status-only reply breaks the interval between consecutive images.
+      if (header.number === null) this.quality.last = null;
+      else this.quality.observe(this.answered, header.waited_ms);
+    }
+    // Each loopback request starts after the preceding packet was made.
+    // Use only that lower bound, never its arrival time, so that previous
+    // recorder waits don't count as time in transit for the next image.
+    const earliest = Math.max(asked, this.stream?.made ?? asked);
+    const made = Math.min(this.answered, earliest + header.waited_ms);
+    if (this.stream) this.stream.made = made;
+    // A reduced HTTPS image can also arrive after leaving Auto. The first
+    // request uses the original size and establishes the grid's identity.
+    const checkGrid = this.stream || (wish.quality && session);
+    return {header, parts, wish, hold, made, grid: checkGrid ? grid : null};
   }
 
   /** The whole answer. Ends if nothing comes any more, or no end. */
-  async receive(url) {
+  async receive(url, adaptiveGrid) {
     const end = new AbortController();
     const limit = setTimeout(() => end.abort(), LONGEST_ANSWER_MS);
     let silence = null;
+    const prefix = adaptiveGrid && new Uint8Array(4);
+    let length = 0;
     const hear = () => {
       clearTimeout(silence);
       silence = setTimeout(() => end.abort(), LONGEST_SILENCE_MS);
@@ -131,12 +207,12 @@ export class Connection {
         throw Object.assign(Error(error), {fromRecorder: error});
       }
       const chunks = [];
-      let length = 0;
       const reader = response.body.getReader();
       for (;;) {
         const {done, value} = await reader.read();
         if (done) return await new Blob(chunks).arrayBuffer();
         chunks.push(value);
+        if (prefix && length < 4) prefix.set(value.subarray(0, 4 - length), length);
         length += value.length;
         if (length > LARGEST_ANSWER) throw Error('the answer has no end');
         hear();
@@ -145,6 +221,14 @@ export class Connection {
         const now = performance.now();
         if (now - this.heard <= LOST_MS) this.arriving = now;
       }
+    } catch (error) {
+      // Reduce only after our timeout interrupted actual image bytes.
+      // An offline page or a partial status header says nothing about size.
+      this.quality.last = null;
+      if (prefix && end.signal.aborted && navigator.onLine
+          && length > 4 + new DataView(prefix.buffer).getUint32(0)
+          && adaptiveGrid === this.grid(this.wish())) this.quality.reduce();
+      throw error;
     } finally {
       end.abort();
       // An answer that breaks off or makes no sense was no sign of the recorder.
@@ -161,6 +245,7 @@ export class Connection {
       // A stalled decoder still blocks images from the new cameras.
       if (!this.isStuck) this.imageProblem = null;
     }
+    this.targetRate = Math.min(state.target_rate_hz, state.frame_rate_hz);
     this.generation = state.generation;
     this.changed(state, made);
     this.cameras = state.cameras;
@@ -170,7 +255,7 @@ export class Connection {
   }
 
   /** Draws the images of an answer, all or none. */
-  async show({header, parts, wish, hold, made}) {
+  async show({header, parts, wish, hold, grid, made}) {
     this.isDrawing = true;
     // createImageBitmap cannot be cancelled. Stop waiting for the group, but
     // don't start another until the decoder has actually freed this one.
@@ -199,7 +284,8 @@ export class Connection {
       bitmaps = await decodeAll(files);
       // A newer selection or camera generation can arrive during decoding.
       if (this.isStuck || header.generation !== this.generation
-          || header.viewport?.revision !== this.viewportRevision) return;
+          || header.viewport?.revision !== this.viewportRevision
+          || (grid && grid !== this.grid(this.wish()))) return;
       // Like the camera bitmaps, the loupe is valid only during draw().
       const reading = focus && focus.revision === this.focus?.revision
         ? {...focus, loupe: bitmaps[cameras.length] ?? null} : null;
@@ -244,6 +330,89 @@ export class Connection {
         : isWhole && Number.isSafeInteger(image.step) && image.step > 0;
       if (!isWanted) throw Error('the answer has another part of an image');
     }
+  }
+}
+
+// Only remote Auto overviews are reduced. Use five complete groups to
+// smooth out jitter. Require 60 fast samples before trying a finer resolution.
+class Quality {
+  constructor() { this.reset(); }
+
+  reset() {
+    this.factor = 1;
+    this.last = null;
+    this.samples = 0;
+    this.elapsed = 0;
+    this.fast = 0;
+  }
+
+  reduce() {
+    this.factor = Math.min(8, this.factor * 2);
+    this.samples = this.elapsed = this.fast = 0;
+  }
+
+  observe(now, waited) {
+    const previous = this.last;
+    this.last = now;
+    if (previous === null) return;
+    this.elapsed += Math.max(0, now - previous - waited);
+    if (++this.samples < 5) return;
+    const average = this.elapsed / this.samples;
+    this.samples = this.elapsed = 0;
+    this.fast = average < 40 ? this.fast + 5 : 0;
+    if (average > 80) this.reduce();
+    if (this.fast >= 60) {
+      this.factor = Math.max(1, this.factor / 2);
+      this.fast = 0;
+    }
+  }
+}
+
+// The initial query pays for three packets. Each subsequent acknowledgement
+// pays for one more. Keep the corresponding request times in order so that
+// time spent in flight or waiting for the decoder counts toward image age.
+class Stream {
+  constructor(key, fields) {
+    this.key = key;
+    this.ready = [];
+    this.sent = Array(3).fill(performance.now());
+    this.consumed = 0;
+    const socket = this.socket = new WebSocket(`wss://${location.host}/api/stream`);
+    socket.binaryType = 'arraybuffer';
+    socket.onopen = () => socket.send(fields.toString());
+    socket.onclose = socket.onerror = () => this.close();
+    socket.onmessage = ({data}) => {
+      if (this.closed || !(data instanceof ArrayBuffer) || data.byteLength > 4 * 2 ** 20 || !this.sent.length) {
+        this.close();
+        return;
+      }
+      this.ready.push({data, asked: this.sent.shift()});
+      this.wake?.();
+    };
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.ready.length = 0;
+    this.socket.close();
+    this.wake?.();
+  }
+
+  async next() {
+    if (!this.closed && this.consumed) {
+      this.sent.push(performance.now());
+      this.socket.send(String(this.consumed));
+    }
+    if (!this.closed && !this.ready.length) {
+      const timeout = setTimeout(() => this.close(), LONGEST_SILENCE_MS);
+      await new Promise(resolve => { this.wake = resolve; });
+      clearTimeout(timeout);
+      this.wake = null;
+    }
+    if (this.closed) throw Error('stream closed');
+    this.consumed += 1;
+    return this.ready.shift();
   }
 }
 

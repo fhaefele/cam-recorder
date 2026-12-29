@@ -117,10 +117,11 @@ impl Response {
         self.body.concat()
     }
 
-    pub(crate) fn send(&self, mut stream: &TcpStream) -> io::Result<()> {
+    pub(crate) fn send(&self, mut stream: &TcpStream, instance: Option<&str>) -> io::Result<()> {
         let length: u64 = self.body.iter().map(|piece| piece.len() as u64).sum();
+        let echo = instance.map_or_else(String::new, |id| format!("X-Cam-Instance: {id}\r\n"));
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {length}\r\n{HEADERS}\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {length}\r\n{echo}{HEADERS}\r\n",
             self.status,
             reason(self.status),
             self.content_type,
@@ -160,6 +161,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        410 => "Gone",
         413 => "Content Too Large",
         414 => "URI Too Long",
         422 => "Unprocessable Content",

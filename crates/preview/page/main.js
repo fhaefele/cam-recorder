@@ -15,6 +15,12 @@ const $ = id => document.getElementById(id);
 /** What the recorder said last, or `null`. */
 let state = null;
 
+const remote = document.documentElement.dataset.remote;
+const viewer = remote === 'viewer';
+$('read-only').hidden = !viewer;
+$('remote-display').hidden = !remote;
+$('focus-edit-help').hidden = viewer;
+
 const bandwidth = $('low-bandwidth');
 let encodingVersion = 0;
 let changingBandwidth = false;
@@ -45,6 +51,13 @@ const display = new DisplayPanel({
   problem: $('display-problem'), progress: $('display-progress'),
   autoHdr: $('auto-hdr'), autoClahe: $('auto-clahe'), reset: $('reset-display'),
 }, sendDisplay);
+
+// The gateway enforces the role. Here a viewer can inspect the operator's
+// adjustments and focus readings without ever requesting control.
+if (viewer) {
+  display.authorize(null);
+  focus.authorize(null);
+}
 
 function copyPath(button, path, what) {
   $(button).addEventListener('click', async () => {
@@ -99,6 +112,8 @@ const connection = new Connection({
     const crop = state?.viewport ? null : stage.part();
     return {
       hold: comparison,
+      ...(remote && {quality: $('remote-quality').value}),
+      ...(viewer && {independent: 1}),
       ...(crop && {crop}),
       ...(!$('adjustments').hidden && stage.selected && {histogram: stage.selected}),
     };
@@ -154,7 +169,7 @@ const connection = new Connection({
 // Object identity fences queued edits and replies, including a return to
 // the same lease after a period when the page could not verify control.
 function updatePresentation() {
-  if (!state) return;
+  if (!state || viewer) return;
   const {session, generation} = connection;
   const proof = state.viewport ? settings?.commands.presentation(generation) : {};
   const next = proof && !state.is_over && !state.failure ? {session, generation, ...proof} : null;
@@ -343,10 +358,11 @@ let settings = null;
 let settingsProblem = '';
 const updateSettings = () => settings?.update(
   connectionState() === 'connected' ? connection.session : null, connection.generation, Boolean(state?.viewport));
-const linked = location.hash === '#settings';
+const linked = !viewer && location.hash === '#settings';
 const showPanel = setUpView(stage, {
   adjustments: $('display'), focus: $('show-focus'),
-  settings: $('show-settings'), run: $('show-run'), warnings: $('show-warnings'),
+  ...(!viewer && {settings: $('show-settings')}),
+  run: $('show-run'), warnings: $('show-warnings'),
 }, name => {
   focus.render();
   if (name !== 'settings' && location.hash === '#settings') {
@@ -358,7 +374,7 @@ const showPanel = setUpView(stage, {
 });
 if (linked) showPanel('settings');
 addEventListener('hashchange', () => {
-  if (location.hash === '#settings') showPanel('settings');
+  if (!viewer && location.hash === '#settings') showPanel('settings');
 });
 addEventListener('keydown', event => {
   if (event.key === 'Escape') showPanel(null);
@@ -369,7 +385,7 @@ setInterval(showState, 200);
 connection.run();
 $('startup').remove();
 
-import('./settings.js').then(({SettingsPanel}) => {
+if (!viewer) import('./settings.js').then(({SettingsPanel}) => {
   settings = new SettingsPanel(stage, updatePresentation);
   document.addEventListener('visibilitychange', updateSettings);
   setInterval(updateSettings, 200);

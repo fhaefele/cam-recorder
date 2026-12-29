@@ -3,7 +3,7 @@
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
 //! | `GET /` | | The page |
-//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `crop`, `histogram`, `compare` | A [packet](cam_recorder_web::packet) with the newest images |
+//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `independent`, `crop`, `histogram`, `compare` | A [packet](cam_recorder_web::packet) with the newest images |
 //! | `GET /api/state` | | The state as JSON, for scripts |
 //! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
 //! | `POST /api/bandwidth` | `session`, `generation`, `revision`, `enabled` | JPEG for reduced grayscale views on all pages |
@@ -14,7 +14,9 @@
 //! `run` and either `lease` or `unclaimed_epoch`. Each Live header includes
 //! the viewport used for that answer. Its mode is `fit` (scale 1) or
 //! `native` (scale 0.125 through 16). Only native takes a `region`, supplied
-//! as `x,y,width,height` in stored pixels. Live ignores per-page crops then.
+//! as `x,y,width,height` in stored pixels. By default Live ignores per-page
+//! crops then. A request with `independent=1` uses its own crop and omits the
+//! shared viewport from the reply. This grants no control over any settings.
 //!
 //! # Images
 //!
@@ -147,15 +149,17 @@ impl Routes {
         // that this is another session.
         let is_earlier = !session.is_empty() && session != self.session;
         let generation = generation(query)?;
+        let independent = query.get("independent") == Some("1");
         let crop = query
             .get("crop")
-            .filter(|_| !is_earlier && !self.board.shared());
+            .filter(|_| !is_earlier && (independent || !self.board.shared()));
         let crop = self.board.page(|page| {
             crop.filter(|_| generation == page.generation)
                 .map(|text| Self::crop(&page.config, text))
                 .transpose()
         })?;
         let mut wish = Wish {
+            independent,
             seen: number("seen")?,
             version: number("version")?,
             generation,

@@ -1,5 +1,5 @@
 use crate::{
-    request::{self, Refusal, Request},
+    request::{self, Method, Refusal, Request},
     response::Response,
 };
 use std::{
@@ -7,10 +7,22 @@ use std::{
     io,
     net::{Ipv4Addr, TcpListener, TcpStream},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
+
+/// Distinguish listeners even if the same process reuses a port in one clock tick.
+fn new_instance() -> Arc<str> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+    format!("{pid:08x}{nanos:024x}{sequence:016x}").into()
+}
 
 /// A browser opens up to six connections per page.
 const MAX_CONNECTIONS: usize = 32;
@@ -26,9 +38,16 @@ const CUT_TIME: Duration = Duration::from_millis(500);
 /// - Every connection has its own thread and carries one request. There are at
 ///   most 32, and none can last without end: neither a browser that sends nor one
 ///   that reads too slowly keeps its connection.
+///
+/// A gateway can read the server's identifier from `GET /api/instance` once,
+/// then prefix each path with `/remote` and send `X-Cam-Instance` with that
+/// identifier. A new server on the same port will refuse those requests.
+/// Check for the same header before forwarding the answer. The identifier
+/// grants no access.
 pub struct Server {
     listener: TcpListener,
     port: u16,
+    instance: Arc<str>,
 }
 
 impl Server {
@@ -42,7 +61,11 @@ impl Server {
     pub fn bind(port: u16) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let port = listener.local_addr()?.port();
-        Ok(Self { listener, port })
+        Ok(Self {
+            listener,
+            port,
+            instance: new_instance(),
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -122,13 +145,14 @@ impl Server {
                 continue;
             };
             let answer = Arc::clone(answer);
+            let instance = Arc::clone(&self.instance);
             // Without a thread the connection closes, and the browser says so.
             let _ = thread::Builder::new()
                 .name("web request".into())
                 .spawn(move || {
                     // The place is given back last, when nothing is in use.
                     let (_place, stream, answer) = (place, stream, answer);
-                    serve_connection(&stream, &*answer);
+                    serve_connection(&stream, &instance, &*answer);
                 });
         }
     }
@@ -160,20 +184,27 @@ impl RunningServer {
     }
 }
 
-fn serve_connection(stream: &TcpStream, answer: &dyn Fn(&Request) -> Response) {
+fn serve_connection(stream: &TcpStream, instance: &str, answer: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_nodelay(true);
-    match request::read(stream) {
-        Ok(request) => {
-            // Nothing of the connection is used after a panic, and what `answer`
-            // shares between requests must be sound after one.
-            let result = catch_unwind(AssertUnwindSafe(|| answer(&request)));
-            let result = result.unwrap_or_else(|_| Response::error(500, "the request failed"));
+    match request::read(stream, instance) {
+        Ok(incoming) => {
+            let request = incoming.request;
+            let result = match (request.method, request.path.as_str()) {
+                (Method::Get, "/api/instance") => {
+                    Response::json(&serde_json::json!({ "instance": instance }))
+                }
+                (_, "/api/instance") => Response::error(405, "method not allowed"),
+                // Nothing of the connection is used after a panic, and what
+                // `answer` shares between requests must be sound after one.
+                _ => catch_unwind(AssertUnwindSafe(|| answer(&request)))
+                    .unwrap_or_else(|_| Response::error(500, "the request failed")),
+            };
             // A browser that does not wait for its answer misses nothing.
-            let _ = result.send(stream);
+            let _ = result.send(stream, incoming.bound.then_some(instance));
         }
         Err(Refusal::Silent) => {}
         Err(Refusal::Status(status, problem)) => {
-            if Response::error(status, problem).send(stream).is_ok() {
+            if Response::error(status, problem).send(stream, None).is_ok() {
                 let _ = request::discard_rest(stream);
             }
         }
@@ -185,7 +216,7 @@ fn serve_connection(stream: &TcpStream, answer: &dyn Fn(&Request) -> Response) {
 fn refuse(stream: &TcpStream) {
     if stream.set_nonblocking(true).is_ok() {
         let answer = Response::error(503, "too many connections");
-        let _ = answer.send(stream);
+        let _ = answer.send(stream, None);
     }
 }
 

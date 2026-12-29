@@ -74,6 +74,8 @@ pub(crate) struct Crop {
 
 /// What a page has and what it wants.
 pub(crate) struct Wish {
+    /// Use the page's own crop even when the recorder shares a viewport.
+    pub(crate) independent: bool,
     pub(crate) generation: Generation,
     /// The number of its last images, 0 for none.
     pub(crate) seen: u64,
@@ -145,6 +147,7 @@ struct Client {
     /// When pictures were last made for this page, or it arrived.
     last_turn: Instant,
     needs_images: bool,
+    independent: bool,
     /// Keep making this part even between requests until it goes into an
     /// answer. Another page can replace the group before this one comes back.
     crop: Option<Crop>,
@@ -436,6 +439,7 @@ impl Board {
                 last_served: now,
                 last_turn: now,
                 needs_images: false,
+                independent: false,
                 crop: None,
                 compare: None,
                 version: 0,
@@ -501,7 +505,11 @@ impl Board {
         let viewport = requested.changed(&state.page.config, state.page.viewport)?;
         state.page.viewport = Some(viewport);
         state.page.version += 1;
-        for client in &mut state.clients {
+        for client in state
+            .clients
+            .iter_mut()
+            .filter(|client| !client.independent)
+        {
             client.crop = viewport.crop().filter(|_| client.needs_images);
             client.compare = client.compare.filter(|&camera| camera == viewport.camera);
         }
@@ -716,7 +724,7 @@ impl Visit {
                 && state.published.elapsed() <= LONGEST_SHELF_LIFE;
             // A new shared selection can wake this request. Re-evaluate the
             // crop each time, including a return to the whole image.
-            let viewport = state.page.viewport;
+            let viewport = state.page.viewport.filter(|_| !wish.independent);
             let crop = viewport.map_or(wish.crop, Viewport::crop);
             let compare = wish.compare.filter(|&camera| {
                 current
@@ -738,6 +746,7 @@ impl Visit {
                 if needs_images && !client.needs_images {
                     self.board.changed.notify_all();
                 }
+                client.independent = wish.independent;
                 client.needs_images = needs_images;
                 client.crop = crop.filter(|_| current && needs_images);
                 client.compare = compare.filter(|_| needs_images);
@@ -755,7 +764,10 @@ impl Visit {
                 }
                 let frame = frame.map(|frame| (number, frame));
                 // Read the descriptions under the same lock as the frame.
-                let page = changed.then(|| state.page.clone());
+                let page = changed.then(|| PageState {
+                    viewport,
+                    ..state.page.clone()
+                });
                 return Update {
                     generation,
                     viewport,
@@ -818,6 +830,7 @@ mod tests {
 
     fn wish(seen: u64, x: usize) -> Wish {
         Wish {
+            independent: false,
             generation: Generation::INITIAL,
             seen,
             version: 1,
@@ -1263,6 +1276,36 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_pan_leaves_an_independent_crop_waiting_for_its_turn() {
+        let settings = focus_settings();
+        let board = Arc::new(Board::with_presentation(
+            status::channel().1,
+            Configuration::new(&settings, &settings.preview),
+            Some(Box::new(|_, _, _, _| true)),
+        ));
+        let own = Wish {
+            independent: true,
+            ..wish(0, 3)
+        };
+        let viewer = board.enter("viewer").unwrap();
+        viewer.wait(&own, Duration::ZERO);
+        let shared = Viewport {
+            revision: 1,
+            camera: CameraName::Camera1,
+            region: Some(crop(1).region),
+            scale: 1.0,
+        };
+        board.set_viewport(controlled_edit(), shared).unwrap();
+        assert_eq!(board.lock().wanted_crops(), [crop(3)]);
+        board.publish(frame(vec![(crop(3), sent())]));
+        let update = viewer.wait(&own, Duration::ZERO);
+        assert!(update.frame.is_some());
+        assert_eq!(update.crop, Some(crop(3)));
+        assert!(update.viewport.is_none());
+        assert!(update.page.unwrap().viewport.is_none());
+    }
+
+    #[test]
     fn replacement_discards_pending_crops_and_late_pictures_but_keeps_visits() {
         let board = Arc::new(Board::new(status::channel().1, Configuration::default()));
         board.publish(frame(vec![(crop(1), sent())]));
@@ -1364,6 +1407,7 @@ mod tests {
                 }
             });
             let mut wish = Wish {
+                independent: false,
                 generation: Generation::INITIAL,
                 seen: 0,
                 version: 0,
@@ -1431,6 +1475,7 @@ mod tests {
         board.end(End::Session(None));
         let visit = board.enter("late").unwrap();
         let wish = Wish {
+            independent: false,
             generation: Generation::INITIAL,
             seen: 0,
             version: board.page(|page| page.version),
@@ -1463,6 +1508,7 @@ mod tests {
         let board = Arc::new(Board::new(reports, Configuration::default()));
         let visit = board.enter("page").unwrap();
         let wish = Wish {
+            independent: false,
             generation: Generation::INITIAL,
             seen: 0,
             version: 0,

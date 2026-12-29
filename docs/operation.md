@@ -74,7 +74,9 @@ correct the fault. A new request selects a different window of frames.
 ## Watch Live
 
 When preview is enabled, open the **Preview** URL printed by `record`.
-For a [remote browser](#view-over-ssh), set up forwarding first.
+The address works on the recorder computer. For another device, use
+[SSH](#view-over-ssh) for the same access as a local browser or
+[HTTPS](#share-over-https) for a viewer or operator sign-in.
 Use **Grid** to see all cameras and **Focus** to check detail.
 Live can skip updates or stop while recording continues.
 Check the recording result for evidence of frame loss. Confirm orientation
@@ -109,6 +111,116 @@ recorder terminal normally requests a stop. A process started with
 check whether the original session is still running before opening the
 board again. Let pending saves finish, then [inspect the run](#find-and-verify-the-data)
 for the original request. A second trigger would select a different window.
+
+### Share over HTTPS
+
+Use the optional `cam-recorder-remote` gateway to let someone watch from a
+browser on the same trusted network. Run it on the **same Linux computer**
+as the recorder or standalone Player. It connects to one local server over
+loopback. The recorder and Player stay local by default. The gateway needs
+no change to the session file.
+
+#### Prepare the host
+
+- Choose a specific IPv4 address on the host's Wi-Fi or Ethernet interface
+  and an unused TCP port. The viewing device must be able to reach that
+  address and port.
+  A guest network, Wi-Fi client isolation or separation between wireless
+  and wired networks can prevent this even on the same site. Ask the
+  network administrator if unsure. Keep the service on the private network.
+- Obtain a certificate that the viewing browser trusts. Its name must match
+  the DNS name the browser uses, or it must cover the exact IPv4 address
+  if you use that instead. The DNS name must resolve to the chosen address.
+  Use a PEM certificate chain with the server certificate first and a
+  matching PEM private key. Keep the private key and code files readable
+  only by their owner. The gateway refuses group or other permissions.
+- Build the separate executable from the matching source checkout with
+  the [pinned Rust toolchain](../rust-toolchain.toml), a C compiler and
+  CMake. The standard archive and installer omit it.
+
+```sh
+cargo build --locked --release -p cam-recorder-remote
+install -Dm755 target/release/cam-recorder-remote "$HOME/.local/bin/cam-recorder-remote"
+```
+
+In a separate terminal, create a fresh private directory and generate a
+viewer code with OpenSSL. Each code file holds 64 random lowercase hex
+digits. Keep this terminal open for the gateway command.
+
+```sh
+umask 077
+codes=$(mktemp -d "$HOME/.cam-recorder-codes.XXXXXXXX") &&
+  openssl rand -hex 32 > "$codes/viewer"
+```
+
+#### Start and sign in
+
+Start the recorder or [standalone Player](recordings.md#view-the-images)
+first. Check the local page. In the gateway terminal, use its printed port
+for `--local-port`. Replace the example address, name and certificate paths.
+Give `--name` without a scheme or port.
+
+```sh
+"$HOME/.local/bin/cam-recorder-remote" \
+  --local-port 8765 \
+  --listen 192.0.2.10:8443 \
+  --name camera.example \
+  --certificate "$HOME/tls/chain.pem" \
+  --key "$HOME/tls/key.pem" \
+  --viewer-code "$codes/viewer"
+```
+
+The example enables viewing only. To allow remote tuning, generate a
+distinct operator code with `openssl rand -hex 32 > "$codes/operator"`
+before starting the gateway and append `--operator-code "$codes/operator"`
+to the command. Give this code only to someone authorised to operate the
+equipment. An operator can pause recording and change camera settings.
+
+Open the printed **Remote viewer** URL on the viewing device. Resolve any
+certificate warning before proceeding. Even read-only viewers can see
+images, recordings, run and recording paths, filenames, camera metadata
+and warnings available on that server. Keep both codes private. Send the
+appropriate code only to authorised people and keep it out of URLs. On the
+viewing device, paste the code into **Access code** and choose **Sign in**.
+
+- **Read-only viewer** in Live means camera selection, zoom and pan stay
+  in this tab. The viewer can see the shared adjustments and focus
+  measurements. Camera settings and shared controls are unavailable.
+- An operator uses the same [control handover](#tune-cameras-in-live)
+  as a local tab. Use the [configured inputs](#start-and-request-a-recording)
+  to request a recording. [Stop the recorder](#recover-or-stop) in its terminal.
+- The limit of four Live pages includes local and remote viewers together.
+
+In **Display**, **Quality in this tab** defaults to **Auto**. On a slow
+link, the gateway can send smaller JPEG copies of whole 8-bit grayscale
+PNG overviews. The original packet must fit in 4 MiB and its images must
+total at most 4,194,304 decoded pixels across all cameras. **Auto** leaves
+existing JPEGs, RGB overlays, inspection and focus views unchanged.
+**Original** uses the local stream quality. Use **1:1** for fine detail.
+Neither choice changes recorded pixels.
+
+#### Reconnect or stop sharing
+
+Live retries after a connection loss and falls back to HTTPS requests
+when the WebSocket stream is unavailable. Check the image age and wait for
+fresh images. After a lost settings reply, [check the current revision](#tune-cameras-in-live)
+before trying again. A frozen page cannot tell you whether recording stopped.
+
+A disconnect leaves control with the operator's tab. Accepted operations
+can still finish. New recordings stay paused while settings are unlocked.
+To resume locally, open Live on the recorder computer and choose **Settings**
+then **Take over**. If no tab has control, choose **Take control**. Wait
+for any operation to finish and review the revision, camera state and
+shared draft. If still unlocked, follow the [tuning steps](#tune-cameras-in-live)
+to restore the applied view if needed and apply or discard pending changes.
+With **Verified** cameras, choose **Lock**. Wait for **Locked** and the
+terminal's **Ready for a Recording Trigger** before requesting a recording.
+
+Press **Ctrl+C** in the **gateway terminal** to disconnect remote browsers.
+The local server continues. The gateway also exits if the local server is
+replaced or stays unreachable. After a restart, check the local URL and
+start a new gateway for that server. Reload the page and sign in again.
+Use fresh code files to retire old codes.
 
 ### Focus a lens in low light
 
@@ -152,9 +264,11 @@ tab, stage or undo local edits, choose **Release control** and let that tab
 claim it. **Take over** transfers control directly. Check the current draft
 and camera state after a handover.
 
-While one tab has control, other viewers follow its camera selection, zoom,
-pan, **Display** adjustments, **Focus** region and **Low bandwidth** setting.
-These affect Live only. With no controlling tab, viewers can adjust the view.
+While one tab has control, the other operator tabs follow its camera
+selection, zoom and pan. With no controlling tab, any operator tab can
+adjust the shared view. [Read-only viewers](#share-over-https) keep their
+own framing. **Display** adjustments, the **Focus** region and **Low
+bandwidth** are shared by all Live pages and leave recordings unchanged.
 
 1. Choose **Unlock settings**. New Recording Triggers are refused while
    accepted recordings finish. Wait for **Unlocked**. Closing the panel or

@@ -100,6 +100,57 @@ fn every_pixel_is_the_upper_part_of_its_sample() {
 }
 
 #[test]
+fn an_independent_crop_uses_native_samples_and_never_changes_the_shared_view() {
+    let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
+    let recorder = Recorder::start_with(
+        &cameras,
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 32",
+        sample,
+        cam_recorder_preview::Services::default()
+            .presentation(|_, _, lease, _| lease == Some("owner")),
+    );
+    let port = recorder.port;
+    let mut viewer = Page::new(port, "viewer");
+    viewer.wish = "&independent=1&crop=camera2:5,3,9,7".into();
+    let mut follower = Page::new(port, "follower");
+    let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    let edit = format!(
+        "/api/viewport?session={session}&generation=1&client=operator&run=run&revision=1&camera=camera1&mode=native&scale=1&region=0,0,8,8"
+    );
+    assert_eq!(post(port, &format!("{edit}&independent=1")).status, 422);
+    let response = post(port, &format!("{edit}&lease=owner"));
+    assert_eq!(response.status, 200);
+    let shared = response.json()["viewport"].clone();
+
+    let (header, files) = viewer.images();
+    assert!(header["viewport"].is_null());
+    assert!(viewer.state.get("viewport").is_none());
+    assert_eq!(header["cameras"][0]["step"], 2);
+    assert_eq!(header["cameras"][1]["step"], 1);
+    let image = decode(&files[1], 1);
+    assert_eq!((image.width, image.samples.len()), (9, 9 * 7));
+    assert!(
+        group_of(&image, |group, x, y| {
+            sample(group, CameraName::Camera2, x + 5, y + 3) as u8
+        })
+        .is_some()
+    );
+
+    let (header, _) = follower.images();
+    assert_eq!(header["viewport"], shared);
+    assert_eq!(header["cameras"][0]["region"], shared["region"]);
+    assert_eq!(header["cameras"][1]["step"], 2);
+    viewer.wish = "&independent=1".into();
+    let (fit, _) = viewer.images();
+    assert_eq!(fit["cameras"][0]["step"], 2);
+    assert_eq!(fit["cameras"][1]["step"], 2);
+    viewer.wish = "&independent=1&crop=camera2:5,3,90,7".into();
+    assert_eq!(crate::recorder::read(viewer.send()).status, 422);
+    assert_eq!(recorder.state()["viewport"], shared);
+}
+
+#[test]
 fn display_settings_hold_for_all_pages_and_one_camera() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     // Clipped in the upper half.

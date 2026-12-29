@@ -3,7 +3,7 @@
 use crate::simulation::{Cameras, settings};
 use cam_recorder_events::Capacity;
 use cam_recorder_model::{CameraName, PixelFormat};
-use cam_recorder_preview::{Preview, Reporter, Started, Status};
+use cam_recorder_preview::{Preview, Reporter, Services, Started, Status};
 use serde_json::Value;
 use std::{
     num::NonZeroU64,
@@ -41,6 +41,16 @@ impl Recorder {
         preview: &str,
         sample: impl Fn(u64, CameraName, usize, usize) -> u16 + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with(cameras, format, preview, sample, Services::default())
+    }
+
+    pub fn start_with(
+        cameras: &[(u8, u64, u64, u16)],
+        format: PixelFormat,
+        preview: &str,
+        sample: impl Fn(u64, CameraName, usize, usize) -> u16 + Send + Sync + 'static,
+        services: Services,
+    ) -> Self {
         let sample: Sample = Arc::new(sample);
         let settings = settings(cameras, format, 200, preview);
         let source = Cameras::new(&settings, 10);
@@ -51,7 +61,7 @@ impl Recorder {
                     .unwrap()
             })
             .collect();
-        let started = Preview::start(&settings, "/runs/run-7".as_ref());
+        let started = Preview::start_with(&settings, "/runs/run-7".as_ref(), services);
         let Started {
             preview,
             mut feed,
