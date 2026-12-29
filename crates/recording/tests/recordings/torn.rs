@@ -359,6 +359,32 @@ fn gaps_in_a_sparse_leaf_need_room_between_their_neighbours() {
 }
 
 #[test]
+fn a_blank_last_slot_needs_room_below_the_leaf_closing_key() {
+    // All three exclusive bounds leave room for rows 0 through 3.
+    // The last two aren't themselves the start of a chunk.
+    for bound in [[4_u64, 0, 0, 0], [3, 5, 7, 1], [3, 0, 0, 1]] {
+        for claimed in [2, 3] {
+            let copy = unfinished().patch(|bytes| {
+                let entries = first_camera_entries(bytes);
+                bytes[entries[0] - HEADER + 6] = 4;
+                for blank in [1, 3] {
+                    bytes[entries[blank]..entries[blank] + ENTRY_BYTES].fill(0);
+                }
+                bytes[entries[2] + 8] = claimed;
+                let end = entries[4];
+                bytes[end + 8..end + KEY].copy_from_slice(&bound.map(u64::to_le_bytes).concat());
+            });
+            let recording = copy.open();
+            assert!(recording.read_image(0, 3).is_err(), "{bound:?}");
+            if claimed == 2 {
+                assert_eq!(recording.read_image(0, 2).unwrap(), first_camera(2));
+            }
+            assert_eq!(recording.read_image(1, 4).unwrap(), second_camera(4));
+        }
+    }
+}
+
+#[test]
 fn a_missing_size_also_disputes_an_address_in_another_camera() {
     for (lost, visible, row) in [(0, 1, 1), (1, 0, 2)] {
         let copy = unfinished().patch(|bytes| {
