@@ -209,7 +209,9 @@ fn peaking_sees_the_same_dark_steps_before_contrast_at_each_depth() {
         let settings = format!(r#"{{"edges":true,"edgeSensitivity":"{level}","edgeMode":"only"}}"#);
         let file = shown(&image, &settings);
         file.data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|pixel| pixel[1] > 0)
             .count()
     };
@@ -276,7 +278,7 @@ fn a_faint_diagonal_edge_has_support_on_both_slopes() {
 fn weaker_steps_get_a_lighter_tint_in_overlay_mode() {
     let samples = [2, 5, 2, 35].repeat(8);
     let data = shown(&eight(&samples, 4), r#"{"edges":true}"#).data;
-    for row in data.as_chunks::<3>().0.chunks_exact(4) {
+    for row in data.as_chunks::<3>().0.as_chunks::<4>().0 {
         assert_eq!(row[0], [1, 129, 1]);
         assert_eq!(row[2], [0, 192, 0]);
     }
