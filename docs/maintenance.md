@@ -131,6 +131,29 @@ the reference times of **2.30 s** for listing,
 applied settings, timings and logs. If a slowdown repeats, switch back to
 the baseline and repeat the same trial to check for drift.
 
+### Locate a delay within a run
+
+For a separate diagnostic run on Linux, build both release programs with
+`RUSTFLAGS="--cfg cam_recorder_timing"`. Before launch, bind an abstract Unix
+datagram socket with a unique name. Set `CAM_RECORDER_TIMING` in the
+recorder's environment to that name without the leading null byte. Keep the
+receiver draining through exit. Normal builds ignore this setting.
+
+Each datagram is a tab-separated line with start and end times in
+`CLOCK_MONOTONIC` nanoseconds, operation, DMA channel or `-`, and result
+(`ok`, `error` or `-` for an interval without a result). For example,
+`helper-first-image-timeout` means the wait expired even when the call
+returned normally. A busy receiver can lose samples. Exclude missing or
+ambiguous intervals and check the run log for the actual outcome.
+
+Compare intervals on the same timeline as the run log. Channel starts and
+stops can overlap. Use the `channel-stop` intervals inside
+`helper-stop-acquisition` for normal shutdown. Cleanup can call stop again
+inside `helper-abandon-capture`. Keep writer and publication times separate.
+`recorder-unmap` measures removal of a mapping. The backing file can still
+be open. `helper-pulses-off` measures the software operation. Measuring the
+last electrical edge requires an external instrument.
+
 ## Verify archives, updates and rollback
 
 1. Check the [archive workflow](../.github/workflows/archive.yml) for the target.
