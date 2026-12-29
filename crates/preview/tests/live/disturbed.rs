@@ -796,19 +796,28 @@ fn sparse_focus_samples_remain_visible_without_a_line_across_the_gaps() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut tab = start(&recorder, "?panel=focus");
     tab.run(
-        "window.points = 0;
+        "window.point = 0;
          window.answer = withHeader(header => {
+           window.intercepted = true;
            const sample = header.cameras[0]?.focus;
            if (!sample) return;
-           Object.assign(sample, {score: 1, peak: 2, quality: 'reliable',
-             time_ms: Math.min(3, window.points++) * 250,
-             sweep: 'confirmed', relative_percent: 50});
+           const ratio = 53 - window.point;
+           Object.assign(sample, {score: 1, peak: 100 / ratio, quality: 'reliable',
+             time_ms: window.point * 250, sweep: 'confirmed', relative_percent: ratio});
          }); 0",
     );
+    // Let the last unmodified request finish before enabling focus.
+    tab.wait_for("window.intercepted");
     tab.click("#focus-enabled");
-    tab.wait_for(
-        "window.points >= 5 && document.querySelector('#focus-ratio').textContent === '50.0%'",
-    );
+    // A reply can be skipped during decoding or while focus is pending.
+    // Repeat its source time until the panel shows that point's ratio.
+    for point in 0..4 {
+        tab.run(&format!("window.point = {point}"));
+        let ratio = 53 - point;
+        tab.wait_for(&format!(
+            "document.querySelector('#focus-ratio').textContent === '{ratio}.0%'"
+        ));
+    }
     // All four dots must survive even at a fraction of the preview target.
     // The sample row is half way between zero and the dashed peak line.
     let marks = tab.run(
