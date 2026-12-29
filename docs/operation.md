@@ -74,6 +74,34 @@ Check the recording result for evidence of frame loss. Confirm orientation
 and focus on an illuminated target before relying on the view. A preview
 cannot establish that different cameras exposed at the same instant.
 
+### Focus a lens in low light
+
+1. Select the camera, open **Focus** and enable **Measure**. Click a detail at
+   the subject distance. Drag the box to move it or a corner to resize it.
+   The arrow keys move the selected box. Hold Shift to resize instead.
+2. Keep the scene, exposure, gain and light steady. The meter uses the
+   original sensor values in the centre of the selection, up to 512 × 512
+   pixels. The magnifier shows that same area at 1×, 2× or 4× even in Fit.
+   A reduced preview can miss fine detail.
+3. Turn the lens slowly through the sharpest point and a little beyond.
+   The graph shows ten seconds of readings. The dashed line marks the best
+   stable score since reset. A percentage appears only after a sustained
+   rise and fall. Turn back towards 100% and check the magnifier. That
+   percentage compares this detail with its best reading in this scene.
+4. Choose **Reset peak** after moving the subject or changing the light.
+   If no score appears, try a more textured target, increase the light or
+   avoid clipped highlights. The view and meter can skip frames while the
+   recorder is busy. Check the sample age before adjusting the lens.
+
+For a visual cross-check, enable **Focus Peaking** in Live's **Display**
+panel or the Player adjustments. Start with **Auto** sensitivity. Choose
+**High** for faint detail or **Low** if noise is highlighted. Compare the
+overlay with **Edges only**. Hold P to hide peaking temporarily in this
+tab. In Live this affects the selected camera. The magnifier always shows
+the detail without peaking. Clipping takes priority. Peaking uses 8-bit
+display samples before contrast adjustments. Use **1:1** to judge fine
+detail. Display choices leave the focus score and recorded pixels unchanged.
+
 ## Tune cameras in Live
 
 **Unlock settings** pauses new recordings. Frame Triggers can continue.
