@@ -511,6 +511,7 @@ mod tests {
 
         let page = board.enter("viewer").unwrap();
         let wish = Wish {
+            independent: false,
             generation,
             seen: 0,
             version,
