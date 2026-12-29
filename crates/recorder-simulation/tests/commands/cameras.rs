@@ -852,6 +852,21 @@ impl Rig {
 
 #[test]
 fn record_refuses_rate_exposure_and_format_before_creating_a_run() {
+    fn refuse_after_survey(rig: &Rig, reason: &str) {
+        // The recorder can reserve the image pool during the survey. A full
+        // window would request over 1.5 GiB just to reject the frame rate.
+        rig.session
+            .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
+        rig.session
+            .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+        rig.refused(3, reason);
+        let board = rig.board();
+        assert!(
+            board.has_begun(Step::Discover) && board.is_safe(),
+            "{board:?}"
+        );
+    }
+
     let rig = Rig::new();
     rig.session.change(
         "roi = [16, 32, 800, 600]",
@@ -859,15 +874,15 @@ fn record_refuses_rate_exposure_and_format_before_creating_a_run() {
     );
     rig.session
         .change("frame_rate_hz = 125", "frame_rate_hz = 213");
-    rig.refused(3, "212.61 Hz");
+    refuse_after_survey(&rig, "212.61 Hz");
     let rig = Rig::new();
     rig.session
         .change("[camera]", "[camera]\nexposure_time_us = 900.5");
-    rig.refused(3, "increment");
+    refuse_after_survey(&rig, "increment");
     let rig = Rig::with(changed_state(|state| {
         state.pixel_formats = Ok(vec![cam_recorder_model::PixelFormat::Mono12])
     }));
-    rig.refused(3, "Mono12");
+    refuse_after_survey(&rig, "Mono12");
     let rig = Rig::new();
     rig.session
         .change("frame_rate_hz = 125", "frame_rate_hz = 1250");

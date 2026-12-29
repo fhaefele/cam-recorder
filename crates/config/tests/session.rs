@@ -355,11 +355,18 @@ fn quantities_out_of_range_report_value_unit_and_bounds() {
 }
 
 #[test]
-fn a_session_has_two_to_four_cameras_and_schema_2() {
-    let one = TWO_CAMERAS.replace("[camera2]\nhardware_id = \"cam-right\"\n", "");
+fn a_session_has_one_to_four_cameras_and_schema_2() {
+    let single = TWO_CAMERAS.replace("[camera1]\nhardware_id = \"cam-left\"\n", "");
+    for name in CameraName::ALL {
+        let one = parse(&single.replace("[camera2]", &format!("[{name}]"))).unwrap();
+        let cameras = &one.settings().cameras;
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(cameras[&name].hardware_id, "cam-right");
+    }
+    let empty = single.replace("[camera2]\nhardware_id = \"cam-right\"\n", "");
     assert_eq!(
-        parse(&one).unwrap_err().diagnostic_json().as_deref(),
-        Some(r#"{"field":"camera_count","actual":1,"unit":"cameras","minimum":2,"maximum":4}"#)
+        parse(&empty).unwrap_err().diagnostic_json().as_deref(),
+        Some(r#"{"field":"camera_count","actual":0,"unit":"cameras","minimum":1,"maximum":4}"#)
     );
     let session = accepted(&[
         ("camera3.hardware_id", r#""cam-3""#),
@@ -620,7 +627,7 @@ fn camera() -> impl Strategy<Value = String> {
 prop_compose! {
     fn session_file()(
         rate in 1.0..10_000.0_f64,
-        cameras in prop::collection::vec(camera(), 2..=4),
+        cameras in prop::collection::vec(camera(), 1..=4),
         serial in any::<String>().prop_filter("not empty", |text| !text.is_empty()),
         directory in "(/[^/\u{0}]{1,4}){1,3}".prop_filter("normal form", |path| {
             !path.split('/').any(|part| matches!(part, "." | ".."))

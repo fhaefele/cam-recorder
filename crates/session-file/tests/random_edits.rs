@@ -60,7 +60,7 @@ prop_compose! {
     /// A session file and whether tables are written with headers only.
     fn file()(
         common in proptest::option::of(camera_values()),
-        cameras in proptest::collection::vec(camera_values(), 2..=4),
+        cameras in proptest::collection::vec(camera_values(), 1..=4),
         layouts in proptest::collection::vec(
             select(&[Layout::Header, Layout::Header, Layout::Dotted, Layout::Braces][..]), 7),
         format in proptest::option::of(select(&["\"Mono8\"", "'Mono12'"][..])),

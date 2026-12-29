@@ -95,7 +95,12 @@ impl CameraLimits {
     fn longest_exposure_us(&self, frame_rate_hz: f64) -> Option<f64> {
         let shortest_us = 1e6 / self.reported_hz();
         let period_us = 1e6 / (frame_rate_hz * (1.0 + RATE_MARGIN));
-        if self.link_hz < self.sensor_hz || period_us < self.readout_us {
+        // Equal readings can both include the current exposure. A separate
+        // transfer rate must allow the requested rate even with less exposure.
+        let transfer_too_slow = self.link_hz < self.sensor_hz
+            || (self.link_hz > self.sensor_hz
+                && frame_rate_hz > self.link_hz / (1.0 + RATE_MARGIN));
+        if transfer_too_slow || period_us < self.readout_us {
             return None;
         }
         // The shortest period follows a long exposure one to one.
@@ -397,6 +402,25 @@ mod tests {
             connection.check(&images, 407.5).unwrap();
             let error = connection.check(&images, 408.0).unwrap_err();
             assert!(error.to_string().contains("at most 815 MB/s"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_shorter_exposure_also_needs_a_fast_enough_connection() {
+        // At 300 Hz there are 3316.7 us available. Both transfers are
+        // faster than the sensor, but only one fits in that time.
+        for (link_us, helps) in [(3330.0, false), (3310.0, true)] {
+            let limits = CameraLimits {
+                sensor_hz: 1e6 / 3363.0,
+                link_hz: 1e6 / link_us,
+                exposure_us: 3100.0,
+                readout_us: 1754.0,
+            };
+            let text = limits.check(Camera3, 300.0).unwrap_err().to_string();
+            assert_eq!(text.contains("or an exposure"), helps, "{text}");
+            if helps {
+                assert!(text.contains("at most 3053 us at 300 Hz"), "{text}");
+            }
         }
     }
 

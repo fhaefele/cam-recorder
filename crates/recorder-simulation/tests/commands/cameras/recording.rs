@@ -49,6 +49,13 @@ impl Rig {
         rig
     }
 
+    /// Keep a non-first camera name even when it is the only one selected.
+    fn select_one_camera(&self) {
+        self.session.change("[camera1]", "[camera4]");
+        self.session
+            .change("[camera2]\nhardware_id = \"synthetic-2\"\n", "");
+    }
+
     fn without_recovery(&self) {
         self.session.change(
             "recording_capacity = 1",
@@ -134,12 +141,21 @@ fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) -> Recordin
 }
 
 fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) -> Recording {
+    check_stored_window(path, pulse_offset, cut, 2)
+}
+
+fn check_stored_window(
+    path: &str,
+    pulse_offset: u64,
+    cut: Option<&Value>,
+    camera_count: usize,
+) -> Recording {
     let file = Recording::open(path.as_ref()).unwrap();
     assert_eq!(file.is_published(), cut.is_none());
     assert_eq!(file.contents().valid(), Some(cut.is_none()));
     assert_eq!(file.contents().capture_complete(), Some(cut.is_none()));
     let cameras = &file.contents().cameras;
-    assert_eq!(cameras.len(), 2);
+    assert_eq!(cameras.len(), camera_count);
     let mut first = None;
     for (index, camera) in cameras.iter().enumerate() {
         let name: CameraName = camera.name.parse().unwrap();
@@ -219,6 +235,56 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
     }
     let report = rig.inspect();
     assert_eq!(report["outcome"], "complete", "{report}");
+}
+
+#[test]
+fn one_camera_can_record_a_gpio_request_without_a_second_device() {
+    let mut rig = Rig::recording();
+    let mut found = inventory();
+    found.cameras.truncate(1);
+    rig.script.inventory = Some(found);
+
+    // Losing the second configured camera must never select the first on its own.
+    rig.refused(3, "camera2 is not connected");
+    assert!(rig.board().is_safe());
+    assert_eq!(rig.board().calls(Step::StartTriggers), 0);
+
+    rig.select_one_camera();
+    let (code, reasons, failed) = rig.check();
+    assert_eq!(code, 0, "{reasons} {failed:?}");
+    rig.trigger();
+    let recorder = Recorder(Some(rig.start()));
+    wait_for(&rig.session, "capacity-released");
+    let child = recorder.into_child();
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 1);
+    let file = check_stored_window(last["artifact_paths"][0].as_str().unwrap(), 0, None, 1);
+    let camera = &file.contents().cameras[0];
+    assert_eq!(camera.name, "camera4");
+    assert_eq!(camera.hardware_id.as_deref(), Some("synthetic-1"));
+    assert_eq!(rig.inspect()["outcome"], "complete");
+}
+
+#[test]
+fn one_camera_still_detects_a_skipped_pulse_with_consecutive_frame_numbers() {
+    let mut rig = Rig::recording();
+    rig.select_one_camera();
+    rig.without_recovery();
+    rig.script.incidents.push(Incident::SkippedPulse {
+        camera: CameraName::Camera4,
+        pulse: 30,
+    });
+    let last = rig.finish(rig.start(), 1);
+    assert_eq!(last["code"], "acquisition_failed", "{last}");
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
+    let log = rig.log();
+    assert!(one(&log, "integrity-fault")["reason"].is_string());
+    assert_eq!(
+        one(&log, "shutdown-complete")["frame_triggers_stopped"],
+        true
+    );
 }
 
 #[test]
