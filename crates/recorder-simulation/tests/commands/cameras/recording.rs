@@ -86,25 +86,24 @@ impl Rig {
         fs::read_to_string(self.session.directory.path().join(name)).unwrap()
     }
 
+    fn diagnostics(&self, board: &Board) -> String {
+        format!(
+            "{board:?}\nstderr: {}\nstdout: {}",
+            self.output("stderr"),
+            self.output("stdout")
+        )
+    }
+
     fn finish(&self, child: Child, code: i32) -> Value {
         let status = end_of(child);
-        assert_eq!(
-            status.code(),
-            Some(code),
-            "{}\n{}",
-            self.output("stderr"),
-            self.output("stdout")
-        );
         let board = self.board();
-        assert!(
-            board.is_safe(),
-            "{board:?}\n{}\n{}",
-            self.output("stderr"),
-            self.output("stdout")
-        );
+        assert_eq!(status.code(), Some(code), "{}", self.diagnostics(&board));
+        assert!(board.is_safe(), "{}", self.diagnostics(&board));
         let shown = lines(self.output("stdout").as_bytes());
-        let last = shown.last().unwrap();
-        assert_eq!(last["exit_code"], code);
+        let last = shown.last().unwrap_or_else(|| {
+            panic!("missing final event ({status})\n{}", self.diagnostics(&board))
+        });
+        assert_eq!(last["exit_code"], code, "{}", self.diagnostics(&board));
         last.clone()
     }
 
@@ -1470,6 +1469,12 @@ fn a_crash_while_opening_logs_the_state_after_cleanup() {
         .faults
         .push(PlannedFault::new(Step::Open, Fault::Crash));
     rig.finish(rig.start(), 3);
+    let board = rig.board();
+    assert!(
+        board.has_begun(Step::Discover) && board.has_begun(Step::Open),
+        "{}",
+        rig.diagnostics(&board)
+    );
     let log = rig.log();
     assert_eq!(
         one(&log, "shutdown-complete")["acknowledgement_output"],

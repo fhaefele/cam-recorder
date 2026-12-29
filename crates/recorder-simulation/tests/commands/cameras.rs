@@ -830,13 +830,14 @@ impl Rig {
 
     fn refused_command(&self, mut command: Command, code: i32, reasons: &[&str]) -> Output {
         let output = command.output().unwrap();
-        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let diagnostics = || format!("expected {reasons:?}\n{:?}\n{output:?}", self.board());
+        assert_eq!(output.status.code(), Some(code), "{}", diagnostics());
         let events = lines(&output.stdout);
         let error = events
             .last()
-            .unwrap_or_else(|| panic!("missing refusal event: {output:?}"));
-        assert_eq!(error["event"], "error");
-        assert_eq!(error["exit_code"], code);
+            .unwrap_or_else(|| panic!("missing refusal event\n{}", diagnostics()));
+        assert_eq!(error["event"], "error", "{}", diagnostics());
+        assert_eq!(error["exit_code"], code, "{}", diagnostics());
         for &reason in reasons {
             assert!(
                 error["message"].as_str().unwrap().contains(reason),
