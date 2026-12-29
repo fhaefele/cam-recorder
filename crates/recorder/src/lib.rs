@@ -32,8 +32,7 @@ pub use inventory::{
 };
 
 use cam_recorder_cli::{
-    SharedCommand, UpdateArguments, keep_version_in_use, parse, refuse_too_large_files, update,
-    version,
+    SharedCommand, keep_version_in_use, parse, refuse_too_large_files, version,
 };
 use clap::{Parser, Subcommand};
 use std::{ffi::OsString, process::ExitCode};
@@ -61,9 +60,6 @@ enum Command {
     Record(record::Arguments),
     #[command(flatten)]
     Shared(SharedCommand),
-    /// Short for `self update`
-    #[command(hide = true)]
-    Update(UpdateArguments),
 }
 
 /// Runs the command that the arguments ask for, without the name of the program
@@ -82,7 +78,6 @@ pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
             Command::Check(arguments) => check::run(&arguments, cameras),
             Command::Record(arguments) => record::run(&arguments, cameras),
             Command::Shared(command) => command.run::<Program>(),
-            Command::Update(arguments) => update::<Program>(arguments),
         },
         Err(exit_code) => exit_code,
     }
