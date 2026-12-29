@@ -255,9 +255,10 @@ function showRecording() {
   $('timeline').max = Math.max(0, (playhead.source?.count ?? 0) - 1);
   const {first = null, count} = playhead.source ?? {};
   $('trigger').hidden = first === null;
+  $('timeline').title = first === null ? '' : `Trigger frame: position ${1 - first}`;
   if (first !== null) {
     $('trigger').style.setProperty('--place', count > 1 ? -first / (count - 1) : 0);
-    $('trigger').title = `Trigger frame: position ${1 - first}`;
+    $('trigger').ariaLabel = $('timeline').title;
   }
   showPosition();
 }

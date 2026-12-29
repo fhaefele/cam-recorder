@@ -598,6 +598,37 @@ fn a_single_image_is_not_played() {
     status(&mut browser, "Paused · position 1 · trigger-relative 0");
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_timeline_accepts_clicks_and_drags_on_the_trigger_mark() {
+    // The trigger is in the middle, exactly where click() presses the range.
+    let camera = Camera::new(1, 0..5);
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera.clone()])]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    browser.resize(1280, 720);
+    let track = browser.run(
+        "(() => {
+           const mark = document.querySelector('#trigger');
+           const box = mark.getBoundingClientRect();
+           const x = box.x + box.width / 2, y = box.y + box.height / 2;
+           const range = document.querySelector('#timeline').getBoundingClientRect();
+           return [x, y, range.width, document.elementFromPoint(x, y).id, mark.ariaLabel];
+         })()",
+    );
+    let x = track[0].as_f64().unwrap();
+    let y = track[1].as_f64().unwrap();
+    let width = track[2].as_f64().unwrap();
+    assert_eq!(track[3], "timeline");
+    assert_eq!(track[4], "Trigger frame: position 3");
+    assert!(width >= 640.0, "{width}");
+    browser.click("#timeline");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    assert_eq!(browser.run(SHOWN), json!([image(&camera, 0, 2)]));
+    browser.drag([x, y], [x + width / 2.0 - 4.0, y]);
+    status(&mut browser, "Paused · position 5 · trigger-relative 2");
+    assert_eq!(browser.run(SHOWN), json!([image(&camera, 0, 4)]));
+}
+
 /// Only the newest of many wishes has to be fulfilled, and the last one is.
 #[test]
 #[ignore = "needs a Chromium"]
