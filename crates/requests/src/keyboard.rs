@@ -2,7 +2,7 @@ use std::{
     error::Error,
     fmt,
     io::{self, IsTerminal},
-    os::fd::{AsFd, BorrowedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
@@ -76,6 +76,8 @@ const LOOK_INTERVAL: Duration = Duration::from_millis(200);
 pub struct Keyboard {
     thread: Option<JoinHandle<Result<(), Errno>>>,
     status: Arc<KeyboardStatus>,
+    // A caller can keep the status long after the keyboard has closed.
+    wake: Option<Arc<OwnedFd>>,
     _claim: Claim,
     _signals: Arc<Handling>,
 }
@@ -88,6 +90,15 @@ pub struct KeyboardStatus {
 }
 
 impl KeyboardStatus {
+    fn request_close(&self, wake: Option<&OwnedFd>) {
+        self.closing.store(true, Ordering::Release);
+        if let Some(wake) = wake {
+            // One write for the lifetime of the reader. If it fails, the
+            // regular foreground check still notices the flag.
+            let _ = rustix::io::write(wake, &1_u64.to_ne_bytes());
+        }
+    }
+
     /// The recorder ignored SIGHUP and lost its terminal. The reader has
     /// stopped and attempted restoration. [`Keyboard::close`] reports any error.
     pub fn detached(&self) -> bool {
@@ -147,13 +158,16 @@ impl Keyboard {
             inputs: signals.inputs.clone(),
         };
         reader.negotiate()?;
+        let wake = close_event().map(Arc::new);
+        let reader_wake = wake.clone();
         let thread = thread::Builder::new()
             .name("keyboard".into())
-            .spawn(move || without_job_control(|| reader.run()))
+            .spawn(move || without_job_control(|| reader.run(reader_wake.as_deref())))
             .map_err(KeyboardError::Failed)?;
         Ok(Self {
             thread: Some(thread),
             status,
+            wake,
             _claim: claim,
             _signals: signals,
         })
@@ -174,7 +188,7 @@ impl Keyboard {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        self.status.closing.store(true, Ordering::Release);
+        self.status.request_close(self.wake.as_deref());
         match thread.join() {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(terminal_error("restore", error)),
@@ -253,9 +267,9 @@ impl Reader {
         Ok(answer)
     }
 
-    fn run(mut self) -> Result<(), Errno> {
+    fn run(mut self, wake: Option<&OwnedFd>) -> Result<(), Errno> {
         // Without its thread, the keyboard would lose requests silently.
-        match catch_unwind(AssertUnwindSafe(|| self.watch())) {
+        match catch_unwind(AssertUnwindSafe(|| self.watch(wake))) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => self.fail(&error),
             Err(_) => self.fail(&"its thread panicked"),
@@ -268,29 +282,17 @@ impl Reader {
     }
 
     /// Returns when the keyboard is closed.
-    fn watch(&mut self) -> io::Result<()> {
+    fn watch(&mut self, wake: Option<&OwnedFd>) -> io::Result<()> {
         while !self.status.closing.load(Ordering::Acquire) {
             if self.next_look <= Instant::now() {
                 self.next_look = Instant::now() + LOOK_INTERVAL;
                 self.look();
             }
-            // At most `LOOK_INTERVAL`, which a `Timespec` can hold.
             let left = self.next_look.saturating_duration_since(Instant::now());
-            let timeout = Timespec::try_from(left).ok();
-            let wanted = match self.state {
-                State::Reading | State::Changing => PollFlags::IN,
-                State::Background | State::Ended => PollFlags::empty(),
-                State::Detached => break,
-            };
-            let mut terminal = [PollFd::from_borrowed_fd(self.terminal.as_fd(), wanted)];
-            // A closed terminal is always ready.
-            let watched = usize::from(self.state != State::Ended);
-            match poll(&mut terminal[..watched], timeout.as_ref()) {
-                Ok(0) | Err(Errno::INTR) => {}
-                result => {
-                    result?;
-                    self.read_terminal(MonotonicNanos::now());
-                }
+            match wait(self.terminal.as_fd(), self.state, wake, left)? {
+                Ready::Terminal => self.read_terminal(MonotonicNanos::now()),
+                Ready::Close => break,
+                Ready::CheckAgain => {}
             }
         }
         Ok(())
@@ -390,6 +392,56 @@ impl Reader {
 
     fn send(&self, input: Input) {
         deliver(&self.inputs, input, note_stop);
+    }
+}
+
+/// Optional so a descriptor limit cannot prevent keyboard use.
+fn close_event() -> Option<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::event::{EventfdFlags, eventfd};
+        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Ready {
+    Terminal,
+    Close,
+    CheckAgain,
+}
+
+fn wait(
+    terminal: BorrowedFd<'_>,
+    state: State,
+    wake: Option<&OwnedFd>,
+    left: Duration,
+) -> Result<Ready, Errno> {
+    let wanted = match state {
+        State::Reading | State::Changing => PollFlags::IN,
+        State::Background | State::Ended => PollFlags::empty(),
+        State::Detached => return Ok(Ready::Close),
+    };
+    let input = PollFd::from_borrowed_fd(terminal, wanted);
+    let mut sources = [input.clone(), input];
+    // A closed terminal is always ready. Once reported, watch only the wake.
+    let first = usize::from(state == State::Ended);
+    let end = if let Some(wake) = wake {
+        sources[1] = PollFd::new(wake, PollFlags::IN);
+        2
+    } else {
+        1
+    };
+    // At most `LOOK_INTERVAL`, which a `Timespec` can hold.
+    let timeout = Timespec::try_from(left).ok();
+    match poll(&mut sources[first..end], timeout.as_ref()) {
+        Ok(0) | Err(Errno::INTR) => Ok(Ready::CheckAgain),
+        // Preserve a simultaneous key or hangup before checking the close flag.
+        Ok(_) if !sources[0].revents().is_empty() => Ok(Ready::Terminal),
+        Ok(_) => Ok(Ready::Close),
+        Err(error) => Err(error),
     }
 }
 
@@ -526,7 +578,7 @@ mod tests {
         };
         // It ends when it is closed.
         let status = Arc::clone(&reader.status);
-        let thread = thread::spawn(|| reader.run());
+        let thread = thread::spawn(|| reader.run(None));
         let Ok(Input::Failed(error)) = receiver.recv() else {
             panic!("no failure");
         };
@@ -537,8 +589,35 @@ mod tests {
         );
         assert_eq!(settings(), before);
         assert!(!status.detached());
-        status.closing.store(true, Ordering::Release);
+        status.request_close(None);
         assert_eq!(thread.join().unwrap(), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_wakes_the_poll_without_hiding_a_simultaneous_hangup() {
+        let (input, writer) = io::pipe().unwrap();
+        let event = close_event().unwrap();
+        let status = KeyboardStatus::default();
+        let ready = |state, wake| wait(input.as_fd(), state, wake, Duration::ZERO).unwrap();
+        assert_eq!(ready(State::Reading, Some(&event)), Ready::CheckAgain);
+        // Close between checking the flag and entering poll must not get lost.
+        status.request_close(Some(&event));
+        assert!(status.closing.load(Ordering::Acquire));
+        for state in [
+            State::Reading,
+            State::Changing,
+            State::Background,
+            State::Ended,
+        ] {
+            assert_eq!(ready(state, Some(&event)), Ready::Close);
+        }
+        drop(writer);
+        assert_eq!(ready(State::Reading, Some(&event)), Ready::Terminal);
+        assert_eq!(ready(State::Background, Some(&event)), Ready::Terminal);
+        assert_eq!(ready(State::Ended, Some(&event)), Ready::Close);
+        assert_eq!(ready(State::Ended, None), Ready::CheckAgain);
+        assert_eq!(ready(State::Detached, None), Ready::Close);
     }
 
     #[test]
