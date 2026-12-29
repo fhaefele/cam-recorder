@@ -452,6 +452,11 @@ impl Core {
                 self.links_received();
             }
             CameraEvent::BoundaryFound { request } => self.boundary_found(request),
+            CameraEvent::SlotWait => self.acquisition_notice(format!(
+                "The camera process waited at least {} ms for a free image slot. \
+                 Pre-trigger history and recordings being written can hold slots.",
+                cam_recorder_camera_protocol::SLOT_WAIT_THRESHOLD.as_millis()
+            )),
             CameraEvent::InputFailed(error) => self.fail(
                 ErrorType::Hardware,
                 format!("Front GPI polling failed: {error}"),
@@ -932,6 +937,22 @@ mod tests {
 
     const SECOND: u64 = 1_000_000_000;
     const LIMIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_slot_wait_only_logs_a_notice() {
+        let (mut core, _run, _log, _root) = crate::tests::for_control_turn();
+        assert!(core.eligible);
+        let last = core.capture.watch.group;
+        core.camera(CameraEvent::SlotWait, core.now);
+        let Some(Effect::Log(event, None)) = core.next_effect() else {
+            panic!("missing slot wait notice");
+        };
+        assert!(matches!(&event.body, EventBody::Notice(notice)
+            if notice.message.contains("at least 10 ms for a free image slot")));
+        assert!(core.next_effect().is_none());
+        assert_eq!(core.capture.watch.group, last);
+        assert!(core.eligible);
+    }
 
     /// What happens to the messages of an acquisition with one image per second.
     #[derive(Clone, Copy)]

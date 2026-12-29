@@ -248,6 +248,7 @@ fn from_cameras() -> Vec<FromCameras> {
                 finished: MonotonicNanos(u64::MAX),
             },
         ),
+        FromCameras::SlotWait(17),
         FromCameras::BoundaryFound {
             capture: 17,
             request: 6,
