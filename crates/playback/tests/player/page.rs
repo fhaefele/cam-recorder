@@ -1412,6 +1412,59 @@ fn returning_from_history_cancels_alignment_but_keeps_new_adjustments() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn returning_from_history_cancels_an_alignment_retry_before_it_gets_the_log() {
+    let recording = Recording::new(vec![Camera::new(1, 0..10), Camera::new(2, 1..11)]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clip.h5");
+    recording.write(&path);
+    let mut browser = Chromium::start();
+    with_answers(
+        &mut browser,
+        "async (url, load) => {
+            const answer = await load();
+            if (url.startsWith('/api/recording?') && url.includes('recording_id') && !window.resumeRetry) {
+                const value = await answer.json();
+                answer.json = async () => {
+                    await new Promise(done => { window.resumeRetry = done; });
+                    return value;
+                };
+            }
+            return answer;
+        }",
+    );
+    browser.open(&serve(Sources {
+        files: vec![path.clone()],
+        ..Sources::default()
+    }));
+    browser.click("#show-recorded");
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let before = browser.run(SHOWN);
+    std::fs::write(path.with_file_name("runtime.jsonl"), recording.log(&path)).unwrap();
+    browser.click("#about");
+    browser.click("#align-again");
+    browser.wait_for("!!window.resumeRetry");
+    return_from_history(&mut browser);
+    assert_eq!(
+        browser.run("document.querySelector('#align-again').disabled"),
+        false
+    );
+    browser.run("window.resumeRetry(); new Promise(requestAnimationFrame)");
+    assert_eq!(text(&mut browser, "status"), paused);
+    assert_eq!(
+        text(&mut browser, "alignment"),
+        "Recorded positions · diagnostic"
+    );
+    assert_eq!(browser.run(SHOWN), before);
+
+    browser.click("#align-again");
+    browser.wait_for("document.querySelector('#alignment').textContent === 'Timestamp estimate'");
+    status(&mut browser, paused);
+    assert_ne!(browser.run(SHOWN), before);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn returning_from_history_reloads_an_unfinished_first_frame_and_keeps_errors() {
     let change = "(url, load) => url.includes('position=1&') ? failure('not now') : load()";
     let (_directory, mut browser) = start(
