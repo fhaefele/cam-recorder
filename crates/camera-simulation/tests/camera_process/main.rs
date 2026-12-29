@@ -326,6 +326,40 @@ fn images_wait_in_the_driver_while_no_slot_is_free() {
 }
 
 #[test]
+fn an_exhausted_pool_without_another_image_is_not_a_slot_wait() {
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: [Camera1, Camera2]
+            .map(|camera| Incident::Silent {
+                camera,
+                from_pulse: 2,
+            })
+            .into(),
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 1, START);
+    let (_, held) = recorder.group(&pool);
+    // Keep the only grant until the missing image ends delivery. Read the
+    // raw messages so that a spurious SlotWait cannot be skipped.
+    let began = std::time::Instant::now();
+    loop {
+        assert!(began.elapsed() < support::PATIENCE);
+        match recorder.receive().unwrap() {
+            FromCameras::Started(_, Ok(_))
+            | FromCameras::Counters(..)
+            | FromCameras::Pulses(..) => {}
+            FromCameras::Fault(_, fault) => {
+                assert!(fault.error().to_string().contains("no camera delivered"));
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    drop(held);
+    close(recorder);
+}
+
+#[test]
 fn a_slot_wait_is_reported_once_for_each_capture_and_never_prevents_stop() {
     let mut recorder = Recorder::start(Script::default());
     let pool = recorder.capture(&request(2), 1, START);
