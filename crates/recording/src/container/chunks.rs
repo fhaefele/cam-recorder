@@ -205,6 +205,9 @@ fn walk_tree(
         nodes_left: 2 * total,
         entries_left: 3 * total,
     };
+    // A missing size can leave a claim on an address. Check it against
+    // both earlier and later chunks, including those in another leaf.
+    let mut discarded = Vec::new();
     let everything = Vec::new()..vec![u64::MAX];
     let mut pending = vec![(root, None, everything)];
     while let Some((address, level, within)) = pending.pop() {
@@ -212,37 +215,24 @@ fn walk_tree(
         let Some(node) = listed.accept(node, recover)? else {
             continue;
         };
-        let (children, keys) = listed.keys(&node, address, recover)?;
-        if children == 0 {
-            continue;
-        }
-        let aligned = |key: &Vec<u64>| key.iter().zip(grid.chunk).all(|(at, one)| at % one == 0);
-        let ordered = keys.is_sorted_by(|one, next| one < next) && keys.iter().all(aligned);
-        let uncertain = if ordered {
-            None
-        } else if recover {
-            listed.damaged = true;
-            Some(uncertain_keys(&keys, aligned))
-        } else {
-            return Err(DAMAGED.into());
-        };
+        let keys = listed.keys(&node, address, grid.chunk, recover)?;
+        let children = node.children;
         if let Some(below) = node.level.checked_sub(1) {
             // Bound the stack even for a deep tree of very wide nodes.
             if pending.len() + children > 1 << 16 {
                 return Err(DAMAGED.into());
             }
             for index in (0..children).rev() {
-                if uncertain
-                    .as_ref()
-                    .is_some_and(|bad| bad[index] || bad.get(index + 1) == Some(&true))
-                {
+                // Only the immediate separator bounds this child. A
+                // surviving key beyond a gap would widen its range.
+                let next = keys.get(index + 1);
+                if !keys[index].usable || next.is_some_and(|key| !key.usable) {
                     continue;
                 }
-                let start = keys[index].clone().max(within.start.clone());
+                let start = keys[index].position.clone().max(within.start.clone());
                 // Without a closing key the parent still bounds the subtree.
-                let end = keys
-                    .get(index + 1)
-                    .map_or(&within.end, |key| key.min(&within.end))
+                let end = next
+                    .map_or(&within.end, |key| (&key.position).min(&within.end))
                     .clone();
                 if start >= end {
                     listed.accept::<()>(Err(DAMAGED.into()), recover)?;
@@ -254,13 +244,30 @@ fn walk_tree(
             }
             continue;
         }
-        for (index, offsets) in keys[..children].iter().enumerate() {
-            if uncertain.as_ref().is_some_and(|bad| bad[index]) {
+        let first = grid.place(within.start.iter().copied()).unwrap_or(0);
+        let end = grid.place(within.end.iter().copied()).unwrap_or(total);
+        for (index, key) in keys[..children].iter().enumerate() {
+            if !key.usable {
+                if let Ok(at) = node.child(index)
+                    && at != 0
+                {
+                    if discarded.len() as u64 >= total {
+                        return Err(DAMAGED.into());
+                    }
+                    discarded.push(at);
+                }
                 continue;
             }
-            let place = grid.place(offsets.iter().copied());
-            let place = place
-                .filter(|&place| within.contains(offsets) && place >= listed.chunks.len() as u64);
+            let offsets = &key.position;
+            let place = grid.place(offsets.iter().copied()).filter(|&place| {
+                // Even a blank slot occupied a distinct position. Reject
+                // impossible positions without assigning one to the gap.
+                within.contains(offsets)
+                    && place >= listed.chunks.len() as u64
+                    && (!recover
+                        || (place >= first + index as u64
+                            && place + (children - index) as u64 <= end))
+            });
             let Some(place) = listed.accept(place.ok_or_else(|| DAMAGED.into()), recover)? else {
                 continue;
             };
@@ -275,42 +282,87 @@ fn walk_tree(
             }
         }
     }
+    if !discarded.is_empty() {
+        discarded.sort_unstable();
+        for entry in &mut listed.chunks {
+            if entry.is_some_and(|chunk| discarded.binary_search(&chunk.address).is_ok()) {
+                *entry = None;
+            }
+        }
+    }
     Ok(listed)
 }
 
+/// Keep the physical slots even when their addresses cannot be used.
+/// A surviving position can contradict another key without locating a chunk.
+struct Key {
+    /// Empty only when no position survived.
+    position: Vec<u64>,
+    usable: bool,
+}
+
 impl Listed {
-    /// Stop at the first missing address. Zero is the file header, never
-    /// a child. The key before such an address can itself be only partly
-    /// written, so it cannot serve as the closing bound.
     fn keys(
         &mut self,
         node: &TreeNode,
         address: u64,
+        chunk: &[u64],
         recover: bool,
-    ) -> Result<(usize, Vec<Vec<u64>>)> {
+    ) -> Result<Vec<Key>> {
+        let bound = node
+            .key(node.children)
+            .filter(|key| !recover || key.iter().any(|&byte| byte != 0));
+        let present = |slot| {
+            if slot == node.children {
+                return bound.is_some();
+            }
+            // Zero is the file header, never a child. Only leaves
+            // give the stored size of a chunk.
+            slot < node.complete_entries()
+                && node.child(slot).is_ok_and(|at| at != 0)
+                && (node.level != 0 || node.key(slot).is_some_and(|key| !key.starts_with(&[0; 4])))
+        };
         let mut keys = Vec::with_capacity(node.children + 1);
-        for i in 0..node.children {
-            if recover && (i >= node.complete_entries() || node.child(i) == Ok(0)) {
-                break;
-            }
-            keys.push(offsets(node.key(i).ok_or(DAMAGED)?));
+        for slot in 0..node.children {
+            // On either side of a gap a sector can end inside an entry.
+            // Even a partial address may point at a valid but unrelated image.
+            let usable = !recover
+                || present(slot)
+                    && !(node.crosses_sector(address, slot)
+                        && (!present(slot + 1) || slot > 0 && !present(slot - 1)));
+            let position = match node.key(slot) {
+                // A zero-filled gap has no key. A surviving size, even
+                // without an address, still supports a claim on the origin.
+                Some(key) if !usable && slot != 0 && key.iter().all(|&b| b == 0) => Vec::new(),
+                Some(key) => offsets(key),
+                None if recover => Vec::new(),
+                None => return Err(DAMAGED.into()),
+            };
+            keys.push(Key { position, usable });
         }
-        let mut children = keys.len();
-        let bound = node.key(node.children);
-        if recover
-            && (children < node.children || bound.is_none_or(|key| key.iter().all(|&b| b == 0)))
+        if let Some(key) = self.accept(bound.ok_or_else(|| DAMAGED.into()), recover)? {
+            keys.push(Key {
+                position: offsets(key),
+                usable: true,
+            });
+        }
+        for key in &mut keys {
+            key.usable &= key
+                .position
+                .iter()
+                .zip(chunk)
+                .all(|(at, one)| at % one == 0);
+        }
+        if keys.iter().any(|key| !key.usable)
+            || !keys.is_sorted_by(|one, next| one.position < next.position)
         {
-            self.damaged = true;
-            // A sector can end inside the last nonzero address. Its low
-            // bytes alone can point at another image with a valid checksum.
-            if children > 0 && node.crosses_sector(address, children - 1) {
-                children -= 1;
-                keys.pop();
+            if !recover {
+                return Err(DAMAGED.into());
             }
-        } else {
-            keys.push(offsets(bound.ok_or(DAMAGED)?));
+            self.damaged = true;
+            exclude_conflicts(&mut keys);
         }
-        Ok((children, keys))
+        Ok(keys)
     }
 
     fn accept<T>(&mut self, result: Result<T>, recover: bool) -> Result<Option<T>> {
@@ -328,19 +380,17 @@ impl Listed {
 /// HDF5 compares a position with keys on both sides. A usable key must
 /// exceed every earlier one and precede every later one, including the
 /// final bound. In particular neither of two equal keys wins.
-fn uncertain_keys(keys: &[Vec<u64>], aligned: impl Fn(&Vec<u64>) -> bool) -> Vec<bool> {
-    let mut bad: Vec<_> = keys.iter().map(|key| !aligned(key)).collect();
-    let mut largest = &keys[0];
-    for (i, key) in keys.iter().enumerate().skip(1) {
-        bad[i] |= key <= largest;
-        largest = largest.max(key);
+fn exclude_conflicts(keys: &mut [Key]) {
+    let mut largest: Option<&Vec<u64>> = None;
+    for key in keys.iter_mut().filter(|key| !key.position.is_empty()) {
+        key.usable &= largest.is_none_or(|earlier| earlier < &key.position);
+        largest = largest.max(Some(&key.position));
     }
-    let mut smallest = &keys[keys.len() - 1];
-    for (i, key) in keys.iter().enumerate().rev().skip(1) {
-        bad[i] |= key >= smallest;
-        smallest = smallest.min(key);
+    let mut smallest: Option<&Vec<u64>> = None;
+    for key in keys.iter_mut().rev().filter(|key| !key.position.is_empty()) {
+        key.usable &= smallest.is_none_or(|later| later > &key.position);
+        smallest = Some(smallest.map_or(&key.position, |later| later.min(&key.position)));
     }
-    bad
 }
 
 struct Tree<'a> {
