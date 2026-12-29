@@ -283,6 +283,40 @@ fn a_damaged_entry_still_rules_out_positions_in_the_wrong_order() {
 }
 
 #[test]
+fn surviving_keys_must_leave_room_for_blank_slots() {
+    for moved in [1, 3] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = first_camera_entries(bytes);
+            // The remaining positions still increase, but the wrong
+            // image now claims the position of the blank entry.
+            bytes[entries[2]..entries[3]].fill(0);
+            bytes[entries[moved] + 8] = 2;
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(0, 2).is_err());
+        assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+    }
+}
+
+#[test]
+fn a_missing_size_cannot_hide_a_second_claim_on_the_same_pixels() {
+    for (lost, other) in [(0, 2), (2, 0)] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = first_camera_entries(bytes);
+            // These images have equal compressed sizes. The checksum
+            // cannot say which of the two owned the surviving address.
+            let at = entries[lost];
+            bytes[at..at + 4].fill(0);
+            bytes.copy_within(at + KEY..at + ENTRY_BYTES, entries[other] + KEY);
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(0, lost as u64).is_err());
+        assert!(recording.read_image(0, other as u64).is_err());
+        assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+    }
+}
+
+#[test]
 fn a_missing_address_cannot_hide_a_second_claim_on_the_first_image() {
     let copy = unfinished().patch(|bytes| {
         let entries = first_camera_entries(bytes);
