@@ -158,7 +158,12 @@ fn record(reaction: &str) -> Result<(), Box<dyn Error>> {
     if !signals.is_stopping() {
         return Err("the stop was not noted".into());
     }
-    match keyboard.close() {
+    let status = keyboard.status();
+    let closed = keyboard.close();
+    if status.detached() {
+        report("keyboard detached");
+    }
+    match closed {
         Ok(()) => report("closed"),
         Err(error) => report(format!("not closed: {error}")),
     }

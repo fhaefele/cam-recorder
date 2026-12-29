@@ -12,7 +12,10 @@ use std::{
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, fcntl_setfl, open},
-    process::{Pid, Signal, ioctl_tiocsctty, kill_process, setsid},
+    process::{
+        Pid, PidfdFlags, Signal, ioctl_tiocsctty, kill_process, pidfd_open, pidfd_send_signal,
+        setsid,
+    },
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{
         InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios, tcgetattr,
@@ -24,6 +27,28 @@ use super::program::{PROGRAM, REPORT};
 
 /// Only reached if something is wrong.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A shell's foreground job can outlive the shell and the test itself.
+pub struct Job(OwnedFd);
+
+impl Job {
+    pub fn terminate(&self) {
+        pidfd_send_signal(&self.0, Signal::TERM).unwrap();
+    }
+
+    pub fn wait_for_end(&self) {
+        let timeout = PATIENCE.try_into().unwrap();
+        let mut job = [PollFd::new(&self.0, PollFlags::IN)];
+        assert_eq!(poll(&mut job, Some(&timeout)).unwrap(), 1);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Even on a failed assertion, never leave an orphan waiting for input.
+        let _ = pidfd_send_signal(&self.0, Signal::KILL);
+    }
+}
 
 /// How the emulator answers questions about the keyboard protocol.
 #[derive(Clone, Copy, PartialEq)]
@@ -178,6 +203,14 @@ impl Emulator {
         // The job may have reported something before the shell.
         self.wait_until("job", |this| this.job().is_some());
         kill_process(self.job().unwrap(), signal).unwrap();
+    }
+
+    pub fn kill_shell(&mut self) -> Job {
+        self.wait_until("job", |this| this.job().is_some());
+        let job = Job(pidfd_open(self.job().unwrap(), PidfdFlags::empty()).unwrap());
+        self.signal(Signal::KILL);
+        assert_eq!(ended_by(self.wait_for_end()), Some(Signal::KILL));
+        job
     }
 
     fn job(&self) -> Option<Pid> {
@@ -390,7 +423,7 @@ impl Emulator {
         }
     }
 
-    fn read_reports(&mut self) {
+    pub fn read_reports(&mut self) {
         let mut buffer = [0; 4096];
         while let Ok(length @ 1..) = self.reports.read(&mut buffer) {
             self.unread.extend(&buffer[..length]);
