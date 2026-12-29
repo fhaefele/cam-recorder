@@ -5,6 +5,7 @@ const DEFAULTS = {
   hdrEnabled: false, hdrLevel: 5,
   claheEnabled: false, clipLimit: 3, tileGridSize: 8,
   clipping: false, edges: false,
+  edgeSensitivity: 'auto', edgeColor: 'green', edgeMode: 'overlay',
 };
 const HISTOGRAM_COLOUR = '#9ccdf5';
 
@@ -146,8 +147,11 @@ export class DisplayPanel {
 
   read() {
     const {elements} = this.form;
-    return Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =>
-      [name, typeof value === 'boolean' ? elements[name].checked : Number(elements[name].value)]));
+    return Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) => {
+      const field = elements[name];
+      if (typeof value === 'boolean') return [name, field.checked];
+      return [name, typeof value === 'number' ? Number(field.value) : field.value];
+    }));
   }
 
   write() {

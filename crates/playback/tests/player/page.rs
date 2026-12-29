@@ -788,6 +788,53 @@ fn an_adjustment_shows_the_same_position_in_another_way() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn peaking_keeps_native_detail_in_fit_and_comparison_is_temporary() {
+    // A width eight above a multiple of 256 gives a vertical step of eight
+    // at the first pixel. Fit normally fetches a reduced image.
+    let mut camera = Camera::new(1, 0..4);
+    (camera.width, camera.height) = (2568, 64);
+    let (_directory, mut browser) = open(&[Recording::new(vec![camera])]);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let width = "document.querySelector('.card canvas').width";
+    browser.wait_for(&format!("{width} < 2568"));
+    browser.click("#adjust");
+    browser.run(
+        "for (const [id, value] of [['edgeColor','cyan'], ['edgeMode','only']]) {
+        const field = document.getElementById(id);
+        field.value = value;
+        field.dispatchEvent(new Event('input', {bubbles:true}));
+    }",
+    );
+    let sample = "document.querySelector('.card canvas').getContext('2d')
+                   .getImageData(0, 0, 1, 1).data.join()";
+    let marked = format!("{width} === 2568 && {sample} === '0,255,255,255'");
+    browser.wait_for(&marked);
+    for release in [
+        "document.body.dispatchEvent(new KeyboardEvent('keyup', {key:'p', bubbles:true}))",
+        "window.dispatchEvent(new Event('blur'))",
+    ] {
+        browser.run(
+            "document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'p', bubbles:true}))",
+        );
+        browser.wait_for(&format!(
+            "{width} === 2568 && {sample} === '101,101,101,255'"
+        ));
+        assert_eq!(
+            browser.run("document.querySelector('#edges').checked"),
+            true
+        );
+        browser.run(release);
+        browser.wait_for(&marked);
+    }
+    browser.click("#edges");
+    browser.wait_for(&format!("{width} < 2568"));
+    browser.click("#edges");
+    browser.wait_for(&marked);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn native_pixels_are_not_scaled_and_each_camera_keeps_its_place() {
     let mut cameras = vec![Camera::new(1, 0..4), Camera::new(2, 0..4)];
     for camera in &mut cameras {
@@ -1806,6 +1853,112 @@ fn a_change_of_the_order_is_named_until_it_ends() {
     status(&mut browser, "Paused · position 2 · trigger-relative -1");
     let expected = json!(["Changing playback alignment…"]);
     assert_eq!(browser.run("window.shown"), expected);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn releasing_p_while_changing_alignment_discards_the_old_comparison() {
+    let change = "async (url, load) => {
+        const answer = await load();
+        if (url.includes('alignment=recorded')) {
+          const settings = new URL(url, location.href).searchParams.get('settings');
+          await new Promise(go => { window.resumeOrder[JSON.parse(settings).edges] = go; });
+        }
+        return answer;
+    }";
+    let (_directory, mut browser) = start(
+        |browser| {
+            with_answers(browser, change);
+            browser.prepare(NOTE_EVERYTHING);
+        },
+        &[Recording::simple(0)],
+    );
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let plain = browser.run(SHOWN);
+    browser.run("document.querySelector('#edges').click()");
+    status(&mut browser, paused);
+    let marked = browser.run(SHOWN);
+    assert_ne!(marked, plain);
+
+    // Both old-order bitmaps are ready, but their decoders haven't returned.
+    browser.run(
+        "window.notes.length = 0;
+         window.resumeOrder = {};
+         window.resumeImages = [];
+         window.decodeImage = window.createImageBitmap;
+         window.createImageBitmap = async (...args) => {
+           const image = await window.decodeImage(...args);
+           await new Promise(go => window.resumeImages.push(go));
+           return image;
+         };
+         document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'p', bubbles:true}))",
+    );
+    browser.wait_for("window.resumeImages.length === 2");
+    browser.run(
+        "window.createImageBitmap = window.decodeImage;
+         document.querySelector('#align').click()",
+    );
+    browser.wait_for("typeof window.resumeOrder.false === 'function'");
+    browser.run("document.body.dispatchEvent(new KeyboardEvent('keyup', {key:'p', bubbles:true}))");
+    browser.wait_for("typeof window.resumeOrder.true === 'function'");
+    // Give the old comparison a chance to draw before either new-order response.
+    browser.run(
+        "window.resumeImages.forEach(go => go());
+         new Promise(requestAnimationFrame).then(() => new Promise(requestAnimationFrame))",
+    );
+    assert_eq!(text(&mut browser, "status"), "Changing playback alignment…");
+    assert_eq!(browser.run(SHOWN), marked);
+    browser.run("Object.values(window.resumeOrder).forEach(go => go())");
+    browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
+    status(&mut browser, paused);
+    assert_eq!(browser.run(SHOWN), marked);
+    let expected = json!([marked[0]["samples"][0], marked[1]["samples"][0]]);
+    let seen = notes(&mut browser);
+    assert!(!seen.is_empty());
+    for (_, samples) in seen {
+        assert_eq!(json!(samples), expected);
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn a_failed_peaking_restore_identifies_the_plain_images_until_retry() {
+    let change = "async (url, load) => window.fail && url.startsWith('/api/frame')
+        ? failure('not now') : load()";
+    let (_directory, mut browser) = start(
+        |browser| with_answers(browser, change),
+        &[Recording::simple(0)],
+    );
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let plain = browser.run(SHOWN);
+    browser.click("#adjust");
+    browser.click("#edges");
+    status(&mut browser, paused);
+    let marked = browser.run(SHOWN);
+    assert_ne!(marked, plain);
+    browser
+        .run("document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'p', bubbles:true}))");
+    status(
+        &mut browser,
+        &format!("Peaking off in displayed images · {paused}"),
+    );
+    assert_eq!(browser.run(SHOWN), plain);
+    browser.run("window.fail = true; window.dispatchEvent(new Event('blur'))");
+    status(
+        &mut browser,
+        "Peaking off in displayed images · Cannot display position 1: not now",
+    );
+    assert_eq!(
+        browser.run("document.querySelector('#edges').checked"),
+        true
+    );
+    assert_eq!(browser.run(SHOWN), plain);
+    browser.run("window.fail = false");
+    seek(&mut browser, &[0]);
+    status(&mut browser, paused);
+    assert_eq!(browser.run(SHOWN), marked);
 }
 
 #[test]

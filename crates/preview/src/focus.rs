@@ -123,6 +123,8 @@ impl Frame {
         let mut edges = 0_u64;
         let mut diagonal = 0_u64;
         let mut support = 0;
+        let mut squares = 0_usize;
+        let spike = i64::from(full / 8);
         let threshold = (u64::from(full + 1) / 128).pow(2);
         for rows in self.samples.windows(width * 2).step_by(width) {
             let (top, bottom) = rows.split_at(width);
@@ -131,22 +133,36 @@ impl Frame {
                 let x = a - b + c - d;
                 let y = a + b - c - d;
                 let cross = a - b - c + d;
+                // One hot pixel contributes its full squared intensity to
+                // the noise estimate. Ignore a square dominated by a lone
+                // extreme value, but keep edges (two samples on either side).
+                if cross.abs() > spike {
+                    let mut levels = [a, b, c, d];
+                    levels.sort_unstable();
+                    let [low, left, right, high] = levels;
+                    if left - low > 4 * (high - left) || high - right > 4 * (right - low) {
+                        continue;
+                    }
+                }
+                squares += 1;
                 let energy = (x * x + y * y) as u64;
                 edges += energy;
                 diagonal += (cross * cross) as u64;
                 support += usize::from(energy >= threshold);
             }
         }
-        let squares = (width - 1) * (self.area.0.height - 1);
-        // Ignore isolated defects, and require half as much energy again
-        // as the estimated noise could explain.
+        // Require an edge with spatial support even in a quiet patch.
         if support < squares.div_ceil(512).max(8) {
             return Err(Quality::LowDetail);
         }
-        if edges <= 3 * diagonal {
+        // For independent read noise the uncertainty of the mean energy
+        // falls as 1/sqrt(N). Leave a conservative margin for overlapping
+        // squares while allowing weak, consistent detail in a large area.
+        let excess = edges.saturating_sub(2 * diagonal) as f64;
+        if excess <= 24.0 * diagonal as f64 / (squares as f64).sqrt() {
             return Err(Quality::Noisy);
         }
-        let detail = (edges - 2 * diagonal) as f64 / squares as f64;
+        let detail = excess / squares as f64;
         Ok(detail.sqrt() / (2.0 * f64::from(full)))
     }
 }
@@ -162,6 +178,16 @@ pub enum Quality {
     Noisy,
 }
 
+/// Progress through one continuous adjustment of the lens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Sweep {
+    Seeking,
+    Rising,
+    Confirmed,
+    Unstable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
     /// Root mean square change per pixel as a fraction of the sensor range.
@@ -170,13 +196,62 @@ pub struct Reading {
     /// Best score sustained for two successive reliable frames since reset.
     pub peak: Option<f64>,
     pub quality: Quality,
+    pub sweep: Sweep,
+    /// Available only after passing through a sustained maximum.
+    pub relative_percent: Option<f64>,
 }
 
 struct History {
     area: Area,
     shape: ImageShape,
-    previous: Option<f64>,
     peak: Option<f64>,
+    pass: Pass,
+}
+
+/// A pause breaks the evidence for movement, but leaves the best score
+/// available for comparison when the operator comes back to the camera.
+#[derive(Default)]
+struct Pass {
+    previous: Option<f64>,
+    low: Option<f64>,
+    crest: Option<f64>,
+    confirmed: bool,
+}
+
+impl Pass {
+    fn observe(&mut self, score: Option<f64>, peak: &mut Option<f64>) -> Sweep {
+        let Some(current) = score else {
+            *self = Self::default();
+            return Sweep::Seeking;
+        };
+        let Some(last) = self.previous.replace(current) else {
+            return Sweep::Seeking;
+        };
+        // Require two readings on the same side of each threshold.
+        // A single bright or dark frame cannot establish either extreme.
+        let lower = last.min(current);
+        let higher = last.max(current);
+        if higher > 1.5 * lower {
+            return Sweep::Unstable;
+        }
+        *peak = Some(peak.map_or(lower, |best| best.max(lower)));
+        let low = self.low.get_or_insert(higher);
+        *low = low.min(higher);
+        if *low < 0.9 * lower {
+            self.crest = Some(self.crest.map_or(lower, |best| best.max(lower)));
+        }
+        let Some(crest) = self.crest else {
+            return Sweep::Seeking;
+        };
+        if higher < 0.9 * crest {
+            self.confirmed = true;
+        }
+        if self.confirmed {
+            Sweep::Confirmed
+        } else {
+            Sweep::Rising
+        }
+    }
 }
 
 /// Independent comparisons for the four camera positions.
@@ -213,23 +288,27 @@ impl Meter {
         let fresh = || History {
             area,
             shape,
-            previous: None,
             peak: None,
+            pass: Pass::default(),
         };
         let history = self.cameras.entry(camera).or_insert_with(fresh);
         if history.area != area || history.shape != shape {
             *history = fresh();
         }
         let score = result.ok();
-        if let (Some(last), Some(current)) = (history.previous, score) {
-            let sustained = last.min(current);
-            history.peak = Some(history.peak.map_or(sustained, |best| best.max(sustained)));
-        }
-        history.previous = score;
+        let sweep = history.pass.observe(score, &mut history.peak);
+        let relative_percent = match (sweep, score, history.peak) {
+            (Sweep::Confirmed, Some(current), Some(best)) => {
+                Some(100.0 * (current / best).min(1.0))
+            }
+            _ => None,
+        };
         Reading {
             score,
             peak: history.peak,
             quality: result.err().unwrap_or(Quality::Reliable),
+            sweep,
+            relative_percent,
         }
     }
 }

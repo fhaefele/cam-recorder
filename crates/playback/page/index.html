@@ -58,7 +58,18 @@
   <section>
     <h3>Overlays</h3>
     <label><input type="checkbox" id="clipping"> Highlight clipping</label>
-    <label><input type="checkbox" id="edges"> Focus edges</label>
+    <label><input type="checkbox" id="edges"> Focus Peaking</label>
+    <label>Sensitivity <select id="edgeSensitivity">
+      <option value="auto">Auto</option><option value="low">Low</option><option value="high">High</option>
+    </select></label>
+    <label>Colour <select id="edgeColor">
+      <option value="green">Green</option><option value="cyan">Cyan</option>
+      <option value="magenta">Magenta</option><option value="yellow">Yellow</option>
+    </select></label>
+    <label>View <select id="edgeMode">
+      <option value="overlay">Overlay</option><option value="only">Edges only</option>
+    </select></label>
+    <small>Peaking uses 8-bit display samples before contrast adjustments. Hold P to hide peaking temporarily.</small>
   </section>
   <p class="note">These change only what you see here. The recording stays as it is.</p>
 </aside>

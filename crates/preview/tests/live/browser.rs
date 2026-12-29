@@ -91,6 +91,52 @@ fn images_are_upright_and_exact_however_the_camera_is_mounted() {
     }
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_loupe_keeps_the_native_centre_upright_in_a_reduced_preview() {
+    for turn in [0, 90, 180, 270] {
+        let recorder = Recorder::start(
+            &[(1, 960, 720, turn)],
+            PixelFormat::Mono12,
+            "port = 0\nmax_width = 160",
+            still,
+        );
+        let mut tab = open(&recorder, "?panel=focus");
+        wait_for_images(&mut tab);
+        tab.click("#focus-enabled");
+        tab.wait_for("!document.querySelector('#focus-loupe').hidden");
+        let sample = tab.run(
+            "(() => {
+               const canvas = document.querySelector('#focus-loupe');
+               const {width, height} = canvas;
+               const data = canvas.getContext('2d').getImageData(0, 0, width, height).data;
+               return [width, height, data[0], data[4], data[4 * width]];
+             })()",
+        );
+        // Initial selection is the central square, half the shorter side.
+        let at = |x, y| {
+            let (x, y) = stored(turn, (360, 360), x, y);
+            (still(0, CameraName::Camera1, 300 + x, 180 + y) & 4095) >> 4
+        };
+        assert_eq!(
+            sample,
+            json!([360, 360, at(0, 0), at(1, 0), at(0, 1)]),
+            "{turn}"
+        );
+        tab.run(
+            "const zoom = document.querySelector('#focus-zoom');
+                 zoom.value = '4'; zoom.dispatchEvent(new Event('change')); 0",
+        );
+        assert_eq!(
+            tab.run(
+                "Math.round(document.querySelector('#focus-loupe')
+                 .getBoundingClientRect().width * devicePixelRatio)"
+            ),
+            4 * 360
+        );
+    }
+}
+
 /// The part that is visible is exact, and nothing else is shown.
 #[test]
 #[ignore = "needs a Chromium"]
@@ -516,9 +562,97 @@ fn display_settings_of_one_page_appear_on_the_other() {
     assert_eq!(first.run(&brightest.replace("CAMERA", "camera1")), 7);
     assert_eq!(recorder.state()["display"]["camera1"], Value::Null);
 
+    for (name, value) in [
+        ("edgeMode", "only"),
+        ("edgeColor", "magenta"),
+        ("edgeSensitivity", "high"),
+    ] {
+        second.run(&format!(
+            "(() => {{ const select = document.querySelector('[name={name}]');
+             select.value = '{value}'; select.dispatchEvent(new Event('input', {{bubbles:true}})); }})()"
+        ));
+        first.wait_for(&format!("{} === '{value}'", field(name, "value")));
+    }
+    let peak = brightest.replace("CAMERA", "camera2");
+    first.wait_for(&format!("{peak} === 255"));
+    second.click("[name=edges]");
+    first.wait_for(&format!("!{}", field("edges", "checked")));
+    first.wait_for(&format!("{peak} < 255"));
+    second.click("[name=edges]");
+    first.wait_for(&format!("{peak} === 255"));
+    assert_eq!(first.run(&field("edgeSensitivity", "value")), "high");
     second.click("#reset-display");
     first.wait_for(&format!("!{}", field("edges", "checked")));
+    assert_eq!(first.run(&field("edgeMode", "value")), "overlay");
+    assert_eq!(first.run(&field("edgeColor", "value")), "green");
     assert_eq!(text(&mut first, "#display-problem"), "");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn holding_p_never_edits_peaking_or_paints_a_late_comparison() {
+    let recorder = Recorder::start(&[(1, 64, 64, 0)], PixelFormat::Mono8, "port = 0", still);
+    let mut tab = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut tab);
+    tab.run(
+        r#"document.querySelector('[name=edges]').click();
+           window.picture = () => document.querySelector('#stage .card canvas');
+           window.coloured = () => {
+             const data = picture().getContext('2d').getImageData(0, 0, 64, 64).data;
+             return data.some((value, i) => i % 4 === 0 && value !== data[i+1]);
+           };
+           window.press = (target = window, options = {}) => target.dispatchEvent(
+             new KeyboardEvent('keydown', {key:'p', bubbles:true, cancelable:true, ...options}));
+           0"#,
+    );
+    tab.wait_for("coloured()");
+    tab.click("#show-focus");
+    tab.click("#focus-enabled");
+    tab.wait_for("!document.querySelector('#focus-loupe').hidden");
+    tab.run(
+        r#"const request = window.fetch;
+           window.edits = 0;
+           window.fetch = (...args) => {
+             if (args[1]?.method === 'POST') window.edits++;
+             return request(...args);
+           };
+           0"#,
+    );
+    assert_eq!(tab.run("press(document.querySelector('select'))"), true);
+    assert_eq!(tab.run("press(window, {ctrlKey:true})"), true);
+    assert_eq!(tab.run("press()"), false);
+    tab.wait_for("!picture().hidden && !coloured() && !document.querySelector('#focus-loupe').hidden && document.querySelector('#status').title.includes('Peaking hidden')");
+    // Delay the next decode until keyup, then inspect the canvas just after
+    // this bitmap closes, before another group can replace it.
+    tab.run(
+        r#"const decode = window.createImageBitmap;
+           window.createImageBitmap = async (...args) => {
+             window.createImageBitmap = decode;
+             const bitmap = await decode(...args);
+             const close = bitmap.close.bind(bitmap);
+             bitmap.close = () => { close(); window.stayedHidden = picture().hidden; };
+             await new Promise(resolve => window.resumeComparison = resolve);
+             return bitmap;
+           };
+           0"#,
+    );
+    tab.wait_for("!!window.resumeComparison");
+    assert_eq!(
+        tab.run(
+            "window.dispatchEvent(new KeyboardEvent('keyup', {key:'p'})); resumeComparison();
+                  picture().hidden && document.querySelector('#focus-loupe').hidden
+                    && document.querySelector('#focus-score').textContent === '—'
+                    && !document.querySelector('#status').title.includes('Peaking hidden')"
+        ),
+        true
+    );
+    tab.wait_for("window.stayedHidden === true && !picture().hidden && coloured()");
+    assert_eq!(tab.run("press()"), false);
+    tab.wait_for("!picture().hidden && !coloured()");
+    tab.run("window.dispatchEvent(new Event('blur'))");
+    tab.wait_for("!picture().hidden && coloured()");
+    assert_eq!(tab.run("window.edits"), 0);
+    assert_eq!(recorder.state()["display"]["camera1"]["edges"], true);
 }
 
 #[test]
@@ -923,6 +1057,16 @@ fn focus_box_tracks_stored_pixels_in_fit_and_native_views() {
          })()",
     );
     let [x, y, scale] = [0, 1, 2].map(|i: usize| center[i].as_f64().unwrap());
+    // A click outside the selection moves its centre to the target.
+    // Moving up on a clockwise view moves left on the sensor.
+    let above = [x, y - 40.0 * scale];
+    tab.drag(above, above);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":16,"y":24,"width":48,"height":48}));
+    tab.drag([x, y], [x, y]);
+    tab.wait_for(ready);
+    assert_eq!(region(), json!({"x":56,"y":24,"width":48,"height":48}));
+
     tab.drag([x, y], [x + 9.0 * scale, y + 12.0 * scale]);
     tab.wait_for(ready);
     assert_eq!(region(), json!({"x":68,"y":15,"width":48,"height":48}));

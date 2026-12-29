@@ -126,6 +126,32 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn releasing_p_retires_a_comparison_even_if_its_camera_goes_missing() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "?panel=adjustments&layout=large");
+    tab.run(
+        "document.querySelector('[name=edges]').click();
+         window.image = () => document.querySelector('.card[data-selected] canvas');
+         window.marked = () => {
+           const data = image().getContext('2d').getImageData(0,0,64,48).data;
+           return data.some((v,i) => i%4 === 0 && v !== data[i+1]);
+         }; 0",
+    );
+    tab.wait_for("marked()");
+    tab.run("window.dispatchEvent(new KeyboardEvent('keydown', {key:'p'}))");
+    tab.wait_for("!image().hidden && !marked() && document.querySelector('#status').title.includes('Peaking hidden')");
+    tab.run("window.answer = withHeader(header => header.cameras.shift()); 0");
+    tab.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
+    assert_eq!(
+        tab.run("window.dispatchEvent(new KeyboardEvent('keyup', {key:'p'})); image().hidden"),
+        true
+    );
+    tab.run("window.answer = null");
+    tab.wait_for("!image().hidden && marked()");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn the_viewing_rate_starts_over_after_a_stale_image() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "?panel=adjustments");
@@ -681,6 +707,38 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn sparse_focus_samples_remain_visible_without_a_line_across_the_gaps() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "?panel=focus");
+    tab.run(
+        "window.points = 0;
+         window.answer = withHeader(header => {
+           const sample = header.cameras[0]?.focus;
+           if (!sample) return;
+           Object.assign(sample, {score: 1, peak: 2, quality: 'reliable',
+             time_ms: Math.min(3, window.points++) * 250,
+             sweep: 'confirmed', relative_percent: 50});
+         }); 0",
+    );
+    tab.click("#focus-enabled");
+    tab.wait_for(
+        "window.points >= 5 && document.querySelector('#focus-ratio').textContent === '50.0%'",
+    );
+    // All four dots must survive even at a fraction of the preview target.
+    // The sample row is half way between zero and the dashed peak line.
+    let marks = tab.run(
+        "(() => {
+           const plot = document.querySelector('#focus-history');
+           const row = plot.getContext('2d').getImageData(0, plot.height/2, plot.width, 1).data;
+           const hits = Array.from({length:plot.width}, (_,x) => row[4*x+1] > 200);
+           return hits.filter((hit,x) => hit && !hits[x-1]).length;
+         })()",
+    );
+    assert_eq!(marks, 4);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", |_, camera, x, _| {
         if camera == CameraName::Camera2 {
@@ -693,9 +751,15 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     });
     let mut first = start(&recorder, "?panel=focus");
     first.click("#focus-enabled");
-    let peak = "document.querySelector('#focus-ratio').textContent === '100.0%'";
+    // A stationary test chart can establish a stable score, never a lens sweep.
+    let peak = "document.querySelector('#focus-peak').textContent !== '—'
+        && document.querySelector('#focus-ratio').textContent === '—'
+        && !document.querySelector('#focus-loupe').hidden
+        && !document.querySelector('#focus-history').hidden";
     let empty =
-        "[...document.querySelectorAll('#focus-values dd')].every(d => d.textContent === '—')";
+        "[...document.querySelectorAll('#focus-values dd')].every(d => d.textContent === '—')
+         && document.querySelector('#focus-loupe').hidden
+         && document.querySelector('#focus-history').hidden";
     first.wait_for(peak);
     assert_eq!(text(&mut first, "#focus-quality"), "Reliable");
     assert!(text(&mut first, "#focus-age").ends_with(" ms"));

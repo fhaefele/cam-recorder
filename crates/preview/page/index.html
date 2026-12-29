@@ -61,7 +61,7 @@
   <p class="note"><strong id="adjusted-camera"></strong> · Shared by all live viewers. Recordings are unchanged.</p>
   <section>
     <label><input id="low-bandwidth" type="checkbox" aria-describedby="bandwidth-help" disabled> Low bandwidth (JPEG)</label>
-    <small id="bandwidth-help">For all cameras and viewers. JPEG can hide fine detail in reduced images. Native 1:1, Clipping and Edges use PNG to preserve 8-bit display values. Recordings keep their original precision.</small>
+    <small id="bandwidth-help">For all cameras and viewers. JPEG can hide fine detail in reduced images. Native 1:1, Clipping and Focus Peaking use PNG to preserve 8-bit display values. Recordings keep their original precision.</small>
     <p id="bandwidth-problem" role="alert"></p>
   </section>
   <form id="display-settings">
@@ -98,7 +98,19 @@
     <section>
       <h3>Overlays</h3>
       <label><input type="checkbox" name="clipping"> Clipping</label>
-      <label><input type="checkbox" name="edges"> Edges</label>
+      <label><input type="checkbox" name="edges"> Focus Peaking</label>
+      <label>Sensitivity <select name="edgeSensitivity" data-switch="edges">
+        <option value="auto">Auto</option><option value="low">Low</option><option value="high">High</option>
+      </select></label>
+      <label>Colour <select name="edgeColor" data-switch="edges">
+        <option value="green">Green</option><option value="cyan">Cyan</option>
+        <option value="magenta">Magenta</option><option value="yellow">Yellow</option>
+      </select></label>
+      <label>View <select name="edgeMode" data-switch="edges">
+        <option value="overlay">Overlay</option><option value="only">Edges only</option>
+      </select></label>
+      <small>Peaking uses 8-bit display samples before contrast adjustments. Use 1:1 for fine detail.</small>
+      <small>Hold P to hide peaking on the selected camera in this tab.</small>
     </section>
     <button type="button" id="reset-display">Reset adjustments</button>
   </form>
@@ -115,7 +127,19 @@
     <p id="focus-problem" role="alert"></p>
   </section>
   <section>
-    <h3>Sharpness</h3>
+    <div class="focus-heading">
+      <h3>Native detail</h3>
+      <select id="focus-zoom" aria-label="Magnification">
+        <option value="1">1×</option><option value="2" selected>2×</option><option value="4">4×</option>
+      </select>
+    </div>
+    <div id="focus-detail">
+      <canvas id="focus-loupe" aria-label="Centre of the measured sensor region" hidden></canvas>
+      <span>Waiting for detail</span>
+    </div>
+    <div class="focus-heading"><h3>Sharpness</h3><span id="focus-rate"></span></div>
+    <canvas id="focus-history" width="600" height="156" aria-label="Sharpness over the last ten seconds, with a dashed line at the best stable score"></canvas>
+    <p id="focus-sweep" class="note"></p>
     <dl id="focus-values">
       <dt>Score</dt><dd id="focus-score">—</dd>
       <dt>Peak</dt><dd id="focus-peak">—</dd>
@@ -124,12 +148,12 @@
     </dl>
     <p id="focus-quality"></p>
     <button id="focus-reset" disabled>Reset peak</button>
-    <p class="note">Turn the lens to find the highest stable score. Reset after a change of scene or light.</p>
+    <p class="note">The dashed line marks the best stable score since reset. Reset after a change of scene or light.</p>
   </section>
   <section>
     <h3>Region in stored pixels</h3>
     <p id="focus-region"></p>
-    <p class="note">Drag the box to move it or a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
+    <p class="note">Click outside the box to centre it there, or drag the box. Drag a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
     <p class="note">Only the central 512 × 512 pixels of a larger region contribute. Moving or resizing the box resets the peak.</p>
   </section>
 </aside>

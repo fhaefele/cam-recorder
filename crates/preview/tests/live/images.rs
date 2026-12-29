@@ -221,6 +221,51 @@ fn low_bandwidth_sends_only_reduced_grayscale_as_jpeg_to_all_pages() {
 }
 
 #[test]
+fn comparing_peaking_is_lossless_and_local_to_the_request() {
+    let recorder = Recorder::start(
+        &[(1, 320, 128, 0), (2, 64, 64, 0)],
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        |_, _, x, _| if x == 0 { 255 } else { (x % 128) as u16 },
+    );
+    let port = recorder.port;
+    let mut viewer = Page::new(port, "viewer");
+    let mut other = Page::new(port, "other");
+    let (header, original) = viewer.images();
+    let session = header["session"].as_str().unwrap();
+    let bandwidth =
+        format!("/api/bandwidth?session={session}&generation=1&revision=1&enabled=true");
+    assert_eq!(post(port, &bandwidth).status, 200);
+    let display = |settings| {
+        let target = format!("/api/display?session={session}&camera=camera1&settings={settings}");
+        assert_eq!(post(port, &target).status, 200);
+    };
+    display("{%22edges%22:true}");
+    viewer.wish = "&compare=camera1".into();
+    let (header, files) = viewer.images();
+    assert_eq!(header["cameras"][0]["compared"], true);
+    assert_eq!(files, original, "even a reduced comparison stays PNG");
+    let (header, regular) = other.images();
+    assert_eq!(header["cameras"][0].get("compared"), None);
+    assert_eq!(decode(&regular[0], 3).width, 160);
+    assert_eq!(other.state["display"]["camera1"]["edges"], true);
+
+    display("{%22edges%22:true,%22clipping%22:true}");
+    viewer.wish = "&compare=camera1&crop=camera1:0,5,21,19&histogram=camera1".into();
+    let (header, files) = viewer.images();
+    assert_eq!(header["cameras"][0]["compared"], true);
+    assert_eq!(header["cameras"][0]["step"], 1);
+    assert_eq!(header["cameras"][0]["histogram"][255], 64);
+    let crop = decode(&files[0], 3);
+    assert_eq!(crop.width, 21);
+    assert_eq!(crop.samples[..6], [255, 40, 40, 1, 1, 1]);
+    viewer.wish.clear();
+    let (header, _) = viewer.images();
+    assert_eq!(header["cameras"][0].get("compared"), None);
+    assert_eq!(recorder.state()["display"]["camera1"]["edges"], true);
+}
+
+#[test]
 fn live_focus_follows_the_native_region_independently_of_display_and_crop() {
     let cameras = [(1, 64, 32, 90), (2, 64, 32, 0)];
     let recorder = Recorder::start(

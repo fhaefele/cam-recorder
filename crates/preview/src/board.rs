@@ -45,6 +45,8 @@ pub(crate) struct Frame {
     pub(crate) display_version: u64,
     pub(crate) cameras: BTreeMap<CameraName, Sent>,
     pub(crate) crops: Vec<(Crop, Sent)>,
+    /// Sent only with the focus report for this group and selection.
+    pub(crate) loupe: Option<(Region, Arc<Counted>)>,
 }
 
 /// A picture on its way to browsers.
@@ -53,6 +55,14 @@ pub(crate) struct Sent {
     pub(crate) step: usize,
     pub(crate) analysis: Option<Analysis>,
     pub(crate) file: Arc<Counted>,
+    pub(crate) comparison: Comparison,
+}
+
+/// A comparison that cannot fit must not hold up the regular image.
+pub(crate) enum Comparison {
+    NotRequested,
+    Unavailable,
+    Ready(Arc<Counted>),
 }
 
 /// A part of the image of one camera that a page wants pixel by pixel.
@@ -70,6 +80,7 @@ pub(crate) struct Wish {
     /// The version of the state that it knows, 0 for none.
     pub(crate) version: u64,
     pub(crate) crop: Option<Crop>,
+    pub(crate) compare: Option<CameraName>,
 }
 
 pub(crate) struct Board {
@@ -137,6 +148,7 @@ struct Client {
     /// Keep making this part even between requests until it goes into an
     /// answer. Another page can replace the group before this one comes back.
     crop: Option<Crop>,
+    compare: Option<CameraName>,
     /// The version of the state that it got.
     version: u64,
 }
@@ -167,6 +179,7 @@ pub(crate) struct Update {
     pub(crate) frame: Option<(u64, Arc<Frame>)>,
     /// The exact region checked against the frame under the lock.
     pub(crate) crop: Option<Crop>,
+    pub(crate) compare: Option<CameraName>,
     pub(crate) viewport: Option<Viewport>,
     pub(crate) focus: Option<Report>,
     pub(crate) waited: Duration,
@@ -257,6 +270,7 @@ impl Board {
         state.focus = Comparisons::default();
         for client in &mut state.clients {
             client.crop = None;
+            client.compare = None;
         }
         true
     }
@@ -349,6 +363,16 @@ impl Board {
         )
     }
 
+    /// Each page can ask for one extra picture, from the same pixels as its regular one.
+    pub(crate) fn comparisons(&self) -> Vec<(CameraName, Option<Crop>)> {
+        self.lock()
+            .clients
+            .iter()
+            .filter(|client| client.wants_images())
+            .filter_map(|client| Some((client.compare?, client.crop)))
+            .collect()
+    }
+
     #[cfg(test)]
     fn publish(&self, frame: Frame) {
         self.publish_measured(frame, None);
@@ -364,7 +388,7 @@ impl Board {
         }
         let now = Instant::now();
         for client in &mut state.clients {
-            if frame.has(client.crop) {
+            if frame.has(client.crop, client.compare) {
                 client.needs_images = false;
                 if client.crop.is_some() {
                     client.last_turn = now;
@@ -413,6 +437,7 @@ impl Board {
                 last_turn: now,
                 needs_images: false,
                 crop: None,
+                compare: None,
                 version: 0,
             });
         }
@@ -478,6 +503,7 @@ impl Board {
         state.page.version += 1;
         for client in &mut state.clients {
             client.crop = viewport.crop().filter(|_| client.needs_images);
+            client.compare = client.compare.filter(|&camera| camera == viewport.camera);
         }
         let version = state.page.version;
         drop(state);
@@ -647,11 +673,19 @@ impl State {
 }
 
 impl Frame {
-    fn has(&self, crop: Option<Crop>) -> bool {
-        // An absent camera cannot supply a crop. Send the rest of the group.
-        crop.is_none_or(|crop| {
-            !self.cameras.contains_key(&crop.camera) || self.crop(crop).is_some()
-        })
+    fn has(&self, crop: Option<Crop>, compare: Option<CameraName>) -> bool {
+        // An absent camera cannot supply a crop or comparison. Send the rest.
+        let sent = match crop {
+            Some(crop) if self.cameras.contains_key(&crop.camera) => {
+                let Some(sent) = self.crop(crop) else {
+                    return false;
+                };
+                Some(sent)
+            }
+            _ => compare.and_then(|camera| self.cameras.get(&camera)),
+        };
+        compare.is_none()
+            || sent.is_none_or(|sent| !matches!(sent.comparison, Comparison::NotRequested))
     }
 
     pub(crate) fn crop(&self, crop: Crop) -> Option<&Sent> {
@@ -684,8 +718,20 @@ impl Visit {
             // crop each time, including a return to the whole image.
             let viewport = state.page.viewport;
             let crop = viewport.map_or(wish.crop, Viewport::crop);
+            let compare = wish.compare.filter(|&camera| {
+                current
+                    && viewport.is_none_or(|view| view.camera == camera)
+                    && crop.is_none_or(|crop| crop.camera == camera)
+                    && state
+                        .page
+                        .settings
+                        .get(&camera)
+                        .is_some_and(|s| s.without_peaking() != *s)
+            });
             let frame = state.frame.as_ref();
-            let frame = frame.filter(|frame| is_new && frame.has(crop)).cloned();
+            let frame = frame
+                .filter(|frame| is_new && frame.has(crop, compare))
+                .cloned();
             // Also if the answer is only a new state.
             let needs_images = frame.is_none() && state.page.end.is_none();
             if let Some(client) = state.client(&self.id) {
@@ -694,6 +740,7 @@ impl Visit {
                 }
                 client.needs_images = needs_images;
                 client.crop = crop.filter(|_| current && needs_images);
+                client.compare = compare.filter(|_| needs_images);
             }
             let waited = start.elapsed();
             let changed = !current || state.page.version != wish.version;
@@ -713,6 +760,7 @@ impl Visit {
                     generation,
                     viewport,
                     crop,
+                    compare,
                     page,
                     focus: frame.as_ref().and(state.focus.latest),
                     frame,
@@ -774,6 +822,7 @@ mod tests {
             seen,
             version: 1,
             crop: Some(crop(x)),
+            compare: None,
         }
     }
 
@@ -782,6 +831,7 @@ mod tests {
             region: crop(1).region,
             step: 1,
             analysis: None,
+            comparison: Comparison::NotRequested,
             file: Arc::new(crate::limits::Memory::new(9).count(Vec::new())),
         }
     }
@@ -794,6 +844,7 @@ mod tests {
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
+            loupe: None,
         }
     }
 
@@ -906,6 +957,63 @@ mod tests {
         let patch = sampler.copy(active, &images, Instant::now()).unwrap();
         drop(images);
         patch.measure()
+    }
+
+    #[test]
+    fn disabling_focus_retires_the_loupe_even_for_a_new_viewer_of_the_same_frame() {
+        use crate::{handover, image_thread::ImageThread, routes::Routes};
+        use cam_recorder_web::{Method, Request};
+        use serde_json::json;
+
+        let settings = focus_settings();
+        let config = Configuration::new(&settings, &settings.preview);
+        let board = Arc::new(Board::new(status::channel().1, config));
+        let worker = ImageThread::new(
+            &settings,
+            Arc::clone(&board),
+            handover::channel(Duration::ZERO).1,
+        );
+        let routes = Routes::new("", &worker);
+        let read = |client: &str| {
+            let request = Request {
+                method: Method::Get,
+                path: "/api/live".into(),
+                query: [("client", client)].into_iter().collect(),
+                body: vec![],
+            };
+            let bytes = routes.answer(&request, false).unwrap().body();
+            let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            serde_json::from_slice::<Value>(&bytes[4..4 + size]).unwrap()
+        };
+        let initial = Generation::INITIAL;
+        let active = select(&board, initial).unwrap();
+        let source = Cameras::new(&settings, 1);
+        let sample = focus_sample(&source, &mut Sampler::default(), active);
+        let mut group = frame(vec![]);
+        group.cameras.insert(CameraName::Camera2, sent());
+        let area = Region::whole(16, 8);
+        group.loupe = Some((area, Arc::new(worker.memory.count(vec![1, 2, 3]))));
+        board.publish_measured(group, Some(sample));
+        let before = read("before");
+        assert_eq!(before["parts"], json!([0, 0, 3]));
+        assert_eq!(before["cameras"][0]["focus"]["loupe"], 2);
+        assert_eq!(before["cameras"][0]["focus"]["region"], json!(area));
+        assert_eq!(before["cameras"][1]["image"], 1);
+        assert!(before["cameras"][1].get("focus").is_none());
+
+        board
+            .set_focus(
+                edit(initial),
+                active.revision,
+                CameraName::Camera1,
+                None,
+                false,
+            )
+            .unwrap();
+        let after = read("after");
+        assert_eq!(after["number"], before["number"]);
+        assert_eq!(after["parts"], json!([0, 0]));
+        assert!(after["cameras"][0].get("focus").is_none());
     }
 
     #[test]
@@ -1260,6 +1368,7 @@ mod tests {
                 seen: 0,
                 version: 0,
                 crop: None,
+                compare: None,
             };
             for _ in 0..20 {
                 let visit = board.enter("page").unwrap();
@@ -1326,6 +1435,7 @@ mod tests {
             seen: 0,
             version: board.page(|page| page.version),
             crop: None,
+            compare: None,
         };
         let limit = Duration::from_secs(2);
         let update = visit.wait(&wish, limit);
@@ -1357,6 +1467,7 @@ mod tests {
             seen: 0,
             version: 0,
             crop: None,
+            compare: None,
         };
         assert!(visit.wait(&wish, Duration::ZERO).frame.is_none());
         drop(visit);

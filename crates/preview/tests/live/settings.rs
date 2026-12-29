@@ -104,6 +104,109 @@ fn stale_settings_and_takeover_cannot_submit_local_edits() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn takeover_cancels_the_pending_focus_box_and_queued_arrow_key() {
+    use crate::{
+        recorder::PATIENCE,
+        simulation::{Cameras, settings},
+    };
+    use cam_recorder_preview::{Preview, Services};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    let config = settings(
+        &[(1, 120, 80, 90), (2, 120, 80, 0)],
+        PixelFormat::Mono8,
+        200,
+        "port = 0",
+    );
+    let image = Cameras::new(&config, 1).group(|_, _, _| 51).unwrap();
+    let transferred = Arc::new(AtomicBool::new(false));
+    let peer = transferred.clone();
+    let services = Services::default().presentation(move |client, _, lease, _| {
+        if peer.load(Ordering::Acquire) {
+            client == "peer" && lease == Some("8")
+        } else {
+            client != "peer" && lease.is_some()
+        }
+    });
+    let mut started = Preview::start_with(&config, "/run".as_ref(), services)
+        .ok()
+        .unwrap();
+    let mut tab = Chromium::start();
+    tab.prepare(include_str!("settings.js"));
+    tab.open(&format!("{}?layout=large#settings", started.preview.url()));
+    tab.wait_for("byId('settings-content') && !byId('settings-content').hidden");
+    click(&mut tab, "claim");
+    tab.wait_for("byId('controller').textContent.includes('This tab')");
+    click(&mut tab, "show-focus");
+    let start = Instant::now();
+    while tab.run("!document.querySelector('.card[data-selected] canvas').hidden") != true {
+        assert!(start.elapsed() < PATIENCE);
+        started.feed.offer(&image);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Hold the original POST before it reaches Live. Changing the box
+    // should redraw it immediately, but the edit must wait for that reply.
+    tab.run(
+        "const send = window.fetch;
+         window.attempts = 0;
+         window.fetch = async (target, options) => {
+           if (!String(target).startsWith('/api/focus?') || ++attempts > 1) return send(target, options);
+           const query = new URL(target, location.href).searchParams;
+           window.fromOwner = query.get('client') === fixture.controller && query.has('lease');
+           await new Promise(resolve => window.resumeFocus = resolve);
+           const response = await send(target, options);
+           window.focusStatus = response.status;
+           return response;
+         }; 0",
+    );
+    click(&mut tab, "focus-enabled");
+    tab.wait_for(
+        "typeof window.resumeFocus === 'function' && !!document.querySelector('.focus-box')",
+    );
+    assert_eq!(tab.run("fromOwner"), true);
+    let before = tab.run("byId('focus-region').textContent");
+    tab.run("document.querySelector('.focus-box').focus()");
+    tab.press("ArrowRight");
+    assert_ne!(tab.run("byId('focus-region').textContent"), before);
+    assert_eq!(tab.run("attempts"), 1);
+
+    transferred.store(true, Ordering::Release);
+    tab.run("fixture.controller = 'peer'; advance(); 0");
+    tab.wait_for("!byId('take-over').hidden && byId('focus-enabled').disabled");
+    assert_eq!(
+        tab.run("byId('focus-enabled').checked || !!document.querySelector('.focus-box')"),
+        false
+    );
+    tab.run("resumeFocus()");
+    tab.wait_for("window.focusStatus === 422");
+
+    // The new controller can still select a region at the original revision.
+    assert_eq!(
+        tab.run(
+            "send('/api/state').then(r => r.json()).then(({session, generation}) => {
+               const fields = new URLSearchParams({session, generation, client:'peer',
+                 run:fixture.version.run, lease:'8', revision:'0', camera:'camera1',
+                 enabled:true, region:'3,5,18,16'});
+               return send('/api/focus?' + fields, {method:'POST'}).then(r => r.ok);
+             })",
+        ),
+        true
+    );
+    tab.wait_for("byId('focus-region').textContent === '18 × 16 at (3, 5)'");
+    assert_eq!(tab.run("document.querySelector('.focus-box').inert"), true);
+    assert_eq!(tab.run("byId('focus-problem').textContent"), "");
+    assert_eq!(tab.run("attempts"), 1);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn drawing_on_a_turned_sensor_stages_the_nearest_camera_steps() {
     let (_recorder, mut tab) = open();
     tab.resize(390, 800);
