@@ -488,4 +488,5 @@ fn abbreviated_json_reports_inspect_usage_in_json() {
     assert_eq!(report["code"], "usage_error");
     assert!(!output.stderr.contains(&0x1b));
     refused(&["inspect", "--j", "--effective-toml", "file.h5"]);
+    refused(&["--directory", "inspect", "--j"]);
 }

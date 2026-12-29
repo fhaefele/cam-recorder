@@ -471,4 +471,12 @@ fn abbreviated_json_is_refused_in_the_requested_format() {
     refused(&["inspect", "--effective-toml", "--j", "file.h5"]);
     refused(&["inspect", "--", "--j", "extra"]);
     refused(&["self", "status", "--j"]);
+    refused(&["update", "record", "--j"]);
+    refused(&["record", "help", "--j"]);
+    for raw in ["--eff", "--effective-toml=x"] {
+        refused(&["inspect", "--j", raw, "file.h5"]);
+    }
+    let report = recorder(&["record", "--j=x", "--color=always"]);
+    assert_eq!(json_of(&report.stdout)["event"], "error");
+    assert!(!report.stderr.contains(&0x1b));
 }

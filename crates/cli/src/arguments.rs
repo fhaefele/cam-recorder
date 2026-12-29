@@ -87,8 +87,8 @@ pub fn parse<P: Parser>(arguments: &[OsString]) -> Result<P, ExitCode> {
     if arguments.is_empty() {
         return Err(help::<P>(&[], Color::Auto));
     }
-    let wish = Wish::of(arguments, &command);
     let arguments = help_first(arguments, &command);
+    let wish = Wish::of(&arguments, &command);
     // Only an answer needs the width of the terminal, which can take long to
     // tell it. A command that can run must not wait for that.
     let read = |mut command: Command| {
@@ -265,24 +265,43 @@ impl Wish {
         let end = arguments.iter().position(|argument| argument == "--");
         let arguments = &arguments[..end.unwrap_or(arguments.len())];
         let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
-        let mut names = arguments.iter();
-        let command = names.find_map(|name| command.find_subcommand(name));
+        let invoked = arguments
+            .first()
+            .and_then(|name| command.find_subcommand(name));
+        // Older clients used option prefixes. Clap still rejects the option.
+        // Match their requested error format only within the invoked command.
+        let requests = |flag: &str| {
+            let Some(invoked) = invoked else { return false };
+            arguments.iter().skip(1).any(|word| {
+                let Some(word) = word.to_str().and_then(|s| s.strip_prefix("--")) else {
+                    return false;
+                };
+                let name = word.split('=').next().unwrap_or_default();
+                if name.is_empty() || !flag.starts_with(name) {
+                    return false;
+                }
+                let mut matches = invoked
+                    .get_arguments()
+                    .filter_map(Arg::get_long)
+                    .filter(|option| option.starts_with(name));
+                matches.next() == Some(flag) && matches.next().is_none()
+            })
+        };
+        // Keep exact --json diagnostics even when parsing fails before
+        // reaching a command, as older versions of the recorder did.
+        let command = arguments
+            .iter()
+            .find_map(|name| command.find_subcommand(name));
         let streams = command.is_some_and(|command| command.get_name() == "record");
-        let has_toml = command.is_some_and(|command| {
-            let mut options = command.get_arguments();
-            options.any(|option| option.get_long() == Some("effective-toml"))
-        });
-        // Older scripts used unambiguous prefixes of --json. Keep rejecting
-        // shortened flags, but report that refusal in the format they read.
-        let legacy_json = (has("--j") || has("--js") || has("--jso"))
+        let exact_toml = has("--effective-toml")
             && command.is_some_and(|command| {
                 command
                     .get_arguments()
-                    .any(|arg| arg.get_long() == Some("json"))
+                    .any(|arg| arg.get_long() == Some("effective-toml"))
             });
-        let answer = if has_toml && has("--effective-toml") {
+        let answer = if exact_toml || requests("effective-toml") {
             Answer::ErrorsOnly
-        } else if !has("--json") && !legacy_json {
+        } else if !has("--json") && !requests("json") {
             Answer::Text
         } else if streams {
             Answer::Event
