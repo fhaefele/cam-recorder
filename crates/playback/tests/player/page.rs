@@ -1543,31 +1543,36 @@ fn remote_selection_is_local_to_each_tab_for_both_roles() {
 #[ignore = "needs a Chromium"]
 fn remote_explicit_choice_retires_a_pending_automatic_first_selection() {
     let recordings = [Recording::simple(0), Recording::simple(120)];
-    let (_directory, mut browser) = start(
-        |browser| {
-            remote(browser, "viewer");
-            with_answers(
-                browser,
-                "async (url, load) => {
-                   if (url.startsWith('/api/recording')) {
-                     if (!url.includes('recording_id=')) return Response.json(null);
-                     if (!window.resumed) return new Response(null, {status: 503});
-                   }
-                   if (window.resumed && url.startsWith('/api/collection')) {
-                     const list = await (await load()).json();
-                     list.watch = true;
-                     return Response.json(list);
-                   }
-                   return load();
-                 }",
-            );
-            browser.prepare(
-                "window.deadline = AbortSignal.timeout;
-                 AbortSignal.timeout = () => window.deadline(300);",
-            );
-        },
-        &recordings,
+    let directory = tempfile::tempdir().unwrap();
+    let collection = Collection::open(write(directory.path(), &recordings)).unwrap();
+    // Both publications are ready before the pause. A standalone collection
+    // normally checks the second file only after the first list request.
+    for entry in collection.overview().recordings {
+        collection.clip(entry.id).unwrap();
+    }
+    let url = serve_current(&Arc::new(RwLock::new(Player::new(collection))));
+    let mut browser = Chromium::start();
+    remote(&mut browser, "viewer");
+    with_answers(
+        &mut browser,
+        "async (url, load) => {
+           if (url.startsWith('/api/recording')) {
+             if (!url.includes('recording_id=')) return Response.json(null);
+             if (!window.resumed) return new Response(null, {status: 503});
+           }
+           if (window.resumed && url.startsWith('/api/collection')) {
+             const list = await (await load()).json();
+             list.watch = true;
+             return Response.json(list);
+           }
+           return load();
+         }",
     );
+    browser.prepare(
+        "window.deadline = AbortSignal.timeout;
+         AbortSignal.timeout = () => window.deadline(300);",
+    );
+    browser.open(&url);
     let available = "!document.querySelector('#recordings').disabled";
     browser.wait_for(&format!(
         "{available} && document.querySelector('#collection-error').textContent.includes('no answer')"
