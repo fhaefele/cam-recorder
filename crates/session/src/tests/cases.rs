@@ -155,7 +155,13 @@ fn a_disk_that_does_not_finish_a_recording_prevents_no_stop() {
     assert_eq!(problem.kind, ErrorType::Publication);
     assert!(problem.message.contains(unfinished.as_str()));
     let stop = time_of(&done, "shutdown-requested");
-    assert!(time_of(&done, "acquisition-stopped") < stop + 50_000_000);
+    let closed = time_of(&done, "acquisition-stopped");
+    assert!(closed < stop + 50 * MS);
+    // The disk never replies. The writer deadline, within one simulated tick,
+    // must end the wait before the simulation reaches its own iteration limit.
+    let waited = time_of(&done, "shutdown-complete") - closed;
+    let budget = super::bench::WRITER_WAIT_MS * MS;
+    assert!((budget..=budget + MS).contains(&waited), "{waited}");
     let EventBody::ShutdownComplete(end) = &done.events.last().unwrap().body else {
         panic!("{}", done.log());
     };
