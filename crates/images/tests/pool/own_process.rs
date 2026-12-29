@@ -2,12 +2,20 @@
 
 use std::{
     env, fs,
-    os::unix::process::ExitStatusExt,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            net::{SocketAddr, UnixDatagram},
+            process::ExitStatusExt,
+        },
+    },
     process::{Command, Output},
     thread,
 };
 
-use cam_recorder_images::{AllocateError, FreeError, SlotWriter, WRITABLE_MEMORY_EXIT_CODE};
+use cam_recorder_images::{
+    AllocateError, FreeError, SlotWriter, WRITABLE_MEMORY_EXIT_CODE, phases,
+};
 use cam_recorder_model::{CameraName::Camera1, PixelFormat::Mono8};
 use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
 
@@ -177,4 +185,106 @@ fn a_recorder_that_cannot_free_its_pool_goes_on() {
         assert!(matches!(error, FreeError::System { .. }), "{error:?}");
         drop(error);
     });
+}
+
+fn timing_process(test: &str, name: &str) {
+    let result = Command::new(env::current_exe().unwrap())
+        .args(["--exact", &format!("own_process::{test}")])
+        .env(ALONE, "1")
+        .env("CAM_RECORDER_TIMING", name)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn phase_times_follow_the_last_reference_to_each_mapping() {
+    if env::var_os(ALONE).is_some() {
+        phases::init();
+        let pool = allocate(layout(&[(Camera1, 64, 64, Mono8)]), 1).unwrap();
+        let camera_side = connect(&pool);
+        camera_side.add_grant(pool.grant().unwrap()).unwrap();
+        let last = pool.accept(fill(&camera_side, 6, &[Camera1])).unwrap();
+        drop(camera_side);
+        drop(pool);
+        assert_holds(&last, 6);
+        let error = phases::measure("test-failure", Some(3), || Err::<(), _>("private text"));
+        assert_eq!(error, Err("private text"));
+        drop(last);
+        return;
+    }
+
+    let name = format!("cam-recorder-pool-test-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(&name).unwrap();
+    let input = UnixDatagram::bind_addr(&address).unwrap();
+    input.set_nonblocking(true).unwrap();
+    timing_process(
+        "phase_times_follow_the_last_reference_to_each_mapping",
+        &name,
+    );
+    let mut bytes = [0; 128];
+    let mut previous = 0;
+    let mut events = Vec::new();
+    while let Ok(n) = input.recv(&mut bytes) {
+        let line = std::str::from_utf8(&bytes[..n]).unwrap();
+        let mut fields = line.strip_suffix('\n').unwrap().splitn(3, '\t');
+        let start = fields.next().unwrap().parse::<u64>().unwrap();
+        let end = fields.next().unwrap().parse::<u64>().unwrap();
+        assert!(start > 0 && start >= previous && end >= start);
+        previous = end;
+        events.push(fields.next().unwrap().to_owned());
+    }
+    if cfg!(cam_recorder_timing) {
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0], "recorder-populate\t-\tok");
+        assert!(matches!(
+            events[1].as_str(),
+            "recorder-mlock\t-\tok" | "recorder-mlock\t-\terror"
+        ));
+        assert_eq!(
+            events[2..],
+            [
+                "helper-populate\t-\tok",
+                "helper-unmap\t-\tok",
+                "test-failure\t3\terror",
+                "recorder-unmap\t-\tok"
+            ]
+        );
+    } else {
+        assert!(events.is_empty());
+    }
+}
+
+#[cfg(cam_recorder_timing)]
+#[test]
+fn phase_times_do_not_wait_for_a_stalled_receiver() {
+    use std::{sync::mpsc, time::Duration};
+
+    if env::var_os(ALONE).is_none() {
+        let name = format!("cam-recorder-stalled-test-{}", std::process::id());
+        return timing_process("phase_times_do_not_wait_for_a_stalled_receiver", &name);
+    }
+    let name = env::var("CAM_RECORDER_TIMING").unwrap();
+    let address = SocketAddr::from_abstract_name(name).unwrap();
+    let input = UnixDatagram::bind_addr(&address).unwrap();
+    input.set_nonblocking(true).unwrap();
+    phases::init();
+    phases::measure("connected", None, || Ok::<_, ()>(())).unwrap();
+    input.recv(&mut [0; 128]).unwrap();
+
+    // Leave the queue undrained. Close it before joining even on timeout,
+    // so a regression to blocking sends cannot hang the test.
+    let (done, finished) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        for _ in 0..4096 {
+            let result = phases::measure("stalled", None, || Err::<(), _>("original"));
+            assert_eq!(result, Err("original"));
+        }
+        let _ = done.send(());
+    });
+    let completed = finished.recv_timeout(Duration::from_secs(5));
+    drop(input);
+    worker.join().unwrap();
+    completed.unwrap();
+    assert_eq!(phases::measure("closed", None, || Ok::<_, ()>(7)), Ok(7));
 }

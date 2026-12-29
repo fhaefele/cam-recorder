@@ -104,6 +104,7 @@ pub fn run(driver: impl CameraDriver) -> ! {
             (report.outputs_are_safe(), FromCameras::CleanedUp(report))
         }),
         (Some(Role::Discover), Ok(socket), Ok(_)) => report(&socket, || {
+            cam_recorder_images::phases::init();
             let discovery = match arguments.next_back().as_deref() {
                 Some(cam_recorder_camera_protocol::IDENTITIES_ARGUMENT) => driver.identities(),
                 _ => driver.discover(),
@@ -133,6 +134,7 @@ fn serve<D: CameraDriver>(driver: D, socket: UnixStream, signals: OwnedFd) -> io
         Ok(hello) => hello.process_id,
         Err(error) => return error,
     };
+    cam_recorder_images::phases::init();
     let begin = move || {
         let recorder = i32::try_from(recorder).ok().and_then(Pid::from_raw);
         let recorder = recorder.ok_or(io::ErrorKind::InvalidData)?;

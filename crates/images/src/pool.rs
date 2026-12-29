@@ -93,7 +93,7 @@ impl ImagePool {
         let id = PoolId::random().map_err(failed)?;
         let memory = mapping::create_memory(bytes).map_err(failed)?;
         let mapping = Mapping::new(&memory, bytes, Side::Recorder).map_err(failed)?;
-        let pages = match mapping.lock() {
+        let pages = match crate::phases::measure("recorder-mlock", None, || mapping.lock()) {
             Ok(()) => PageResidence::Locked,
             Err(_) => PageResidence::Present,
         };

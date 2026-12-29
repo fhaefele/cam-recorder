@@ -16,7 +16,10 @@ use cam_recorder_camera_protocol::{
     QuietBoundaries, ReadError, ReleaseReport, StartCapture, StopCapture, SwitchError, Switched,
     ToCameras,
 };
-use cam_recorder_images::{CameraPool, ImageShape, SlotLayout};
+use cam_recorder_images::{
+    CameraPool, ImageShape, SlotLayout,
+    phases::{self, Phase},
+};
 use cam_recorder_model::CameraName;
 
 use crate::{
@@ -370,10 +373,21 @@ impl<D: CameraDriver> Session<D> {
             && let Ok(work) = work.recv()
         {
             let answer = match work {
-                Work::Survey(request) => FromCameras::Surveyed(self.survey(request)),
-                Work::Open(request) => FromCameras::Opened(self.open(&request)),
+                Work::Survey(request) => {
+                    FromCameras::Surveyed(phases::measure("helper-survey", None, || {
+                        self.survey(request)
+                    }))
+                }
+                Work::Open(request) => {
+                    FromCameras::Opened(phases::measure("helper-open", None, || {
+                        self.open(&request)
+                    }))
+                }
                 Work::Start(id, request, handover) => {
-                    match self.start(id, request, handover.as_ref()) {
+                    let started = phases::measure("helper-start", None, || {
+                        self.start(id, request, handover.as_ref())
+                    });
+                    match started {
                         // The capture has sent the answer.
                         Ok(()) => continue,
                         Err(error) => FromCameras::Started(id, Err(error)),
@@ -601,14 +615,19 @@ impl<D: CameraDriver> Session<D> {
             return Err(not_now("no capture is running"));
         };
         capture.expect_silence();
+        let switching = Phase::start();
         let triggers_stopped = untimed(outputs.turn_off(Output::Pulses));
         let off = triggers_stopped.is_ok().then(Instant::now);
+        // Software request only. The last electrical edge is not measured.
+        switching.end("helper-pulses-off", None, Some(triggers_stopped.is_ok()));
+        let counts = Phase::start();
         let LastCounts {
             boundaries,
             lost,
             has_last_counters,
             has_ended,
         } = capture.finish(request.limit, triggers_stopped.is_ok());
+        counts.end("helper-final-counts", None, None);
         open.restart.after_stop(off, boundaries.is_none_on_its_way);
         Ok((
             capture.id(),
@@ -619,7 +638,7 @@ impl<D: CameraDriver> Session<D> {
                 has_last_counters,
                 // It must not stop while a thread can still have an image.
                 acquisition_stopped: if has_ended {
-                    open.stop_acquisition()
+                    phases::measure("helper-stop-acquisition", None, || open.stop_acquisition())
                 } else {
                     let error = "a call to the cameras did not return in time";
                     Err(CameraError::failed(error))
@@ -693,7 +712,7 @@ impl<D: CameraDriver> Session<D> {
                 }
             }
         };
-        let released = cameras.close();
+        let released = phases::measure("helper-board-close", None, || cameras.close());
         // Never delay output shutdown or returning the board. The recorder
         // may open another process as soon as it receives a clean release.
         if let Some(until) = release_after
@@ -701,7 +720,9 @@ impl<D: CameraDriver> Session<D> {
             && grounded.is_ok()
             && acknowledgement_low.is_ok()
         {
+            let pause = Phase::start();
             thread::sleep(until.saturating_duration_since(Instant::now()));
+            pause.end("helper-quiet-wait", None, None);
         }
         Some(ReleaseReport {
             triggers_stopped: release_result([
@@ -745,7 +766,8 @@ impl<C: Cameras> Open<C> {
         self.link_errors = cameras
             .map(|(camera, _)| (camera, self.cameras.link_errors(camera)))
             .collect();
-        let boundaries = capture.baseline(BASELINE_LIMIT)?;
+        let boundaries =
+            phases::measure("helper-baseline", None, || capture.baseline(BASELINE_LIMIT))?;
         shared.check_start()?;
         match shared.outputs.turn_on(Output::Pulses) {
             Ok(_) => {}
@@ -758,9 +780,17 @@ impl<C: Cameras> Open<C> {
             }
         }
         capture.expect_images(&boundaries);
+        let waiting = Phase::start();
+        // On error turn off pulses first. The outer helper-start reports the failure.
         capture
             .await_first_images()
             .and_then(|has_first_images| {
+                let label = if has_first_images {
+                    "helper-first-image-wait"
+                } else {
+                    "helper-first-image-timeout"
+                };
+                waiting.end(label, None, Some(true));
                 capture.announce(CaptureStart {
                     boundaries,
                     has_first_images,
@@ -801,14 +831,17 @@ impl<C: Cameras> Open<C> {
 
     /// Ends a capture whose counts nobody needs, and the acquisition.
     fn abandon_capture(&mut self) -> Result<(), CameraError> {
+        let cleanup = Phase::start();
         if let Acquisition::Captured(mut capture) =
             mem::replace(&mut self.acquisition, Acquisition::Stopped)
         {
             capture.end();
         }
-        self.cameras.stop_acquisition().inspect_err(|error| {
+        let stopped = self.cameras.stop_acquisition().inspect_err(|error| {
             self.acquisition = Acquisition::Abandoned(error.clone());
-        })
+        });
+        cleanup.end("helper-abandon-capture", None, Some(stopped.is_ok()));
+        stopped
     }
 
     /// After an error everything stays as it is, so that this can be tried again. No thread

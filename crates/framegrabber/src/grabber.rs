@@ -11,6 +11,7 @@ use basler_framegrabber::{
     parameter::{Limits, Number, Setting},
 };
 use cam_recorder_camera_protocol::{BoardConnection, BoardFacts, CameraError};
+use cam_recorder_images::phases;
 
 use crate::gpio_bank::{self, GpioBank};
 
@@ -140,11 +141,11 @@ impl Installation for InstalledBoard {
         board_serial: Option<&str>,
         cameras: &[String],
     ) -> std::result::Result<Board, OpenFailure> {
-        Board::open(board_serial, cameras)
+        phases::measure("board-open", None, || Board::open(board_serial, cameras))
     }
 
     fn scan(&self) -> std::result::Result<(Board, Vec<Camera>), OpenFailure> {
-        Board::scan(None)
+        phases::measure("board-scan", None, || Board::scan(None))
     }
 
     fn front_gpio_bank(
@@ -156,7 +157,9 @@ impl Installation for InstalledBoard {
         if !cfg!(feature = "sdk") {
             return Err(CameraError::failed("built without the Framegrabber SDK"));
         }
-        gpio_bank::read(board_index, longest)
+        phases::measure("board-gpio-read", None, || {
+            gpio_bank::read(board_index, longest)
+        })
     }
 
     fn connection(&self) -> io::Result<BoardConnection> {
@@ -223,11 +226,13 @@ impl FrameGrabber for Board {
     }
 
     fn start_checked(&self, channel: u32, buffers: u32, expected: ImageLayout) -> Result<()> {
-        Board::start_checked(self, channel, buffers, expected)
+        phases::measure("channel-start", Some(channel), || {
+            Board::start_checked(self, channel, buffers, expected)
+        })
     }
 
     fn stop(&self, channel: u32) -> Result<()> {
-        self.stop(channel)
+        phases::measure("channel-stop", Some(channel), || Board::stop(self, channel))
     }
 
     fn wait_image(
@@ -252,7 +257,7 @@ impl FrameGrabber for Board {
     }
 
     fn close(self) -> Result<()> {
-        self.close()
+        phases::measure("board-close", None, || Board::close(self))
     }
 }
 

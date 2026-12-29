@@ -11,6 +11,7 @@ repository = "https://github.com/fhaefele/cam-recorder"
 publish = false
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cam_recorder_timing)'] }
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 
