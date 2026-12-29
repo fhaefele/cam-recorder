@@ -105,8 +105,11 @@ These affect Live only. With no controlling tab, viewers can adjust the view.
    edits and choose **Restore applied view** before applying or locking.
    The draft survives the restore. Preview images never enter recordings.
 4. Choose **Apply** to test the draft on the cameras. Check **Last Apply**,
-   the revision and any rounded values. On refusal the recorder may restore
-   the previous settings. Check for **Verified** before relying on them.
+   the revision and any rounded values. A suggested change updates the draft.
+   Apply it to check the new limits. For example, a shorter exposure can
+   reveal that the connection is too slow for the chosen rate.
+   On refusal the recorder may restore the previous settings. Check for
+   **Verified** before relying on them.
    If **Unverified**, resolve the problem and apply again or stop the session.
 5. To update the session file, choose **Save** and check the file status.
    Apply alone leaves the file unchanged. **Reload** reads tunable values
