@@ -3,11 +3,12 @@
 
 mod access;
 mod backend;
+mod stream;
 
 use access::Access;
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{FromRequestParts, Request, State, WebSocketUpgrade},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -139,6 +140,7 @@ impl Options {
 struct Gateway {
     access: Access,
     backend: Backend,
+    streams: Arc<Semaphore>,
 }
 
 // Only the tuning route accepts a body. Preserve the local server's exact
@@ -167,7 +169,22 @@ async fn route(State(gateway): State<Arc<Gateway>>, mut request: Request) -> Res
         Ok(Err(response)) => return response,
     };
     if request.uri().path() == "/api/stream" {
-        return StatusCode::NOT_FOUND.into_response();
+        let (mut parts, _) = request.into_parts();
+        let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        // Hyper releases the HTTP slot after upgrade. Keep a separate permit
+        // through the last outstanding packet, including stalled readers.
+        let Ok(permit) = gateway.streams.clone().try_acquire_owned() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        return upgrade
+            .max_message_size(512)
+            .max_frame_size(512)
+            .on_upgrade(move |socket| async move {
+                let _permit = permit;
+                stream::serve(socket, gateway.backend.clone()).await;
+            });
     }
     let tuning = request.uri().path() == "/api/tuning" && request.method() == Method::POST;
     if tuning && !valid_tuning(&request) {
@@ -212,6 +229,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
     let app = Router::new().fallback(route).with_state(Arc::new(Gateway {
         access,
         backend: backend.clone(),
+        streams: Arc::new(Semaphore::new(3)),
     }));
     let connections = Arc::new(Semaphore::new(24));
     let monitor = backend.monitor();

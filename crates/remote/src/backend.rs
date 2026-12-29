@@ -64,6 +64,23 @@ impl Backend {
         }
     }
 
+    pub(crate) async fn live(&self, query: &str) -> Result<Bytes, ()> {
+        let target = format!("/api/live?{query}").parse().map_err(|_| ())?;
+        let (parts, bytes) = self
+            .fetch(
+                Method::GET,
+                &target,
+                Bytes::new(),
+                crate::stream::MAX_PACKET,
+            )
+            .await
+            .map_err(|_| ())?;
+        if !parts.status.is_success() {
+            return Err(());
+        }
+        Ok(bytes)
+    }
+
     pub(crate) async fn proxy(
         &self,
         method: Method,
