@@ -20,7 +20,8 @@ fn every_reason_to_stop_finishes_the_open_recording_and_is_logged_as_itself() {
     ];
     for (cause, reason) in causes {
         // Ten driver buffers cover a second of scheduling delay at 10 Hz.
-        // Keep 300 ms of capture after the request so the stop arrives during it.
+        // Keep three post-trigger frames so the stop can arrive during capture
+        // even if the first frame arrives immediately.
         let setup = Setup {
             rate_hz: 10,
             pre: 2,
