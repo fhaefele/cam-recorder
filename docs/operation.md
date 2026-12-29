@@ -1,0 +1,175 @@
+# Record a session
+
+Use the [installation with camera support](../README.md) and a
+[session file](configuration.md) for this setup. The examples call it
+`session.toml`. Check the recording directory and the number of frames to keep
+before and after each trigger.
+
+## Identify the cameras and check the session
+
+Let other recordings and searches finish. Close any vendor tool using the
+frame grabber. Even `list` and `check` open the board, stop pulses and reset
+output routes. Outputs may briefly go high before they are grounded.
+An exposure below 121 µs can change to 121 µs. Make sure connected
+equipment can tolerate these changes before you start.
+
+For the board and camera identities and ports, run
+
+```sh
+cam-recorder list --identities
+```
+
+Match the board and camera IDs to the session. Camera numbers in the list
+refer to CXP connectors. The identity scan skips camera settings and
+capabilities. Use `cam-recorder list --verbose` for trigger capabilities and
+routes. If either command fails, treat any inventory it prints as diagnostic
+information only.
+
+```sh
+cam-recorder check --config session.toml
+```
+
+Look for **READY**. If the check refuses the session, correct the reported
+settings, hardware mismatch, memory shortage, disk space or directory access,
+then repeat the check. Add `--verbose` to see individual comparisons.
+The maximum frame rate may be an estimate. Startup also checks the applied
+settings, front GPIO and, when enabled, the keyboard.
+
+**Physical behavior remains unverified by these checks.** Confirm wiring,
+pulse timing and output levels on your setup. The recorder requires a high
+reference on Front GPI1 for acknowledgement, even for keyboard requests.
+
+## Start and request a recording
+
+```sh
+cam-recorder record --config session.toml
+```
+
+Note the **Run directory** and check the displayed trigger inputs. Wait for
+**Ready for a Recording Trigger** before starting the experiment.
+
+An internal **Frame Trigger** requests an exposure. The board can also send
+it to Front GPO0. A **Recording Trigger** requests the configured window of
+frames from all cameras.
+
+- By default, press **Ctrl+R** in the recorder's foreground terminal.
+  It must support the Kitty keyboard protocol.
+- With `recording.front_gpio_enabled`, use the configured edge on Front GPI0.
+  Start at the inactive level and allow for the configured debounce interval.
+  An already active input at startup makes no request.
+- With both inputs disabled, no recording can be requested.
+
+Look for **Recording Trigger accepted**. That is when the recorder requests
+an acknowledgement pulse on Front GPO1. Check the final result separately.
+A declined trigger saves nothing. Read the reason and wait for readiness or
+correct the fault. A new request selects a different window of frames.
+
+## Watch Live
+
+When preview is enabled, open the **Preview** URL printed by `record`.
+For remote viewing, run the displayed SSH forwarding command on your viewing
+computer first and keep it open. Use **Grid** to see all cameras and **Focus**
+to check detail. Live can skip updates or stop while recording continues.
+Check the recording result for evidence of frame loss. Confirm orientation
+and focus on an illuminated target before relying on the view. A preview
+cannot establish that different cameras exposed at the same instant.
+
+## Tune cameras in Live
+
+**Unlock settings** pauses new recordings. Frame Triggers can continue.
+With `hardware.frame_trigger_output_enabled = true`, Front GPO0 carries those
+pulses. Before tuning, make sure connected equipment can tolerate pulses
+stopping, restarting or changing rate. Full-sensor preview can lower the rate.
+
+Open **Settings** and choose **Take control**. To hand control to another
+tab, stage or undo local edits, choose **Release control** and let that tab
+claim it. **Take over** transfers control directly. Check the current draft
+and camera state after a handover.
+
+While one tab has control, other viewers follow its camera selection, zoom,
+pan, **Display** adjustments, **Focus** region and **Low bandwidth** setting.
+These affect Live only. With no controlling tab, viewers can adjust the view.
+
+1. Choose **Unlock settings**. New Recording Triggers are refused while
+   accepted recordings finish. Wait for **Unlocked**. Closing the panel or
+   releasing control leaves recording paused.
+2. Edit the frame rate, recording window or selected camera's settings.
+   **Stage edits** moves local changes into the shared draft. **Undo local
+   edits** drops changes in this tab. **Discard draft** returns the draft to
+   the applied values.
+3. To frame a readout region (ROI), stage or undo local edits. Apply or
+   undo any axis reversal. Choose **Fit** and wait for a fresh image with
+   verified settings. Choose **Show full sensor** to restart the cameras
+   for framing. Wait for the selected camera's full
+   image, then drag the region or enter sensor pixels. Stage or undo local
+   edits and choose **Restore applied view** before applying or locking.
+   The draft survives the restore. Preview images never enter recordings.
+4. Choose **Apply** to test the draft on the cameras. Check **Last Apply**,
+   the revision and any rounded values. A suggested change updates the draft.
+   Apply it to check the new limits. For example, a shorter exposure can
+   reveal that the connection is too slow for the chosen rate.
+   On refusal the recorder may restore the previous settings. Check for
+   **Verified** before relying on them.
+   If **Unverified**, resolve the problem and apply again or stop the session.
+5. To update the session file, choose **Save** and check the file status.
+   Apply alone leaves the file unchanged. **Reload** reads tunable values
+   from the file into the draft. Review them before applying. Save and Reload
+   require an unlocked session with no pending edits. **Export** downloads
+   the applied settings as `tuned-session.toml`, even with a pending draft.
+6. With verified cameras and no pending edits, choose **Lock**. Wait for
+   fresh pre-trigger images, **Locked** and the terminal's **Ready for a
+   Recording Trigger** before requesting a recording.
+
+If a reply is lost, **Retry identical request** resends the same operation
+with its original ID. Check the revision and camera state before making
+further changes. If another tab changed the settings, undo stale local
+edits and review the current draft.
+
+## Recover or stop
+
+With `recording.auto_recovery` enabled, a recoverable acquisition fault pauses
+new requests. Pending writes can continue. The recorder checks for safe
+outputs before restarting acquisition and collecting a fresh pre-trigger
+window. Tuning and recovery can both delay reopening the cameras. Wait for
+readiness again. Recovery cannot restore missing frames.
+
+Press **Ctrl+C** once to cancel recovery or finish the session. Let the recorder
+finish accepted recordings and wait for the summary. During the final save,
+another Ctrl+C asks for confirmation. To let saving finish, wait without
+pressing Ctrl+C again. **Confirming abandons unfinished recordings and
+fails the command.** To confirm, wait for the prompt and let at least
+one second pass since the last Ctrl+C before pressing it again.
+
+**If outputs may still be on**, treat the Frame Trigger on Front GPO0 and the
+acknowledgement on Front GPO1 as potentially active. Switch off what they
+control. Let any active recorder or search finish, resolve the fault and run
+`cam-recorder list` until it succeeds without the warning. Check the session
+again before recording.
+
+## Find and verify the data
+
+Look under `recording.directory`. A relative path starts at the session file's
+directory. The run directory holds `runtime.jsonl`, `effective-session.toml`
+and the recording files. A routine stop can remove an unused run directory.
+
+After shutdown, compare the **accepted** and **saved valid** counts in the
+summary. Keep `.incomplete.h5` files. Run `cam-recorder inspect` on the
+run directory and check each request's state. A later fault in the session
+log can cast doubt on an apparently valid file. Inspect individual files
+for details. See [recordings](recordings.md) for how to interpret both reports.
+
+## Read results in a script
+
+Use `--json` instead of `--verbose`. The `list` and `check` commands each print
+one document. During `record`, read JSON Lines continuously. A slow reader
+can miss status messages. Check for a final `finished` or `error` event and
+its `exit_code`. If it is missing, the stream alone cannot establish the
+outcome. Consult stderr and the run directory.
+
+| Exit code | Meaning for the recorder |
+| --- | --- |
+| 0 | Command succeeded. Inspect the recordings separately. |
+| 1 | Operation failed, resources unavailable or recording invalid or incomplete. |
+| 2 | Invalid arguments or session configuration. |
+| 3 | Discovery failed or hardware unavailable. |
+| 130 | Interrupted before the command could do its work. |

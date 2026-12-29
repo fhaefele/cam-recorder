@@ -14,6 +14,7 @@ mod cameras;
 mod inventory;
 mod picture;
 mod script;
+mod timings;
 
 use std::env;
 

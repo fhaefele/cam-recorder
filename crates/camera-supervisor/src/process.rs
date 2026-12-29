@@ -52,6 +52,8 @@ pub enum Event {
     AcknowledgementRaised(Result<Switched, SwitchError>),
     AcknowledgementLowered(Result<Switched, SwitchError>),
     Group(Group),
+    /// A group waited for an image slot. See [`FromCameras::SlotWait`].
+    SlotWait,
     /// The answer to [`CameraProcess::find_boundary`] with this number.
     BoundaryFound {
         request: u64,
@@ -961,6 +963,7 @@ impl<'a> CameraProcess<'a> {
                 Event::Group(self.accept(group, at)?)
             }
             FromCameras::BoundaryFound { request, .. } => Event::BoundaryFound { request },
+            FromCameras::SlotWait(_) => Event::SlotWait,
             FromCameras::Counters(_, report) => Event::Counters(report),
             FromCameras::Pulses(_, reading) => Event::Pulses(reading),
             FromCameras::LinkErrors(_, errors) => Event::LinkErrors(errors),
@@ -1216,6 +1219,19 @@ mod tests {
 
     use super::*;
     use crate::{CameraProgram, Limits};
+
+    #[test]
+    fn a_slot_wait_neither_uses_a_grant_nor_answers_the_group_watchdog() {
+        let (sender, receiver, _) = inbox();
+        let capture = receiver.starting();
+        assert!(sender.send(Arrival {
+            at: MonotonicNanos::now(),
+            arrived: Instant::now(),
+            message: Ok(FromCameras::SlotWait(capture)),
+        }));
+        assert_eq!(receiver.groups(), 0);
+        assert!(!receiver.has(|message| ends(message, Operation::DeliverGroup)));
+    }
 
     /// The process is quicker than this side, which other threads can hold up. Here they do
     /// until both answers have arrived.

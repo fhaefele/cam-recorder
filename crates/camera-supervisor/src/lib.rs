@@ -603,6 +603,17 @@ impl DeviceError {
     }
 }
 
+const LAUNCH_ADVICE: &str = ". Check the system load. Once no program is using the board, run \
+                             `cam-recorder list` before trying to record";
+
+fn launch_advice(error: &io::Error) -> &'static str {
+    match error.kind() {
+        // A socket read with a timeout can return WouldBlock on Linux.
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => LAUNCH_ADVICE,
+        _ => "",
+    }
+}
+
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let path = self.path.display();
@@ -616,7 +627,8 @@ impl fmt::Display for DeviceError {
             DeviceProblem::Lock(_) => write!(f, "cannot lock the frame grabber {path}"),
             DeviceProblem::Keeper(error) => write!(
                 f,
-                "cannot protect the frame grabber if the recorder dies: {error}"
+                "cannot protect the frame grabber if the recorder dies: {error}{}",
+                launch_advice(error)
             ),
             DeviceProblem::Check(error) => write!(
                 f,
@@ -671,16 +683,12 @@ pub enum StartError {
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const ADVICE: &str = ". Check the system load. Once the camera process has ended, run \
-                              `cam-recorder list` before trying to record";
         match self {
-            Self::Program(error) => {
-                write!(f, "cannot start the camera program: {error}")?;
-                if error.kind() == io::ErrorKind::TimedOut {
-                    f.write_str(ADVICE)?;
-                }
-                Ok(())
-            }
+            Self::Program(error) => write!(
+                f,
+                "cannot start the camera program: {error}{}",
+                launch_advice(error)
+            ),
             Self::Version(wrong) => write!(f, "cannot use the camera program: {wrong}"),
             Self::NoAnswer {
                 exit, timed_out, ..
@@ -696,7 +704,7 @@ impl fmt::Display for StartError {
                          SDK that this release needs",
                     )?;
                 } else if *timed_out && *exit != Exit::StillRunning {
-                    f.write_str(ADVICE)?;
+                    f.write_str(LAUNCH_ADVICE)?;
                 }
                 Ok(())
             }
@@ -812,9 +820,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_launch_timeout_suggests_how_to_check_before_recording() {
-        let error = StartError::Program(io::Error::from(io::ErrorKind::TimedOut)).to_string();
-        assert!(error.contains("cam-recorder list"), "{error}");
+    fn a_keeper_timeout_explains_how_to_check_before_recording() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let device = DeviceError {
+                path: "board".into(),
+                problem: DeviceProblem::Keeper(kind.into()),
+            };
+            let launch = StartError::Program(kind.into());
+            for message in [device.to_string(), launch.to_string()] {
+                assert!(message.contains("system load"), "{message}");
+                assert!(
+                    message.contains("no program is using the board"),
+                    "{message}"
+                );
+                assert!(message.contains("cam-recorder list"), "{message}");
+            }
+        }
+        let other = DeviceError {
+            path: "board".into(),
+            problem: DeviceProblem::Keeper(io::Error::other("wrong reply")),
+        };
+        assert!(!other.to_string().contains("system load"));
+        let missing = StartError::Program(io::ErrorKind::NotFound.into());
+        assert!(!missing.to_string().contains("cam-recorder list"));
     }
 
     #[test]

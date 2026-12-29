@@ -48,6 +48,14 @@ pub enum Pace {
     WhenTaken,
     /// Pulses follow the clock, and images are lost when all buffers are occupied.
     RealTime,
+    /// As RealTime, with copy timings saved next to the simulated board on close.
+    Measured,
+}
+
+impl Pace {
+    pub(crate) fn follows_clock(self) -> bool {
+        matches!(self, Self::RealTime | Self::Measured)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +254,7 @@ wire_struct!(Script {
     board_is_shared,
     later_opens,
 });
-wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime });
+wire_enum!(Pace { 1 => WhenTaken, 2 => RealTime, 3 => Measured });
 wire_struct!(DifferentSetting {
     camera,
     setting,

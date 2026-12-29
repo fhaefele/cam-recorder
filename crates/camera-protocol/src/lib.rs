@@ -60,8 +60,8 @@ pub use messages::{
     CaptureFault, CaptureStart, CompletedGroup, CounterReading, CounterReport, Deliveries,
     FailedImage, Frame, FrameFacts, FromCameras, ImageStatus, InputSample, LINK_ERRORS_LIMIT,
     LinkErrorRise, OpenRefusal, OpenRequest, Opened, PulseReading, QuietBoundaries,
-    RejectedSettings, ReleaseReport, RequestedCamera, StartCapture, StopCapture, SwitchError,
-    Switched, ToCameras,
+    RejectedSettings, ReleaseReport, RequestedCamera, SLOT_WAIT_THRESHOLD, StartCapture,
+    StopCapture, SwitchError, Switched, ToCameras,
 };
 pub use program::{ExitReason, IDENTITIES_ARGUMENT, Role};
 pub use time::MonotonicNanos;

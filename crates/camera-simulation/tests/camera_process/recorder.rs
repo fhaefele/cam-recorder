@@ -180,8 +180,7 @@ impl Recorder {
         })
     }
 
-    /// The next message that is not a reading of counters. They come at any time, and those of
-    /// the connections after each stop.
+    /// Skip asynchronous counter readings and the diagnostic about a slot wait.
     pub fn next(&mut self) -> FromCameras {
         let give_up = Instant::now() + PATIENCE;
         loop {
@@ -189,6 +188,7 @@ impl Recorder {
                 Some(
                     FromCameras::Counters(..)
                     | FromCameras::Pulses(..)
+                    | FromCameras::SlotWait(_)
                     | FromCameras::LinkErrors(..),
                 ) => {
                     assert!(Instant::now() < give_up, "nothing but counters arrives");

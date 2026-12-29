@@ -80,6 +80,56 @@ fn close(mut recorder: Recorder) {
 }
 
 #[test]
+fn copy_timings_match_the_received_groups_and_wait_for_close() {
+    for pace in [Pace::RealTime, Pace::Measured] {
+        let bench = Bench::new();
+        let script = Script {
+            pace,
+            ..bench.script()
+        };
+        let path = bench.path("timings.csv");
+        let mut recorder = Recorder::start(script);
+        let pool = recorder.default_capture(&request(2));
+        let first = recorder.group(&pool).0;
+        let (more, _) = stop(&mut recorder, &pool);
+        assert!(!path.exists());
+        close(recorder);
+        if pace == Pace::RealTime {
+            assert!(!path.exists());
+            continue;
+        }
+        let csv = std::fs::read_to_string(path).unwrap();
+        let mut lines = csv.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("capture,slot_request_ns,copy_start_ns,copy_end_ns,")
+        );
+        let row: Vec<_> = lines.next().unwrap().split(',').collect();
+        assert_eq!(row[0], "1");
+        let request = row[1].parse::<u64>().unwrap();
+        let start = row[2].parse::<u64>().unwrap();
+        let end = row[3].parse::<u64>().unwrap();
+        assert!(request <= start && start <= end);
+        for (camera, offset) in [(Camera1, 4), (Camera2, 7)] {
+            let frame = facts(&first.frames[&camera]);
+            assert_eq!(row[offset], frame.number.to_string());
+            assert_eq!(row[offset + 1], frame.transferred_ns.to_string());
+            assert_eq!(row[offset + 2], frame.received.0.to_string());
+            assert!(frame.transferred_ns <= frame.received.0 && frame.received.0 <= request);
+        }
+        assert_eq!(&row[10..], &[""; 6]);
+        let footer = lines.next_back().unwrap();
+        assert_eq!(lines.count() as u64, more);
+        assert_eq!(
+            footer,
+            format!("# rows={} omitted=0 invalid=0 complete=1", more + 1)
+        );
+    }
+}
+
+#[test]
 fn real_time_foreign_pulses_prevent_starting_the_generator() {
     let bench = Bench::new();
     let mut recorder = Recorder::start(Script {
@@ -323,6 +373,81 @@ fn images_wait_in_the_driver_while_no_slot_is_free() {
     let (group, _) = recorder.group(&pool);
     assert_eq!(numbers(&group.frames), [2, 2]);
     assert_eq!(facts(&group.frames[&Camera1]).lost, 0);
+}
+
+#[test]
+fn an_exhausted_pool_without_another_image_is_not_a_slot_wait() {
+    let mut recorder = Recorder::start(Script {
+        pace: Pace::RealTime,
+        incidents: [Camera1, Camera2]
+            .map(|camera| Incident::Silent {
+                camera,
+                from_pulse: 2,
+            })
+            .into(),
+        ..Script::default()
+    });
+    let pool = recorder.capture(&request(2), 1, START);
+    let (_, held) = recorder.group(&pool);
+    // Keep the only grant until the missing image ends delivery. Read the
+    // raw messages so that a spurious SlotWait cannot be skipped.
+    let began = std::time::Instant::now();
+    loop {
+        assert!(began.elapsed() < support::PATIENCE);
+        match recorder.receive().unwrap() {
+            FromCameras::Started(_, Ok(_))
+            | FromCameras::Counters(..)
+            | FromCameras::Pulses(..) => {}
+            FromCameras::Fault(_, fault) => {
+                assert!(fault.error().to_string().contains("no camera delivered"));
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    drop(held);
+    close(recorder);
+}
+
+#[test]
+fn a_slot_wait_is_reported_once_for_each_capture_and_never_prevents_stop() {
+    let mut recorder = Recorder::start(Script::default());
+    let pool = recorder.capture(&request(2), 1, START);
+    let (_, held) = recorder.group(&pool);
+    for capture in 1..=2 {
+        if capture == 2 {
+            recorder.begin_capture(START);
+        }
+        let began = std::time::Instant::now();
+        let mut reported = false;
+        loop {
+            assert!(began.elapsed() < support::PATIENCE);
+            match recorder.receive().unwrap() {
+                FromCameras::SlotWait(id) => {
+                    assert_eq!(id, capture);
+                    assert!(!reported);
+                    reported = true;
+                    recorder.send(ToCameras::Stop(cam_recorder_camera_protocol::StopCapture {
+                        limit: Duration::from_millis(100),
+                    }));
+                }
+                FromCameras::Stopped(id, Ok(end)) => {
+                    assert_eq!(id, capture);
+                    assert!(reported);
+                    assert_eq!(end.triggers_stopped, Ok(()));
+                    assert_eq!(end.acquisition_stopped, Ok(()));
+                    break;
+                }
+                FromCameras::Started(_, Ok(_))
+                | FromCameras::Counters(..)
+                | FromCameras::Pulses(..)
+                | FromCameras::LinkErrors(..) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    drop(held);
+    close(recorder);
 }
 
 #[test]

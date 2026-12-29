@@ -118,6 +118,28 @@ fn try_while_disabled(rig: &Rig, screen: &mut File, count: usize) {
 }
 
 #[test]
+fn ignored_hangup_does_not_interrupt_reloading_settings_or_resuming_capture() {
+    let rig = live::configured("port = 0");
+    let (screen, _terminal, mut recorder, _) = rig.armed_with_signals(None, "HUP");
+    let tab = Operator::claim(&rig);
+    tab.send("unlock");
+    assert_eq!(tab.completed("unlock")["phase"], "Unlocked");
+    drop(screen);
+    rig.wait_for_message("Keyboard input ended", recorder.child());
+    tab.reload_edit(&rig);
+    tab.send("discard");
+    assert_eq!(tab.completed("discard")["has_unapplied_changes"], false);
+    tab.send("lock");
+    tab.wait("lock", |s| s["phase"] == "Locked");
+    signal(recorder.child(), Signal::TERM);
+    rig.finish(recorder.into_child(), 0);
+    let log = rig.log();
+    assert_eq!(one(&log, "shutdown-requested")["reason"], "sigterm");
+    assert_eq!(rig.board().calls(Step::StartTriggers), 2);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
+}
+
+#[test]
 fn unlock_drains_the_recording_and_lock_requires_fresh_history() {
     let mut rig = live::configured("port = 0");
     // Leave a second to unlock during post capture, and hold the next

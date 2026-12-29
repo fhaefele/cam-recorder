@@ -883,13 +883,15 @@ fn leases_that_hold_all_slots_are_not_a_failure() {
     capture(&mut process, &request(2), 2, start).unwrap();
     let held = [group(&mut process).unwrap(), group(&mut process).unwrap()];
     let until = Instant::now() + Duration::from_millis(700);
+    let mut waits = 0;
     while Instant::now() < until {
-        let event = process.next(until).unwrap();
-        assert!(matches!(
-            event,
-            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(Ok(_)))
-        ));
+        match process.next(until).unwrap() {
+            Some(Event::SlotWait) => waits += 1,
+            None | Some(Event::Counters(_) | Event::Pulses(_) | Event::Started(Ok(_))) => {}
+            other => panic!("unexpected {other:?}"),
+        }
     }
+    assert_eq!(waits, 1);
     // Also if the recorder itself was busy for that long.
     std::thread::sleep(Duration::from_millis(700));
     drop(held);
@@ -1591,7 +1593,7 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
             completed: time,
         }),
     };
-    let valid = (0..10_u8).prop_map(move |kind| {
+    let valid = (0..11_u8).prop_map(move |kind| {
         let message = match kind {
             0 => FromCameras::PoolTaken { handover: 1 },
             1 => FromCameras::Opened(Err(failed().into())),
@@ -1615,6 +1617,7 @@ fn messages() -> impl Strategy<Value = Vec<u8>> {
                 to: time,
             },
             8 => FromCameras::Fault(1, failed().into()),
+            9 => FromCameras::SlotWait(1),
             _ => FromCameras::CleanedUp(report.clone()),
         };
         encode(message).unwrap()

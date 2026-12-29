@@ -49,6 +49,13 @@ impl Rig {
         rig
     }
 
+    /// Keep a non-first camera name even when it is the only one selected.
+    fn select_one_camera(&self) {
+        self.session.change("[camera1]", "[camera4]");
+        self.session
+            .change("[camera2]\nhardware_id = \"synthetic-2\"\n", "");
+    }
+
     fn without_recovery(&self) {
         self.session.change(
             "recording_capacity = 1",
@@ -134,12 +141,21 @@ fn check_window(path: &str, previous_opens: u8, cut: Option<&Value>) -> Recordin
 }
 
 fn check_window_after(path: &str, pulse_offset: u64, cut: Option<&Value>) -> Recording {
+    check_stored_window(path, pulse_offset, cut, 2)
+}
+
+fn check_stored_window(
+    path: &str,
+    pulse_offset: u64,
+    cut: Option<&Value>,
+    camera_count: usize,
+) -> Recording {
     let file = Recording::open(path.as_ref()).unwrap();
     assert_eq!(file.is_published(), cut.is_none());
     assert_eq!(file.contents().valid(), Some(cut.is_none()));
     assert_eq!(file.contents().capture_complete(), Some(cut.is_none()));
     let cameras = &file.contents().cameras;
-    assert_eq!(cameras.len(), 2);
+    assert_eq!(cameras.len(), camera_count);
     let mut first = None;
     for (index, camera) in cameras.iter().enumerate() {
         let name: CameraName = camera.name.parse().unwrap();
@@ -219,6 +235,56 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
     }
     let report = rig.inspect();
     assert_eq!(report["outcome"], "complete", "{report}");
+}
+
+#[test]
+fn one_camera_can_record_a_gpio_request_without_a_second_device() {
+    let mut rig = Rig::recording();
+    let mut found = inventory();
+    found.cameras.truncate(1);
+    rig.script.inventory = Some(found);
+
+    // Losing the second configured camera must never select the first on its own.
+    rig.refused(3, "camera2 is not connected");
+    assert!(rig.board().is_safe());
+    assert_eq!(rig.board().calls(Step::StartTriggers), 0);
+
+    rig.select_one_camera();
+    let (code, reasons, failed) = rig.check();
+    assert_eq!(code, 0, "{reasons} {failed:?}");
+    rig.trigger();
+    let recorder = Recorder(Some(rig.start()));
+    wait_for(&rig.session, "capacity-released");
+    let child = recorder.into_child();
+    signal(&child, Signal::INT);
+    let last = rig.finish(child, 0);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 1);
+    let file = check_stored_window(last["artifact_paths"][0].as_str().unwrap(), 0, None, 1);
+    let camera = &file.contents().cameras[0];
+    assert_eq!(camera.name, "camera4");
+    assert_eq!(camera.hardware_id.as_deref(), Some("synthetic-1"));
+    assert_eq!(rig.inspect()["outcome"], "complete");
+}
+
+#[test]
+fn one_camera_still_detects_a_skipped_pulse_with_consecutive_frame_numbers() {
+    let mut rig = Rig::recording();
+    rig.select_one_camera();
+    rig.without_recovery();
+    rig.script.incidents.push(Incident::SkippedPulse {
+        camera: CameraName::Camera4,
+        pulse: 30,
+    });
+    let last = rig.finish(rig.start(), 1);
+    assert_eq!(last["code"], "acquisition_failed", "{last}");
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 0);
+    let log = rig.log();
+    assert!(one(&log, "integrity-fault")["reason"].is_string());
+    assert_eq!(
+        one(&log, "shutdown-complete")["frame_triggers_stopped"],
+        true
+    );
 }
 
 #[test]
@@ -578,12 +644,13 @@ fn ctrl_c_ends_a_blocked_disk_or_allocation_during_startup() {
 }
 
 impl Rig {
-    fn keyboard(&self, terminal: &File) -> Command {
+    fn keyboard(&self, terminal: &File, ignored: &str) -> Command {
         self.session
             .change("keyboard_enabled = false", "keyboard_enabled = true");
-        let mut command = Command::new("setsid");
+        let mut command = with_signals(ignored);
         command
             .args([
+                "setsid",
                 "--ctty",
                 PROGRAM,
                 "record",
@@ -601,7 +668,7 @@ impl Rig {
 fn ctrl_c_ends_a_blocked_keyboard_open_after_the_cameras_opened() {
     let rig = Rig::recording();
     let (_screen, terminal) = terminal::terminal(80);
-    let child = rig.stall(rig.keyboard(&terminal), "open-keyboard");
+    let child = rig.stall(rig.keyboard(&terminal, ""), "open-keyboard");
     signal(&child, Signal::INT);
     rig.finish(child, 130);
     assert!(rig.board().has_begun(Step::Open));
@@ -686,9 +753,17 @@ impl Rig {
     }
 
     fn guarded_keyboard(&self, stall: Option<&str>) -> (File, File, Recorder, String) {
+        self.armed_with_signals(stall, "")
+    }
+
+    fn armed_with_signals(
+        &self,
+        stall: Option<&str>,
+        ignored: &str,
+    ) -> (File, File, Recorder, String) {
         let (mut screen, terminal) = terminal::terminal(80);
         let before = format!("{:?}", tcgetattr(&terminal).unwrap());
-        let command = self.keyboard(&terminal);
+        let command = self.keyboard(&terminal, ignored);
         let mut recorder = Recorder(Some(match stall {
             Some(what) => self.with_stall(command, what),
             None => self.spawn(command),
@@ -705,6 +780,36 @@ impl Rig {
         wait_for(&self.session, "trigger-eligibility");
         assert_ne!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
         (screen, terminal, recorder, before)
+    }
+}
+
+#[test]
+fn ignored_hangup_logs_the_end_of_keyboard_input_once_during_capture_or_saving() {
+    for saving in [false, true] {
+        let rig = Rig::recording();
+        let (mut screen, _terminal, mut recorder, _) =
+            rig.armed_with_signals(Some("wait for release"), "HUP");
+        press(&mut screen);
+        rig.wait_for_message("writer-start", recorder.child());
+        if saving {
+            signal(recorder.child(), Signal::TERM);
+            rig.wait_for_message("Saving 1 recording", recorder.child());
+        }
+        drop(screen);
+        let message = "Keyboard input ended";
+        rig.wait_for_message(message, recorder.child());
+        if !saving {
+            signal(recorder.child(), Signal::TERM);
+        }
+        fs::write(rig.session.directory.path().join("waiting"), "").unwrap();
+        let last = rig.finish(recorder.into_child(), 0);
+        check_images(last["artifact_paths"][0].as_str().unwrap());
+        let log = rig.log();
+        assert_eq!(one(&log, "shutdown-requested")["reason"], "sigterm");
+        let notices = log.iter().filter(|event| {
+            event["event"] == "notice" && event["message"].as_str().unwrap().contains(message)
+        });
+        assert_eq!(notices.count(), 1);
     }
 }
 
@@ -1261,7 +1366,7 @@ fn an_unresponsive_keyboard_fails_before_pulses_and_closes_the_cameras() {
     let rig = Rig::recording();
     let (_screen, terminal) = terminal::terminal(80);
     let before = format!("{:?}", tcgetattr(&terminal).unwrap());
-    let last = rig.finish(rig.spawn(rig.keyboard(&terminal)), 2);
+    let last = rig.finish(rig.spawn(rig.keyboard(&terminal, "")), 2);
     assert_eq!(last["code"], "invalid_configuration");
     assert_eq!(format!("{:?}", tcgetattr(&terminal).unwrap()), before);
     let log = rig.log();

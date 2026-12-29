@@ -50,7 +50,7 @@ fn session() -> impl Strategy<Value = Session> {
         CameraName::Camera3,
         CameraName::Camera4,
     ];
-    let cameras = prop::sample::subsequence(all.to_vec(), 2..=4).prop_flat_map(|names| {
+    let cameras = prop::sample::subsequence(all.to_vec(), 1..=4).prop_flat_map(|names| {
         let sizes = prop::collection::vec((1..4_u64, 1..90_u64), names.len());
         sizes.prop_map(move |sizes| {
             let cameras = names.iter().zip(sizes);
