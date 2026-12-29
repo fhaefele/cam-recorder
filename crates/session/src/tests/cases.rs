@@ -146,11 +146,26 @@ fn a_disk_that_does_not_finish_a_recording_prevents_no_stop() {
         ..Story::default()
     });
     assert_eq!(done.outcome.summary.publication_failures, 1);
-    assert_eq!(done.outcome.unfinished.len(), 1);
+    let [unfinished] = &done.outcome.unfinished[..] else {
+        panic!("{}", done.log());
+    };
+    let stem = done.accepted[0].path.strip_suffix(".h5").unwrap();
+    assert_eq!(unfinished, &format!("{stem}.incomplete.h5"));
+    let problem = done.outcome.problem.as_ref().unwrap();
+    assert_eq!(problem.kind, ErrorType::Publication);
+    assert!(problem.message.contains(unfinished.as_str()));
     let stop = time_of(&done, "shutdown-requested");
-    assert!(time_of(&done, "acquisition-stopped") < stop + 50_000_000);
-    let monitored = done.events.last().unwrap();
-    assert_eq!(monitored.body.name(), "shutdown-complete");
+    let closed = time_of(&done, "acquisition-stopped");
+    assert!(closed < stop + 50 * MS);
+    // The disk never replies. The writer deadline, within one simulated tick,
+    // must end the wait before the simulation reaches its own iteration limit.
+    let waited = time_of(&done, "shutdown-complete") - closed;
+    let budget = super::bench::WRITER_WAIT_MS * MS;
+    assert!((budget..=budget + MS).contains(&waited), "{waited}");
+    let EventBody::ShutdownComplete(end) = &done.events.last().unwrap().body else {
+        panic!("{}", done.log());
+    };
+    assert_eq!(end.stopped.outstanding_segments, 1);
 }
 
 #[test]

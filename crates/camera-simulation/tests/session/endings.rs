@@ -165,9 +165,10 @@ fn a_run_directory_that_was_moved_fails_the_session_and_tells_the_new_place() {
     assert_eq!(failure, Some(last - 1));
 }
 
-/// A part of case d of the second review of #41.
+/// A zero wait budget still allows writers to finish before shutdown.
+/// The session tests hold a disk reply back to exercise the timeout.
 #[test]
-fn writers_that_do_not_finish_in_time_end_the_session_with_the_names_of_their_files() {
+fn a_completed_recording_survives_a_zero_writer_wait_budget() {
     let setup = Setup {
         limits: Limits {
             writers: Duration::ZERO,
@@ -177,21 +178,19 @@ fn writers_that_do_not_finish_in_time_end_the_session_with_the_names_of_their_fi
         ..Setup::default()
     };
     let done = setup.run(|operator| {
-        operator.wait_until_armed();
-        operator.press();
-        operator.wait_for("request");
+        operator.record();
         operator.stop(StopCause::CtrlC);
     });
-    assert_eq!(done.outcome.summary.publication_failures, 1);
-    let [unfinished] = &done.outcome.unfinished[..] else {
-        panic!("{:?}", done.outcome);
-    };
-    let problem = done.outcome.problem.as_ref().unwrap();
-    assert!(problem.message.contains(unfinished.as_str()));
+    done.assert_sound();
+    assert_eq!(done.outcome.problem, None);
+    assert_eq!(done.outcome.summary.saved_valid, 1);
+    assert_eq!(done.outcome.recordings.len(), 1);
+    assert_eq!(done.outcome.summary.publication_failures, 0);
+    assert!(done.outcome.unfinished.is_empty());
     let EventBody::ShutdownComplete(end) = &done.events.last().unwrap().body else {
         panic!("{}", done.log());
     };
-    assert_eq!(end.stopped.outstanding_segments, 1);
+    assert_eq!(end.stopped.outstanding_segments, 0);
 }
 
 #[test]
