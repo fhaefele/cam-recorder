@@ -83,6 +83,40 @@ establish physical trigger alignment, output levels, sustained throughput or
 driver behaviour after a crash. Record those claims only with separate
 measurements on the relevant equipment.
 
+## Compare two-camera timings
+
+Follow the [board precautions](#keep-control-of-the-board) and
+[session checks](operation.md#identify-the-cameras-and-check-the-session).
+Alternate the baseline and candidate release builds on the same quiet machine.
+Keep each build with its matching camera helper. Use the same cameras, SDK,
+storage and CPU placement throughout.
+
+1. Set both cameras to 2448 × 2048 Mono8 at 60 Hz with 4000 µs exposure
+   and 4 µs Frame Trigger pulses. Disable forwarding to Front GPO0,
+   the front trigger input and automatic recovery. Use keyboard triggers,
+   1 ms acknowledgements, 120 frames before and 120 after each trigger,
+   one recording slot, one writer and gzip level 4.
+2. Use an external monotonic clock. Time `list --json` from launch to exit.
+   Time `record --json --config session.toml` from launch to the first
+   observed `armed` state. Read the stream continuously. Keep one Live
+   viewer receiving PNG images from both cameras.
+3. From that first Armed state, send **Ctrl+R** at 5.00 and 9.25 seconds.
+   At 20 seconds send **Ctrl+C** once and time it through process exit.
+   In `runtime.jsonl`, verify the first request was accepted. For idle
+   shutdown, every accepted request must have a `capacity-released` event
+   before `shutdown-requested`. Report stops during capture or saving
+   separately.
+4. Check exit status, [recordings and counters](recordings.md), stopped
+   Frame Triggers and low acknowledgement. Stop trials if outputs are
+   uncertain. Report refusals, link warnings, failures and reasons for
+   exclusions. Compare runs with the same number of accepted requests.
+
+Keep each build's first run separate. Report the count, minimum, median and
+maximum per build against the reference times of **2.30 s** for listing,
+**5.30 s** to Armed and **0.58 s** for idle shutdown. Keep both revisions,
+applied settings, timings and logs. If a slowdown repeats, switch back to
+the baseline and repeat the same trial to check for drift.
+
 ## Verify archives, updates and rollback
 
 1. Check the [archive workflow](../.github/workflows/archive.yml) for the target.
