@@ -119,7 +119,10 @@ export class Connection {
     const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
     let asked = performance.now();
     let data;
-    const key = grid && session && `${grid}:${wish.quality}`;
+    // Slow sources don't need queued packets. Avoid charging their long
+    // pauses to the browser or buffering several seconds of older groups.
+    const slow = this.targetRate < 10 || this.captureRate < 10;
+    const key = grid && session && !slow && `${grid}:${wish.quality}`;
     if (this.stream && this.stream.key !== key) {
       this.disconnect();
       // The previous loopback request can still own the page until it finishes.
@@ -141,7 +144,7 @@ export class Connection {
         throw Error('the view changed');
       }
     } else {
-      data = await this.receive(`/api/live?${fields}`);
+      data = await this.receive(`/api/live?${fields}`, wish.quality && grid);
     }
     const {header, parts} = unpack(data);
     if (typeof header.session !== 'string' || !isTime(header.waited_ms)) throw Error('the answer is incomplete');
@@ -163,20 +166,32 @@ export class Connection {
     this.answered = performance.now();
     this.problem = null;
     this.native = header.viewport?.mode === 'native';
-    if (wish.quality && header.number !== null && next === generation) {
-      this.quality.observe(this.answered, header.waited_ms);
+    if (next !== generation) {
+      this.captureRate = undefined;
+      this.quality.reset();
     }
-    // How long the answer was on its way is not known, only how long at most.
-    const onItsWay = this.answered - asked - header.waited_ms;
-    const made = this.answered - Math.max(0, onItsWay);
+    if (Number.isFinite(header.capture_rate_hz)) this.captureRate = header.capture_rate_hz;
+    if (wish.quality) {
+      // A status-only reply breaks the interval between consecutive images.
+      if (header.number === null) this.quality.last = null;
+      else this.quality.observe(this.answered, header.waited_ms);
+    }
+    // Each loopback request starts after the preceding packet was made.
+    // Use only that lower bound, never its arrival time, so that previous
+    // recorder waits don't count as time in transit for the next image.
+    const earliest = Math.max(asked, this.stream?.made ?? asked);
+    const made = Math.min(this.answered, earliest + header.waited_ms);
+    if (this.stream) this.stream.made = made;
     return {header, parts, wish, hold, made, grid: this.stream ? grid : null};
   }
 
   /** The whole answer. Ends if nothing comes any more, or no end. */
-  async receive(url) {
+  async receive(url, adaptiveGrid) {
     const end = new AbortController();
     const limit = setTimeout(() => end.abort(), LONGEST_ANSWER_MS);
     let silence = null;
+    const prefix = adaptiveGrid && new Uint8Array(4);
+    let length = 0;
     const hear = () => {
       clearTimeout(silence);
       silence = setTimeout(() => end.abort(), LONGEST_SILENCE_MS);
@@ -189,12 +204,12 @@ export class Connection {
         throw Object.assign(Error(error), {fromRecorder: error});
       }
       const chunks = [];
-      let length = 0;
       const reader = response.body.getReader();
       for (;;) {
         const {done, value} = await reader.read();
         if (done) return await new Blob(chunks).arrayBuffer();
         chunks.push(value);
+        if (prefix && length < 4) prefix.set(value.subarray(0, 4 - length), length);
         length += value.length;
         if (length > LARGEST_ANSWER) throw Error('the answer has no end');
         hear();
@@ -203,6 +218,14 @@ export class Connection {
         const now = performance.now();
         if (now - this.heard <= LOST_MS) this.arriving = now;
       }
+    } catch (error) {
+      // Reduce only after our timeout interrupted actual image bytes.
+      // An offline page or a partial status header says nothing about size.
+      this.quality.last = null;
+      if (prefix && end.signal.aborted && navigator.onLine
+          && length > 4 + new DataView(prefix.buffer).getUint32(0)
+          && adaptiveGrid === this.grid(this.wish())) this.quality.reduce();
+      throw error;
     } finally {
       end.abort();
       // An answer that breaks off or makes no sense was no sign of the recorder.
@@ -219,6 +242,7 @@ export class Connection {
       // A stalled decoder still blocks images from the new cameras.
       if (!this.isStuck) this.imageProblem = null;
     }
+    this.targetRate = Math.min(state.target_rate_hz, state.frame_rate_hz);
     this.generation = state.generation;
     this.changed(state, made);
     this.cameras = state.cameras;
@@ -319,6 +343,11 @@ class Quality {
     this.fast = 0;
   }
 
+  reduce() {
+    this.factor = Math.min(8, this.factor * 2);
+    this.samples = this.elapsed = this.fast = 0;
+  }
+
   observe(now, waited) {
     const previous = this.last;
     this.last = now;
@@ -328,7 +357,7 @@ class Quality {
     const average = this.elapsed / this.samples;
     this.samples = this.elapsed = 0;
     this.fast = average < 40 ? this.fast + 5 : 0;
-    if (average > 80) this.factor = Math.min(8, this.factor * 2);
+    if (average > 80) this.reduce();
     if (this.fast >= 60) {
       this.factor = Math.max(1, this.factor / 2);
       this.fast = 0;

@@ -1009,3 +1009,91 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
         ])
     );
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn remote_live_does_not_charge_a_slow_camera_for_the_wait_between_packets() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    let report = tab.run(
+        r#"import('/live/connection.js').then(async ({Connection}) => {
+          let now = 0;
+          performance.now = () => now;
+          let sockets = 0;
+          window.WebSocket = class {
+            constructor() { sockets++; throw Error('unexpected stream'); }
+          };
+          const run = async (rate, idle) => {
+            const live = new Connection({wish: () => ({quality: 'auto'}), changed() {}});
+            live.remote = true;
+            live.session = 'cafe-20';
+            const state = {generation: '2', version: 1, frame_rate_hz: 60, target_rate_hz: rate};
+            live.take(state, now);
+            let greatest = 0, polls = 0;
+            live.receive = async () => {
+              now += 510;
+              const number = ++polls % 2 && idle ? null : polls;
+              const header = {parts: [], session: live.session, generation: '2', number,
+                waited_ms: 500, capture_rate_hz: rate};
+              const data = new TextEncoder().encode(JSON.stringify(header));
+              const wire = new Uint8Array(4 + data.length);
+              new DataView(wire.buffer).setUint32(0, data.length);
+              wire.set(data, 4);
+              return wire.buffer;
+            };
+            for (let n = 0; n < 36; n++) {
+              const reply = await live.ask();
+              greatest = Math.max(greatest, now - reply.made);
+              // The preview target is raised, but the source is still slow.
+              if (n === 0) live.take({...state, version: 2, target_rate_hz: 30}, now);
+            }
+            return [live.quality.factor, greatest];
+          };
+          return [await run(2, false), await run(1, true), sockets];
+        })"#,
+    );
+    assert_eq!(report, json!([[1, 10], [1, 10], 0]));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn only_a_timeout_partway_through_an_online_auto_image_reduces_the_grid() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    let report = tab.run(
+        r#"import('/live/connection.js').then(async ({Connection}) => {
+          const wish = {quality: 'auto'};
+          const live = new Connection({wish: () => wish});
+          live.remote = true;
+          let stop;
+          const schedule = window.setTimeout;
+          window.setTimeout = (action, delay) => {
+            if (delay === 10000) stop = action;
+            else return schedule(action, delay);
+          };
+          const interrupted = async (online, image) => {
+            Object.defineProperty(navigator, 'onLine', {value: online, configurable: true});
+            window.fetch = async (url, {signal}) => {
+              const header = new TextEncoder().encode(JSON.stringify({
+                number: image ? 10 : null, parts: image ? [128] : []
+              }));
+              const chunks = [Uint8Array.of(0, 0), Uint8Array.of(0, header.length, ...header)];
+              if (image) chunks.push(Uint8Array.of(137));
+              return new Response(new ReadableStream({
+                pull(controller) {
+                  if (chunks.length) controller.enqueue(chunks.shift());
+                  else { stop(); controller.error(signal.reason); }
+                }
+              }));
+            };
+            await live.ask().catch(() => {});
+            return live.quality.factor;
+          };
+          const steps = [await interrupted(true, false), await interrupted(false, true),
+            await interrupted(true, true)];
+          wish.quality = 'original';
+          return [...steps, await interrupted(true, true)];
+        })"#,
+    );
+    assert_eq!(report, json!([1, 1, 2, 1]));
+}
