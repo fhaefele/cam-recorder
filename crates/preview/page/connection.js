@@ -122,7 +122,7 @@ export class Connection {
     // Slow sources don't need queued packets. Avoid charging their long
     // pauses to the browser or buffering several seconds of older groups.
     const slow = this.targetRate < 10 || this.captureRate < 10;
-    const key = grid && session && !slow && `${grid}:${wish.quality}`;
+    const key = session && !slow && grid;
     if (this.stream && this.stream.key !== key) {
       this.disconnect();
       // The previous loopback request can still own the page until it finishes.
@@ -131,7 +131,7 @@ export class Connection {
     if (key && asked >= this.retry && typeof WebSocket === 'function') {
       try {
         this.stream ??= new Stream(key, fields);
-        ({data, asked} = await this.stream.next());
+        ({data, asked} = await this.stream.next(wish.quality));
       } catch {
         // Retry over HTTPS, using only the last state the browser accepted.
         this.disconnect();
@@ -399,11 +399,15 @@ class Stream {
     this.wake?.();
   }
 
-  async next() {
+  async next(factor) {
     if (!this.closed && this.consumed) {
       this.sent.push(performance.now());
-      this.socket.send(String(this.consumed));
+      // Auto adjusts the next available group. Switching out of Auto
+      // changes the grid key and never sends an update on this socket.
+      const change = factor !== this.factor ? `:${factor}` : '';
+      this.socket.send(`${this.consumed}${change}`);
     }
+    this.factor = factor;
     if (!this.closed && !this.ready.length) {
       const timeout = setTimeout(() => this.close(), LONGEST_SILENCE_MS);
       await new Promise(resolve => { this.wake = resolve; });

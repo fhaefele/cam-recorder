@@ -960,8 +960,12 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
           const start = performance.now();
           for (const n of [10, 15, 20]) socket.onmessage({data: packet(n)});
           const a = await first;
+          const initial = socket;
+          live.quality.factor = 2;
           const b = await live.ask();
+          live.quality.factor = 4;
           const c = await live.ask();
+          const stayed = socket === initial && !socket.closed;
           live.seen = c.header.number;
           const pending = live.ask().catch(() => null);
           socket.onclose();
@@ -988,7 +992,7 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
           await live.ask();
           return [socket.url === 'wss://' + location.host + '/api/stream',
             sent[0].endsWith('&session=cafe-20&generation=2&seen=0&version=9&independent=1&quality=1'),
-            sent.slice(1), [a,b,c].map(reply => reply.header.number),
+            stayed, sent.slice(1), [a,b,c].map(reply => reply.header.number),
             c.made <= start, ended, socket.closed, queries[0].get('seen'),
             queries.map(query => query.get('quality')), [reduced,before,recovered]];
         })"#,
@@ -998,13 +1002,14 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
         json!([
             true,
             true,
-            ["1", "2", "3"],
+            true,
+            ["1:2", "2:4", "3"],
             [10, 15, 20],
             true,
             null,
             true,
             "20",
-            ["1", null, null],
+            ["4", null, null],
             [2, 2, 1]
         ])
     );
