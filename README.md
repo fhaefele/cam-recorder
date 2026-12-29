@@ -3,9 +3,9 @@
 Record high-speed video from two to four CoaXPress cameras with a shared
 Frame Trigger. The recorder keeps a rolling history. Press Ctrl+R or send
 a GPIO edge to request a clip with frames from before and after the trigger.
-Each accepted request gets one HDF5 file covering all cameras. Keep the
-session log alongside the files. A later fault can change whether you can
-trust a recording.
+Each saved clip has one HDF5 file covering all cameras. Keep the session
+log alongside the files. A later fault can change whether you can trust a
+recording.
 
 **Before using the Rust recorder for an experiment**, check the
 [two-camera trials](https://github.com/fhaefele/cam-recorder/issues/25).

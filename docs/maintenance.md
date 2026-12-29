@@ -27,6 +27,20 @@ and [recording evidence](recordings.md) that a user will rely on.
   publication. Check the session log too, since a later fault can contradict
   a published file. Completion and validity are separate findings.
 
+## Keep control of the board
+
+Use the [supervisor](../crates/camera-supervisor/src/lib.rs) for hardware
+access. Each discovery, acquisition or cleanup gets a fresh process. The
+vendor library can crash on a second open in the same process. Never kill
+all holders of the device together. The keeper must outlive a failed
+camera process and retain the lock through cleanup.
+
+Keep the driver's `FG_TIMEOUT` disabled. Its expiry can hang the computer
+with menable 5.6.0. Use software deadlines for image waits. The
+[frame grabber library](https://github.com/fhaefele/basler-framegrabber-rs#before-opening-the-board)
+checks the driver setting before acquisition. Test changes to timeouts
+and cleanup with simulated cameras first.
+
 ## Keep the viewer portable
 
 Only the `framegrabber` helper enables the Basler SDK through its `sdk` feature.
