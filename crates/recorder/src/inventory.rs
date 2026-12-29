@@ -287,7 +287,7 @@ impl Camera {
         }
     }
 
-    fn details(&self) -> [String; 5] {
+    fn details(&self) -> Vec<String> {
         let shown = |fact: Option<&str>, otherwise| one_line(known(fact, otherwise)).into_owned();
         let route = &self.gpio_routing;
         let polarity = match &route.trigger_input_polarity {
@@ -301,7 +301,7 @@ impl Camera {
             (false, true) => "external input (hardware only)",
             (false, false) => "none reported",
         };
-        [
+        let mut lines = vec![
             format!("    Name: {}", one_line(&self.friendly_name)),
             format!("    Port: {}", shown(Some(&self.port), "unavailable")),
             format!(
@@ -316,7 +316,16 @@ impl Camera {
                 shown(route.cxp_link_trigger_source.as_deref(), "unknown output"),
                 shown(route.trigger_state.as_deref(), "unknown state"),
             ),
-        ]
+        ];
+        if let Some(ranges) = self.capabilities.as_ref().map(|caps| &caps.numeric)
+            && let (Some(width), Some(height)) = (ranges.get("width"), ranges.get("height"))
+        {
+            lines.push(format!(
+                "    Maximum region: {} × {} pixels with the current binning",
+                width.maximum, height.maximum,
+            ));
+        }
+        lines
     }
 }
 

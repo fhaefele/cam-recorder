@@ -123,6 +123,37 @@ fn the_acknowledgement_has_to_use_the_only_board() {
 }
 
 #[test]
+fn a_reduced_readout_limit_is_reported_without_assuming_the_unbinned_sensor_size() {
+    use cam_recorder_events::{ColorChoice, Style};
+
+    let mut found = inventory();
+    let state = found.cameras[0].state.as_mut().unwrap();
+    state.settings.width = Ok(1224);
+    state.settings.height = Ok(1024);
+    state.ranges.width.as_mut().unwrap().highest = 1224.0;
+    state.ranges.height.as_mut().unwrap().highest = 1024.0;
+    let settings = session();
+    for (name, maximum, pixels) in [
+        ("camera1.roi_x_bounds", "WidthMax", 1224.0),
+        ("camera1.roi_y_bounds", "HeightMax", 1024.0),
+    ] {
+        let bounds = comparison(&settings, &found, name);
+        assert!(!bounds.passed);
+        assert_eq!(bounds.actual["maximum"], pixels);
+        let note = bounds.note.unwrap();
+        assert!(note.contains(maximum) && note.contains("binning"), "{note}");
+    }
+    assert!(comparison(&settings, &found, "camera2.roi_x_bounds").passed);
+    let list = crate::inventory::Inventory::from(found);
+    let style = Style::for_stream(ColorChoice::Never, &std::io::stdout());
+    let text = list.text(true, false, style);
+    assert!(
+        text.contains("1224 × 1024 pixels with the current binning"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_rounded_pulse_must_leave_a_pause_before_the_next_frame() {
     let mut settings = session();
     let pulse = "camera1.pulse_width_us";
