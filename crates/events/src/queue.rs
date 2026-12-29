@@ -120,6 +120,8 @@ impl Waiting {
 pub(crate) struct Closed {
     pub offered: u64,
     pub written: u64,
+    /// Excludes the line, if any, already taken by the writer.
+    queued: u64,
     pub stop: Option<Stop>,
     /// Nothing if the writer thread was still busy.
     pub finished: Option<Result<(), Arc<io::Error>>>,
@@ -133,6 +135,9 @@ impl Closed {
             (Some(Stop::Full), _) => "the reader was too slow".into(),
             (Some(Stop::Refused), _) => "a line was too long".into(),
             (None, None) if self.written == self.offered => return None,
+            (None, None) if self.queued == self.offered - self.written => {
+                "the remaining messages were still queued at shutdown".into()
+            }
             (None, None) => "the reader did not take the rest in time".into(),
             (None, Some(Ok(()))) => return None,
         };
@@ -266,6 +271,7 @@ impl LineQueue {
         Closed {
             offered: state.offered,
             written: state.written,
+            queued: state.lines.lines as u64,
             stop: state.stop.clone(),
             finished: state.ended.clone(),
         }
