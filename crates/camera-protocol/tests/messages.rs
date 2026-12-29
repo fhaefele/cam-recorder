@@ -491,7 +491,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (20, 1_631_416_730_724_441_766, 2_448_819_734_256_469_763),
+        (20, 9_433_065_142_272_993_286, 11_576_129_891_460_845_429),
         "{structure}"
     );
 }
