@@ -89,17 +89,19 @@ Follow the [board precautions](#keep-control-of-the-board) and
 [session checks](operation.md#identify-the-cameras-and-check-the-session).
 Alternate the baseline and candidate release builds on the same quiet machine.
 Keep each build with its matching camera helper. Use the same cameras, SDK,
-storage and CPU placement throughout.
+storage and CPU placement throughout. Run the same number of trials per
+build and label each build's first measured launch separately.
 
 1. Set both cameras to 2448 × 2048 Mono8 at 60 Hz with 4000 µs exposure
    and 4 µs Frame Trigger pulses. Disable forwarding to Front GPO0,
    the front trigger input and automatic recovery. Use keyboard triggers,
    1 ms acknowledgements, 120 frames before and 120 after each trigger,
-   one recording slot, one writer and gzip level 4.
+   one recording slot, one writer and gzip level 4. Enable Live with
+   the default overview limits of 640 × 480 pixels and 30 Hz.
 2. Use an external monotonic clock. Time `list --json` from launch to exit.
    Time `record --json --config session.toml` from launch to the first
-   observed `armed` state. Read the stream continuously. Keep one Live
-   viewer receiving PNG images from both cameras.
+   observed `armed` state. Read the stream continuously. Use one local
+   Live client that requests the next PNG pair 40 ms after each pair arrives.
 3. From that first Armed state, send **Ctrl+R** at 5.00 and 9.25 seconds.
    At 20 seconds send **Ctrl+C** once and time it through process exit.
    In `runtime.jsonl`, verify the first request was accepted. For idle
@@ -111,8 +113,13 @@ storage and CPU placement throughout.
    uncertain. Report refusals, link warnings, failures and reasons for
    exclusions. Compare runs with the same number of accepted requests.
 
-Keep each build's first run separate. Report the count, minimum, median and
-maximum per build against the reference times of **2.30 s** for listing,
+For a separate stop during saving, replace the 20-second stop with one
+**Ctrl+C** about 150 ms after the second save starts. Wait for exit.
+Count this trial only if `runtime.jsonl` places `shutdown-requested`
+between `writer-start` and `writer-complete` for the second request.
+
+Report the count, minimum, median and maximum per build. Compare with
+the reference times of **2.30 s** for listing,
 **5.30 s** to Armed and **0.58 s** for idle shutdown. Keep both revisions,
 applied settings, timings and logs. If a slowdown repeats, switch back to
 the baseline and repeat the same trial to check for drift.
