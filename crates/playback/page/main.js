@@ -359,7 +359,12 @@ addEventListener('keyup', event => {
   if (event.key.toLowerCase() === 'p') endComparison();
 });
 addEventListener('blur', endComparison);
-addEventListener('pagehide', endComparison);
+addEventListener('pagehide', event => {
+  // History can restore this page with its old playback clock. Pause now so
+  // pending frames cannot replace the last one shown when the page returns.
+  if (event.persisted) playhead.pause();
+  endComparison();
+});
 addEventListener('offline', endComparison);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) endComparison();

@@ -1316,6 +1316,44 @@ fn a_restored_tab_keeps_its_recording() {
     assert_eq!(browser.run(selections), 0);
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_keeps_the_last_displayed_position_paused() {
+    let recording = Recording::simple(0);
+    let (_directory, mut browser) = open(std::slice::from_ref(&recording));
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    seek(&mut browser, &[2]);
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    let before = browser.run(SHOWN);
+    // Hold the first new image of playback even across cancellation.
+    browser.run(
+        "(() => {
+           const decode = window.createImageBitmap;
+           window.createImageBitmap = async (...args) => {
+             window.createImageBitmap = decode;
+             const bitmap = await decode(...args);
+             window.held = bitmap;
+             return new Promise(done => { window.finishDecode = () => done(bitmap); });
+           };
+         })()",
+    );
+    browser.click("#play");
+    browser.wait_for("!!window.finishDecode");
+    status(&mut browser, "Playing · position 3 · trigger-relative 0");
+    browser.run(
+        "dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+         dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+         window.finishDecode()",
+    );
+    browser.wait_for("window.held.width === 0");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    assert_eq!(browser.run(SHOWN), before);
+    browser.click("[data-step='1']");
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    let expected = recording.cameras.iter().map(|camera| image(camera, 0, 3));
+    assert_eq!(browser.run(SHOWN), Value::Array(expected.collect()));
+}
+
 /// Changes what the page gets. `change(url, load)` returns the answer.
 fn with_answers(browser: &mut Chromium, change: &str) {
     browser.prepare(&format!(
