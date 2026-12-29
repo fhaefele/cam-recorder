@@ -166,16 +166,21 @@ impl Shared {
 }
 
 impl LineQueue {
-    pub fn start(name: &str, limits: Limits, mut sink: impl Sink) -> io::Result<Self> {
+    pub fn start(name: &str, limits: Limits, sink: impl Sink) -> io::Result<Self> {
+        let (queue, write) = Self::prepare(limits, sink);
+        thread::Builder::new().name(name.into()).spawn(write)?;
+        Ok(queue)
+    }
+
+    pub fn prepare(limits: Limits, mut sink: impl Sink) -> (Self, impl FnOnce()) {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
         });
         let writer = Arc::clone(&shared);
-        thread::Builder::new()
-            .name(name.into())
-            .spawn(move || write_lines(&writer, &mut sink))?;
-        Ok(Self { shared, limits })
+        (Self { shared, limits }, move || {
+            write_lines(&writer, &mut sink)
+        })
     }
 
     /// The longest line that would be accepted now, unless too many wait.

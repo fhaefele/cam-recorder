@@ -87,12 +87,16 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
     // Disks and terminals can make all of these wait forever. This thread does
     // not, so that a stop ends the command whatever happens.
     let color = arguments.color.color;
-    let output = Step::start("stdout", move || {
-        (StatusTarget::stdout(), console::style(color))
+    // Keep each setup thread as its writer. An immediate refusal can
+    // otherwise finish before a second thread starts to deliver it.
+    let output = Step::start_then("status-output", move || {
+        let (stream, write) = StatusTarget::stdout().prepare();
+        ((stream, console::style(color)), write)
     });
-    let errors = Step::start("stderr", move || {
+    let errors = Step::start_then("status-output", move || {
         let style = Style::for_stream(color.into(), &io::stderr());
-        (StatusTarget::stderr(), style)
+        let (stream, write) = StatusTarget::stderr().prepare();
+        ((stream, style), write)
     });
     let session = match &installed {
         Ok((signals, inputs)) => prepare_unless_stopped(&arguments.config, signals, inputs),
@@ -135,18 +139,21 @@ pub(crate) fn run(arguments: &Arguments, cameras: &mut impl Cameras) -> ExitCode
 
 /// What is known about a stream before a stop, or shortly after it.
 fn look(
-    step: io::Result<Step<(StatusTarget, Style)>>,
+    step: io::Result<Step<(StatusStream, Style)>>,
     signals: Option<&StopSignals>,
 ) -> (StatusStream, Style) {
-    let known = step.ok().and_then(|step| match signals {
+    let step = match step {
+        Ok(step) => step,
+        Err(error) => return (StatusStream::unavailable(error), Style::PLAIN),
+    };
+    let known = match signals {
         Some(signals) => match step.unless_stopped(signals) {
             Ok(known) => Some(known),
             Err(step) => step.within(GRACE),
         },
         None => step.within(GRACE),
-    });
-    let (target, style) = known.unwrap_or_else(|| (StatusTarget::stalled(), Style::PLAIN));
-    (target.start(), style)
+    };
+    known.unwrap_or_else(|| (StatusTarget::stalled().start(), Style::PLAIN))
 }
 
 fn failed(reason: String) -> Failure {
