@@ -91,6 +91,52 @@ fn images_are_upright_and_exact_however_the_camera_is_mounted() {
     }
 }
 
+#[test]
+#[ignore = "needs a Chromium"]
+fn the_loupe_keeps_the_native_centre_upright_in_a_reduced_preview() {
+    for turn in [0, 90, 180, 270] {
+        let recorder = Recorder::start(
+            &[(1, 960, 720, turn)],
+            PixelFormat::Mono12,
+            "port = 0\nmax_width = 160",
+            still,
+        );
+        let mut tab = open(&recorder, "?panel=focus");
+        wait_for_images(&mut tab);
+        tab.click("#focus-enabled");
+        tab.wait_for("!document.querySelector('#focus-loupe').hidden");
+        let sample = tab.run(
+            "(() => {
+               const canvas = document.querySelector('#focus-loupe');
+               const {width, height} = canvas;
+               const data = canvas.getContext('2d').getImageData(0, 0, width, height).data;
+               return [width, height, data[0], data[4], data[4 * width]];
+             })()",
+        );
+        // Initial selection is the central square, half the shorter side.
+        let at = |x, y| {
+            let (x, y) = stored(turn, (360, 360), x, y);
+            (still(0, CameraName::Camera1, 300 + x, 180 + y) & 4095) >> 4
+        };
+        assert_eq!(
+            sample,
+            json!([360, 360, at(0, 0), at(1, 0), at(0, 1)]),
+            "{turn}"
+        );
+        tab.run(
+            "const zoom = document.querySelector('#focus-zoom');
+                 zoom.value = '4'; zoom.dispatchEvent(new Event('change')); 0",
+        );
+        assert_eq!(
+            tab.run(
+                "Math.round(document.querySelector('#focus-loupe')
+                 .getBoundingClientRect().width * devicePixelRatio)"
+            ),
+            4 * 360
+        );
+    }
+}
+
 /// The part that is visible is exact, and nothing else is shown.
 #[test]
 #[ignore = "needs a Chromium"]

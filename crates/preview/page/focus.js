@@ -55,7 +55,88 @@ function move(card, region, corner, dx, dy) {
   return card.stored([left, top, width, height]);
 }
 
+const guidance = {
+  seeking: 'Turn the lens slowly through the sharpest point.',
+  rising: 'Keep turning until the score falls.',
+  confirmed: 'Return towards 100% and check the detail above.',
+  unstable: 'Hold the scene and lighting steady.',
+};
+
+/** Only source time determines spacing. A delayed or repeated draw cannot add a point. */
+class FocusHistory {
+  canvas = $('focus-history');
+  points = [];
+
+  reset() {
+    this.points.length = 0;
+    this.canvas.getContext('2d').clearRect(0, 0, this.canvas.width, this.canvas.height);
+    $('focus-rate').textContent = '';
+  }
+
+  update(sample, target) {
+    const time = sample?.time_ms;
+    if (!Number.isSafeInteger(time)) {
+      this.interrupted = true;
+      this.canvas.hidden = true;
+      $('focus-rate').textContent = '';
+      return;
+    }
+    this.canvas.hidden = false;
+    const last = this.points.at(-1);
+    if (last && time <= last.time) return;
+    const points = this.points;
+    points.push({time, score: sample.score, gap: this.interrupted});
+    this.interrupted = false;
+    while (time - points[0].time > 10000 || points.length > 600) points.shift();
+
+    const recent = points.filter(point => time - point.time <= 2000);
+    const span = time - recent[0].time;
+    $('focus-rate').textContent = span < 500 ? '' :
+      `${((recent.length - 1) * 1000 / span).toFixed(1)} samples/s`;
+
+    const {width, height} = this.canvas;
+    const ctx = this.canvas.getContext('2d');
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = '#314453';
+    ctx.lineWidth = 1;
+    for (let x = 0; x < width; x += width / 10) ctx.fillRect(x, 0, 1, height);
+    const top = Math.max(sample.peak ?? 0, ...points.map(p => p.score ?? 0));
+    if (!(top > 0)) return;
+    const y = score => height - 8 - (height - 16) * score / top;
+    if (sample.peak > 0) {
+      ctx.setLineDash([9, 6]);
+      ctx.strokeStyle = '#f5bc63';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, y(sample.peak));
+      ctx.lineTo(width, y(sample.peak));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = ctx.fillStyle = '#69e8cb';
+    ctx.beginPath();
+    let previous = null;
+    for (const point of points) {
+      if (!Number.isFinite(point.score)) {
+        previous = null;
+        continue;
+      }
+      const x = width - 5 - (time - point.time) * (width - 10) / 10000;
+      const row = y(point.score);
+      // Leave holes across missing samples, including at a one-Hz preview rate.
+      if (!point.gap && previous !== null && point.time - previous <= Math.max(175, 1500 / target)) ctx.lineTo(x, row);
+      else ctx.moveTo(x, row);
+      if (target <= 5 || previous === null || point.time === time) ctx.fillRect(x - 3, row - 3, 6, 6);
+      previous = point.time;
+    }
+    ctx.stroke();
+  }
+}
+
 export class FocusPanel {
+  history = new FocusHistory();
+  detail = $('focus-loupe');
   authority = {};
 
   constructor(stage, send) {
@@ -66,6 +147,15 @@ export class FocusPanel {
     this.enable = $('focus-enabled');
     this.reset = $('focus-reset');
     this.problem = $('focus-problem');
+    $('focus-zoom').addEventListener('change', () => this.magnify());
+    stage.element.addEventListener('pointerdown', event => {
+      this.tap = null;
+      if (event.button !== 0 || this.panel.hidden || event.target !== this.card?.canvas
+          || !this.box.isConnected || this.pending || !this.authority || this.reason) return;
+      this.tap = {id: event.pointerId, x: event.clientX, y: event.clientY,
+        card: this.card, target: this.active, authority: this.authority};
+    }, true);
+    stage.element.addEventListener('pointerup', event => this.centre(event));
     this.enable.addEventListener('change', () => {
       this.change(this.enable.checked ? this.preferred() : null);
     });
@@ -89,6 +179,54 @@ export class FocusPanel {
     box.addEventListener('keydown', event => this.key(event));
   }
 
+  centre(event) {
+    const tap = this.tap;
+    this.tap = null;
+    if (!tap || tap.id !== event.pointerId || this.panel.hidden || tap.card !== this.card
+        || !this.card.isFresh || tap.target !== this.active || tap.authority !== this.authority
+        || this.pending || this.reason || !this.box.isConnected
+        || Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 3) return;
+    this.place();
+    const rect = this.box.getBoundingClientRect();
+    const dx = Math.round((tap.x - rect.left - rect.width / 2) / this.sx);
+    const dy = Math.round((tap.y - rect.top - rect.height / 2) / this.sy);
+    const [x, y, w, h] = upright(this.card.camera, this.region);
+    const centreX = x + w / 2 + dx;
+    const centreY = y + h / 2 + dy;
+    if (centreX < 0 || centreX >= this.card.width || centreY < 0 || centreY >= this.card.height) return;
+    this.change(move(this.card, this.region, '', dx, dy));
+  }
+
+  magnify() {
+    this.detail.style.transform = `scale(${Number($('focus-zoom').value) / devicePixelRatio})`;
+  }
+
+  /** Copy while the matching bitmap is live. The connection closes it after draw. */
+  showDetail(sample) {
+    const canvas = this.detail;
+    const bitmap = sample?.loupe;
+    if (!bitmap) {
+      this.shownSample = null;
+      canvas.hidden = true;
+      return;
+    }
+    if (this.shownSample === sample) return;
+    canvas.hidden = true;
+    if (!bitmap.width || !bitmap.height) return;
+    const turn = this.card.camera.turn_clockwise;
+    const width = turn % 180 ? bitmap.height : bitmap.width;
+    const height = turn % 180 ? bitmap.width : bitmap.height;
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, {width, height});
+    const ctx = canvas.getContext('2d', {alpha: false});
+    ctx.setTransform(1, 0, 0, 1, width / 2, height / 2);
+    ctx.rotate(turn * Math.PI / 180);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+    this.shownSample = sample;
+    this.magnify();
+    canvas.hidden = false;
+  }
+
   authorize(authority) {
     if (authority === this.authority) return;
     this.authority = authority;
@@ -99,6 +237,7 @@ export class FocusPanel {
 
   cancelChanges() {
     this.stopDrag();
+    this.tap = null;
     this.box.blur();
     this.pending = null;
     // Keep requests serial, but ignore the old reply even if control returns.
@@ -106,11 +245,14 @@ export class FocusPanel {
     this.problem.textContent = '';
   }
 
-  update({generation, version, focus}) {
+  update({generation, version, focus, target_rate_hz}) {
+    this.rate = target_rate_hz || 30;
     if (this.generation !== generation) {
       this.generation = generation;
       this.version = 0;
       this.boxes.clear();
+      this.history.reset();
+      this.showDetail(null);
       this.card = this.active = null;
       this.cancelChanges();
     }
@@ -128,6 +270,8 @@ export class FocusPanel {
     this.problem.textContent = '';
     this.stopDrag();
     const box = region && [region.x, region.y, region.width, region.height];
+    this.history.reset();
+    this.showDetail(null);
     this.active = {revision, camera, region: box};
     if (box) this.boxes.set(camera, box);
   }
@@ -233,12 +377,15 @@ export class FocusPanel {
     const fresh = selected && !this.pending && !this.drag && !this.reason && card?.isFresh
       && card.focus?.revision === this.active.revision;
     const sample = fresh ? card.focus : null;
+    this.showDetail(sample);
+    this.history.update(sample, this.rate);
+    $('focus-sweep').textContent = sample?.quality === 'reliable' ? guidance[sample.sweep] ?? '' : '';
     const score = sample?.score;
     const peak = sample?.peak;
     $('focus-score').textContent = value(score);
     $('focus-peak').textContent = value(peak);
-    $('focus-ratio').textContent = Number.isFinite(score) && peak > 0
-      ? `${clamp(100 * score / peak, 0, 100).toFixed(1)}%` : '—';
+    $('focus-ratio').textContent = Number.isFinite(sample?.relative_percent)
+      ? `${sample.relative_percent.toFixed(1)}%` : '—';
     $('focus-age').textContent = sample ? `${Math.round(performance.now() - card.taken)} ms` : '—';
     $('focus-quality').textContent = sample ? quality[sample.quality] ?? 'Unknown quality'
       : selected && !this.reason ? 'Waiting for a fresh sample' : '';

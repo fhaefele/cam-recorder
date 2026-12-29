@@ -115,7 +115,19 @@
     <p id="focus-problem" role="alert"></p>
   </section>
   <section>
-    <h3>Sharpness</h3>
+    <div class="focus-heading">
+      <h3>Native detail</h3>
+      <select id="focus-zoom" aria-label="Magnification">
+        <option value="1">1×</option><option value="2" selected>2×</option><option value="4">4×</option>
+      </select>
+    </div>
+    <div id="focus-detail">
+      <canvas id="focus-loupe" aria-label="Centre of the measured sensor region" hidden></canvas>
+      <span>Waiting for detail</span>
+    </div>
+    <div class="focus-heading"><h3>Sharpness</h3><span id="focus-rate"></span></div>
+    <canvas id="focus-history" width="600" height="156" aria-label="Sharpness over the last ten seconds, with a dashed line at the best stable score"></canvas>
+    <p id="focus-sweep" class="note"></p>
     <dl id="focus-values">
       <dt>Score</dt><dd id="focus-score">—</dd>
       <dt>Peak</dt><dd id="focus-peak">—</dd>
@@ -124,12 +136,12 @@
     </dl>
     <p id="focus-quality"></p>
     <button id="focus-reset" disabled>Reset peak</button>
-    <p class="note">Turn the lens to find the highest stable score. Reset after a change of scene or light.</p>
+    <p class="note">The dashed line marks the best stable score since reset. Reset after a change of scene or light.</p>
   </section>
   <section>
     <h3>Region in stored pixels</h3>
     <p id="focus-region"></p>
-    <p class="note">Drag the box to move it or a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
+    <p class="note">Click a detail or drag the box to move it. Drag a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
     <p class="note">Only the central 512 × 512 pixels of a larger region contribute. Moving or resizing the box resets the peak.</p>
   </section>
 </aside>

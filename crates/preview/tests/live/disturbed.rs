@@ -693,9 +693,15 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     });
     let mut first = start(&recorder, "?panel=focus");
     first.click("#focus-enabled");
-    let peak = "document.querySelector('#focus-ratio').textContent === '100.0%'";
+    // A stationary test chart can establish a stable score, never a lens sweep.
+    let peak = "document.querySelector('#focus-peak').textContent !== '—'
+        && document.querySelector('#focus-ratio').textContent === '—'
+        && !document.querySelector('#focus-loupe').hidden
+        && !document.querySelector('#focus-history').hidden";
     let empty =
-        "[...document.querySelectorAll('#focus-values dd')].every(d => d.textContent === '—')";
+        "[...document.querySelectorAll('#focus-values dd')].every(d => d.textContent === '—')
+         && document.querySelector('#focus-loupe').hidden
+         && document.querySelector('#focus-history').hidden";
     first.wait_for(peak);
     assert_eq!(text(&mut first, "#focus-quality"), "Reliable");
     assert!(text(&mut first, "#focus-age").ends_with(" ms"));
