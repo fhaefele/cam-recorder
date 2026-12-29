@@ -135,8 +135,8 @@ no change to the session file.
   matching PEM private key. Keep the private key and code files readable
   only by their owner. The gateway refuses group or other permissions.
 - Build the separate executable from the matching source checkout with
-  the [pinned Rust toolchain](../rust-toolchain.toml) and a C compiler.
-  The standard archive and installer omit it.
+  the [pinned Rust toolchain](../rust-toolchain.toml), a C compiler and
+  CMake. The standard archive and installer omit it.
 
 ```sh
 cargo build --locked --release -p cam-recorder-remote
@@ -177,10 +177,11 @@ to the command. Give this code only to someone authorised to operate the
 equipment. An operator can pause recording and change camera settings.
 
 Open the printed **Remote viewer** URL on the viewing device. Resolve any
-certificate warning before proceeding. Share access only with people who
-may see the images and recordings available on that server. Send the code
-privately and keep it out of URLs. On the viewing device, paste the code
-into **Access code** and choose **Sign in**.
+certificate warning before proceeding. Even read-only viewers can see
+images, recordings, run and recording paths, filenames, camera metadata
+and warnings available on that server. Keep both codes private. Send the
+appropriate code only to authorised people and keep it out of URLs. On the
+viewing device, paste the code into **Access code** and choose **Sign in**.
 
 - **Read-only viewer** in Live means camera selection, zoom and pan stay
   in this tab. The viewer can see the shared adjustments and focus
@@ -188,11 +189,15 @@ into **Access code** and choose **Sign in**.
 - An operator uses the same [control handover](#tune-cameras-in-live)
   as a local tab. Use the [configured inputs](#start-and-request-a-recording)
   to request a recording. [Stop the recorder](#recover-or-stop) in its terminal.
-- In **Display**, **Quality in this tab** defaults to **Auto**. It can
-  reduce overview detail on a slow link. **Original** uses the local stream
-  quality. Use **1:1** for fine detail. Neither choice changes recorded
-  pixels. The existing limit of four Live pages includes local and remote
-  viewers together.
+- The limit of four Live pages includes local and remote viewers together.
+
+In **Display**, **Quality in this tab** defaults to **Auto**. On a slow
+link, the gateway can send smaller JPEG copies of whole 8-bit grayscale
+PNG overviews. The original packet must fit in 4 MiB and its images must
+total at most 4,194,304 decoded pixels across all cameras. **Auto** leaves
+existing JPEGs, RGB overlays, inspection and focus views unchanged.
+**Original** uses the local stream quality. Use **1:1** for fine detail.
+Neither choice changes recorded pixels.
 
 #### Reconnect or stop sharing
 
@@ -200,6 +205,16 @@ Live retries after a connection loss and falls back to HTTPS requests
 when the WebSocket stream is unavailable. Check the image age and wait for
 fresh images. After a lost settings reply, [check the current revision](#tune-cameras-in-live)
 before trying again. A frozen page cannot tell you whether recording stopped.
+
+A disconnect leaves control with the operator's tab. Accepted operations
+can still finish. New recordings stay paused while settings are unlocked.
+To resume locally, open Live on the recorder computer and choose **Settings**
+then **Take over**. If no tab has control, choose **Take control**. Wait
+for any operation to finish and review the revision, camera state and
+shared draft. If still unlocked, follow the [tuning steps](#tune-cameras-in-live)
+to restore the applied view if needed and apply or discard pending changes.
+With **Verified** cameras, choose **Lock**. Wait for **Locked** and the
+terminal's **Ready for a Recording Trigger** before requesting a recording.
 
 Press **Ctrl+C** in the **gateway terminal** to disconnect remote browsers.
 The local server continues. The gateway also exits if the local server is
