@@ -240,10 +240,16 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
 #[test]
 fn one_camera_can_record_a_gpio_request_without_a_second_device() {
     let mut rig = Rig::recording();
-    rig.select_one_camera();
     let mut found = inventory();
     found.cameras.truncate(1);
     rig.script.inventory = Some(found);
+
+    // Losing the second configured camera must never select the first on its own.
+    rig.refused(3, "camera2 is not connected");
+    assert!(rig.board().is_safe());
+    assert_eq!(rig.board().calls(Step::StartTriggers), 0);
+
+    rig.select_one_camera();
     let (code, reasons, failed) = rig.check();
     assert_eq!(code, 0, "{reasons} {failed:?}");
     rig.trigger();
