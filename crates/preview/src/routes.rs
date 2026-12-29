@@ -384,6 +384,12 @@ impl Routes {
     /// Everything but the images. The description holds the fixed parts.
     fn document(&self, page: &PageState) -> Value {
         let mut document = page.config.description.clone();
+        if let Some(status) = &page.status
+            && page.end.is_none()
+            && let Some(cameras) = document["cameras"].as_array_mut()
+        {
+            status.add_timing(page.generation, cameras);
+        }
         document["run_directory"] = self.run_directory.as_str().into();
         document["generation"] = page.generation.0.to_string().into();
         document["version"] = page.version.into();

@@ -103,7 +103,7 @@ const connection = new Connection({
       ...(!$('adjustments').hidden && stage.selected && {histogram: stage.selected}),
     };
   },
-  changed(newState) {
+  changed(newState, made) {
     if (!state) {
       $('run-directory').textContent = newState.run_directory;
       $('filename-template').textContent = newState.filename_template;
@@ -119,6 +119,10 @@ const connection = new Connection({
       queueMicrotask(updateSettings);
     }
     state = newState;
+    for (const card of stage.cards) {
+      const camera = state.cameras.find(camera => camera.name === card.camera.name);
+      card.measurement(state.frame_rate_hz, camera?.timing, made);
+    }
     updatePresentation();
     focus.update(state);
     applyEncoding(state);

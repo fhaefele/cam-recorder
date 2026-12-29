@@ -107,6 +107,7 @@ fn main() {
                     outstanding_segments: is_capturing.into(),
                 },
                 last_decline: None,
+                timing: None,
                 omitted_warnings: 0,
                 warnings: warnings.clone(),
             });

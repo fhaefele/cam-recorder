@@ -69,6 +69,91 @@ fn all_gaps_have(part: &str) -> String {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn camera_cadence_tracks_each_live_feed_and_expires_even_while_images_arrive() {
+    let cameras = [SMALL[0], SMALL[1], (3, 64, 48, 0), (4, 64, 48, 0)];
+    let recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    // Send the same evidence in every answer to keep timing independent of
+    // the speed of the browser and the host.
+    tab.run(&format!("window.latest = {}; 0", recorder.state()));
+    tab.run(
+        "window.phase = 'live';
+         window.cadence = n => document.querySelectorAll('.cadence')[n].textContent;
+         window.answer = withHeader(header => {
+           if (phase === 'images-only') {
+             delete header.state;
+             return;
+           }
+           header.state = latest;
+           latest.cameras.forEach((camera, i) => {
+             camera.timing = {age_ms: 0, clock_source: 'simulated-transfer',
+               observed_rate_hz: 123 + i, receive_rate_hz: 127 + i, interval_stddev_ns: 150000};
+           });
+           latest.cameras[1].timing = {age_ms: 0, observed_rate_hz: null, receive_rate_hz: 109};
+           if (phase === 'expired') latest.cameras[0].timing.age_ms = 3500;
+           if (phase === 'missing') header.cameras.shift();
+           if (phase === 'stale') header.cameras[0].age_ms = 3000;
+         }); 0",
+    );
+    let fresh = "cadence(0).includes('Observed 123 Hz') && cadence(1).includes('Host receive 109 Hz')
+                 && cadence(2).includes('Observed 125 Hz') && cadence(3).includes('Host receive 130 Hz')";
+    tab.wait_for(fresh);
+    assert_eq!(
+        tab.run(
+            "cadence(0).includes('Configured 200 Hz') && cadence(0).includes('Host receive 127 Hz')
+             && cadence(0).includes('simulated-transfer') && cadence(0).includes('0.15 ms')
+             && cadence(0).includes('64') && cadence(1).includes('Observed unavailable')"
+        ),
+        true
+    );
+    for phase in ["expired", "missing", "stale"] {
+        tab.run(&format!("window.phase = '{phase}'"));
+        tab.wait_for(
+            "cadence(0).includes('Camera timing unavailable') && cadence(1).includes('109 Hz')",
+        );
+        tab.run("window.phase = 'live'");
+        tab.wait_for(fresh);
+    }
+    // The last timing was fresh when received. Keep drawing new images
+    // without new state long enough for that reading to expire on the page.
+    tab.run("window.phase = 'images-only'; window.lastUpdate = performance.now()");
+    tab.wait_for(
+        "performance.now() - lastUpdate >= 2000
+         && !document.querySelector('.card[data-stale]')
+         && document.querySelectorAll('.card').length === 4
+         && [...document.querySelectorAll('.card')].every(card =>
+              !card.querySelector('.rate').textContent.includes('Viewing 0.0 fps')
+              && card.querySelector('.cadence').textContent.includes('Camera timing unavailable'))",
+    );
+    tab.run("window.phase = 'live'");
+    tab.wait_for(fresh);
+    recorder.stall(true);
+    tab.wait_for("document.querySelectorAll('[data-stale]').length === 4");
+    assert_eq!(
+        tab.run("!cadence(0).includes('123 Hz') && !cadence(1).includes('109 Hz')"),
+        true
+    );
+    recorder.stall(false);
+    tab.wait_for(fresh);
+
+    // Replace one source, keeping its slot and image size.
+    tab.run("window.answer = null");
+    let mut next = crate::simulation::settings(&cameras, PixelFormat::Mono8, 200, "");
+    next.cameras
+        .get_mut(&CameraName::Camera1)
+        .unwrap()
+        .hardware_id = "replacement".into();
+    let mut preview = recorder.finish();
+    preview.replace(&next);
+    tab.wait_for("document.querySelector('.caption').textContent.includes('replacement')");
+    assert_eq!(
+        tab.run("cadence(0).includes('Camera timing unavailable')"),
+        true
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn operator_status_stays_readable_beside_the_rate_clock_and_jpeg_indicator() {
     let mut recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut status = crate::recorder::status("writer_busy");

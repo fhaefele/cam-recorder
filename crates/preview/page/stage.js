@@ -1,9 +1,11 @@
 // The live images. An image that is not live says so.
 
-import {Card, Stage} from '/shared/stage.js';
+import {Card, Stage, valuesLine} from '/shared/stage.js';
 
 /** An older image is not live any more. */
 const STALE_MS = 1000;
+/** The recorder measures about once per second. Allow for one missed update. */
+const TIMING_LIFETIME_MS = 2000;
 /** Before that no rate is shown. */
 const LEAST_SPAN_MS = 250;
 /** After that, the page says that the native pixels are not there yet. */
@@ -303,6 +305,10 @@ function sameView(a, b) {
 class LiveCard extends Card {
   constructor(camera, select) {
     super(camera, select);
+    this.cadence = document.createElement('p');
+    this.cadence.className = 'cadence';
+    this.element.querySelector('.caption').append(this.cadence);
+    this.lastGap = -Infinity;
     this.taken = null;
     this.reason = null;
     this.isMissing = false;
@@ -311,6 +317,18 @@ class LiveCard extends Card {
     this.showsWholeImage = false;
     this.nativeSince = null;
     this.say('Waiting for images');
+  }
+
+  /** Rates use up to 64 available timestamps from each clock. Transfer
+   * interval variation accumulates until the transfer clock restarts. */
+  measurement(configured, timing, made) {
+    this.configured = `Configured ${configured} Hz`;
+    this.measured = made - (timing?.age_ms ?? Infinity);
+    this.rates = timing && valuesLine(timing, [
+      ['Observed', 'observed_rate_hz', ' Hz', 1], ['Clock', 'clock_source'],
+      ['Host receive', 'receive_rate_hz', ' Hz', 1],
+      ['Transfer interval SD since clock start', 'interval_stddev_ns', ' ms', 1e-6],
+    ]) + ' · Measured rates use up to 64 recent timestamps per clock.';
   }
 
   arrange(view) {
@@ -379,6 +397,13 @@ class LiveCard extends Card {
     // An enlarged image must not pass for the pixels of the camera.
     const isEnlarged = this.nativeSince !== null && this.step > 1 && now - this.nativeSince > LONGEST_CHANGE_MS;
     const live = !isStale && !isEnlarged;
+    // Retire old evidence even if an unrelated status update sends it again.
+    if (isStale) this.lastGap = now;
+    const current = live && age !== null && this.measured > this.lastGap
+      && now - this.measured <= TIMING_LIFETIME_MS;
+    const timing = current ? this.rates : 'Camera timing unavailable';
+    const line = `${this.configured} · ${timing}`;
+    if (this.cadence.textContent !== line) this.cadence.textContent = line;
     this.element.toggleAttribute('data-stale', !live);
     if (!live) this.times.length = 0;
     const seconds = age === null ? '' : ` · last image ${(age / 1000).toFixed(1)} s old`;
