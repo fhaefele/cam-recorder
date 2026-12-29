@@ -24,6 +24,7 @@ let change = null;
 const changes = new Latest();
 /** Attempts to open the recording of this tab again. */
 const attempts = new Latest();
+const retryButtons = [$('try-again'), $('align-again')];
 /** The reductions of the images that were asked for last. */
 let requested = [];
 /** The marks on the images actually drawn, even if a refresh fails. */
@@ -57,7 +58,7 @@ const collection = new Collection({
 function openRecording(opened) {
   comparing = false;
   shownPeaking = null;
-  attempts.end();
+  endRetry();
   changes.end();
   change = null;
   recording = opened;
@@ -125,7 +126,7 @@ function source(order) {
  * the orders does not know the trigger. If that fails, nothing changes.
  */
 function changeOrder(order) {
-  attempts.end();
+  endRetry();
   const [old, next] = [playhead.source, source(order)];
   if (!old) {
     playhead.open(next);
@@ -170,6 +171,11 @@ function alignmentFailed(reason) {
   complain(reason);
 }
 
+function endRetry() {
+  attempts.end();
+  for (const button of retryButtons) button.disabled = false;
+}
+
 /**
  * Opens the recording of this tab once more. It can be back, or the log of its
  * session can have been copied since.
@@ -177,8 +183,7 @@ function alignmentFailed(reason) {
 async function tryAgain() {
   const {recording: bound} = history.state;
   const signal = attempts.start();
-  const buttons = [$('try-again'), $('align-again')];
-  for (const button of buttons) button.disabled = true;
+  for (const button of retryButtons) button.disabled = true;
   try {
     const again = about(bound, await getJson('/api/recording', bound, {signal}));
     if (signal.aborted) return;
@@ -205,7 +210,8 @@ async function tryAgain() {
     else alignmentFailed(`Cannot open recording: ${problem.message}`);
     collection.refresh();
   } finally {
-    for (const button of buttons) button.disabled = false;
+    // A cancelled retry may outlive a new one.
+    if (!signal.aborted) endRetry();
   }
 }
 
@@ -255,9 +261,10 @@ function showRecording() {
   $('timeline').max = Math.max(0, (playhead.source?.count ?? 0) - 1);
   const {first = null, count} = playhead.source ?? {};
   $('trigger').hidden = first === null;
+  $('timeline').title = first === null ? '' : `Trigger frame: position ${1 - first}`;
   if (first !== null) {
     $('trigger').style.setProperty('--place', count > 1 ? -first / (count - 1) : 0);
-    $('trigger').title = `Trigger frame: position ${1 - first}`;
+    $('trigger').ariaLabel = $('timeline').title;
   }
   showPosition();
 }
@@ -338,7 +345,7 @@ $('fps').addEventListener('input', event => {
   const rate = event.target.valueAsNumber;
   if (event.target.validity.valid && rate) playhead.setRate(rate);
 });
-for (const name of ['try-again', 'align-again']) $(name).addEventListener('click', tryAgain);
+for (const button of retryButtons) button.addEventListener('click', tryAgain);
 $('show-recorded').addEventListener('click', () => changeOrder('recorded'));
 $('align').addEventListener('change', event => changeOrder(event.target.checked ? 'timestamps' : 'recorded'));
 $('hdr-level').addEventListener('input', () => { $('hdr').checked = true; });
@@ -358,7 +365,27 @@ addEventListener('keyup', event => {
   if (event.key.toLowerCase() === 'p') endComparison();
 });
 addEventListener('blur', endComparison);
-addEventListener('pagehide', endComparison);
+addEventListener('pagehide', event => {
+  if (!event.persisted) return endComparison();
+  // A retry can still be waiting for the log before any images are requested.
+  endRetry();
+  if (!change && !playhead.isLoading && !playhead.isPlaying && !comparing) return;
+  // A paused seek and the first images of another order can arrive late too.
+  playhead.stopAtShown({outdated: comparing || change?.isOldOutdated});
+  comparing = false;
+  if (change) {
+    changes.end();
+    change = null;
+    showRecording();
+  } else {
+    showPosition();
+  }
+});
+addEventListener('pageshow', event => {
+  // Replace only a missing first frame or outdated images. Keep any failure
+  // visible until the operator retries or moves on.
+  if (event.persisted && playhead.source && !playhead.failure) playhead.request();
+});
 addEventListener('offline', endComparison);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) endComparison();
