@@ -11,14 +11,15 @@ use std::{
 
 use cam_recorder_camera_protocol::{
     BoardFacts, BoundaryReading, CameraError, CaptureEnd, CaptureStart, CompletedGroup,
-    CounterReport, Frame, FrameFacts, FromCameras, Hello, MessageReader, MonotonicNanos,
-    OpenRequest, Opened, QuietBoundaries, ReleaseReport, ToCameras, encode, send_all,
+    CounterReport, ExitReason, Frame, FrameFacts, FromCameras, Hello, MessageReader,
+    MonotonicNanos, OpenRequest, Opened, QuietBoundaries, ReleaseReport, ToCameras, encode,
+    send_all,
 };
 use cam_recorder_camera_supervisor::{
     CameraProgram, Event, Exit, Failure, Limits, Operation, Outputs, RequestError,
 };
 use cam_recorder_config::{CameraReadback, Readback};
-use cam_recorder_images::{CameraPool, SlotLayout};
+use cam_recorder_images::{CameraPool, ReceiveError, SlotLayout};
 use cam_recorder_model::CameraName::{Camera1, Camera2, Camera3};
 
 use crate::{
@@ -54,6 +55,30 @@ fn is_started_as_a_camera_process() {
         assert!(matches!(next(), ToCameras::Start(1, _)));
     };
     match case.as_str() {
+        "mapping fails during open" => {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+            assert!(matches!(next(), ToCameras::Open(_)));
+            assert_eq!(next(), ToCameras::TakePool { handover: 1 });
+            // Only this child loses room for the incoming mapping. Leave Open
+            // unanswered and report the reader's exit only for a real ENOMEM.
+            let original = getrlimit(Resource::As);
+            let limit = Rlimit {
+                current: Some(0),
+                ..original
+            };
+            setrlimit(Resource::As, limit).unwrap();
+            let received = CameraPool::receive_from(&socket);
+            setrlimit(Resource::As, original).unwrap();
+            let Err(ReceiveError::Io(error)) = received else {
+                panic!("expected the mapping to fail");
+            };
+            assert_eq!(
+                error.raw_os_error(),
+                Some(rustix::io::Errno::NOMEM.raw_os_error())
+            );
+            std::process::exit(ExitReason::WrongMessage.code());
+        }
         "mapped first" | "opened first" | "wrong mapping" | "refused after mapping" => {
             let ToCameras::Open(request) = next() else {
                 panic!("expected Open")
@@ -539,6 +564,32 @@ fn preparing_a_pool_keeps_a_refusal_and_its_readback_without_granting_slots() {
     let end = process.finish();
     assert_eq!((end.failure, end.outputs), (None, Outputs::Safe));
     assert_eq!(end.pool.unwrap().usage().free, 3);
+}
+
+#[test]
+fn preparing_a_pool_recovers_all_slots_when_mapping_fails_during_open() {
+    let bench = Bench::new();
+    let mut supervisor = bench.supervisor(rule_breaker("mapping fails during open"), limits());
+    let mut process = supervisor.start().unwrap();
+    process.open(request(2)).unwrap();
+    process.prepare_pool(pool(layout(), 3)).unwrap();
+    assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
+    assert_eq!(next(&mut process).unwrap_err(), Failure::Ended);
+    assert!(process.opened().is_none() && process.refusal().is_none());
+    assert!(process.prepared_pool().is_none() && process.pool().is_none());
+    assert_eq!(process.accept_pool(), Err(RequestError::NoPool));
+    assert_eq!(process.start_capture(START), Err(RequestError::NoPool));
+
+    let end = process.finish();
+    assert_eq!(end.exit, Exit::Reason(ExitReason::WrongMessage));
+    assert_eq!(end.failure, Some(Failure::Ended));
+    assert!(end.events.is_empty() && end.release.is_none());
+    let usage = end.pool.unwrap().usage();
+    assert_eq!((usage.free, usage.granted, usage.retained), (3, 0, 0));
+    assert_eq!(end.outputs, Outputs::Unknown);
+    let cleanup = supervisor.settle().unwrap();
+    assert_eq!(cleanup.launch.as_ref(), Some(&end.launch));
+    assert!(!cleanup.is_complete());
 }
 
 #[test]
