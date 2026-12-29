@@ -16,7 +16,7 @@ use cam_recorder_camera_supervisor::{
 use cam_recorder_config::AppliedSession;
 use cam_recorder_events::{
     AcknowledgementOutput, AcknowledgementRoute, Capacity, ErrorType, Event, EventBody, HostNanos,
-    SegmentRef, SessionLog,
+    Notice, SegmentRef, SessionLog,
 };
 use cam_recorder_images::{ImageLease, ImagePool, PoolId};
 use cam_recorder_output::RunDirectory;
@@ -61,6 +61,12 @@ pub trait EventSink {
 
     /// Update the display even in the absence of events. Its failure is only a warning.
     fn update(&mut self) -> Option<cam_recorder_events::PreviewFailure> {
+        None
+    }
+
+    /// A notice from the owner, ordered after the events already queued
+    /// for this turn. Also polled between acquisitions and while saving.
+    fn take_notice(&mut self) -> Option<Notice> {
         None
     }
 
@@ -551,6 +557,9 @@ impl<S: EventSink> Session<S> {
         if let Some(failure) = self.sink.update() {
             self.core
                 .announce(EventBody::PreviewFailure(failure), now());
+        }
+        if let Some(notice) = self.sink.take_notice() {
+            self.core.announce(EventBody::Notice(notice), now());
         }
         self.perform_effects(process);
     }

@@ -75,9 +75,24 @@ const LOOK_INTERVAL: Duration = Duration::from_millis(200);
 #[derive(Debug)]
 pub struct Keyboard {
     thread: Option<JoinHandle<Result<(), Errno>>>,
-    is_closing: Arc<AtomicBool>,
+    status: Arc<KeyboardStatus>,
     _claim: Claim,
     _signals: Arc<Handling>,
+}
+
+/// Remains readable after the reader exits, including during a concurrent close.
+#[derive(Debug, Default)]
+pub struct KeyboardStatus {
+    closing: AtomicBool,
+    detached: AtomicBool,
+}
+
+impl KeyboardStatus {
+    /// The recorder ignored SIGHUP and lost its terminal. The reader has
+    /// stopped and attempted restoration. [`Keyboard::close`] reports any error.
+    pub fn detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
 }
 
 impl Keyboard {
@@ -120,14 +135,14 @@ impl Keyboard {
         let claim = Claim::new(&IS_OPEN, "another keyboard is open already")
             .map_err(KeyboardError::Failed)?;
         let terminal = open_terminal(terminal)?;
-        let is_closing = Arc::default();
+        let status = Arc::default();
         let mut reader = Reader {
             mode: KeyMode::new(&terminal).map_err(change_failed)?,
             terminal,
             state: State::Reading,
             next_look: Instant::now(),
             keys: KeyReader::new(letter),
-            is_closing: Arc::clone(&is_closing),
+            status: Arc::clone(&status),
             stop_on_hangup: signals.stop_on_hangup,
             inputs: signals.inputs.clone(),
         };
@@ -138,10 +153,15 @@ impl Keyboard {
             .map_err(KeyboardError::Failed)?;
         Ok(Self {
             thread: Some(thread),
-            is_closing,
+            status,
             _claim: claim,
             _signals: signals,
         })
+    }
+
+    /// Watch for a lost terminal without competing for the next recorder input.
+    pub fn status(&self) -> Arc<KeyboardStatus> {
+        Arc::clone(&self.status)
     }
 
     /// Stops reading and restores the terminal. An error means that the terminal still
@@ -154,7 +174,7 @@ impl Keyboard {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        self.is_closing.store(true, Ordering::Release);
+        self.status.closing.store(true, Ordering::Release);
         match thread.join() {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(terminal_error("restore", error)),
@@ -177,7 +197,7 @@ struct Reader {
     state: State,
     next_look: Instant,
     keys: KeyReader,
-    is_closing: Arc<AtomicBool>,
+    status: Arc<KeyboardStatus>,
     stop_on_hangup: bool,
     inputs: Sender<Input>,
 }
@@ -191,6 +211,9 @@ enum State {
     Background,
     /// The terminal is gone or failed.
     Ended,
+    /// Only the keyboard ends. Restore the terminal now, even if the
+    /// recorder will keep running for a long time.
+    Detached,
 }
 
 impl Reader {
@@ -237,12 +260,16 @@ impl Reader {
             Ok(Err(error)) => self.fail(&error),
             Err(_) => self.fail(&"its thread panicked"),
         }
-        undo()
+        let restored = undo();
+        if self.state == State::Detached {
+            self.status.detached.store(true, Ordering::Release);
+        }
+        restored
     }
 
     /// Returns when the keyboard is closed.
     fn watch(&mut self) -> io::Result<()> {
-        while !self.is_closing.load(Ordering::Acquire) {
+        while !self.status.closing.load(Ordering::Acquire) {
             if self.next_look <= Instant::now() {
                 self.next_look = Instant::now() + LOOK_INTERVAL;
                 self.look();
@@ -253,6 +280,7 @@ impl Reader {
             let wanted = match self.state {
                 State::Reading | State::Changing => PollFlags::IN,
                 State::Background | State::Ended => PollFlags::empty(),
+                State::Detached => break,
             };
             let mut terminal = [PollFd::from_borrowed_fd(self.terminal.as_fd(), wanted)];
             // A closed terminal is always ready.
@@ -294,7 +322,7 @@ impl Reader {
     /// Changes the terminal if it is ours, and undoes that if it is not. If it has
     /// stalled, the next look tries again, and keys are still read.
     fn look(&mut self) {
-        if self.state == State::Ended {
+        if matches!(self.state, State::Ended | State::Detached) {
             return;
         }
         match self.terminal.has_foreground() {
@@ -306,6 +334,10 @@ impl Reader {
             }
             Err(_) if self.terminal.is_closed() => return self.closed(MonotonicNanos::now()),
             // The shell is gone, but the window is still open.
+            Err(Errno::NOTTY) if !self.stop_on_hangup => {
+                self.state = State::Detached;
+                return;
+            }
             Err(_) => return self.fail(&"the terminal does not control the recorder any more"),
         }
         let is_changed = !has_continued() && self.mode.is_in_force();
@@ -323,15 +355,14 @@ impl Reader {
     }
 
     fn closed(&mut self, detected: MonotonicNanos) {
-        self.state = State::Ended;
         if self.stop_on_hangup {
+            self.state = State::Ended;
             self.send(Input::Stop(StopRequest {
                 cause: StopCause::TerminalClosed,
                 detected,
             }));
         } else {
-            // The session continues, so do not wait for Keyboard::close.
-            self.is_closing.store(true, Ordering::Release);
+            self.state = State::Detached;
         }
     }
 
@@ -489,12 +520,12 @@ mod tests {
             state: State::Reading,
             next_look: Instant::now(),
             keys: KeyReader::new('r'),
-            is_closing: Arc::default(),
+            status: Arc::default(),
             stop_on_hangup: true,
             inputs,
         };
         // It ends when it is closed.
-        let is_closing = reader.is_closing.clone();
+        let status = Arc::clone(&reader.status);
         let thread = thread::spawn(|| reader.run());
         let Ok(Input::Failed(error)) = receiver.recv() else {
             panic!("no failure");
@@ -505,7 +536,8 @@ mod tests {
             "could not read the keyboard: the terminal does not control the recorder any more"
         );
         assert_eq!(settings(), before);
-        is_closing.store(true, Ordering::Release);
+        assert!(!status.detached());
+        status.closing.store(true, Ordering::Release);
         assert_eq!(thread.join().unwrap(), Ok(()));
     }
 

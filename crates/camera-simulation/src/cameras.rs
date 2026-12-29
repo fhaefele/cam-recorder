@@ -13,8 +13,9 @@ use cam_recorder_camera_process::{
     CameraDriver, Cameras, CapturedImage, ImageFacts, LinkErrorCounts, OpenFailure,
 };
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, ImageStatus,
-    Inventory, MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport, driver_buffers,
+    CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, Frame,
+    ImageStatus, Inventory, MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport,
+    driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;
@@ -27,6 +28,7 @@ use crate::{
         PULSES_OFF, PULSES_ON, TRIGGER_OUTPUT_LOW, begun,
     },
     inventory, picture,
+    timings::Timings,
 };
 
 /// With [`Pace::WhenTaken`], images of a camera that may wait before the next pulse.
@@ -409,6 +411,8 @@ pub struct SimulatedCameras {
     generator: CameraName,
     cameras: BTreeMap<CameraName, Camera>,
     state: Mutex<State>,
+    // Only the delivery thread writes. Close takes ownership after it has joined.
+    timings: Option<Mutex<Timings>>,
 }
 
 #[derive(Debug)]
@@ -582,6 +586,8 @@ impl SimulatedCameras {
                 streams: streams.collect(),
                 ..State::default()
             }),
+            timings: (hardware.script.pace == Pace::Measured)
+                .then(|| Mutex::new(Timings::new(cameras.len()))),
             cameras,
             hardware,
         }
@@ -591,7 +597,7 @@ impl SimulatedCameras {
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = MonotonicNanos::now().0;
-        if self.hardware.script.pace == Pace::RealTime && state.pulses_running() {
+        if self.hardware.script.pace.follows_clock() && state.pulses_running() {
             let generator = &mut state.generator;
             let passed = now.saturating_sub(generator.started_ns) as f64;
             generator.sent = generator.base + (passed / self.period_ns) as u64;
@@ -621,7 +627,7 @@ impl SimulatedCameras {
 
     fn foreign_clock_delay(&self) -> Option<Duration> {
         let script = &self.hardware.script;
-        if script.pace != Pace::RealTime {
+        if !script.pace.follows_clock() {
             return None;
         }
         script.incidents.iter().find_map(|incident| match incident {
@@ -691,7 +697,7 @@ impl SimulatedCameras {
                 + camera.transfer_ns
                 + jitter_ns(name, pulse)
                 + late.as_nanos() as u64;
-            let on_its_way = self.hardware.script.pace == Pace::RealTime && transferred_ns > now;
+            let on_its_way = self.hardware.script.pace.follows_clock() && transferred_ns > now;
             if !skipped && on_its_way {
                 return;
             }
@@ -777,6 +783,28 @@ impl DifferentSetting {
 
 impl Cameras for SimulatedCameras {
     type Image<'a> = SimulatedImage<'a>;
+
+    const SUPPORTS_COPY_TIMING: bool = true;
+
+    fn measure_copies(&self) -> bool {
+        self.timings.is_some()
+    }
+
+    fn copied_group(
+        &self,
+        capture: u64,
+        slot_request: MonotonicNanos,
+        start: MonotonicNanos,
+        end: MonotonicNanos,
+        frames: &BTreeMap<CameraName, Frame>,
+    ) {
+        if let Some(timings) = &self.timings {
+            timings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record(capture, slot_request.0, start.0, end.0, frames);
+        }
+    }
 
     fn start_acquisition(&self) -> Result<(), CameraError> {
         self.hardware.call(Step::StartAcquisition, || {
@@ -1050,7 +1078,27 @@ impl Cameras for SimulatedCameras {
     }
 
     fn close(self) -> Result<(), CameraError> {
-        self.hardware.close()
+        self.hardware.close()?;
+        if let Some(timings) = self.timings {
+            let state = self
+                .state
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.acquiring || state.pulses_running() {
+                return Err(CameraError::failed(
+                    "acquisition still active after timing trial",
+                ));
+            }
+            let board = self.hardware.script.board.as_deref().ok_or_else(|| {
+                CameraError::failed("timing trial requires a simulated board file")
+            })?;
+            timings
+                .into_inner()
+                .map_err(|_| CameraError::failed("copy timing interrupted"))?
+                .save(std::path::Path::new(board))
+                .map_err(|error| CameraError::failed(format_args!("copy timings: {error}")))?;
+        }
+        Ok(())
     }
 }
 

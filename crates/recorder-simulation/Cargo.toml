@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "cam-recorder-simulated-cameras"
 path = "src/bin/cam-recorder-simulated-cameras.rs"
 
+[[example]]
+name = "qualify-load"
+test = true
+
 [dependencies]
 cam-recorder.workspace = true
 cam-recorder-camera-simulation.workspace = true
