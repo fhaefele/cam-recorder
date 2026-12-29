@@ -4,12 +4,13 @@ use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
     BLACK_LEVEL_STEP, BOARD_MODELS, BoardConnection, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US,
-    Fact, FoundCamera, Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz,
-    check_camera_link, check_camera_model, driver_buffers,
+    Fact, FoundCamera, Inventory, RATE_MARGIN, SettingRange, TRANSFER_CLOCK_HZ, board_serial,
+    camera_link_rate_hz, check_camera_link, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
 use cam_recorder_model::{CameraName, PixelFormat};
+use cam_recorder_tuning::{AFTER_EXPOSURE_US, estimated_readout_us};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -142,7 +143,21 @@ fn board(
             is_model,
         ),
         board_rate(hardware.frame_rate_hz, found, shapes),
+        reference(&found.front_reference_high),
     ]
+}
+
+/// A low input prevents acknowledgement. It says nothing about whether
+/// the outputs were safely lowered when the board was released.
+fn reference(high: &Fact<bool>) -> Comparison {
+    let name = "hardware.front_reference_high";
+    match high {
+        Ok(true) => Comparison::new(name, true, true, true),
+        Ok(false) => Comparison::new(name, true, false, false)
+            .refused("Front GPI1 is low. Check the high reference for acknowledgement"),
+        Err(error) => Comparison::new(name, true, (), false)
+            .refused(format!("Cannot read the Front GPI1 reference. {error}")),
+    }
 }
 
 /// Whether the board can pass on the images of all cameras.
@@ -326,6 +341,19 @@ impl OneCamera<'_> {
                 Err(error) => bounds.refused(error),
             });
         }
+        let clock = name("transfer_clock_hz");
+        comparisons.push(match state.transfer_clock_hz {
+            Ok(hz) if hz == TRANSFER_CLOCK_HZ => {
+                Comparison::new(clock, TRANSFER_CLOCK_HZ, hz, true)
+            }
+            Ok(hz) => Comparison::new(clock, TRANSFER_CLOCK_HZ, hz, false).refused(format!(
+                "{} has a transfer clock of {hz} Hz, expected {TRANSFER_CLOCK_HZ} Hz",
+                self.name
+            )),
+            Err(ref error) => Comparison::new(clock, TRANSFER_CLOCK_HZ, (), false).refused(
+                format!("Cannot read the transfer clock for {}. {error}", self.name),
+            ),
+        });
         comparisons.push(self.rate(state));
         comparisons
     }
@@ -354,27 +382,49 @@ impl OneCamera<'_> {
             let readout = readout.filter(|us| same_image && us.is_finite() && *us > 0.0);
             return self.estimated_rate(&name, shape, readout, link_hz);
         }
-        match &state.limits {
-            Ok(limits) => {
-                let reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
-                match limits.check(self.name, rate_hz) {
-                    Ok(()) => reported,
-                    // `record` disables the camera's rate limit only after this check passes.
-                    Err(error) if limits.check_readings(self.name).is_ok() => {
-                        reported.refused(format!(
-                            "{error}. If another program left the camera's frame rate limit on, \
-                             disable AcquisitionFrameRateEnable and run `check` again"
-                        ))
-                    }
-                    Err(error) => reported.refused(error),
-                }
+        let limits = match &state.limits {
+            Ok(limits) => limits,
+            Err(error) => return unknown(error),
+        };
+        let mut reported = Comparison::rate(&name, rate_hz, limits.highest_rate_hz());
+        let switch = &state.settings.acquisition_frame_rate_enable;
+        let result = limits.check(self.name, rate_hz);
+        if let Err(error) = &result
+            && limits.check_readings(self.name).is_err()
+        {
+            return reported.refused(error);
+        }
+        // Both rates can include the same limit. Only a new measurement
+        // can establish the maximum with the switch off.
+        if *switch == Ok(true) {
+            let note = format!(
+                "{} reports at most {} Hz while AcquisitionFrameRateEnable is on. \
+                 With the margin this allows {} Hz",
+                self.name,
+                limits.sensor_hz.min(limits.link_hz),
+                reported.actual["maximum"]
+            );
+            if result.is_err() {
+                return reported.refused(format!(
+                    "{note}. Disable the limit and run `check` again to verify {rate_hz} Hz"
+                ));
             }
-            Err(error) => unknown(error),
+            reported.note = Some(format!(
+                "{note}. `record` switches it off and checks the rate again during setup"
+            ));
+        }
+        match result {
+            Ok(()) => reported,
+            Err(error) if switch.is_err() => reported.refused(format!(
+                "{error}. Could not read AcquisitionFrameRateEnable. If it is on, \
+                 disable it and run `check` again"
+            )),
+            Err(error) => reported.refused(error),
         }
     }
 
-    /// Readout and exposure overlap. The measured cameras need the time of 268
-    /// extra rows for readout and a pause of 263 us between exposures.
+    /// Readout overlaps exposure, so the longer of readout and exposure
+    /// including its pause determines the shortest period.
     ///
     /// Only what was measured can refuse a session. The estimate is right to about a
     /// microsecond, and for a rate at the limit that is not enough.
@@ -386,7 +436,8 @@ impl OneCamera<'_> {
         link_hz: f64,
     ) -> Comparison {
         let format = self.settings.pixel_format;
-        let exposure_us = self.camera.settings.exposure_time_us + 263.0;
+        let settings = &self.camera.settings;
+        let exposure_us = settings.exposure_time_us + AFTER_EXPOSURE_US;
         let known_us = readout_us.or_else(|| measured_readout_us(shape, format));
         let highest_hz = |shortest_us: f64| link_hz.min(1e6 / shortest_us / (1.0 + RATE_MARGIN));
         // The pause was measured only with this format.
@@ -404,7 +455,8 @@ impl OneCamera<'_> {
                 self.name
             ));
         }
-        let readout_us = readout_us.unwrap_or_else(|| (shape.height() as f64 + 268.0) * 2.0205);
+        let readout_us =
+            readout_us.unwrap_or_else(|| estimated_readout_us(settings.readout_region));
         let estimated_hz = highest_hz(readout_us.max(exposure_us).max(certain_us));
         let mut note = format!(
             "{} has other settings now, so `record` checks its exact highest rate when it starts",

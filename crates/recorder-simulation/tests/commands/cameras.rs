@@ -224,7 +224,7 @@ fn a_session_that_fits_is_ready_and_its_exact_rate_is_left_to_the_start() {
     let (code, document) = rig.json("check");
     assert_eq!(code, 0, "{document}");
     let comparisons = document["hardware_comparisons"].as_array().unwrap();
-    assert_eq!(comparisons.len(), 49);
+    assert_eq!(comparisons.len(), 52);
     let rate = comparison(&document, "camera1.data_rate_hz");
     assert_eq!(rate["estimated"], true);
     // Estimated readout for 600 lines, with the margin of 0.5 %.
@@ -252,6 +252,42 @@ fn a_board_without_cameras_is_a_good_list_and_no_session() {
     assert_eq!(code, 3);
     assert_eq!(failed, ["camera1.hardware_id", "camera2.hardware_id"]);
     assert!(reasons.contains("no other camera is"), "{reasons}");
+}
+
+#[test]
+fn the_transfer_clock_and_reference_are_required_before_opening_a_session() {
+    let mut low = inventory();
+    low.front_reference_high = Ok(false);
+    let mut unknown = inventory();
+    unknown.front_reference_high = Err(CameraError::Failed("no input reading".into()));
+    let reference = "hardware.front_reference_high";
+    let clock = "camera1.transfer_clock_hz";
+    for (found, name, reason) in [
+        (low, reference, "Front GPI1 is low"),
+        (unknown, reference, "no input reading"),
+        (
+            changed_state(|state| state.transfer_clock_hz = Ok(125_000_000)),
+            clock,
+            "125000000 Hz",
+        ),
+        (
+            changed_state(|state| {
+                state.transfer_clock_hz = Err(CameraError::Failed("no clock reading".into()))
+            }),
+            clock,
+            "no clock reading",
+        ),
+    ] {
+        let rig = Rig::with(found);
+        rig.short_window();
+        let (code, reasons, failed) = rig.check();
+        assert_eq!(code, 3);
+        assert_eq!(failed, [name]);
+        assert!(reasons.contains(reason), "{reasons}");
+        assert!(rig.board().is_safe());
+        rig.refused(3, reason);
+        assert!(rig.board().is_safe());
+    }
 }
 
 #[test]
@@ -813,6 +849,15 @@ fn ctrl_c_waits_for_the_end_of_the_search() {
 }
 
 impl Rig {
+    fn short_window(&self) {
+        // The recorder can reserve the image pool during the survey. A full
+        // window would request over 1.5 GiB just to reject the frame rate.
+        self.session
+            .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
+        self.session
+            .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+    }
+
     fn record(&self) -> Command {
         self.command(&["record", "--config", &self.session.config, "--json"])
     }
@@ -863,14 +908,31 @@ impl Rig {
 }
 
 #[test]
+fn check_and_record_explain_an_enabled_rate_limit_before_changing_settings() {
+    let rig = Rig::with(changed_state(|state| {
+        state.settings.acquisition_frame_rate_enable = Ok(true);
+        let limits = state.limits.as_mut().unwrap();
+        limits.sensor_hz = 100.0;
+        limits.link_hz = 100.0;
+    }));
+    rig.session.change(
+        "roi = [16, 32, 800, 600]",
+        "roi = [0, 0, 2448, 2048]\nexposure_time_us = 1000",
+    );
+    rig.short_window();
+    let (code, reasons, failed) = rig.check();
+    assert_eq!(code, 3);
+    assert_eq!(failed, ["camera1.data_rate_hz"]);
+    let reason = "AcquisitionFrameRateEnable is on";
+    assert!(reasons.contains(reason), "{reasons}");
+    rig.refused_command(rig.record(), 3, &[reason, "100 Hz", "99.5 Hz", "125 Hz"]);
+    assert!(rig.board().is_safe());
+}
+
+#[test]
 fn record_refuses_rate_exposure_and_format_before_creating_a_run() {
     fn refuse_after_survey(rig: &Rig, reason: &str) {
-        // The recorder can reserve the image pool during the survey. A full
-        // window would request over 1.5 GiB just to reject the frame rate.
-        rig.session
-            .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
-        rig.session
-            .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+        rig.short_window();
         rig.refused(3, reason);
         let board = rig.board();
         assert!(

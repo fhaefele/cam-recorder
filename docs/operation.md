@@ -32,8 +32,15 @@ cam-recorder check --config session.toml
 Look for **READY**. If the check refuses the session, correct the reported
 settings, hardware mismatch, memory shortage, disk space or directory access,
 then repeat the check. Add `--verbose` to see individual comparisons.
-The maximum frame rate may be an estimate. Startup also checks the applied
-settings, front GPIO and, when enabled, the keyboard.
+The check reads each selected camera's transfer clock and samples the
+high reference on Front GPI1. The maximum frame rate may be an estimate.
+Startup also checks the applied settings, front GPIO and, when enabled, the keyboard.
+
+If `check` reports that `AcquisitionFrameRateEnable` is on, the camera's
+current maximum may include that limit. If this prevents startup, turn off
+the limit in the camera settings, close the camera tool and repeat `check`.
+Both commands check the rate before `record` can turn off the limit during
+setup. Only a fresh reading can confirm the rate with the limit off.
 
 **Physical behavior remains unverified by these checks.** Confirm wiring,
 pulse timing and output levels on your setup. The recorder requires a high

@@ -52,8 +52,8 @@ pub use framing::{MAX_MESSAGE_BYTES, MessageReader, MessageTooLong, ReadError, e
 pub use hello::{Hello, VERSION, WrongHello};
 pub use inventory::{
     BLACK_LEVEL_STEP, BOARD_MODELS, CAMERA_MODEL, CameraState, CurrentSettings, Discovery,
-    EXPOSURE_STEP_US, Fact, FoundCamera, Inventory, SettingRange, SettingRanges, TriggerRouting,
-    board_serial, check_camera_model,
+    EXPOSURE_STEP_US, Fact, FoundCamera, Inventory, SettingRange, SettingRanges, TRANSFER_CLOCK_HZ,
+    TriggerRouting, board_serial, check_camera_model,
 };
 pub use messages::{
     BoardFacts, BoundaryReading, CameraCounters, CameraError, CameraFacts, CaptureEnd,

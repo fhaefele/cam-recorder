@@ -223,6 +223,7 @@ fn discovery_rejects_failed_cleanup_even_with_both_outputs_low() {
             sdk_version: "test".into(),
         },
         connection: None,
+        front_reference_high: Ok(true),
         cameras: Vec::new(),
     };
     let search = |found| Search {

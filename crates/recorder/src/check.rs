@@ -40,12 +40,13 @@ use std::{
 /// So the check is refused while any other program has the frame grabber open, such
 /// as another recorder or a tool of Basler.
 ///
-/// The highest frame rate is estimated from image size, format and exposure.
-/// Only a camera that already has the settings of the session tells the exact one.
-/// For any other, `record` checks it when it starts.
+/// With matching image settings and exposure, the camera reports its current
+/// maximum rate. This can include a camera rate limit. Otherwise the rate is
+/// estimated. `record` checks the applied settings again during setup.
 ///
-/// Not checked are the front inputs, the acknowledgement output and the
-/// terminal. Only `record` can do that.
+/// Checks the transfer clocks and samples the high reference on Front GPI1.
+/// The trigger input, acknowledgement output and terminal still need to
+/// be checked when recording.
 #[derive(Args)]
 pub(crate) struct Arguments {
     /// The session TOML with all camera and recording settings

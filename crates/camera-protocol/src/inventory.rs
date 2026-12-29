@@ -8,6 +8,9 @@ use crate::{
     BoardConnection, BoardFacts, CameraError, CameraLimits, PciLink, ReleaseReport, wire_struct,
 };
 
+/// A transfer timestamp must count nanoseconds.
+pub const TRANSFER_CLOCK_HZ: u64 = 1_000_000_000;
+
 /// The only model that a recording accepts.
 pub const CAMERA_MODEL: &str = "a2A2448-210cm";
 
@@ -52,6 +55,8 @@ pub struct Inventory {
     pub board: BoardFacts,
     /// `None` if the system does not tell it.
     pub connection: Option<BoardConnection>,
+    /// Front GPI1 at discovery. Setup must check it again before acknowledgement.
+    pub front_reference_high: Fact<bool>,
     /// In the order of their connectors.
     pub cameras: Vec<FoundCamera>,
 }
@@ -87,6 +92,8 @@ pub type Fact<T> = Result<T, CameraError>;
 /// of the channel are the defaults of the vendor after each opening.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraState {
+    /// Frequency of the transfer timestamps on this DMA channel.
+    pub transfer_clock_hz: Fact<u64>,
     pub settings: CurrentSettings,
     /// The supported formats that the description of the camera names. A camera can still
     /// refuse one of them, for example together with another setting.
@@ -112,6 +119,8 @@ pub struct CurrentSettings {
     pub gamma: Fact<f64>,
     pub reverse_horizontal: Fact<bool>,
     pub reverse_vertical: Fact<bool>,
+    /// Whether the camera's own acquisition rate limit is enabled before setup.
+    pub acquisition_frame_rate_enable: Fact<bool>,
 }
 
 /// The limits of each setting independent of the current region. Offsets end at the
@@ -172,6 +181,7 @@ wire_struct!(Discovery { found, released });
 wire_struct!(Inventory {
     board,
     connection,
+    front_reference_high,
     cameras,
 });
 wire_struct!(FoundCamera {
@@ -183,6 +193,7 @@ wire_struct!(FoundCamera {
     state,
 });
 wire_struct!(CameraState {
+    transfer_clock_hz,
     settings,
     pixel_formats,
     limits,
@@ -201,6 +212,7 @@ wire_struct!(CurrentSettings {
     gamma,
     reverse_horizontal,
     reverse_vertical,
+    acquisition_frame_rate_enable,
 });
 wire_struct!(SettingRanges {
     offset_x,
