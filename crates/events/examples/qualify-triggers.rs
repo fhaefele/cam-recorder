@@ -290,6 +290,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
     let mut revisions = HashMap::<u64, Settings>::new();
     let mut start = None;
     let mut acquisition_index = None;
+    let mut tuning_restart = None;
     let mut acquisition = Acquisition::default();
     let mut last_commit = HostNanos(0);
     let mut last_event = HostNanos(0);
@@ -319,6 +320,7 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                     | EventBody::RecoveryHistoryReady(_)
                     | EventBody::RecoveryComplete(_)
                     | EventBody::TuningRestarting(_)
+                    | EventBody::TuningRoiContext(_)
                     | EventBody::FrontGpioStartup(_)
                     | EventBody::Startup(_)
                     | EventBody::AcknowledgementStartup(_)
@@ -341,6 +343,15 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
         let revision = event.configuration_revision;
         match event.body {
             EventBody::SessionStart(_) => start = Some(now),
+            EventBody::TuningRestarting(restart) => {
+                tuning_restart = Some(restart.next_acquisition_index);
+            }
+            // In an explicit full-sensor preview the context replaces Startup.
+            // LogReader validates the temporary settings and keeps recording
+            // disarmed. Still check this acquisition's own GPIO and route.
+            EventBody::TuningRoiContext(_) if tuning_restart == acquisition_index => {
+                acquisition.started = true;
+            }
             // Failed opens can report GPIO and retry under the same index.
             EventBody::RecoveryRetry(_) => acquisition = Acquisition::default(),
             // Both stops report the slots still occupied at that instant.
@@ -890,6 +901,12 @@ mod tests {
 
         let route = run.place("acknowledgement-startup");
         run.events[route]["details"]["front_gpi1_high"] = json!(false);
+        assert_eq!(
+            audit(run.log().as_bytes(), &mut Matrix::default()),
+            Err("unsound acknowledgement route")
+        );
+        run.events[route]["details"]["front_gpi1_high"] = json!(true);
+        run.events.remove(run.place("front-gpio-startup"));
         fails(&run);
     }
 
