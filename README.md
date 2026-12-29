@@ -1,6 +1,6 @@
 # cam-recorder
 
-Record high-speed video from two to four CoaXPress cameras with a shared
+Record high-speed video from one to four CoaXPress cameras with a shared
 Frame Trigger. The recorder keeps a rolling history. Press Ctrl+R or send
 a GPIO edge to request a clip with frames from before and after the trigger.
 Each saved clip has one HDF5 file covering all cameras. Keep the session
