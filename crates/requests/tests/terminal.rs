@@ -260,20 +260,55 @@ fn under_nohup_closing_the_terminal_ends_only_the_keyboard() {
         assert!(terminal.wait_for_end().success());
         assert_eq!(
             terminal.reported,
-            ["open", &format!("stop by {cause}"), "closed"]
+            [
+                "open",
+                &format!("stop by {cause}"),
+                "keyboard detached",
+                "closed"
+            ]
         );
     }
 }
 
 #[test]
 fn a_terminal_that_lost_its_shell_ends_the_session() {
-    let mut terminal = open("shell nohup");
-    terminal.signal(Signal::KILL);
-    terminal.wait_for_end();
-    terminal.wait_for(
-        "could not read the keyboard: the terminal does not control the recorder any more",
-    );
+    let mut terminal = open("shell ");
+    let job = terminal.kill_shell();
+    job.wait_for_end();
     terminal.wait_for_normal_mode();
+    // The job can report its end after restoring the terminal. Either
+    // SIGHUP or the keyboard reader can report the loss first.
+    terminal.read_reports();
+    let reports: Vec<_> = terminal
+        .reported
+        .iter()
+        .map(String::as_str)
+        .filter(|text| !text.starts_with("job "))
+        .collect();
+    assert!(
+        matches!(
+            reports.as_slice(),
+            ["open", "stop by Sighup", "closed"]
+                | [
+                    "open",
+                    "could not read the keyboard: the terminal does not control the recorder any more"
+                ]
+        ),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn under_nohup_losing_the_shell_restores_the_terminal_and_ends_only_the_keyboard() {
+    let mut terminal = open("shell nohup");
+    let job = terminal.kill_shell();
+    // Leave the window open until the reader has noticed the missing shell.
+    terminal.wait_for_normal_mode();
+    job.terminate();
+    terminal.wait_for("stop by Sigterm");
+    terminal.wait_for("keyboard detached");
+    terminal.wait_for("closed");
+    job.wait_for_end();
 }
 
 #[test]
