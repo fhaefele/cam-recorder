@@ -21,13 +21,17 @@ fn candidate(gain_read_back: f64) -> Rig {
 }
 
 fn apply(rig: &Rig) -> Operator {
+    apply_for_camera(rig, "camera1")
+}
+
+fn apply_for_camera(rig: &Rig, camera: &str) -> Operator {
     let tab = Operator::claim(rig);
     tab.send("unlock");
     let status = tab.completed("unlock");
     assert_eq!(status["phase"], "Unlocked");
     let mut draft = status["draft"].clone();
     draft["frame_rate_hz"] = json!(100);
-    draft["cameras"]["camera1"]["gain_db"] = json!(2);
+    draft["cameras"][camera]["gain_db"] = json!(2);
     tab.post("stage", json!({"stage": draft}));
     let staged = tab.completed("stage");
     assert_eq!(staged["has_unapplied_changes"], true);
@@ -73,6 +77,53 @@ fn lock_records_the_applied_readback_and_its_snapshot() {
     assert_eq!(locked["revision"], 1);
     assert_eq!(live::empty_player(tab.port), player);
     record_and_verify(&rig, &mut screen, recorder, &original);
+}
+
+#[test]
+fn one_camera_keeps_its_identity_through_live_tuning_recording_and_playback() {
+    // The second camera remains connected but does not belong to this session.
+    let mut rig = live::configured("port = 0");
+    rig.select_one_camera();
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        ..Script::default()
+    });
+    let (mut screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
+    let tab = apply_for_camera(&rig, "camera4");
+    rig.wait_for_event(recorder.child(), "configuration-applied", 1);
+    let status = tab.completed("apply");
+    let cameras = status["applied"]["cameras"].as_object().unwrap();
+    assert_eq!(cameras.len(), 1);
+    assert_eq!(cameras["camera4"]["gain_db"], 2.0);
+    let (header, images) = live::watch(&rig).images();
+    assert_eq!(images.len(), 1);
+    assert_eq!(header["cameras"][0]["name"], "camera4");
+    try_while_disabled(&rig, &mut screen, 1);
+
+    tab.send("lock");
+    tab.wait("lock", |s| s["phase"] == "Locked");
+    let player = live::empty_player(tab.port);
+    press(&mut screen);
+    rig.wait_for_event(recorder.child(), "capacity-released", 1);
+    let listed = player.map(|id| live::select_first_for(tab.port, &id, &["camera4"]));
+    signal(recorder.child(), Signal::INT);
+    let last = rig.finish(recorder.into_child(), 0);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(last["summary"]["rejected"], 1);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 1);
+
+    let log = rig.log();
+    let saved = one(&log, "writer-complete");
+    assert_eq!(saved["configuration_revision"], 1);
+    if let Some(path) = listed {
+        assert_eq!(path, saved["path"]);
+    }
+    // The new camera process marks its pixels. Lock resets only the frame IDs.
+    let before_lock = events(&log, "acquisition-stopped")[1];
+    let pulses = before_lock["frame_ids"]["synthetic-1"].as_u64().unwrap();
+    let file = check_stored_window(saved["path"].as_str().unwrap(), (1 << 24) + pulses, None, 1);
+    assert_eq!(file.contents().cameras[0].name, "camera4");
+    assert_eq!(rig.inspect()["outcome"], "complete");
 }
 
 #[test]
@@ -254,6 +305,32 @@ fn check_applied_recording(rig: &Rig, log: &[Value], opens: usize, outcome: &str
     assert_eq!(stored["configuration_revision"], 1);
     assert_eq!(stored["configuration_sha256"], saved.sha256());
     assert_eq!(stored["fps"], 100.0);
+}
+
+#[test]
+fn stopping_while_apply_waits_for_an_open_cancels_the_replacement() {
+    let rig = candidate(2.0);
+    rig.without_recovery();
+    let (_screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
+    let _tab = apply(&rig);
+    rig.wait_for_message("Opening the camera group in", recorder.child());
+    signal(recorder.child(), Signal::TERM);
+    let last = rig.finish(recorder.into_child(), 0);
+    assert_eq!(last["summary"]["accepted"], 0);
+
+    let board = rig.board();
+    assert!(board.is_safe() && board.closed);
+    assert_eq!(board.calls(Step::Open), 1);
+    assert_eq!(board.calls(Step::StartTriggers), 1);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 0);
+    let log = rig.log();
+    assert_eq!(events(&log, "tuning-restarting").len(), 1);
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert_eq!(one(&log, "shutdown-requested")["reason"], "sigterm");
+    assert_eq!(
+        one(&log, "shutdown-complete")["acknowledgement_output"],
+        "low"
+    );
 }
 
 #[test]

@@ -61,7 +61,7 @@ nearest frame at the declared rate, with halves rounded up. At 125 Hz,
 ## Frame Triggers in `[hardware]`
 
 A Frame Trigger requests an exposure from every camera. The supported setup
-uses one imaWorx CXP-12 Quad board and two to four a2A2448-210cm cameras.
+uses one imaWorx CXP-12 Quad board and one to four a2A2448-210cm cameras.
 
 | Key | Default | Meaning and limits |
 | --- | --- | --- |
@@ -80,12 +80,16 @@ rates for changed settings. `record` checks the applied settings at startup.
 
 ## Camera settings
 
-Choose two to four tables from `[camera1]` through `[camera4]`. Each needs
+Choose one to four tables from `[camera1]` through `[camera4]`. Each needs
 a unique `hardware_id` string that matches the camera serial exactly,
 regardless of connector. Settings in a numbered table override those in
 the optional `[camera]` table one key at a time. An `roi` override replaces
 all four entries.
 Set `pixel_format` only in `[camera]`.
+
+To record with one camera, keep only its numbered table and the shared
+settings. You can keep its original number. Every configured camera must
+be present. A missing camera stops startup even if the others are available.
 
 | Key | Default | Meaning and limits |
 | --- | --- | --- |

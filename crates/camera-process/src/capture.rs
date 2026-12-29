@@ -805,7 +805,8 @@ impl<C: Cameras> Context<C> {
             let helpers = copying.start_helpers(scope);
             let _helpers = helpers.map_err(|error| boxed(CameraError::failed(error)))?;
             let mut boundary = None;
-            while self.deliver_group(pool, group_limit, &copying, &mut boundary)? {
+            let mut slot_wait = Some(|| self.send(FromCameras::SlotWait(self.id)));
+            while self.deliver_group(pool, group_limit, &copying, &mut boundary, &mut slot_wait)? {
                 if let Some(Boundary { groups, .. }) = &mut boundary {
                     *groups = groups.saturating_sub(1);
                 }
@@ -852,6 +853,7 @@ impl<C: Cameras> Context<C> {
         limit: Duration,
         copying: &Copying<'a, C::Image<'a>>,
         boundary: &mut Option<Boundary>,
+        slot_wait: &mut Option<impl FnOnce()>,
     ) -> Result<bool, Box<CaptureFault>> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
@@ -875,9 +877,13 @@ impl<C: Cameras> Context<C> {
         // short delay of the recorder loses nothing. A failure must not wait for
         // long, and without a slot its images stay in the count of the queued ones.
         let give_up = failures.any().then(|| Instant::now() + limit);
-        let slot = self.shared.slots.begin(pool, || {
-            self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up)
-        });
+        let measure = C::SUPPORTS_COPY_TIMING && self.cameras.measure_copies();
+        let requested = measure.then(MonotonicNanos::now);
+        let slot = self.shared.slots.begin(
+            pool,
+            || self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up),
+            slot_wait,
+        );
         let slot = match slot {
             Ok(Some(slot)) => slot,
             Ok(None) => return failures.into_result().map(|()| false),
@@ -886,14 +892,20 @@ impl<C: Cameras> Context<C> {
                 return failures.into_result().map(|()| false);
             }
         };
+        let started = measure.then(MonotonicNanos::now);
         let Copied {
             slot,
             images,
             failed,
         } = copying.copy(slot, images);
+        let ended = measure.then(MonotonicNanos::now);
         for (camera, image) in failed {
             failures.images.insert(camera, image.clone());
             frames.insert(camera, Frame::Failed(image));
+        }
+        if let (Some(requested), Some(started), Some(ended)) = (requested, started, ended) {
+            self.cameras
+                .copied_group(self.id, requested, started, ended, &frames);
         }
         for (_, image) in images {
             if let Err(error) = image.release() {

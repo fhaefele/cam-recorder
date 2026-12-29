@@ -128,10 +128,11 @@ Choose one file or watch a directory for new `.h5` and `.hdf5` files.
 Use `--recursive` with `--directory` to include subdirectories. Open the
 printed address on the same computer. Stop with Ctrl+C.
 
-Recorded positions show frame order relative to the trigger. **Align by frame
-timestamps** estimates common pulses from transfer times. Keep the matching
-session log beside the recording for camera settings used in alignment. A
-delay of one period can mimic a missed pulse. Keep missing, uncertain and
+Single-camera playback shows frames in recorded order relative to the
+trigger. With multiple cameras, **Align by frame timestamps** estimates
+common pulses from transfer times. Keep the matching session log beside
+the recording for camera settings used in alignment. A delay of one
+period can mimic a missed pulse. Keep missing, uncertain and
 unreadable positions distinct. Neither view verifies physical synchronization.
 Use the HDF5 samples for measurements.
 

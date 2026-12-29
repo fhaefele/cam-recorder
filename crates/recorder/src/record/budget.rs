@@ -59,6 +59,27 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_open_and_recovery_share_the_last_actual_start() {
+        let mut budget = RecoveryBudget::new(0);
+        // Apply checks the schedule before launching. The helper is ready later.
+        assert_eq!(budget.next(SECOND, SECOND), Some(12 * SECOND));
+        let applied = 14 * SECOND;
+        assert!(budget.start(applied, applied));
+
+        let fault = applied + SECOND;
+        let recovered = applied + 12 * SECOND;
+        assert_eq!(budget.next(fault, fault), Some(recovered));
+        assert!(!budget.start(fault, recovered - 1));
+        assert!(budget.start(fault, recovered));
+
+        // Preview and Restore each check the schedule with their own start time.
+        for at in [38 * SECOND, 50 * SECOND] {
+            assert!(!budget.start(at - 1, at - 1));
+            assert!(budget.start(at, at));
+        }
+    }
+
+    #[test]
     fn a_delayed_attempt_cannot_be_followed_by_a_burst() {
         let mut budget = RecoveryBudget::new(0);
         let fault = 120 * SECOND;
