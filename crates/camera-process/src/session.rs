@@ -780,19 +780,24 @@ impl<C: Cameras> Open<C> {
             }
         }
         capture.expect_images(&boundaries);
-        phases::measure("helper-first-image-wait", None, || {
-            capture.await_first_images()
-        })
-        .and_then(|has_first_images| {
-            capture.announce(CaptureStart {
-                boundaries,
-                has_first_images,
+        let waiting = Phase::start();
+        let first = capture.await_first_images();
+        let label = match first {
+            Ok(false) => "helper-first-image-timeout",
+            _ => "helper-first-image-wait",
+        };
+        waiting.end(label, None, Some(first.is_ok()));
+        first
+            .and_then(|has_first_images| {
+                capture.announce(CaptureStart {
+                    boundaries,
+                    has_first_images,
+                })
             })
-        })
-        .map_err(|error| {
-            self.restart
-                .start_failed(error, shared.outputs.turn_off(Output::Pulses))
-        })
+            .map_err(|error| {
+                self.restart
+                    .start_failed(error, shared.outputs.turn_off(Output::Pulses))
+            })
     }
 
     /// Reads nothing unless the connection `is_silent`.
@@ -824,14 +829,17 @@ impl<C: Cameras> Open<C> {
 
     /// Ends a capture whose counts nobody needs, and the acquisition.
     fn abandon_capture(&mut self) -> Result<(), CameraError> {
+        let cleanup = Phase::start();
         if let Acquisition::Captured(mut capture) =
             mem::replace(&mut self.acquisition, Acquisition::Stopped)
         {
             capture.end();
         }
-        self.cameras.stop_acquisition().inspect_err(|error| {
+        let stopped = self.cameras.stop_acquisition().inspect_err(|error| {
             self.acquisition = Acquisition::Abandoned(error.clone());
-        })
+        });
+        cleanup.end("helper-abandon-capture", None, Some(stopped.is_ok()));
+        stopped
     }
 
     /// After an error everything stays as it is, so that this can be tried again. No thread
