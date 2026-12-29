@@ -83,6 +83,54 @@ establish physical trigger alignment, output levels, sustained throughput or
 driver behaviour after a crash. Record those claims only with separate
 measurements on the relevant equipment.
 
+## Compare two-camera timings
+
+Follow the [board precautions](#keep-control-of-the-board) and
+[session checks](operation.md#identify-the-cameras-and-check-the-session).
+Alternate the baseline and candidate release builds on the same quiet machine.
+Keep each build with its matching camera helper. Use the same cameras, SDK,
+storage and CPU placement throughout. Run the same number of trials per
+build and label each build's first measured launch separately.
+
+1. Set both cameras to 2448 × 2048 Mono8 at 60 Hz with 4000 µs exposure
+   and 4 µs Frame Trigger pulses. Disable forwarding to Front GPO0,
+   the front trigger input and automatic recovery. Use keyboard triggers,
+   1 ms acknowledgements, 120 frames before and 120 after each trigger,
+   one recording slot, one writer and gzip level 4. Enable Live with
+   the default overview limits of 640 × 480 pixels and 30 Hz.
+2. Use an external monotonic clock. Time `list --json` from launch to exit.
+   Time `record --json --config session.toml` from launch to the first
+   observed `armed` state. Read the stream continuously. At `preview-ready`,
+   connect one local Live client in **Fit** mode. Log receipt times for
+   complete PNG pairs and request the next pair 40 ms after each arrival.
+3. From first Armed, send **Ctrl+R** at 5.00 and 9.25 seconds. At 20 seconds
+   send **Ctrl+C** once and time it through process exit. For idle shutdown,
+   match each accepted request by `event_id` to a `capacity-released` event
+   before `shutdown-requested` in `runtime.jsonl`. Verify PNG pairs arrived
+   before the first keypress and continued through the last save.
+4. In that log, require exactly two keyboard `request` events with
+   `detected_ns` values 4.25 s apart (±55 ms). The first decision must be
+   `accepted`, the second `accepted` or `writer_busy`. Compare only runs
+   with matching decisions. Report refusals, link warnings, failures and
+   reasons for exclusions.
+5. Check exit status, [recordings and counters](recordings.md), stopped
+   Frame Triggers and low acknowledgement. Stop trials if outputs are
+   uncertain.
+
+For a separate stop during saving, monitor `runtime.jsonl` for `writer-start`
+with the second request's `event_id`. The JSON status stream omits this event.
+Move the single **Ctrl+C** to about 150 ms after that start. If the event
+doesn't arrive in time, keep the 20-second stop and exclude the trial from
+this comparison. Wait for exit. Require PNG pairs only through the stop.
+Verify `shutdown-requested` falls between the second recording's
+`writer-start` and `writer-complete` in the log.
+
+Report the count, minimum, median and maximum per build. Compare with
+the reference times of **2.30 s** for listing,
+**5.30 s** to Armed and **0.58 s** for idle shutdown. Keep both revisions,
+applied settings, timings and logs. If a slowdown repeats, switch back to
+the baseline and repeat the same trial to check for drift.
+
 ## Verify archives, updates and rollback
 
 1. Check the [archive workflow](../.github/workflows/archive.yml) for the target.
