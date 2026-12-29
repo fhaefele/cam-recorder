@@ -193,8 +193,25 @@
         <button id="end-region-edit" hidden disabled>Restore applied view</button>
       </div>
       <p class="note" id="region-status" role="status"></p>
-      <canvas id="region" width="560" height="360" role="img" aria-label="Sensor and selected readout region" hidden></canvas>
-      <p class="note" id="region-hint"></p>
+      <div id="region-editor">
+        <div class="row" id="region-tools" hidden>
+          <button id="expand-region" aria-haspopup="dialog">Expand</button>
+          <button id="region-fit">Fit</button>
+          <button id="region-pixels" title="One screen pixel per sensor pixel, using the preview image">1:1</button>
+          <button id="region-out" aria-label="Zoom readout region out">−</button>
+          <button id="region-in" aria-label="Zoom readout region in">+</button>
+        </div>
+        <div id="region-frame" hidden>
+          <canvas id="region" aria-label="Sensor and selected readout region" aria-describedby="region-hint" hidden></canvas>
+        </div>
+        <p class="note" id="region-hint"></p>
+        <p id="region-size"></p>
+        <div class="row">
+          <button id="cancel-region" disabled>Undo region edits</button>
+          <button id="applied-region" disabled>Restore applied region</button>
+        </div>
+      </div>
+      <dialog id="region-dialog" aria-label="Readout region"></dialog>
       <div id="region-fields"></div>
       <p class="note">Copy sends a staged value to every camera. Reset uses the last value read from the session file.</p>
     </section>

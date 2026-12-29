@@ -183,7 +183,20 @@ export class Fields {
   }
 
   edit(region) {
-    if (region) this.cameras.get(this.selected).roi.value = region;
+    if (region) {
+      this.cameras.get(this.selected).roi.value = region;
+      // Undoing a local region must leave every other edit alone, including
+      // incomplete numbers. Only a return to the whole draft clears dirty.
+      if (this.fields.every(field => {
+        const original = field.values(this.baseline)[field.name];
+        return field.name === 'roi'
+          ? field.value.every((part, i) => part === original[i]) : field.value === original;
+      })) {
+        this.editedAt = null;
+        this.changed();
+        return;
+      }
+    }
     // Keep an incomplete number in its original field. If anything changes
     // under it the operator must undo and review, never silently rebase.
     this.editedAt ??= this.version;
@@ -193,6 +206,7 @@ export class Fields {
   sync(status) {
     if (this.version === status.version.number) return;
     this.version = status.version.number;
+    this.baseline = status.draft;
     for (const field of this.fields) field.sync(status, this.dirty);
   }
 
