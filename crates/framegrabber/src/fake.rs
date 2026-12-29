@@ -167,6 +167,9 @@ fn other<R: Clone + 'static>(value: &R) -> R {
 impl Fake {
     /// Cameras with these serial numbers on channels in the order of the slice.
     pub fn new(serials: &[&str]) -> Self {
+        let description = br#"<RegisterDescription>
+            <Enumeration Name="PixelFormat"><EnumEntry Name="Mono12"/></Enumeration>
+        </RegisterDescription>"#;
         let cameras = serials.iter().enumerate().map(|(channel, serial)| Camera {
             serial: (*serial).to_owned(),
             model: "a2A2448-210cm".to_owned(),
@@ -187,7 +190,9 @@ impl Fake {
             open_error: None,
             calls: Vec::new(),
             trouble: None,
-            xml: BTreeMap::new(),
+            xml: (0..4)
+                .map(|channel| (channel, description.to_vec()))
+                .collect(),
             unreadable: Vec::new(),
             values: BTreeMap::new(),
             ranges: BTreeMap::new(),
@@ -224,9 +229,9 @@ impl Fake {
 
     pub fn put<T: Readable, A>(&self, channel: u32, parameter: Parameter<T, A>, value: T) {
         let value = Box::new(reading(value));
-        self.state()
-            .values
-            .insert((channel, parameter.name()), value);
+        let mut state = self.state();
+        let key = state.key(channel, parameter.name());
+        state.values.insert(key, value);
     }
 
     /// A value that the library does not know.
@@ -317,8 +322,23 @@ impl Fake {
 }
 
 impl State {
+    // The two stages store independent values under the same feature names.
+    fn key(&self, channel: u32, name: &'static str) -> (u32, &'static str) {
+        let sensor = self
+            .values
+            .get(&(channel, p::BINNING_SELECTOR.name()))
+            .and_then(|value| value.downcast_ref::<String>())
+            .is_some_and(|selector| selector == "Sensor");
+        let key = match (sensor, name) {
+            (true, "BinningHorizontal") => "Sensor.BinningHorizontal",
+            (true, "BinningVertical") => "Sensor.BinningVertical",
+            _ => name,
+        };
+        (channel, key)
+    }
+
     fn get<T: Readable>(&self, channel: u32, name: &'static str) -> Option<T::Reading> {
-        let value = self.values.get(&(channel, name))?;
+        let value = self.values.get(&self.key(channel, name))?;
         value.downcast_ref::<T::Reading>().cloned()
     }
 
@@ -486,9 +506,9 @@ impl FrameGrabber for Fake {
             Some(_) => other(&value),
             None => value,
         };
-        self.state()
-            .values
-            .insert((channel, name), Box::new(actual));
+        let mut state = self.state();
+        let key = state.key(channel, name);
+        state.values.insert(key, Box::new(actual));
         match trouble {
             None => Ok(()),
             Some(_) => Err(Error::Readback {
