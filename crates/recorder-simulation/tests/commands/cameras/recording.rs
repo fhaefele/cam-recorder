@@ -446,6 +446,38 @@ impl Rig {
 }
 
 #[test]
+fn a_delayed_board_check_refuses_before_discovery_and_explains_the_timeout() {
+    let rig = Rig::recording();
+    let command = rig.stalled_command(rig.record(), "board check");
+    let output = rig.refused_before_survey(command, "no answer within one second");
+    assert!(rig.session.directory.path().join("waiting").exists());
+    let last = lines(&output.stdout).pop().unwrap();
+    assert_eq!(last["code"], "discovery_failed", "{output:?}");
+    assert!(
+        text(&output.stderr).contains("Check the system load"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn late_status_workers_deliver_the_only_event_of_a_refusal_once() {
+    // Delay the workers before they run, beyond all three quarter-second
+    // waits for the final error and the ends of the streams. Both pipes
+    // have readers and are empty, and there is no session log to consult.
+    let rig = Rig::recording();
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 1250");
+    let command = rig.stalled_command(rig.record(), "late status");
+    let before = rig.board();
+    let output = rig.refused_command(command, 2, &["exposure"]);
+    assert!(rig.session.directory.path().join("waiting").exists());
+    assert_eq!(rig.board(), before);
+    let events = lines(&output.stdout);
+    assert_eq!(events.len(), 1, "{output:?}");
+    assert!(events[0].get("stderr_incomplete").is_none(), "{output:?}");
+}
+
+#[test]
 fn a_stalled_status_pipe_does_not_delay_images_or_the_stop() {
     let mut rig = Rig::recording();
     rig.trigger();
