@@ -59,8 +59,11 @@ export class Collection {
     return others.find(isUsable) ?? null;
   }
 
-  async select(id) {
+  async select(id, {automatic = false} = {}) {
     if (this.isOpening) return;
+    // A remote reader's choice takes precedence even if playback is paused
+    // long enough for the request to time out.
+    if (remote && !automatic) this.opensFirst = false;
     this.isOpening = true;
     this.lists.end();
     this.arrange();
@@ -134,7 +137,7 @@ export class Collection {
     const open = entries.find(({id}) => id === this.selected);
     if (open) this.rename(open.label);
     const first = entries.find(({id, state}) => state === 'ready' && !this.refused.has(id));
-    if (this.opensFirst && this.selected === null && first) this.select(first.id);
+    if (this.opensFirst && this.selected === null && first) this.select(first.id, {automatic: true});
   }
 
   arrange() {

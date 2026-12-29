@@ -1541,6 +1541,59 @@ fn remote_selection_is_local_to_each_tab_for_both_roles() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn remote_explicit_choice_retires_a_pending_automatic_first_selection() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let (_directory, mut browser) = start(
+        |browser| {
+            remote(browser, "viewer");
+            with_answers(
+                browser,
+                "async (url, load) => {
+                   if (url.startsWith('/api/recording')) {
+                     if (!url.includes('recording_id=')) return Response.json(null);
+                     if (!window.resumed) return new Response(null, {status: 503});
+                   }
+                   if (window.resumed && url.startsWith('/api/collection')) {
+                     const list = await (await load()).json();
+                     list.watch = true;
+                     return Response.json(list);
+                   }
+                   return load();
+                 }",
+            );
+            browser.prepare(
+                "window.deadline = AbortSignal.timeout;
+                 AbortSignal.timeout = () => window.deadline(300);",
+            );
+        },
+        &recordings,
+    );
+    let available = "!document.querySelector('#recordings').disabled";
+    browser.wait_for(&format!(
+        "{available} && document.querySelector('#collection-error').textContent.includes('no answer')"
+    ));
+    choose(&mut browser, "clip-1.h5");
+    browser.wait_for(available);
+    let reads = "window.asked.filter(url => url.includes('recording_id='))";
+    assert_eq!(browser.run(&format!("new Set({reads}).size")), 2);
+
+    // See the refreshed collection after the writer resumes. Nothing opens
+    // unless the reader chooses a recording again.
+    browser.run(
+        "window.asked = [];
+         window.resumed = true;
+         AbortSignal.timeout = window.deadline;
+         document.dispatchEvent(new Event('visibilitychange'));",
+    );
+    browser.wait_for("document.querySelector('#watch-status').textContent.includes('Watching')");
+    assert_eq!(browser.run(&format!("{reads}.length")), 0);
+    assert_eq!(browser.run("document.title"), "Player");
+    choose(&mut browser, "clip-1.h5");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn remote_reads_resume_the_same_image_and_stop_on_a_changed_session() {
     let recordings = [Recording::simple(0), Recording::simple(120)];
     let (_directory, mut browser) = start(
