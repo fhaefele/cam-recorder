@@ -10,6 +10,8 @@ const LONGEST_SILENCE_MS = 3000;
 const LONGEST_ANSWER_MS = 10_000;
 /** More than all images of one answer can have. */
 const LARGEST_ANSWER = 150 * 2 ** 20;
+/** Matches the gateway's per-packet limit. Larger grids use HTTPS. */
+const MAX_STREAM_PACKET = 4 * 2 ** 20;
 const LONGEST_DRAWING_MS = 3000;
 /** How long new images wait for the ones before. Then they are left out. */
 const LONGEST_TURN_MS = 500;
@@ -30,6 +32,7 @@ export class Connection {
     this.remote = location.protocol === 'https:'
       && ['viewer', 'operator'].includes(document.documentElement.dataset.remote);
     this.stream = null;
+    this.largeGrid = null;
     this.retry = 0;
     this.quality = new Quality();
     this.session = '';
@@ -100,10 +103,10 @@ export class Connection {
 
   // A change that needs other images must not consume any answers already
   // on the way. Use ordinary requests for individual controls and native pixels.
-  grid({hold, crop, histogram, independent, quality}) {
+  grid({hold, crop, histogram, independent, quality}, generation = this.generation) {
     if (!this.remote || hold || crop || histogram || this.native || this.focus?.camera
         || this.isOver || this.isStuck || this.imageProblem || document.hidden) return null;
-    return [this.client, this.session, this.generation, independent, quality].join(':');
+    return [this.client, this.session, generation, independent, quality].join(':');
   }
 
   async ask() {
@@ -122,7 +125,7 @@ export class Connection {
     // Slow sources don't need queued packets. Avoid charging their long
     // pauses to the browser or buffering several seconds of older groups.
     const slow = this.targetRate < 10 || this.captureRate < 10;
-    const key = grid && session && !slow && `${grid}:${wish.quality}`;
+    const key = session && !slow && grid !== this.largeGrid && grid;
     if (this.stream && this.stream.key !== key) {
       this.disconnect();
       // The previous loopback request can still own the page until it finishes.
@@ -131,7 +134,7 @@ export class Connection {
     if (key && asked >= this.retry && typeof WebSocket === 'function') {
       try {
         this.stream ??= new Stream(key, fields);
-        ({data, asked} = await this.stream.next());
+        ({data, asked} = await this.stream.next(wish.quality));
       } catch {
         // Retry over HTTPS, using only the last state the browser accepted.
         this.disconnect();
@@ -166,6 +169,13 @@ export class Connection {
     this.answered = performance.now();
     this.problem = null;
     this.native = header.viewport?.mode === 'native';
+    // Wait for a smaller group from the same grid. A status packet or a
+    // different view says nothing about whether this one fits the stream.
+    if (!this.stream && grid && Number.isSafeInteger(header.number)) {
+      const shown = this.grid(request, next);
+      if (shown && data.byteLength > MAX_STREAM_PACKET) this.largeGrid = shown;
+      else if (shown === this.largeGrid) this.largeGrid = null;
+    }
     if (next !== generation) {
       this.captureRate = undefined;
       this.quality.reset();
@@ -382,7 +392,7 @@ class Stream {
     socket.onopen = () => socket.send(fields.toString());
     socket.onclose = socket.onerror = () => this.close();
     socket.onmessage = ({data}) => {
-      if (this.closed || !(data instanceof ArrayBuffer) || data.byteLength > 4 * 2 ** 20 || !this.sent.length) {
+      if (this.closed || !(data instanceof ArrayBuffer) || data.byteLength > MAX_STREAM_PACKET || !this.sent.length) {
         this.close();
         return;
       }
@@ -399,11 +409,15 @@ class Stream {
     this.wake?.();
   }
 
-  async next() {
+  async next(factor) {
     if (!this.closed && this.consumed) {
       this.sent.push(performance.now());
-      this.socket.send(String(this.consumed));
+      // Auto adjusts the next available group. Switching out of Auto
+      // changes the grid key and never sends an update on this socket.
+      const change = factor !== this.factor ? `:${factor}` : '';
+      this.socket.send(`${this.consumed}${change}`);
     }
+    this.factor = factor;
     if (!this.closed && !this.ready.length) {
       const timeout = setTimeout(() => this.close(), LONGEST_SILENCE_MS);
       await new Promise(resolve => { this.wake = resolve; });

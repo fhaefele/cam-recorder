@@ -1,7 +1,8 @@
 //! Push the newest Live groups, with at most three unanswered packets.
 //! The initial text is the query of an ordinary grid request. The browser
-//! acknowledges packets in order, starting at "1". Each acknowledgement
-//! lets us make one more request. No producer runs ahead of this window.
+//! acknowledges packets in order, starting at "1". Auto may append a new
+//! reduction factor, e.g. "1:2". Each acknowledgement lets us make just
+//! one more request. No producer runs ahead of this window.
 
 use crate::Backend;
 use axum::extract::ws::{Message, WebSocket};
@@ -25,8 +26,10 @@ pub(crate) async fn serve(mut socket: WebSocket, backend: Backend) {
     };
     for sent in 0..u64::MAX {
         if sent >= WINDOW {
-            let expected = (sent - WINDOW + 1).to_string();
-            if text(&mut socket).await.as_deref() != Some(expected.as_str()) {
+            let Some(reply) = text(&mut socket).await else {
+                break;
+            };
+            if !grid.acknowledge(sent - WINDOW + 1, &reply) {
                 break;
             }
         }
@@ -53,40 +56,47 @@ async fn text(socket: &mut WebSocket) -> Option<String> {
     }
 }
 
+fn factor(value: &str) -> Option<u8> {
+    match value {
+        "1" => Some(1),
+        "2" => Some(2),
+        "4" => Some(4),
+        "8" => Some(8),
+        _ => None,
+    }
+}
+
 /// Limit the subscription to a single grid, already identified over HTTPS.
-/// Only the state version and frame number can advance without a new request.
 struct Grid<'a> {
     client: &'a str,
     session: &'a str,
     generation: &'a str,
     seen: u64,
     version: u64,
-    options: &'a str,
+    independent: bool,
+    quality: Option<u8>,
 }
 
 impl<'a> Grid<'a> {
     fn parse(query: &'a str) -> Option<Self> {
-        let mut fields = query.splitn(6, '&');
+        let mut fields = query.split('&');
         let client = fields.next()?.strip_prefix("client=")?;
         let session = fields.next()?.strip_prefix("session=")?;
         let generation = fields.next()?.strip_prefix("generation=")?;
         let seen = fields.next()?.strip_prefix("seen=")?.parse().ok()?;
         let version = fields.next()?.strip_prefix("version=")?.parse().ok()?;
-        let options = fields.next().unwrap_or_default();
+        let mut options = fields.peekable();
+        let independent = options.next_if_eq(&"independent=1").is_some();
+        let quality = match options.next() {
+            Some(field) => Some(factor(field.strip_prefix("quality=")?)?),
+            None => None,
+        };
         let id = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-');
         if !id(client)
             || !id(session)
             || generation.parse::<u64>().ok()? == 0
             || !generation.bytes().all(|c| c.is_ascii_digit())
-        {
-            return None;
-        }
-        let quality = options.strip_prefix("independent=1&").unwrap_or(options);
-        if options != "independent=1"
-            && !matches!(
-                quality,
-                "" | "quality=1" | "quality=2" | "quality=4" | "quality=8"
-            )
+            || options.next().is_some()
         {
             return None;
         }
@@ -96,8 +106,26 @@ impl<'a> Grid<'a> {
             generation,
             seen,
             version,
-            options,
+            independent,
+            quality,
         })
+    }
+
+    /// Keep the grid and the credit window fixed. A change affects only
+    /// subsequent polls, never the complete groups already in flight.
+    fn acknowledge(&mut self, expected: u64, message: &str) -> bool {
+        let expected = expected.to_string();
+        let Some((number, requested)) = message.split_once(':') else {
+            return message == expected;
+        };
+        let Some(next) = factor(requested) else {
+            return false;
+        };
+        if number != expected || self.quality.is_none() {
+            return false;
+        }
+        self.quality = Some(next);
+        true
     }
 
     fn query(&self) -> String {
@@ -105,9 +133,12 @@ impl<'a> Grid<'a> {
             "client={}&session={}&generation={}&seen={}&version={}",
             self.client, self.session, self.generation, self.seen, self.version
         );
-        if !self.options.is_empty() {
-            query.push('&');
-            query.push_str(self.options);
+        if self.independent {
+            query.push_str("&independent=1");
+        }
+        if let Some(quality) = self.quality {
+            query.push_str("&quality=");
+            query.push_str(&quality.to_string());
         }
         query
     }
@@ -180,6 +211,30 @@ mod tests {
         }
         assert!(Grid::parse(&QUERY.replace("ab-12", "a\r\n")).is_none());
         assert!(Grid::parse(&QUERY.replace("88-a", "")).is_none());
+    }
+
+    #[test]
+    fn only_ordered_auto_acknowledgements_can_adjust_the_next_grid() {
+        let mut original = Grid::parse(QUERY).unwrap();
+        assert!(original.acknowledge(1, "1"));
+        assert!(!original.acknowledge(2, "2:4"));
+        assert_eq!(original.query(), QUERY);
+
+        let query = format!("{QUERY}&independent=1&quality=1");
+        let mut auto = Grid::parse(&query).unwrap();
+        for bad in ["2:4", "01:2", "1:0", "1:3", "1:02", "1:2:4", "1:2&crop=x"] {
+            assert!(!auto.acknowledge(1, bad));
+            assert_eq!(auto.query(), query);
+        }
+        for (number, factor) in [(1, 2), (2, 4), (3, 8), (4, 1)] {
+            assert!(auto.acknowledge(number, &format!("{number}:{factor}")));
+            assert_eq!(
+                auto.query(),
+                format!("{QUERY}&independent=1&quality={factor}")
+            );
+        }
+        assert!(auto.acknowledge(5, "5"));
+        assert_eq!(auto.query(), query);
     }
 
     #[test]

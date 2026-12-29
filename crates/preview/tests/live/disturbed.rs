@@ -960,8 +960,12 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
           const start = performance.now();
           for (const n of [10, 15, 20]) socket.onmessage({data: packet(n)});
           const a = await first;
+          const initial = socket;
+          live.quality.factor = 2;
           const b = await live.ask();
+          live.quality.factor = 4;
           const c = await live.ask();
+          const stayed = socket === initial && !socket.closed;
           live.seen = c.header.number;
           const pending = live.ask().catch(() => null);
           socket.onclose();
@@ -988,7 +992,7 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
           await live.ask();
           return [socket.url === 'wss://' + location.host + '/api/stream',
             sent[0].endsWith('&session=cafe-20&generation=2&seen=0&version=9&independent=1&quality=1'),
-            sent.slice(1), [a,b,c].map(reply => reply.header.number),
+            stayed, sent.slice(1), [a,b,c].map(reply => reply.header.number),
             c.made <= start, ended, socket.closed, queries[0].get('seen'),
             queries.map(query => query.get('quality')), [reduced,before,recovered]];
         })"#,
@@ -998,13 +1002,14 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
         json!([
             true,
             true,
-            ["1", "2", "3"],
+            true,
+            ["1:2", "2:4", "3"],
             [10, 15, 20],
             true,
             null,
             true,
             "20",
-            ["1", null, null],
+            ["4", null, null],
             [2, 2, 1]
         ])
     );
@@ -1144,4 +1149,82 @@ fn a_late_reduced_https_image_cannot_replace_the_original_grid() {
         })"#,
     );
     assert_eq!(report, json!([[1, 2, 1], [1, 2, 3], [8, 8], null]));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn an_oversized_remote_grid_polls_until_a_group_of_that_grid_fits() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    let report = tab.run(
+        r#"import('/live/connection.js').then(async ({Connection}) => {
+          const wish = {independent: 1, quality: 'auto'};
+          const live = new Connection({wish: () => wish, changed() {}});
+          live.remote = true;
+          let now = 0, number = 0;
+          performance.now = () => now;
+          const packet = size => {
+            const header = {parts: size ? [size] : [], session: 'a-b', generation: '2',
+              number: size ? ++number : null, waited_ms: 0};
+            if (!live.session) header.state = {generation: '2', version: 1, target_rate_hz: 30, frame_rate_hz: 60};
+            const data = new TextEncoder().encode(JSON.stringify(header));
+            const wire = new Uint8Array(4 + data.length + size);
+            new DataView(wire.buffer).setUint32(0, data.length);
+            wire.set(data, 4);
+            return wire.buffer;
+          };
+          const sockets = [], queries = [];
+          window.WebSocket = class {
+            sent = [];
+            constructor() { sockets.push(this); queueMicrotask(() => this.onopen()); }
+            send(value) {
+              this.sent.push(value);
+              queueMicrotask(() => this.onmessage({data: packet(1)}));
+            }
+            close() { this.closed = true; }
+          };
+          let bytes = 4 * 2 ** 20;
+          live.receive = async url => {
+            const fields = new URL(url, location).searchParams;
+            queries.push([fields.get('quality'), fields.get('histogram')]);
+            return packet(bytes);
+          };
+          const first = await live.ask();
+          live.take(first.header.state, first.made);
+          now += 20000;
+          bytes = 0;
+          await live.ask(); // status only
+          wish.histogram = 'camera1';
+          bytes = 1;
+          await live.ask(); // small inspection view
+          delete wish.histogram;
+          await live.ask(); // the first small group in the original grid
+          const before = sockets.length;
+          await live.ask(); // Auto can now stream
+          wish.quality = 'original';
+          await live.ask(); // new view, old stream closed
+          now += 1000;
+          await live.ask();
+          await live.ask();
+          wish.histogram = 'camera1';
+          await live.ask(); // leave the Original stream for inspection
+          return [before, queries, sockets.map(s => [s.closed,
+            new URLSearchParams(s.sent[0]).get('quality'), s.sent.slice(1)])];
+        })"#,
+    );
+    assert_eq!(
+        report,
+        json!([
+            0,
+            [
+                ["1", null],
+                ["1", null],
+                [null, "camera1"],
+                ["1", null],
+                [null, null],
+                [null, "camera1"]
+            ],
+            [[true, "1", []], [true, null, ["1"]]]
+        ])
+    );
 }
