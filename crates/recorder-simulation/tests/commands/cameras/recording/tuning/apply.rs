@@ -257,6 +257,29 @@ fn check_applied_recording(rig: &Rig, log: &[Value], opens: usize, outcome: &str
 }
 
 #[test]
+fn stopping_while_apply_waits_for_an_open_cancels_the_replacement() {
+    let rig = candidate(2.0);
+    rig.without_recovery();
+    let (_screen, _terminal, mut recorder, _) = rig.guarded_keyboard(None);
+    let _tab = apply(&rig);
+    rig.wait_for_message("Opening the camera group in", recorder.child());
+    signal(recorder.child(), Signal::TERM);
+    let last = rig.finish(recorder.into_child(), 0);
+    assert_eq!(last["summary"]["accepted"], 0);
+
+    let board = rig.board();
+    assert!(board.is_safe() && board.closed);
+    assert_eq!(board.calls(Step::Open), 1);
+    assert_eq!(board.calls(Step::StartTriggers), 1);
+    assert_eq!(board.calls(Step::RaiseAcknowledgement), 0);
+    let log = rig.log();
+    assert_eq!(events(&log, "tuning-restarting").len(), 1);
+    assert!(events(&log, "configuration-applied").is_empty());
+    assert_eq!(one(&log, "shutdown-requested")["reason"], "sigterm");
+    assert_eq!(one(&log, "shutdown-complete")["acknowledgement_output"], "low");
+}
+
+#[test]
 fn a_failed_greeting_during_apply_stops_safely_and_explains_itself_on_stderr() {
     let rig = candidate(2.0);
     let mut command = start("", &rig.session);
