@@ -52,7 +52,7 @@ use std::{
 /// says what failed, which recordings are not valid, and whether output was
 /// lost. The file runtime.jsonl in the run directory has every event.
 #[derive(Args)]
-#[command(after_long_help = JSON_OUTPUT)]
+#[command(after_long_help = format!("{JSON_OUTPUT}\n\n{}", crate::session::CAPACITY_HELP))]
 pub(crate) struct Arguments {
     /// The session TOML with all camera and recording settings
     #[arg(long, value_name = "PATH", value_parser = path())]
