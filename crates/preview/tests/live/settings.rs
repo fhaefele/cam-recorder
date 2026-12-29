@@ -563,9 +563,13 @@ fn readout_keys_stay_local_when_a_focused_button_becomes_disabled() {
     tab.wait_for("byId('region').hasAttribute('data-editable')");
     click(&mut tab, "region-pixels");
     click(&mut tab, "region-in");
+    // The Chromium helper sends a character for Space. Use native button
+    // activation so the browser also handles focus when the button disables.
     tab.run("byId('region-out').focus()");
-    tab.press("Enter");
-    tab.wait_for("byId('region-out').disabled && document.activeElement === byId('region')");
+    assert_eq!(tab.run("document.activeElement.id"), "region-out");
+    tab.press(" ");
+    assert_eq!(tab.run("byId('region-out').disabled"), true);
+    assert_eq!(tab.run("document.activeElement.id"), "region");
     tab.run(
         "document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
             {key: '+', bubbles: true, cancelable: true}))",
@@ -577,8 +581,10 @@ fn readout_keys_stay_local_when_a_focused_button_becomes_disabled() {
     tab.press_with("ArrowRight", true);
     tab.wait_for("!byId('cancel-region').disabled");
     tab.run("byId('cancel-region').focus()");
-    tab.press("Enter");
-    tab.wait_for("byId('cancel-region').disabled && document.activeElement === document.body");
+    assert_eq!(tab.run("document.activeElement.id"), "cancel-region");
+    tab.press(" ");
+    assert_eq!(tab.run("byId('cancel-region').disabled"), true);
+    tab.wait_for("document.activeElement === document.body");
     tab.press("Escape");
     assert_eq!(
         tab.run("byId('region-dialog').open || byId('settings').hidden"),
