@@ -168,8 +168,9 @@ the standalone Player directly after sign-in. When sharing a recorder,
 choose **Player** in Live if available. Both HTTPS roles choose recordings
 in their own tabs without changing the local selection. After an interrupted
 read, check the displayed position and select the desired position again.
-If Player cannot open the recording, choose **Try again**. After a server
-restart, reload and confirm the recording.
+If Player cannot open the recording, choose it again from the list or use
+**Try again** if shown. After a server restart, reload and confirm the
+recording.
 
 Choose a recording in the bottom bar. With focus away from the controls,
 press **Space** to play or pause. **Left** and **Right** pause and step one
