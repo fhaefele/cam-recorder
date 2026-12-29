@@ -13,7 +13,7 @@ publish.workspace = true
 sdk = ["basler-framegrabber/sdk"]
 
 [dependencies]
-basler-framegrabber = { git = "https://github.com/fhaefele/basler-framegrabber-rs", rev = "a2a17a9c4ef1bb5c54d48d4a3f81b4fe3d3bb957" }
+basler-framegrabber = { git = "https://github.com/fhaefele/basler-framegrabber-rs", rev = "05d0b426a5e27047feced33df90ffdd717743575" }
 cam-recorder-camera-process.workspace = true
 cam-recorder-camera-protocol.workspace = true
 cam-recorder-config.workspace = true
