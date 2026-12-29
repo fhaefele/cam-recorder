@@ -39,6 +39,13 @@ async fn signed_in(access: &Access, code: &str, page: &str) -> String {
         "/login/player"
     };
     let mut login = submit(path, code);
+    login
+        .headers_mut()
+        .insert(header::HOST, access.authority.parse().unwrap());
+    login.headers_mut().insert(
+        header::ORIGIN,
+        format!("https://{}", access.authority).parse().unwrap(),
+    );
     let response = access.authorize(&mut login).await.unwrap_err();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let headers = response.headers();
@@ -46,10 +53,29 @@ async fn signed_in(access: &Access, code: &str, page: &str) -> String {
     let cookie = &headers[header::SET_COOKIE];
     assert!(cookie.is_sensitive());
     let cookie = cookie.to_str().unwrap();
-    assert!(cookie.starts_with("__Host-cam-recorder="));
+    assert!(cookie.starts_with("__Host-cam-recorder-"));
     assert!(cookie.ends_with("; Path=/; Secure; HttpOnly; SameSite=Strict"));
     assert!(!cookie.contains(code));
     cookie.split_once(';').unwrap().0.to_owned()
+}
+
+#[tokio::test]
+async fn live_and_player_on_the_same_host_keep_separate_logins() {
+    let live = gateway();
+    let player = Access::new("recorder.example".into(), "c".repeat(64), None).unwrap();
+    let operator = signed_in(&live, &"b".repeat(64), "/").await;
+    let viewer = signed_in(&player, &"c".repeat(64), "/").await;
+    assert!(operator.starts_with("__Host-cam-recorder-8443="));
+    assert!(viewer.starts_with("__Host-cam-recorder-443="));
+    let both = format!("{operator}; {viewer}");
+    for (access, role) in [(&live, Role::Operator), (&player, Role::Viewer)] {
+        let mut visit = request(Method::GET, "/", &both);
+        visit
+            .headers_mut()
+            .insert(header::HOST, access.authority.parse().unwrap());
+        assert_eq!(access.authorize(&mut visit).await.unwrap(), role);
+        assert!(!visit.headers().contains_key(header::COOKIE));
+    }
 }
 
 #[tokio::test]
@@ -214,7 +240,7 @@ async fn default_https_port_may_be_omitted_and_viewers_see_unavailable_settings(
     let headers = visit.headers_mut();
     headers.insert(header::HOST, "recorder.example".parse().unwrap());
     headers.insert(header::ORIGIN, "https://recorder.example".parse().unwrap());
-    let cookie = access.viewer.issue().unwrap();
+    let cookie = access.viewer.issue(&access.cookie_prefix).unwrap();
     let pair = cookie.to_str().unwrap().split_once(';').unwrap().0;
     headers.insert(header::COOKIE, pair.parse().unwrap());
     let response = access.authorize(&mut visit).await.unwrap_err();

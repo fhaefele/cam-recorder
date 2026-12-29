@@ -9,7 +9,6 @@ use axum::{
 };
 use std::fmt::Write;
 
-const COOKIE: &str = "__Host-cam-recorder=";
 const CODE_LENGTH: usize = 64;
 const FORM: &str = "application/x-www-form-urlencoded";
 const STREAM: &str = "/api/stream";
@@ -22,6 +21,7 @@ pub(crate) enum Role {
 
 pub(crate) struct Access {
     authority: String,
+    cookie_prefix: String,
     viewer: Login,
     operator: Option<Login>,
 }
@@ -35,8 +35,16 @@ impl Access {
         if operator.as_ref() == Some(&viewer) {
             return Err("viewing and operating require different access codes");
         }
+        // Browsers share cookies across ports. Keep simultaneous Live and
+        // Player logins distinct. Each gateway still verifies its own key.
+        let port = authority
+            .parse::<axum::http::uri::Authority>()
+            .map_err(|_| "invalid HTTPS authority")?
+            .port_u16()
+            .unwrap_or(443);
         Ok(Self {
             authority,
+            cookie_prefix: format!("__Host-cam-recorder-{port}="),
             viewer: Login::new(&viewer)?,
             operator: operator.as_deref().map(Login::new).transpose()?,
         })
@@ -155,7 +163,7 @@ impl Access {
         let Some((_, login)) = self.logins().find(|(_, login)| login.matches(code)) else {
             return form(player, true);
         };
-        let Some(cookie) = login.issue() else {
+        let Some(cookie) = login.issue(&self.cookie_prefix) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mut response = Redirect::to(if player { "/player" } else { "/" }).into_response();
@@ -175,7 +183,7 @@ impl Access {
         let cookies = one(headers, "cookie")?;
         let mut values = cookies
             .split(';')
-            .filter_map(|pair| pair.trim().strip_prefix(COOKIE));
+            .filter_map(|pair| pair.trim().strip_prefix(&self.cookie_prefix));
         let value = values.next()?;
         if values.next().is_some() {
             return None;
@@ -231,11 +239,11 @@ impl Login {
         hmac::verify(&self.key, code, self.verifier.as_ref()).is_ok()
     }
 
-    fn issue(&self) -> Option<HeaderValue> {
+    fn issue(&self, cookie_prefix: &str) -> Option<HeaderValue> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).ok()?;
         let nonce = format!("{:032x}", u128::from_be_bytes(bytes));
-        let mut value = format!("{COOKIE}{nonce}.");
+        let mut value = format!("{cookie_prefix}{nonce}.");
         for byte in hmac::sign(&self.key, nonce.as_bytes()).as_ref() {
             write!(value, "{byte:02x}").ok()?;
         }
