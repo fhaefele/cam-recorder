@@ -47,6 +47,38 @@ directly. A [damaged index](https://github.com/fhaefele/cam-recorder/issues/78)
 can hide images whose bytes are still present. Preserve the original file
 and log. Reading an image alone cannot confirm its position or timing.
 
+## Trace a Recording Trigger
+
+In `runtime.jsonl`, follow the full `event_id` of an accepted `request`.
+It names the intended final file even if saving fails. Events from several
+requests can overlap. In the [synthetic log](../crates/events/tests/session.jsonl),
+start with `clip-000001.h5`. Its settings revision is 0.
+
+1. Its `decision` is `accepted`. The next two requests are refused and
+   have empty IDs. Read their `rejection_reason` separately.
+2. The `acknowledgement` phases `command-issued` and `completed` report
+   the recorder's commands to Front GPO1. Check `failure` on both and look
+   for `low-failed`. The second recording shows how a failure can persist
+   even with a `completed` event. If the output state is uncertain, follow
+   the [output precautions](operation.md#recover-or-stop).
+3. `capture-complete` gives `frame_counts` by camera. Here it arrives
+   before acknowledgement completes. Check the `frame-loss` event with
+   `phase` set to `segment-summary` even for a complete capture. Review
+   `losses` and any `losses_omitted` count.
+4. `writer-start` names the destination. For the first recording,
+   `writer-complete` reports publication at `path` with `valid` true.
+   The fourth has a valid capture summary but ends in `writer-failure`.
+5. Compare the results with `summary` in the log's `shutdown-complete`
+   event. Of four accepted requests, only one counted as `saved_valid`.
+   [Check the session and the file](#check-the-session-and-the-file)
+   before using any images.
+
+The third capture ended early. Its `segment-incomplete` event arrives in
+acquisition 2 during recovery. Use `capture_acquisition_index` (1) to
+identify the acquisition that supplied the images and `configuration_revision`
+(1) to find the [stored settings](#find-the-data-in-hdf5). The current
+session TOML may have changed since capture.
+
 ## Find the data in HDF5
 
 The reader supports `/Video` with attributes `source = "cam-recorder"` and
@@ -120,13 +152,20 @@ counter. Older logs can have only event times.
 ## View the images
 
 ```sh
-cam-recorder-viewer session/take-000001.h5
+cam-recorder-viewer session/take-000001.h5 session/take-000002.h5
 cam-recorder-viewer --directory session/ --watch
 ```
 
-Choose one file or watch a directory for new `.h5` and `.hdf5` files.
-Use `--recursive` with `--directory` to include subdirectories. Open the
-printed address on the same computer. Stop with Ctrl+C.
+Pass one or more files in the order you want them listed. Or scan a
+directory for `.h5` and `.hdf5` files. Add `--watch` to pick up new files
+and `--recursive` to include subdirectories. For a [remote browser](operation.md#view-over-ssh),
+add `--no-browser` and forward the printed port. Press **Ctrl+C** in the
+viewer terminal to stop the server.
+
+Choose a recording in the bottom bar. With focus away from the controls,
+press **Space** to play or pause. **Left** and **Right** pause and step one
+position. Hold **Shift** to step ten. **FPS** controls playback speed and
+defaults to 30 regardless of the capture rate.
 
 Single-camera playback shows frames in recorded order relative to the
 trigger. With multiple cameras, **Align by frame timestamps** estimates

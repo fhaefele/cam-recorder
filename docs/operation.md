@@ -74,12 +74,41 @@ correct the fault. A new request selects a different window of frames.
 ## Watch Live
 
 When preview is enabled, open the **Preview** URL printed by `record`.
-For remote viewing, run the displayed SSH forwarding command on your viewing
-computer first and keep it open. Use **Grid** to see all cameras and **Focus**
-to check detail. Live can skip updates or stop while recording continues.
+For a [remote browser](#view-over-ssh), set up forwarding first.
+Use **Grid** to see all cameras and **Focus** to check detail.
+Live can skip updates or stop while recording continues.
 Check the recording result for evidence of frame loss. Confirm orientation
 and focus on an illuminated target before relying on the view. A preview
 cannot establish that different cameras exposed at the same instant.
+
+### View over SSH
+
+Keep `record` running in its own foreground terminal on the camera host.
+For a connection that might drop, use a persistent terminal session and
+check that it passes Kitty key presses and releases. Send **Ctrl+R** and
+**Ctrl+C** there.
+
+On the viewing computer, open a separate terminal for the tunnel.
+Replace `<camera-host>` in the **SSH forwarding** suggestion with your
+SSH destination. You can choose a different local port. For example, if
+the printed URL uses port 8765 and your SSH destination is `camera-host`,
+forward local port 9000 with
+
+```sh
+ssh -N -L 127.0.0.1:9000:127.0.0.1:8765 camera-host
+```
+
+Leave the tunnel open and visit `http://127.0.0.1:9000/` locally. If port
+9000 is busy, change it in both places. Keep both ends on loopback. The
+same procedure works for the [standalone viewer](recordings.md#view-the-images)
+using its printed port and keeping its process running.
+
+Closing the browser or tunnel leaves the recorder running. Losing the
+recorder terminal normally requests a stop. A process started with
+`SIGHUP` ignored can keep running without keyboard input. Reconnect and
+check whether the original session is still running before opening the
+board again. Let pending saves finish, then [inspect the run](#find-and-verify-the-data)
+for the original request. A second trigger would select a different window.
 
 ### Focus a lens in low light
 
@@ -200,8 +229,15 @@ for details. See [recordings](recordings.md) for how to interpret both reports.
 Use `--json` instead of `--verbose`. The `list` and `check` commands each print
 one document. During `record`, read JSON Lines continuously. A slow reader
 can miss status messages. Check for a final `finished` or `error` event and
-its `exit_code`. If it is missing, the stream alone cannot establish the
-outcome. Consult stderr and the run directory.
+its `exit_code`. If that event is missing, the stream alone cannot establish
+the outcome. Consult stderr and the run directory. `stderr_incomplete`
+warns of missing recorder diagnostics.
+
+A line with `details_omitted` has been shortened. Treat missing fields as
+unknown. If `event_id_sha256` is present, `event_id` shows only the end of
+the identity. Match the digest against the SHA-256 of the full `event_id`
+string in `runtime.jsonl` (UTF-8 without quotes or newline). See how to
+[trace a request](recordings.md#trace-a-recording-trigger) in the log.
 
 | Exit code | Meaning for the recorder |
 | --- | --- |

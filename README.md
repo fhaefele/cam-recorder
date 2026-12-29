@@ -109,6 +109,22 @@ Compiler and libclang errors can surface during compilation. Read the
 [operator guide](docs/operation.md) before opening hardware. Even listing
 cameras changes board outputs.
 
+### Enable shell completion
+
+For Tab completion in both commands, add `--completion bash` to the Linux
+install command and start a new shell. Choose `bash`, `zsh` or `fish`, or
+give a comma-separated list such as `--completion bash,zsh`.
+
+To load completion in the current Bash session yourself, run
+
+```bash
+source <(cam-recorder self completion bash)
+source <(cam-recorder-viewer self completion bash)
+```
+
+Each command prints its own script. For the full list of supported shells,
+including PowerShell, run `cam-recorder-viewer self completion --help`.
+
 ## Update or roll back
 
 Keep the previous archive. Between sessions, use `cam-recorder self update`
