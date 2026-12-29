@@ -147,9 +147,12 @@ returned normally. A busy receiver can lose samples. Exclude missing or
 ambiguous intervals and check the run log for the actual outcome.
 
 Compare intervals on the same timeline as the run log. Channel starts and
-stops can overlap. Use the `channel-stop` intervals inside
+stops can overlap. Each `channel-stop` includes the camera and DMA stop
+operations and channel bookkeeping. Use the intervals inside
 `helper-stop-acquisition` for normal shutdown. Cleanup can call stop again
 inside `helper-abandon-capture`. Keep writer and publication times separate.
+If `recorder-mlock` reports an error, the pool normally falls back to
+resident pages without locking them.
 `recorder-unmap` measures removal of a mapping. The backing file can still
 be open. `helper-pulses-off` measures the software operation. Measuring the
 last electrical edge requires an external instrument.
