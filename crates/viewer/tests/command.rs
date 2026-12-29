@@ -479,3 +479,13 @@ fn a_viewer_that_ignores_the_end_of_its_terminal_stays() {
     let list = serving.request("GET /api/collection");
     assert!(list.starts_with("HTTP/1.1 200 "), "{list}");
 }
+
+#[test]
+fn abbreviated_json_reports_inspect_usage_in_json() {
+    let output = viewer(&["inspect", "--j", "--color=always"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["code"], "usage_error");
+    assert!(!output.stderr.contains(&0x1b));
+    refused(&["inspect", "--j", "--effective-toml", "file.h5"]);
+}
