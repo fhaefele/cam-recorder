@@ -1316,6 +1316,31 @@ fn a_restored_tab_keeps_its_recording() {
     assert_eq!(browser.run(selections), 0);
 }
 
+// Keep one decoded bitmap alive across cancellation.
+const HOLD_DECODE: &str = "(() => {
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = async (...args) => {
+        window.createImageBitmap = decode;
+        const bitmap = await decode(...args);
+        window.held = bitmap;
+        return new Promise(done => { window.finishDecode = () => done(bitmap); });
+    };
+})()";
+
+fn return_from_history(browser: &mut Chromium) {
+    browser.run(
+        "dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+         dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))",
+    );
+}
+
+fn finish_after_return(browser: &mut Chromium) {
+    browser.wait_for("!!window.finishDecode");
+    return_from_history(browser);
+    browser.run("window.finishDecode()");
+    browser.wait_for("window.held.width === 0");
+}
+
 #[test]
 #[ignore = "needs a Chromium"]
 fn returning_from_history_keeps_the_last_displayed_position_paused() {
@@ -1325,33 +1350,90 @@ fn returning_from_history_keeps_the_last_displayed_position_paused() {
     seek(&mut browser, &[2]);
     status(&mut browser, "Paused · position 3 · trigger-relative 0");
     let before = browser.run(SHOWN);
-    // Hold the first new image of playback even across cancellation.
-    browser.run(
-        "(() => {
-           const decode = window.createImageBitmap;
-           window.createImageBitmap = async (...args) => {
-             window.createImageBitmap = decode;
-             const bitmap = await decode(...args);
-             window.held = bitmap;
-             return new Promise(done => { window.finishDecode = () => done(bitmap); });
-           };
-         })()",
-    );
+    browser.run(HOLD_DECODE);
     browser.click("#play");
-    browser.wait_for("!!window.finishDecode");
     status(&mut browser, "Playing · position 3 · trigger-relative 0");
-    browser.run(
-        "dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
-         dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
-         window.finishDecode()",
-    );
-    browser.wait_for("window.held.width === 0");
+    finish_after_return(&mut browser);
     status(&mut browser, "Paused · position 3 · trigger-relative 0");
     assert_eq!(browser.run(SHOWN), before);
     browser.click("[data-step='1']");
     status(&mut browser, "Paused · position 4 · trigger-relative 1");
     let expected = recording.cameras.iter().map(|camera| image(camera, 0, 3));
     assert_eq!(browser.run(SHOWN), Value::Array(expected.collect()));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_cancels_a_paused_seek() {
+    let (_directory, mut browser) = open(&[Recording::simple(0)]);
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let before = browser.run(SHOWN);
+    browser.run(HOLD_DECODE);
+    seek(&mut browser, &[5]);
+    finish_after_return(&mut browser);
+    assert_eq!(text(&mut browser, "status"), paused);
+    assert_eq!(browser.run(SHOWN), before);
+    assert_eq!(
+        browser.run("document.querySelector('#timeline').value"),
+        "0"
+    );
+    browser.click("[data-step='1']");
+    status(&mut browser, "Paused · position 2 · trigger-relative -1");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_cancels_alignment_but_keeps_new_adjustments() {
+    let (_directory, mut browser) = open(&[Recording::simple(5)]);
+    let paused = "Paused · position 1 · trigger-relative -2";
+    status(&mut browser, paused);
+    let plain = browser.run(SHOWN);
+    browser.run(HOLD_DECODE);
+    browser.run(
+        "document.querySelector('#align').click();
+         document.querySelector('#hdr').click()",
+    );
+    status(&mut browser, "Changing playback alignment…");
+    finish_after_return(&mut browser);
+    status(&mut browser, paused);
+    assert_ne!(browser.run(SHOWN), plain);
+    assert_eq!(text(&mut browser, "alignment"), "Timestamp estimate");
+    assert_eq!(
+        browser.run(
+            "['#align', '#play', '#timeline'].every(id => !document.querySelector(id).disabled)
+             && document.querySelector('#align').checked && document.querySelector('#hdr').checked"
+        ),
+        true
+    );
+    browser.run("document.querySelector('#align').click()");
+    browser.wait_for("document.querySelector('#alignment').textContent.endsWith('diagnostic')");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn returning_from_history_reloads_an_unfinished_first_frame_and_keeps_errors() {
+    let change = "(url, load) => url.includes('position=1&') ? failure('not now') : load()";
+    let (_directory, mut browser) = start(
+        |browser| {
+            with_answers(browser, change);
+            browser.prepare(HOLD_DECODE);
+        },
+        &[Recording::simple(0)],
+    );
+    finish_after_return(&mut browser);
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    let frames = "window.asked.filter(url => url.startsWith('/api/frame')).length";
+    assert_eq!(browser.run(frames), 2);
+
+    seek(&mut browser, &[1]);
+    let failed = "Cannot display position 2: not now";
+    status(&mut browser, failed);
+    return_from_history(&mut browser);
+    assert_eq!(text(&mut browser, "status"), failed);
+    assert_eq!(browser.run(frames), 3);
+    browser.click("[data-step='1']");
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
 }
 
 /// Changes what the page gets. `change(url, load)` returns the answer.

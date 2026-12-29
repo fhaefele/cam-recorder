@@ -360,10 +360,23 @@ addEventListener('keyup', event => {
 });
 addEventListener('blur', endComparison);
 addEventListener('pagehide', event => {
-  // History can restore this page with its old playback clock. Pause now so
-  // pending frames cannot replace the last one shown when the page returns.
-  if (event.persisted) playhead.pause();
-  endComparison();
+  if (!event.persisted) return endComparison();
+  if (!change && !playhead.isLoading && !playhead.isPlaying && !comparing) return;
+  // A paused seek and the first images of another order can arrive late too.
+  playhead.stopAtShown({outdated: comparing || change?.isOldOutdated});
+  comparing = false;
+  if (change) {
+    changes.end();
+    change = null;
+    showRecording();
+  } else {
+    showPosition();
+  }
+});
+addEventListener('pageshow', event => {
+  // Replace only a missing first frame or outdated images. Keep any failure
+  // visible until the operator retries or moves on.
+  if (event.persisted && playhead.source && !playhead.failure) playhead.request();
 });
 addEventListener('offline', endComparison);
 document.addEventListener('visibilitychange', () => {
