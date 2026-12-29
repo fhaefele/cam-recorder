@@ -1609,7 +1609,7 @@ fn remote_reads_resume_the_same_image_and_stop_on_a_changed_session() {
                        throw new TypeError('disconnected');
                      }};
                    }
-                   if (url.includes('position=3&') && window.offline) throw new TypeError('offline');
+                   if (window.offline && url.startsWith('/api/frame')) throw new TypeError('offline');
                    if (url.includes('position=4&')) {
                      return new Response(JSON.stringify({error: 'changed'}), {status: 410});
                    }
@@ -1658,6 +1658,17 @@ fn remote_reads_resume_the_same_image_and_stop_on_a_changed_session() {
         browser.run("window.asked.filter(url => url.includes('position=4&')).length"),
         1
     );
+
+    // A Wi-Fi interruption can end without an online event.
+    browser.run("window.offline = true; AbortSignal.timeout = () => window.deadline(200)");
+    seek(&mut browser, &[6]);
+    status(
+        &mut browser,
+        "Cannot display position 7: no answer before the time limit",
+    );
+    browser.run("window.offline = false; AbortSignal.timeout = window.deadline");
+    status(&mut browser, "Paused · position 7 · trigger-relative 4");
+    assert_eq!(browser.run(SHOWN)[0], image(camera, 120, 6));
 }
 
 /// Changes what the page gets. `change(url, load)` returns the answer.

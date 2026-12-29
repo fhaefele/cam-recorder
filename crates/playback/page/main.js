@@ -16,6 +16,9 @@ const EXPLANATIONS = {
   recorded: 'Recorded positions relative to the trigger. Exposure alignment was not measured.',
 };
 const DIFFERENT_PULSES = ' The same position can show different pulses.';
+// A Wi-Fi loss can outlast the request deadline without an online event.
+const FRAME_RETRY_MS = [1000, 2000];
+let frameRetry;
 
 /** What the viewer said about the open recording, or `null`. */
 let recording = null;
@@ -42,8 +45,15 @@ const playhead = new Playhead({
     shownPeaking = frame.cameras.some(({bitmap}) => bitmap) ? frame.peaking : null;
   },
   changed: showPosition,
-  // Often the file was replaced, and then the list has a new entry for it.
-  failed: () => collection.refresh(),
+  failed() {
+    // Often the file was replaced, and then the list has a new entry for it.
+    collection.refresh();
+    const {failure} = playhead;
+    clearTimeout(frameRetry);
+    if (remote && failure.temporary && failure.retry < FRAME_RETRY_MS.length) {
+      frameRetry = setTimeout(retryFrame, FRAME_RETRY_MS[failure.retry], failure);
+    }
+  },
 });
 const collection = new Collection({
   previous: $('previous-recording'),
@@ -367,6 +377,7 @@ addEventListener('keyup', event => {
 });
 addEventListener('blur', endComparison);
 addEventListener('pagehide', event => {
+  clearTimeout(frameRetry);
   if (!event.persisted) return endComparison();
   // A retry can still be waiting for the log before any images are requested.
   endRetry();
@@ -388,10 +399,14 @@ addEventListener('pageshow', event => {
   if (event.persisted && playhead.source && !playhead.failure) playhead.request();
 });
 addEventListener('offline', endComparison);
-if (remote) addEventListener('online', () => {
-  // Only resume a timed-out image if it is still the one the operator wants.
-  if (!change && playhead.failure?.temporary) playhead.seek(playhead.failure.position);
-});
+if (remote) addEventListener('online', () => retryFrame(playhead.failure));
+
+function retryFrame(failure) {
+  // A new seek, recording or adjustment retires the old failure.
+  if (!failure?.temporary || failure !== playhead.failure || change || collection.isOpening) return;
+  playhead.seek(failure.position, failure.retry + 1);
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) endComparison();
 });
