@@ -126,6 +126,32 @@ fn a_gap_is_named_on_its_own_camera_even_at_one_to_one() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn releasing_p_retires_a_comparison_even_if_its_camera_goes_missing() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "?panel=adjustments&layout=large");
+    tab.run(
+        "document.querySelector('[name=edges]').click();
+         window.image = () => document.querySelector('.card[data-selected] canvas');
+         window.marked = () => {
+           const data = image().getContext('2d').getImageData(0,0,64,48).data;
+           return data.some((v,i) => i%4 === 0 && v !== data[i+1]);
+         }; 0",
+    );
+    tab.wait_for("marked()");
+    tab.run("window.dispatchEvent(new KeyboardEvent('keydown', {key:'p'}))");
+    tab.wait_for("!image().hidden && !marked() && document.querySelector('#status').title.includes('Peaking hidden')");
+    tab.run("window.answer = withHeader(header => header.cameras.shift()); 0");
+    tab.wait_for(&format!("{GAPS}[0].includes('missing from this group')"));
+    assert_eq!(
+        tab.run("window.dispatchEvent(new KeyboardEvent('keyup', {key:'p'})); image().hidden"),
+        true
+    );
+    tab.run("window.answer = null");
+    tab.wait_for("!image().hidden && marked()");
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn the_viewing_rate_starts_over_after_a_stale_image() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut browser = start(&recorder, "?panel=adjustments");

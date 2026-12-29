@@ -109,7 +109,9 @@ const connection = new Connection({
     if (hold) {
       const image = images.find(({name}) => name === hold.camera);
       const shown = Boolean(image?.compared);
-      if (hold.shown !== shown) {
+      // During a gap the card retains its previous pixels, including
+      // any comparison we still need to discard on release.
+      if (image && hold.shown !== shown) {
         hold.shown = shown;
         showHeadline(connectionState());
       }
