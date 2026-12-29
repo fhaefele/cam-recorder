@@ -322,16 +322,24 @@ impl Fake {
 }
 
 impl State {
-    // The two stages store independent values under the same feature names.
+    // Each selected stage or trigger has its own stored values.
     fn key(&self, channel: u32, name: &'static str) -> (u32, &'static str) {
-        let sensor = self
-            .values
-            .get(&(channel, p::BINNING_SELECTOR.name()))
-            .and_then(|value| value.downcast_ref::<String>())
-            .is_some_and(|selector| selector == "Sensor");
-        let key = match (sensor, name) {
-            (true, "BinningHorizontal") => "Sensor.BinningHorizontal",
-            (true, "BinningVertical") => "Sensor.BinningVertical",
+        let selected = |selector, entry| {
+            self.values
+                .get(&(channel, selector))
+                .and_then(|value| value.downcast_ref::<String>())
+                .is_some_and(|value| value.as_str() == entry)
+        };
+        let key = match name {
+            "BinningHorizontal" if selected(p::BINNING_SELECTOR.name(), "Sensor") => {
+                "Sensor.BinningHorizontal"
+            }
+            "BinningVertical" if selected(p::BINNING_SELECTOR.name(), "Sensor") => {
+                "Sensor.BinningVertical"
+            }
+            "TriggerDelay" if selected(p::TRIGGER_SELECTOR.name(), "FrameStart") => {
+                "FrameStart.TriggerDelay"
+            }
             _ => name,
         };
         (channel, key)

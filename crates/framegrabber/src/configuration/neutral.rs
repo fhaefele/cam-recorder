@@ -62,8 +62,23 @@ impl Features {
             }
             Ok(entries)
         };
+        let mut binning = selectors(p::BINNING_SELECTOR.name(), &["Region1", "Sensor"])?;
+        if !binning.is_empty() {
+            // Validate every camera before setup. Visiting the original
+            // stage last restores the selector on both passes.
+            let initial = grabber.read(channel, p::BINNING_SELECTOR)?;
+            let Some(index) = binning.iter().position(|&stage| stage == initial.as_str()) else {
+                return Err(Error::UnexpectedValue {
+                    channel,
+                    parameter: p::BINNING_SELECTOR.name(),
+                    value: Value::Text(initial),
+                });
+            };
+            let last = binning.len() - 1;
+            binning.swap(index, last);
+        }
         Ok(Self {
-            binning: selectors(p::BINNING_SELECTOR.name(), &["Region1", "Sensor"])?,
+            binning,
             horizontal: feature(p::BINNING_HORIZONTAL.name()).is_some(),
             vertical: feature(p::BINNING_VERTICAL.name()).is_some(),
             delay: feature(p::TRIGGER_DELAY.name()).is_some(),
@@ -99,21 +114,26 @@ impl<G: FrameGrabber> Settings<'_, G> {
             }
             Ok(())
         };
-        if features.binning.is_empty() {
+        let Some((&original, others)) = features.binning.split_last() else {
             return axes();
-        }
-        for &stage in &features.binning {
-            // On the final pass only the selector can be written. Its own
-            // readback must succeed before interpreting either axis.
-            if features.binning.len() > 1 {
+        };
+        if others.is_empty() {
+            self.neutral(p::BINNING_SELECTOR, original.to_owned())?;
+        } else {
+            let select = |stage: &str| {
                 self.grabber
-                    .write(self.channel, p::BINNING_SELECTOR, stage.to_owned())?;
-            } else {
-                self.neutral(p::BINNING_SELECTOR, stage.to_owned())?;
-            }
-            axes()?;
+                    .write(self.channel, p::BINNING_SELECTOR, stage.to_owned())
+            };
+            let result = others.iter().try_for_each(|stage| {
+                select(stage)?;
+                axes()
+            });
+            // A failed write may have moved the selector before its
+            // readback failed. Restore it even then, and check that write.
+            select(original)?;
+            result?;
         }
-        Ok(())
+        axes()
     }
 
     pub(super) fn processing(&self, features: &Features) -> Result<()> {

@@ -23,7 +23,10 @@ fn inherited() -> Fake {
     fake.put(0, p::DIGITAL_SHIFT, 2);
     fake.put(0, p::LUT_SELECTOR, "Luminance".into());
     fake.put(0, p::LUT_ENABLE, true);
+    fake.put(0, p::TRIGGER_SELECTOR, "FrameStart".into());
     fake.put(0, p::TRIGGER_DELAY, 17.0);
+    fake.put(0, p::TRIGGER_SELECTOR, "AcquisitionStart".into());
+    fake.put(0, p::TRIGGER_DELAY, 31.0);
     fake
 }
 
@@ -75,6 +78,8 @@ fn setup_checks_both_stages_and_only_changes_inherited_processing_on_supported_c
     assert_eq!(fake.get(0, p::LUT_ENABLE), Some(false));
     cameras.close().unwrap();
     assert!(fake.is_given_back());
+    fake.put(0, p::TRIGGER_SELECTOR, "AcquisitionStart".into());
+    assert_eq!(fake.get(0, p::TRIGGER_DELAY), Some(31.0));
 
     // A replacement process (including recovery) opens directly, without
     // the initial survey. It must do the same preparation.
@@ -91,6 +96,67 @@ fn setup_checks_both_stages_and_only_changes_inherited_processing_on_supported_c
         changes
     );
     cameras.close().unwrap();
+}
+
+#[test]
+fn an_unknown_binning_stage_stops_setup_before_camera_writes() {
+    let fake = inherited();
+    fake.put(0, p::BINNING_SELECTOR, "Unknown".into());
+    let failure = error(open(&fake));
+    assert!(failure.error.to_string().contains("BinningSelector"));
+    assert!(failure.released.unwrap().outputs_are_safe());
+    assert!(
+        !fake
+            .state()
+            .calls
+            .iter()
+            .any(|call| call.contains("TriggerSelector") || call.starts_with("write 0 Binning"))
+    );
+}
+
+#[test]
+fn both_passes_restore_the_original_stage_even_if_the_other_stage_fails() {
+    for original in ["Region1", "Sensor"] {
+        let start = || {
+            let fake = inherited();
+            fake.put(0, p::BINNING_SELECTOR, original.into());
+            fake
+        };
+        let reference = start();
+        let cameras = cameras(&reference);
+        let calls = reference.state().calls.clone();
+        assert_eq!(
+            reference.get(0, p::BINNING_SELECTOR).as_deref(),
+            Some(original)
+        );
+        cameras.close().unwrap();
+        let restore = format!("write 0 BinningSelector {original}");
+        let mut passes = 0;
+        for (index, call) in calls.iter().enumerate() {
+            if call != &restore {
+                continue;
+            }
+            passes += 1;
+            // Last axis read on the other stage before its selector is restored.
+            let axis = calls[..index]
+                .iter()
+                .rposition(|call| call == "read 0 BinningVertical")
+                .unwrap();
+            let fake = start();
+            fake.state().trouble = Some((axis, Trouble::Error));
+            let failure = error(open(&fake));
+            assert!(failure.error.to_string().contains("BinningVertical"));
+            assert!(failure.released.unwrap().outputs_are_safe());
+            assert_eq!(fake.get(0, p::BINNING_SELECTOR).as_deref(), Some(original));
+
+            let fake = start();
+            fake.state().trouble = Some((index, Trouble::OtherValue));
+            let failure = error(open(&fake));
+            assert!(failure.error.to_string().contains("BinningSelector"));
+            assert!(failure.released.unwrap().outputs_are_safe());
+        }
+        assert_eq!(passes, 2);
+    }
 }
 
 #[test]
