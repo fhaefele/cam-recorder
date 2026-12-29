@@ -317,6 +317,69 @@ fn a_missing_size_cannot_hide_a_second_claim_on_the_same_pixels() {
 }
 
 #[test]
+fn a_rejected_key_or_filter_mask_still_claims_its_pixels() {
+    // The byte within an element must be zero and no filter may be
+    // skipped. Check both beside a gap and without a torn neighbour.
+    for field in [32, 4] {
+        for gap in [1, 3] {
+            let copy = unfinished().patch(|bytes| {
+                let entries = first_camera_entries(bytes);
+                let first = entries[0];
+                bytes[first + field] = 1;
+                bytes[entries[gap]..entries[gap] + ENTRY_BYTES].fill(0);
+                bytes.copy_within(first + KEY..first + ENTRY_BYTES, entries[2] + KEY);
+            });
+            let recording = copy.open();
+            assert!(recording.read_image(0, 0).is_err());
+            assert!(recording.read_image(0, 2).is_err(), "{field} {gap}");
+            assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+        }
+    }
+}
+
+#[test]
+fn gaps_in_a_sparse_leaf_need_room_between_their_neighbours() {
+    // [1, blank, 2, 4] and [0, 2, blank, 3] fit in the dataset and
+    // are ordered, but no position fits in the middle.
+    for (absent, gap, moved, other, intact) in [(0, 1, 2, 1, 4), (4, 2, 1, 3, 0)] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = first_camera_entries(bytes);
+            without_chunk(bytes, &entries, absent);
+            bytes[entries[gap]..entries[gap] + ENTRY_BYTES].fill(0);
+            bytes[entries[moved] + 8] = 2;
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(0, 2).is_err());
+        assert!(recording.read_image(0, other).is_err());
+        assert_eq!(
+            recording.read_image(0, intact).unwrap(),
+            first_camera(intact as usize)
+        );
+    }
+}
+
+#[test]
+fn a_missing_size_also_disputes_an_address_in_another_camera() {
+    for (lost, visible, row) in [(0, 1, 1), (1, 0, 2)] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = [first_camera_entries(bytes), second_camera_entries(bytes)];
+            let gap = entries[visible][1];
+            let after = entries[visible][2];
+            let other = entries[lost][2];
+            bytes[gap..gap + ENTRY_BYTES].fill(0);
+            bytes[other..other + 4].fill(0);
+            // The chunk beyond the gap decodes perfectly, but its
+            // address is the only one that survived for both cameras.
+            bytes.copy_within(after + KEY..after + ENTRY_BYTES, other + KEY);
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(visible, row).is_err());
+        assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+        assert_eq!(recording.read_image(1, 4).unwrap(), second_camera(4));
+    }
+}
+
+#[test]
 fn a_missing_address_cannot_hide_a_second_claim_on_the_first_image() {
     let copy = unfinished().patch(|bytes| {
         let entries = first_camera_entries(bytes);
