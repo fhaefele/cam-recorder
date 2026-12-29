@@ -20,7 +20,7 @@ const PAUSE_AFTER_END_MS = 1000;
 export class Connection {
   /**
    * `wish()` returns the fields that say what to show. `changed(state)` is called
-   * when the state changes. `draw(images, displayVersion, captureRateHz, viewport)` is
+   * when the state changes. `draw(images, displayVersion, captureRateHz, viewport, hold)` is
    * called with new images, and with the version of the state whose display
    * settings they have and the measured source rate of their group.
    */
@@ -85,7 +85,10 @@ export class Connection {
 
   async ask() {
     const {client, session, generation, seen, version} = this;
-    const wish = this.wish();
+    // A hold identifies this particular press, even if the same camera is
+    // selected again by the time decoding finishes. Only send its name.
+    const {hold, ...wish} = this.wish();
+    if (hold) wish.compare = hold.camera;
     const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
     const asked = performance.now();
     const {header, parts} = unpack(await this.receive(`/api/live?${fields}`));
@@ -108,7 +111,7 @@ export class Connection {
     this.problem = null;
     // How long the answer was on its way is not known, only how long at most.
     const onItsWay = this.answered - asked - header.waited_ms;
-    return {header, parts, wish, made: this.answered - Math.max(0, onItsWay)};
+    return {header, parts, wish, hold, made: this.answered - Math.max(0, onItsWay)};
   }
 
   /** The whole answer. Ends if nothing comes any more, or no end. */
@@ -167,7 +170,7 @@ export class Connection {
   }
 
   /** Draws the images of an answer, all or none. */
-  async show({header, parts, wish, made}) {
+  async show({header, parts, wish, hold, made}) {
     this.isDrawing = true;
     // createImageBitmap cannot be cancelled. Stop waiting for the group, but
     // don't start another until the decoder has actually freed this one.
@@ -204,7 +207,7 @@ export class Connection {
         ...camera, taken: made - camera.age_ms, bitmap: bitmaps[index],
         focus: camera === measured ? reading : null,
       }));
-      this.draw(images, header.display_version, header.capture_rate_hz, header.viewport);
+      this.draw(images, header.display_version, header.capture_rate_hz, header.viewport, hold);
       this.imageProblem = null;
     } catch (error) {
       if (header.generation === this.generation && header.viewport?.revision === this.viewportRevision) {
@@ -218,7 +221,7 @@ export class Connection {
   }
 
   /** Fails unless the images are new, and exactly what was asked for. */
-  check({number, display_version: version, cameras, viewport}, {crop}) {
+  check({number, display_version: version, cameras, viewport}, {crop, compare}) {
     if (!Number.isSafeInteger(number) || number <= this.seen) throw Error('the answer has old images');
     if (!Number.isSafeInteger(version)) throw Error('the display settings of the images are unknown');
     const answered = byName(cameras, this.cameras);
@@ -232,6 +235,7 @@ export class Connection {
     for (const {name, width, height} of this.cameras) {
       const image = answered.get(name);
       if (!image) continue;
+      if (image.compared && name !== compare) throw Error('unexpected peaking comparison');
       if (!isTime(image.age_ms)) throw Error('the age of an image is unknown');
       const {x, y, width: columns, height: rows} = image.region;
       const isWhole = x === 0 && y === 0 && columns === width && rows === height;

@@ -590,6 +590,65 @@ fn display_settings_of_one_page_appear_on_the_other() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn holding_p_never_edits_peaking_or_paints_a_late_comparison() {
+    let recorder = Recorder::start(&[(1, 64, 64, 0)], PixelFormat::Mono8, "port = 0", still);
+    let mut tab = open(&recorder, "?panel=adjustments");
+    wait_for_images(&mut tab);
+    tab.run(
+        r#"document.querySelector('[name=edges]').click();
+           window.picture = () => document.querySelector('#stage .card canvas');
+           window.coloured = () => {
+             const data = picture().getContext('2d').getImageData(0, 0, 64, 64).data;
+             return data.some((value, i) => i % 4 === 0 && value !== data[i+1]);
+           };
+           window.press = (target = window, options = {}) => target.dispatchEvent(
+             new KeyboardEvent('keydown', {key:'p', bubbles:true, cancelable:true, ...options}));
+           0"#,
+    );
+    tab.wait_for("coloured()");
+    tab.run(
+        r#"const request = window.fetch;
+           window.edits = 0;
+           window.fetch = (...args) => {
+             if (args[1]?.method === 'POST') window.edits++;
+             return request(...args);
+           };
+           0"#,
+    );
+    assert_eq!(tab.run("press(document.querySelector('select'))"), true);
+    assert_eq!(tab.run("press(window, {ctrlKey:true})"), true);
+    assert_eq!(tab.run("press()"), false);
+    tab.wait_for("!picture().hidden && !coloured()");
+    // Delay the next decode until keyup, then inspect the canvas just after
+    // this bitmap closes, before another group can replace it.
+    tab.run(
+        r#"const decode = window.createImageBitmap;
+           window.createImageBitmap = async (...args) => {
+             window.createImageBitmap = decode;
+             const bitmap = await decode(...args);
+             const close = bitmap.close.bind(bitmap);
+             bitmap.close = () => { close(); window.stayedHidden = picture().hidden; };
+             await new Promise(resolve => window.resumeComparison = resolve);
+             return bitmap;
+           };
+           0"#,
+    );
+    tab.wait_for("!!window.resumeComparison");
+    assert_eq!(
+        tab.run("window.dispatchEvent(new KeyboardEvent('keyup', {key:'p'})); resumeComparison(); picture().hidden"),
+        true
+    );
+    tab.wait_for("window.stayedHidden === true && !picture().hidden && coloured()");
+    assert_eq!(tab.run("press()"), false);
+    tab.wait_for("!picture().hidden && !coloured()");
+    tab.run("window.dispatchEvent(new Event('blur'))");
+    tab.wait_for("!picture().hidden && coloured()");
+    assert_eq!(tab.run("window.edits"), 0);
+    assert_eq!(recorder.state()["display"]["camera1"]["edges"], true);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn auto_contrast_and_clip_entry_follow_the_selected_camera() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 90)];
     let recorder = Recorder::start(

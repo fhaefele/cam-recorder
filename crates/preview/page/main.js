@@ -18,7 +18,11 @@ let state = null;
 const bandwidth = $('low-bandwidth');
 let encodingVersion = 0;
 let changingBandwidth = false;
-const stage = new LiveStage($('stage'), () => focus.place());
+let comparison = null;
+const stage = new LiveStage($('stage'), () => {
+  if (comparison && stage.selectedCard !== comparison.card) endComparison();
+  focus.place();
+});
 const focus = new FocusPanel(stage, (fields, owner) => post('focus', fields, owner));
 let authority = null;
 let viewProblem = '';
@@ -41,16 +45,42 @@ const display = new DisplayPanel({
   problem: $('display-problem'), progress: $('display-progress'),
   autoHdr: $('auto-hdr'), autoClahe: $('auto-clahe'), reset: $('reset-display'),
 }, sendDisplay);
+function endComparison() {
+  // A slow connection may leave this image on screen well past keyup.
+  const held = comparison;
+  comparison = null;
+  if (held?.shown) stage.discard([held.card]);
+}
+
+window.addEventListener('keydown', event => {
+  if (event.key.toLowerCase() !== 'p' || event.repeat || event.defaultPrevented || event.isComposing
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      || event.target.closest?.('input:not([type=checkbox]), select, textarea, [contenteditable]')) return;
+  const camera = stage.selected;
+  if (comparison || document.hidden || !display.known[camera]?.edges) return;
+  event.preventDefault();
+  comparison = {camera, card: stage.selectedCard, shown: false};
+});
+window.addEventListener('keyup', event => {
+  if (event.key.toLowerCase() === 'p') endComparison();
+});
+window.addEventListener('blur', endComparison);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) endComparison();
+});
+
 const connection = new Connection({
   wish() {
     const crop = state?.viewport ? null : stage.part();
     return {
+      hold: comparison,
       ...(crop && {crop}),
       ...(!$('adjustments').hidden && stage.selected && {histogram: stage.selected}),
     };
   },
   changed(newState) {
     if (state?.generation !== newState.generation) {
+      endComparison();
       const selected = stage.selected;
       stage.open(newState.cameras);
       if (newState.cameras.some(camera => camera.name === selected)) stage.select(selected);
@@ -65,8 +95,13 @@ const connection = new Connection({
     warnings.update(state.status?.warnings ?? [], state.status?.omitted_warnings ?? 0);
     showState();
   },
-  draw(images, displayVersion, captureRateHz, viewport) {
+  draw(images, displayVersion, captureRateHz, viewport, hold) {
+    if (hold !== comparison || (hold && displayVersion < display.accepted)) return;
     if (displayVersion < encodingVersion || !stage.draw(images, viewport)) return;
+    if (hold) {
+      const image = images.find(({name}) => name === hold.camera);
+      if (image) hold.shown = Boolean(image.compared);
+    }
     $('capture-rate').textContent = hasLiveGroup() && Number.isFinite(captureRateHz) && captureRateHz > 0
       ? captureRateHz.toFixed(1) : '—';
     focus.render();
@@ -183,6 +218,7 @@ function showState() {
   const reason = link === 'over' ? 'the session is over'
     : link === 'lost' ? 'disconnected'
     : state?.failure ? 'the preview has stopped' : null;
+  if (comparison && (reason || !display.known[comparison.camera]?.edges)) endComparison();
   stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
   if (reason || connection.imageProblem || !hasLiveGroup()) $('capture-rate').textContent = '—';
   $('local-time').textContent = new Date().toTimeString().slice(0, 8);
@@ -228,6 +264,8 @@ function headline(link) {
   }
   const {status, failure} = state;
   const items = [plain('Mode: Record')];
+  if (comparison) items.push(plain(comparison.shown
+    ? `Peaking hidden here on ${comparison.camera}` : 'Waiting for comparison…'));
   if (settingsProblem) {
     items.push(strong(settingsProblem));
   } else if (state.viewport && !authority) {
