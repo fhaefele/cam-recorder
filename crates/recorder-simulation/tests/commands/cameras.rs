@@ -830,7 +830,8 @@ impl Rig {
 
     fn refused_command(&self, mut command: Command, code: i32, reasons: &[&str]) -> Output {
         let output = command.output().unwrap();
-        let diagnostics = || format!("expected {reasons:?}\n{:?}\n{output:?}", self.board());
+        let board = self.board();
+        let diagnostics = || format!("expected {reasons:?}\n{board:?}\n{output:?}");
         assert_eq!(output.status.code(), Some(code), "{}", diagnostics());
         let events = lines(&output.stdout);
         let error = events
@@ -838,15 +839,25 @@ impl Rig {
             .unwrap_or_else(|| panic!("missing refusal event\n{}", diagnostics()));
         assert_eq!(error["event"], "error", "{}", diagnostics());
         assert_eq!(error["exit_code"], code, "{}", diagnostics());
+        let message = error["message"].as_str();
         for &reason in reasons {
             assert!(
-                error["message"].as_str().unwrap().contains(reason),
-                "{error}"
+                message.is_some_and(|text| text.contains(reason)),
+                "missing {reason:?} in JSON\n{}",
+                diagnostics()
             );
-            assert!(text(&output.stderr).contains(reason), "{output:?}");
+            assert!(
+                text(&output.stderr).contains(reason),
+                "missing {reason:?} on stderr\n{}",
+                diagnostics()
+            );
         }
-        assert!(!self.session.directory.path().join("recordings").exists());
-        assert!(!self.board().has_begun(Step::Open));
+        assert!(
+            !self.session.directory.path().join("recordings").exists(),
+            "{}",
+            diagnostics()
+        );
+        assert!(!board.has_begun(Step::Open), "{}", diagnostics());
         output
     }
 }
