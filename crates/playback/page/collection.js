@@ -1,6 +1,6 @@
 // The list of recordings.
 
-import {about, getJson} from './api.js';
+import {about, bindCollection, getJson, remote} from './api.js';
 import {Latest} from './latest.js';
 
 const POLL_MS = 1000;
@@ -59,21 +59,27 @@ export class Collection {
     return others.find(isUsable) ?? null;
   }
 
-  async select(id) {
+  async select(id, {automatic = false} = {}) {
     if (this.isOpening) return;
+    // A remote reader's choice takes precedence even if playback is paused
+    // long enough for the request to time out.
+    if (remote && !automatic) this.opensFirst = false;
     this.isOpening = true;
     this.lists.end();
     this.arrange();
     try {
       const {id: collection_id} = this;
-      const answer = await getJson('/api/selection', {id, collection_id}, {method: 'POST'});
-      const recording = about({collection_id, recording_id: id}, answer);
+      const requested = {collection_id, recording_id: id};
+      const answer = remote ? await getJson('/api/recording', requested)
+        : await getJson('/api/selection', {id, collection_id}, {method: 'POST'});
+      const recording = about(requested, answer);
       this.selected = recording.recording_id;
       this.opensFirst = false;
       this.error.textContent = '';
       this.open(recording);
     } catch (problem) {
       this.error.textContent = `Cannot open recording: ${problem.message}`;
+      if (remote && !problem.temporary) this.opensFirst = false;
       // A writer can outlast the request timeout. Poll again after the
       // usual delay, so an automatic first selection can still succeed.
       if (problem.status === 422) this.refused.add(id);
@@ -99,6 +105,7 @@ export class Collection {
     try {
       const answer = await getJson('/api/collection', {}, {signal});
       if (signal.aborted) return;
+      if (remote) bindCollection(answer.collection_id);
       if (this.id !== null && this.id !== answer.collection_id) {
         // Its numbers mean other recordings. Only a tab still waiting for
         // its first recording can open one without a choice.
@@ -112,6 +119,7 @@ export class Collection {
       goesOn = answer.watch || answer.entries.some(({state}) => state === 'pending');
     } catch (problem) {
       if (signal.aborted) return;
+      if (remote && !problem.temporary) goesOn = false;
       this.watch.textContent = `Cannot load recording collection: ${problem.message}`;
     }
     if (goesOn && !signal.aborted) this.timer = setTimeout(() => this.refresh(), POLL_MS);
@@ -129,7 +137,7 @@ export class Collection {
     const open = entries.find(({id}) => id === this.selected);
     if (open) this.rename(open.label);
     const first = entries.find(({id, state}) => state === 'ready' && !this.refused.has(id));
-    if (this.opensFirst && this.selected === null && first) this.select(first.id);
+    if (this.opensFirst && this.selected === null && first) this.select(first.id, {automatic: true});
   }
 
   arrange() {
