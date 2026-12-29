@@ -319,6 +319,8 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                     | EventBody::RecoveryRetry(_)
                     | EventBody::RecoveryHistoryReady(_)
                     | EventBody::RecoveryComplete(_)
+                    | EventBody::TuningUnlocked(_)
+                    | EventBody::TuningLocked(_)
                     | EventBody::TuningRestarting(_)
                     | EventBody::TuningRoiContext(_)
                     | EventBody::FrontGpioStartup(_)
@@ -354,8 +356,13 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
             }
             // Failed opens can report GPIO and retry under the same index.
             EventBody::RecoveryRetry(_) => acquisition = Acquisition::default(),
-            // Both stops report the slots still occupied at that instant.
-            // Writers can release slots between the two reports or later.
+            // A writer can release a slot between any two stop or recovery reports.
+            EventBody::RecoveryHistoryReady(ready) => {
+                outstanding(ready.outstanding_segments, pending.len())?;
+            }
+            EventBody::RecoveryComplete(complete) => {
+                outstanding(complete.outstanding_segments, pending.len())?;
+            }
             EventBody::AcquisitionStopped(stopped) => {
                 if low_since.is_none() {
                     return Err("acquisition stopped without a confirmed low");
@@ -475,6 +482,9 @@ fn audit(input: impl BufRead, totals: &mut Matrix) -> Result<(), &'static str> {
                 }
             }
             EventBody::CaptureComplete(capture) => {
+                if capture.last_received_ns.is_some_and(|time| time > now) {
+                    return Err("capture completed before the last image arrived");
+                }
                 let segment = pending
                     .get_mut(&capture.segment.event_id)
                     .ok_or("orphan capture")?;
