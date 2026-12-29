@@ -2,8 +2,9 @@
 
 use super::{Comparison, compare};
 use cam_recorder_camera_protocol::{
-    BOARD_MODELS, BoardConnection, BoardFacts, CAMERA_MODEL, CameraLimits, CameraState,
-    CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges, TriggerRouting,
+    BOARD_MODELS, BoardConnection, BoardFacts, CAMERA_MODEL, CameraError, CameraLimits,
+    CameraState, CurrentSettings, FoundCamera, Inventory, PciLink, SettingRange, SettingRanges,
+    TRANSFER_CLOCK_HZ, TriggerRouting,
 };
 use cam_recorder_config::{DeclaredSession, Hardware, Settings};
 use cam_recorder_model::PixelFormat;
@@ -37,6 +38,7 @@ fn inventory() -> Inventory {
         channel,
         link: Ok("CXP12_X1".into()),
         state: Ok(CameraState {
+            transfer_clock_hz: Ok(TRANSFER_CLOCK_HZ),
             settings: CurrentSettings {
                 offset_x: Ok(0),
                 offset_y: Ok(0),
@@ -49,6 +51,7 @@ fn inventory() -> Inventory {
                 gamma: Ok(1.0),
                 reverse_horizontal: Ok(false),
                 reverse_vertical: Ok(false),
+                acquisition_frame_rate_enable: Ok(false),
             },
             pixel_formats: Ok(PixelFormat::ALL.into()),
             limits: Ok(CameraLimits {
@@ -84,6 +87,7 @@ fn inventory() -> Inventory {
             applet: Hardware::APPLET.into(),
             sdk_version: "0".into(),
         },
+        front_reference_high: Ok(true),
         connection: Some(BoardConnection {
             current: link,
             highest: Some(link),
@@ -273,24 +277,43 @@ fn a_slow_camera_connection_warns_even_when_the_rate_fits() {
 }
 
 #[test]
-fn a_low_reported_rate_suggests_checking_for_a_camera_limit() {
+fn a_low_reported_rate_explains_only_a_possible_camera_limit() {
     let settings = session();
     let mut found = inventory();
     let name = "camera1.data_rate_hz";
     let state = found.cameras[0].state.as_mut().unwrap();
+    state.settings.acquisition_frame_rate_enable = Ok(true);
+    let rate = comparison(&settings, &found, name);
+    assert!(rate.passed && !rate.estimated, "{rate:?}");
+    assert!(rate.note.unwrap().contains("switches it off"));
+
+    let state = found.cameras[0].state.as_mut().unwrap();
     let limits = state.limits.as_mut().unwrap();
     limits.sensor_hz = 100.0;
     limits.link_hz = 100.0;
-    let rate = comparison(&settings, &found, name);
-    assert!(!rate.passed && !rate.estimated, "{rate:?}");
-    assert_eq!(rate.actual["maximum"], 99.5);
-    let note = rate.note.unwrap();
-    for part in [
-        "reports at most 100.00 Hz",
-        "AcquisitionFrameRateEnable",
-        "run `check` again",
+    for switch in [
+        Ok(false),
+        Err(CameraError::Failed("unknown".into())),
+        Ok(true),
     ] {
-        assert!(note.contains(part), "{note}");
+        let state = found.cameras[0].state.as_mut().unwrap();
+        state.settings.acquisition_frame_rate_enable = switch.clone();
+        let rate = comparison(&settings, &found, name);
+        assert!(!rate.passed && !rate.estimated, "{rate:?}");
+        assert_eq!(rate.actual["maximum"], 99.5);
+        let note = rate.note.unwrap();
+        match switch {
+            Ok(false) => assert!(!note.contains("AcquisitionFrameRateEnable"), "{note}"),
+            Ok(true) => {
+                assert!(note.contains("AcquisitionFrameRateEnable is on"), "{note}");
+                assert!(note.contains("run `check` again"), "{note}");
+                assert!(!note.contains("cannot deliver"), "{note}");
+            }
+            Err(_) => assert!(
+                note.contains("Could not read AcquisitionFrameRateEnable"),
+                "{note}"
+            ),
+        }
     }
 
     // An unusable reading is a different failure.

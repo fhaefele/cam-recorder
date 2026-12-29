@@ -148,6 +148,83 @@ fn split_root(source: &[u8], before_boundary: usize) -> (Vec<u8>, Vec<u8>) {
     (before, after)
 }
 
+/// In the split tree, the first two stored images have two chunks
+/// each in the first leaf. The fourth stored image follows a lost frame.
+fn with_gap(damage: impl FnOnce(&mut [u8], usize, usize)) -> Copy {
+    Copy::named("dropped-frame.h5", "take.incomplete.h5").patch(|bytes| {
+        let root = second_camera_entries(bytes)[0];
+        *bytes = split_root(bytes, 2 * ENTRY_BYTES).1;
+        let child = bytes[root + KEY..root + ENTRY_BYTES].try_into().unwrap();
+        let first = u64::from_le_bytes(child) as usize + HEADER;
+        damage(bytes, root, first);
+    })
+}
+
+#[test]
+fn a_middle_gap_leaves_the_following_images_in_place() {
+    for gap in [
+        KEY..ENTRY_BYTES,
+        0..4,
+        0..KEY,
+        0..ENTRY_BYTES,
+        0..2 * ENTRY_BYTES,
+    ] {
+        let copy = with_gap(|bytes, _, first| {
+            let at = if gap.end > ENTRY_BYTES {
+                first
+            } else {
+                first + ENTRY_BYTES
+            };
+            bytes[at + gap.start..at + gap.end].fill(0);
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(1, 0).is_err());
+        for (row, position) in [(1, 1), (2, 2), (3, 4)] {
+            assert_eq!(
+                recording.read_image(1, row).unwrap(),
+                second_camera(position),
+                "{gap:?}"
+            );
+        }
+        assert_eq!(recording.read_image(0, 0).unwrap(), first_camera(0));
+        assert!(
+            Report::new(&copy.path)
+                .text()
+                .contains("index of the chunks is damaged")
+        );
+        for result in strict_readers(&copy) {
+            assert!(result.unwrap().read_image(1, 1).is_err(), "{gap:?}");
+        }
+    }
+}
+
+#[test]
+fn a_middle_gap_does_not_hide_the_next_subtree() {
+    let copy = with_gap(|bytes, root, _| bytes[root + KEY..root + ENTRY_BYTES].fill(0));
+    let recording = copy.open();
+    assert!(recording.read_image(1, 0).is_err());
+    assert!(recording.read_image(1, 1).is_err());
+    assert_eq!(recording.read_image(1, 2).unwrap(), second_camera(2));
+    assert_eq!(recording.read_image(1, 3).unwrap(), second_camera(4));
+    for result in strict_readers(&copy) {
+        assert!(result.unwrap().read_image(1, 2).is_err());
+    }
+}
+
+#[test]
+fn a_middle_gap_cannot_separate_competing_keys() {
+    let copy = with_gap(|bytes, _, first| {
+        // Both chunks claim the top of the second image. Neither wins,
+        // even though the lower half of that image is intact.
+        bytes[first + 8] = 1;
+        bytes[first + ENTRY_BYTES..first + 2 * ENTRY_BYTES].fill(0);
+    });
+    let recording = copy.open();
+    assert!(recording.read_image(1, 0).is_err());
+    assert!(recording.read_image(1, 1).is_err());
+    assert_eq!(recording.read_image(1, 3).unwrap(), second_camera(4));
+}
+
 #[test]
 fn the_leaf_positions_survive_a_missing_closing_key_above_them() {
     let copy = Copy::named("dropped-frame.h5", "take.incomplete.h5").patch(|bytes| {
@@ -168,6 +245,205 @@ fn the_leaf_positions_survive_a_missing_closing_key_above_them() {
             .read_image(1, 3)
             .is_err()
     );
+}
+
+#[test]
+fn a_middle_gap_with_an_intact_position_still_conflicts_with_a_duplicate() {
+    for missing in [0..4, KEY..ENTRY_BYTES] {
+        let copy = with_gap(|bytes, _, first| {
+            bytes[first + 8] = 1;
+            let other = first + 2 * ENTRY_BYTES;
+            bytes[other + missing.start..other + missing.end].fill(0);
+        });
+        let recording = copy.open();
+        // Otherwise the first image supplies the top of the second.
+        assert!(recording.read_image(1, 1).is_err(), "{missing:?}");
+        assert_eq!(recording.read_image(1, 3).unwrap(), second_camera(4));
+    }
+}
+
+#[test]
+fn a_damaged_entry_still_rules_out_positions_in_the_wrong_order() {
+    for missing in [0..4, KEY..ENTRY_BYTES] {
+        for (moved, claimed) in [(1, 3), (3, 1)] {
+            let copy = unfinished().patch(|bytes| {
+                let entries = first_camera_entries(bytes);
+                // Only the middle position still says that this image
+                // would be on the wrong side of it.
+                bytes[entries[moved] + 8] = claimed as u8;
+                let middle = entries[2];
+                bytes[middle + missing.start..middle + missing.end].fill(0);
+                bytes[entries[claimed]..entries[claimed] + ENTRY_BYTES].fill(0);
+            });
+            let recording = copy.open();
+            assert!(recording.read_image(0, claimed as u64).is_err());
+            assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+        }
+    }
+}
+
+#[test]
+fn surviving_keys_must_leave_room_for_blank_slots() {
+    for moved in [1, 3] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = first_camera_entries(bytes);
+            // The remaining positions still increase, but the wrong
+            // image now claims the position of the blank entry.
+            bytes[entries[2]..entries[3]].fill(0);
+            bytes[entries[moved] + 8] = 2;
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(0, 2).is_err());
+        assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+    }
+}
+
+#[test]
+fn a_missing_size_cannot_hide_a_second_claim_on_the_same_pixels() {
+    for (lost, other) in [(0, 2), (2, 0)] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = first_camera_entries(bytes);
+            // These images have equal compressed sizes. The checksum
+            // cannot say which of the two owned the surviving address.
+            let at = entries[lost];
+            bytes[at..at + 4].fill(0);
+            bytes.copy_within(at + KEY..at + ENTRY_BYTES, entries[other] + KEY);
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(0, lost as u64).is_err());
+        assert!(recording.read_image(0, other as u64).is_err());
+        assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+    }
+}
+
+#[test]
+fn a_rejected_key_or_filter_mask_still_claims_its_pixels() {
+    // The byte within an element must be zero and no filter may be
+    // skipped. Check both beside a gap and without a torn neighbour.
+    for field in [32, 4] {
+        for gap in [1, 3] {
+            let copy = unfinished().patch(|bytes| {
+                let entries = first_camera_entries(bytes);
+                let first = entries[0];
+                bytes[first + field] = 1;
+                bytes[entries[gap]..entries[gap] + ENTRY_BYTES].fill(0);
+                bytes.copy_within(first + KEY..first + ENTRY_BYTES, entries[2] + KEY);
+            });
+            let recording = copy.open();
+            assert!(recording.read_image(0, 0).is_err());
+            assert!(recording.read_image(0, 2).is_err(), "{field} {gap}");
+            assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+        }
+    }
+}
+
+#[test]
+fn gaps_in_a_sparse_leaf_need_room_between_their_neighbours() {
+    // [1, blank, 2, 4] and [0, 2, blank, 3] fit in the dataset and
+    // are ordered, but no position fits in the middle.
+    for (absent, gap, moved, other, intact) in [(0, 1, 2, 1, 4), (4, 2, 1, 3, 0)] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = first_camera_entries(bytes);
+            without_chunk(bytes, &entries, absent);
+            bytes[entries[gap]..entries[gap] + ENTRY_BYTES].fill(0);
+            bytes[entries[moved] + 8] = 2;
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(0, 2).is_err());
+        assert!(recording.read_image(0, other).is_err());
+        assert_eq!(
+            recording.read_image(0, intact).unwrap(),
+            first_camera(intact as usize)
+        );
+    }
+}
+
+#[test]
+fn a_blank_last_slot_needs_room_below_the_leaf_closing_key() {
+    // Each exclusive bound leaves room for rows 0 through 3. Only
+    // the first starts a chunk, and the last is not even aligned.
+    for bound in [[4_u64, 0, 0, 0], [3, 5, 7, 1], [3, 0, 0, 1], [3, 1, 0, 0]] {
+        for claimed in [2, 3] {
+            let copy = unfinished().patch(|bytes| {
+                let entries = first_camera_entries(bytes);
+                bytes[entries[0] - HEADER + 6] = 4;
+                for blank in [1, 3] {
+                    bytes[entries[blank]..entries[blank] + ENTRY_BYTES].fill(0);
+                }
+                bytes[entries[2] + 8] = claimed;
+                let end = entries[4];
+                bytes[end + 8..end + KEY].copy_from_slice(&bound.map(u64::to_le_bytes).concat());
+            });
+            let recording = copy.open();
+            assert!(recording.read_image(0, 3).is_err(), "{bound:?}");
+            if claimed == 2 {
+                assert_eq!(recording.read_image(0, 2).unwrap(), first_camera(2));
+            }
+            assert_eq!(recording.read_image(1, 4).unwrap(), second_camera(4));
+        }
+    }
+}
+
+#[test]
+fn a_missing_size_also_disputes_an_address_in_another_camera() {
+    for (lost, visible, row) in [(0, 1, 1), (1, 0, 2)] {
+        let copy = unfinished().patch(|bytes| {
+            let entries = [first_camera_entries(bytes), second_camera_entries(bytes)];
+            let gap = entries[visible][1];
+            let after = entries[visible][2];
+            let other = entries[lost][2];
+            bytes[gap..gap + ENTRY_BYTES].fill(0);
+            bytes[other..other + 4].fill(0);
+            // The chunk beyond the gap decodes perfectly, but its
+            // address is the only one that survived for both cameras.
+            bytes.copy_within(after + KEY..after + ENTRY_BYTES, other + KEY);
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(visible, row).is_err());
+        assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+        assert_eq!(recording.read_image(1, 4).unwrap(), second_camera(4));
+    }
+}
+
+#[test]
+fn a_missing_address_cannot_hide_a_second_claim_on_the_first_image() {
+    let copy = unfinished().patch(|bytes| {
+        let entries = first_camera_entries(bytes);
+        bytes[entries[2] + 8] = 0;
+        bytes[entries[2] + KEY..entries[3]].fill(0);
+    });
+    let recording = copy.open();
+    assert!(recording.read_image(0, 0).is_err());
+    assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+}
+
+#[test]
+fn a_missing_parent_entry_cannot_extend_the_previous_subtree() {
+    for missing in [KEY..ENTRY_BYTES, 0..ENTRY_BYTES] {
+        let copy = with_gap(|bytes, root, _| {
+            let second = root + ENTRY_BYTES;
+            let gap = second + ENTRY_BYTES;
+            let child = bytes[second + KEY..gap].try_into().unwrap();
+            let leaf = u64::from_le_bytes(child) as usize;
+            let first = leaf + HEADER;
+            // Put the last image in a missing third subtree. The previous
+            // leaf still holds its own pixels but claims the last position.
+            bytes[root - HEADER + 6] = 3;
+            bytes.copy_within(gap..gap + KEY, gap + ENTRY_BYTES);
+            bytes.copy_within(first + 2 * ENTRY_BYTES..first + 3 * ENTRY_BYTES, gap);
+            bytes[gap + missing.start..gap + missing.end].fill(0);
+            bytes[leaf + 6] = 2;
+            bytes[first + 8] = 3;
+            bytes[first + ENTRY_BYTES + 8] = 3;
+            bytes.copy_within(
+                first + 4 * ENTRY_BYTES..first + 4 * ENTRY_BYTES + KEY,
+                first + 2 * ENTRY_BYTES,
+            );
+        });
+        let recording = copy.open();
+        assert!(recording.read_image(1, 3).is_err(), "{missing:?}");
+        assert_eq!(recording.read_image(1, 1).unwrap(), second_camera(1));
+    }
 }
 
 #[test]
@@ -327,6 +603,30 @@ fn the_low_bytes_of_a_torn_address_can_point_at_another_valid_image() {
         bytes[40..48].copy_from_slice(&length.to_le_bytes());
     });
     assert_eq!(copy.open().read_image(0, 2).unwrap(), first_camera(2));
+    // A surviving later image does not make the torn address on
+    // either edge of a missing entry trustworthy.
+    let original = fs::read(&copy.path).unwrap();
+    let next = boundary + 6;
+    for (gap, row) in [(next - 2 * ENTRY_BYTES, 1), (next, 3)] {
+        for missing in [0..4, KEY..ENTRY_BYTES, 0..KEY, 0..ENTRY_BYTES] {
+            let mut bytes = original.clone();
+            bytes[boundary..next].fill(0);
+            bytes[gap + missing.start..gap + missing.end].fill(0);
+            fs::write(&copy.path, bytes).unwrap();
+            let recording = copy.open();
+            assert!(recording.read_image(0, row).is_err());
+            assert!(
+                recording.read_image(0, 2).is_err(),
+                "row {row}, {missing:?}"
+            );
+            let other = 4 - row;
+            assert_eq!(
+                recording.read_image(0, other).unwrap(),
+                first_camera(other as usize)
+            );
+            assert_eq!(recording.read_image(0, 4).unwrap(), first_camera(4));
+        }
+    }
     let copy = copy.patch(|bytes| bytes[boundary..].fill(0));
     let recording = copy.open();
     assert_eq!(recording.read_image(0, 1).unwrap(), first_camera(1));

@@ -141,7 +141,17 @@ impl CameraDriver for SimulatedDriver {
     }
 
     fn identities(self) -> Discovery {
-        self.search(Step::Identify)
+        let mut discovery = self.search(Step::Identify);
+        if let Ok(inventory) = &mut discovery.found {
+            let unread = || CameraError::NotPossibleNow("only camera identities requested".into());
+            inventory.connection = None;
+            inventory.front_reference_high = Err(unread());
+            for camera in &mut inventory.cameras {
+                camera.link = Err(unread());
+                camera.state = Err(unread());
+            }
+        }
+        discovery
     }
 
     fn clean_up(self) -> ReleaseReport {

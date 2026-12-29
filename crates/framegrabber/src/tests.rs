@@ -710,6 +710,7 @@ fn identity_scan_skips_settings_but_grounds_and_checks_both_outputs() {
         ]
     );
     let inventory = discovery.found.unwrap();
+    assert!(inventory.front_reference_high.is_err());
     let cameras = inventory.cameras.iter().map(|camera| {
         assert!(camera.link.is_err() && camera.state.is_err());
         (camera.serial.as_str(), camera.connector, camera.channel)
@@ -743,6 +744,7 @@ fn identity_scan_keeps_the_release_report_even_on_failure() {
 #[test]
 fn a_search_reads_all_cameras_and_changes_none() {
     let fake = installed();
+    fake.put(2, p::ACQUISITION_FRAME_RATE_ENABLE, true);
     // Another program left 2 by 2 binning on. The region starts at (16, 32).
     fake.put(2, p::WIDTH_MAX, 1224);
     fake.put(2, p::HEIGHT_MAX, 1024);
@@ -790,6 +792,7 @@ fn a_search_reads_all_cameras_and_changes_none() {
         gamma: Ok(531.0),
         reverse_horizontal: Ok(false),
         reverse_vertical: Ok(true),
+        acquisition_frame_rate_enable: Ok(true),
     };
     assert_eq!(state.settings, expected);
     let limits = state.limits.as_ref().unwrap();
@@ -805,7 +808,9 @@ fn a_search_reads_all_cameras_and_changes_none() {
     assert_eq!(shown(&ranges.offset_y), (0.0, 1023.0, Some(2.0)));
     assert_eq!(shown(&ranges.width), (8.0, 1224.0, Some(4.0)));
     assert_eq!(shown(&ranges.height), (6.0, 1024.0, Some(2.0)));
-    let unbinned = &inventory.cameras[1].state.as_ref().unwrap().ranges;
+    let other = inventory.cameras[1].state.as_ref().unwrap();
+    assert_eq!(other.settings.acquisition_frame_rate_enable, Ok(false));
+    let unbinned = &other.ranges;
     assert_eq!(shown(&unbinned.width), (8.0, 2448.0, Some(4.0)));
     assert_eq!(shown(&unbinned.height), (6.0, 2048.0, Some(2.0)));
     for (range, lowest) in [
@@ -921,6 +926,37 @@ fn a_search_shows_what_it_can() {
     fake.state().open_error = Some((Error::BoardInUse, OutputState::Untouched));
     let discovery = Driver::new(fake).discover();
     assert!(discovery.found.is_err() && discovery.released.is_none());
+}
+
+#[test]
+fn a_search_reports_the_reference_and_clock_independently_of_safe_release() {
+    for unreadable in [false, true] {
+        let fake = installed();
+        // Only the reference input is low.
+        fake.put(0, p::FRONT_INPUTS, 0b1101);
+        if unreadable {
+            fake.state().unreadable = vec![(0, p::FRONT_INPUTS.name())];
+        }
+        fake.state().clock_hz = 125_000_000;
+        let discovery = Driver::new(fake.clone()).discover();
+        let report = discovery.released.unwrap();
+        assert!(report.outputs_are_safe() && report.released.is_ok());
+        assert!(fake.is_given_back());
+
+        let found = discovery.found.unwrap();
+        if unreadable {
+            let error = found.front_reference_high.unwrap_err().to_string();
+            assert!(error.contains(p::FRONT_INPUTS.name()), "{error}");
+        } else {
+            assert_eq!(found.front_reference_high, Ok(false));
+        }
+        assert_eq!(found.cameras.len(), 2);
+        let calls = &fake.state().calls;
+        for camera in found.cameras {
+            assert!(calls.contains(&format!("clock {}", camera.channel)));
+            assert_eq!(camera.state.unwrap().transfer_clock_hz, Ok(125_000_000));
+        }
+    }
 }
 
 #[test]
@@ -1073,6 +1109,13 @@ fn a_fact_that_cannot_be_read_hides_no_other() {
         camera.state.unwrap()
     };
     let good = look(installed());
+
+    let fake = installed();
+    fake.state().unreadable = vec![(2, p::ACQUISITION_FRAME_RATE_ENABLE.name())];
+    let mut state = look(fake);
+    assert!(state.settings.acquisition_frame_rate_enable.is_err());
+    state.settings.acquisition_frame_rate_enable = Ok(false);
+    assert_eq!(state, good);
 
     let fake = installed();
     fake.state().unreadable = vec![(2, p::GAMMA.name())];

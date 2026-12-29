@@ -9,9 +9,9 @@ use crate::{
         Omitted, Rejections, StoredImages, StoredJson, Trigger,
     },
     findings::Impact,
-    images::{self, Images},
+    images::{self, ChunkScan, Images},
     json,
-    layout::{self, Column, MAX_CHUNKS, MAX_GROUP_BYTES, MAX_ID_CHARACTERS},
+    layout::{self, Column, MAX_GROUP_BYTES, MAX_ID_CHARACTERS},
     loader::{DictionaryColumn, Loader, MAX_ROWS},
     session_file, timeline,
     value::{Attributes, Value},
@@ -402,7 +402,7 @@ impl Loader<'_> {
             self.findings.add(Impact::Images, &place, problem);
         }
         slots.sort();
-        let mut chunks_left = MAX_CHUNKS;
+        let mut scan = ChunkScan::new();
         if slots.is_empty() {
             complete = false;
             let problem = "recording must have 1..16 cameras";
@@ -410,7 +410,7 @@ impl Loader<'_> {
         }
         let mut data = Vec::new();
         for (_, group) in slots {
-            let (camera, of_camera) = self.camera(contents, group, &mut chunks_left);
+            let (camera, of_camera) = self.camera(contents, group, &mut scan);
             self.check_camera(contents, &camera, of_camera.images.as_ref());
             contents.cameras.push(camera);
             data.push(of_camera);
@@ -434,6 +434,14 @@ impl Loader<'_> {
         }
         let result = images::check_separate(found(), self.container.parts());
         self.note(Impact::Images, VIDEO, result);
+        if self.container.recovering() {
+            scan.exclude_disputed(data.iter_mut().filter_map(|camera| camera.images.as_mut()));
+            for (camera, data) in contents.cameras.iter().zip(&data) {
+                if let Some(images) = &data.images {
+                    self.note_images(&format!("{VIDEO}/{}/images", camera.group), images);
+                }
+            }
+        }
         contents.camera_list_complete = complete;
         data
     }
@@ -442,7 +450,7 @@ impl Loader<'_> {
         &mut self,
         contents: &Contents,
         name: &str,
-        chunks_left: &mut u64,
+        scan: &mut ChunkScan,
     ) -> (Camera, CameraData) {
         let group = format!("{VIDEO}/{name}");
         let attributes = self.known_group(&group, &layout::CAMERA);
@@ -454,7 +462,7 @@ impl Loader<'_> {
             let problem = "invalid camera hardware identity";
             self.findings.add(Impact::Images, &group, problem);
         }
-        let (stored_images, images) = self.images(&group, chunks_left);
+        let (stored_images, images) = self.images(&group, scan);
         let count = stored_images.as_ref().map(|images| images.count);
         let columns = layout::CAMERA.columns;
         self.rows(Impact::Images, &group, columns, ("image row count", count));
@@ -530,10 +538,24 @@ impl Loader<'_> {
         }
     }
 
+    fn note_images(&mut self, path: &str, images: &Images) {
+        if images.damaged_index {
+            self.findings
+                .add(Impact::Evidence, path, crate::container::DAMAGED_INDEX);
+        }
+        if let Some(problem) = images.hidden(self.container) {
+            self.findings.add(Impact::Evidence, path, problem);
+        }
+        if let Some(problem) = images.missing(self.container) {
+            // The others can still be shown.
+            self.findings.add(Impact::Evidence, path, problem);
+        }
+    }
+
     fn images(
         &mut self,
         group: &str,
-        chunks_left: &mut u64,
+        scan: &mut ChunkScan,
     ) -> (Option<StoredImages>, Option<Images>) {
         let path = format!("{group}/images");
         let Some(dataset) = self.container.dataset(&path) else {
@@ -541,20 +563,13 @@ impl Loader<'_> {
             self.findings.add(Impact::Images, group, problem);
             return (None, None);
         };
-        let images = Images::find(self.container, dataset, chunks_left);
+        let images = Images::find(self.container, dataset, scan);
         let images = self.note(Impact::Images, &path, images);
-        if let Some(images) = &images {
-            if images.damaged_index {
-                self.findings
-                    .add(Impact::Evidence, &path, crate::container::DAMAGED_INDEX);
-            }
-            if let Some(problem) = images.hidden(self.container) {
-                self.findings.add(Impact::Evidence, &path, problem);
-            }
-            if let Some(problem) = images.missing(self.container) {
-                // The others can still be shown.
-                self.findings.add(Impact::Evidence, &path, problem);
-            }
+        // Temporary files need every camera's address claims first.
+        if !self.container.recovering()
+            && let Some(images) = &images
+        {
+            self.note_images(&path, images);
         }
         let [count, height, width] = dataset.shape[..] else {
             return (None, None);

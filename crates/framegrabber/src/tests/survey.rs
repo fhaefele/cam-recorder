@@ -7,9 +7,11 @@ fn the_survey_reads_before_any_settings_change_and_open_uses_the_same_board() {
     let request = request();
     let (board, inventory) = Driver::new(fake.clone()).survey().unwrap();
     assert_eq!(inventory.cameras.len(), SERIALS.len());
+    assert_eq!(inventory.front_reference_high, Ok(true));
     for camera in inventory.cameras {
-        let settings = camera.state.unwrap().settings;
-        assert_eq!(settings.pixel_format.as_deref(), Ok("Mono10"));
+        let state = camera.state.unwrap();
+        assert_eq!(state.transfer_clock_hz, Ok(1_000_000_000));
+        assert_eq!(state.settings.pixel_format.as_deref(), Ok("Mono10"));
     }
     let before = fake.state().calls.clone();
     assert!(!before.iter().any(|call| call.starts_with("write ")));
@@ -76,7 +78,8 @@ fn a_survey_never_treats_an_unverified_bank_as_safe() {
 #[test]
 fn a_failed_configuration_releases_the_surveyed_board() {
     let fake = Fake::new(&SERIALS);
-    let (board, _) = Driver::new(fake.clone()).survey().unwrap();
+    let (board, inventory) = Driver::new(fake.clone()).survey().unwrap();
+    assert_eq!(inventory.front_reference_high, Ok(true));
     fake.put(0, p::FRONT_INPUTS, 0);
     let failure = error(Driver::<Fake>::configure(board, &request()));
     let report = failure.released.unwrap();

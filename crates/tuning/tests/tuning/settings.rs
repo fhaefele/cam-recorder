@@ -308,11 +308,13 @@ fn a_long_readout_can_be_avoided_with_a_lower_rate_or_a_smaller_region() {
     // The readout takes 4679.5 us: 213.70 Hz without and 212.63 Hz with the margin.
     let highest = conflict.highest_rate_hz.unwrap();
     assert!((212.6..212.7).contains(&highest), "{highest}");
-    let kinds: Vec<_> = conflict.suggestions.iter().map(Suggestion::kind).collect();
-    assert_eq!(
-        kinds,
-        [SuggestionKind::LowerRate, SuggestionKind::SmallerRegion]
-    );
+    let [Suggestion::LowerRate(_), Suggestion::SmallerRegion(regions)] =
+        conflict.suggestions.as_slice()
+    else {
+        panic!("{conflict:?}");
+    };
+    // The conservative crop removes four more rows than the estimate alone.
+    assert_eq!(regions[&Camera2].height(), 1368);
 }
 
 #[test]

@@ -148,6 +148,9 @@ pub use command::{Accepted, Command, Handled, Lease, Refusal, RefusalReason, Req
 pub use control::{LiveControl, Tuning};
 pub use field::{CameraField, Field, UnknownField, changes};
 pub use limits::{CameraRanges, FieldError, Limits, Problem, SettingRange, check_draft};
-pub use rate::{CameraSpeed, Conflict, Suggestion, SuggestionKind, check_exposure, check_rate};
+pub use rate::{
+    AFTER_EXPOSURE_US, CameraSpeed, Conflict, Suggestion, SuggestionKind, check_exposure,
+    check_rate, estimated_readout_us,
+};
 pub use region::{from_upright, nearest_region, smaller_region, to_upright};
 pub use status::{CameraState, FileState, Operation, OperationState, Phase, Status};
