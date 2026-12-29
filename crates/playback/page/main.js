@@ -26,6 +26,8 @@ const changes = new Latest();
 const attempts = new Latest();
 /** The reductions of the images that were asked for last. */
 let requested = [];
+/** The marks on the images actually drawn, even if a refresh fails. */
+let shownPeaking = null;
 
 const stage = new PlayerStage($('stage'), () => {
   // Images that are on their way can have the details already. If they fail, only
@@ -34,7 +36,10 @@ const stage = new PlayerStage($('stage'), () => {
   if (needsDetail(given)) refresh();
 });
 const playhead = new Playhead({
-  draw: (frame, {order}) => stage.draw(frame, order),
+  draw(frame, {order}) {
+    stage.draw(frame, order);
+    shownPeaking = frame.cameras.some(({bitmap}) => bitmap) ? frame.peaking : null;
+  },
   changed: showPosition,
   // Often the file was replaced, and then the list has a new entry for it.
   failed: () => collection.refresh(),
@@ -51,6 +56,7 @@ const collection = new Collection({
 
 function openRecording(opened) {
   comparing = false;
+  shownPeaking = null;
   attempts.end();
   changes.end();
   change = null;
@@ -80,7 +86,11 @@ function refresh() {
   if (change === null) {
     playhead.refresh();
   } else {
+    // Pausing an already paused player leaves the old order's requests
+    // running. None may draw with the previous adjustments now.
+    playhead.restart();
     change.isOldOutdated = true;
+    showPosition();
     loadNext();
   }
 }
@@ -94,15 +104,18 @@ function source(order) {
     count: positions.position_count,
     first,
     needsDetail: () => needsDetail(stage.shownReductions),
-    load(position, signal) {
+    async load(position, signal) {
       // Marked PNGs always have sensor dimensions. Keep those dimensions
       // during comparison so that holding P changes only the marks.
       const native = $('edges').checked || $('clipping').checked;
       const reductions = requested = native ? cameras.map(() => 1) : stage.reductions();
-      const settings = JSON.stringify(adjustments());
+      const display = adjustments();
+      const settings = JSON.stringify(display);
       const fields = {collection_id, recording_id, position, alignment: order, settings};
       const triggerRelative = first === null ? null : first + position;
-      return getFrame(fields, {cameras, reductions, triggerRelative}, signal);
+      const frame = await getFrame(fields, {cameras, reductions, triggerRelative}, signal);
+      frame.peaking = display.edges;
+      return frame;
     },
   };
 }
@@ -285,6 +298,9 @@ function showPosition() {
 }
 
 function say(text) {
+  if (shownPeaking !== null && shownPeaking !== $('edges').checked) {
+    text = `Peaking ${shownPeaking ? 'on' : 'off'} in displayed images · ${text}`;
+  }
   $('status').textContent = $('status').title = text;
   $('status').removeAttribute('data-problem');
 }
