@@ -132,9 +132,10 @@ readiness again. Recovery cannot restore missing frames.
 
 Press **Ctrl+C** once to cancel recovery or finish the session. Let the recorder
 finish accepted recordings and wait for the summary. During the final save,
-another Ctrl+C asks for confirmation. **Confirming abandons unfinished
-recordings and fails the command.** To let saving finish, wait without
-pressing Ctrl+C again.
+another Ctrl+C asks for confirmation. To let saving finish, wait without
+pressing Ctrl+C again. **Confirming abandons unfinished recordings and
+fails the command.** To confirm, wait for the prompt and let at least
+one second pass since the last Ctrl+C before pressing it again.
 
 **If outputs may still be on**, treat the Frame Trigger on Front GPO0 and the
 acknowledgement on Front GPO1 as potentially active. Switch off what they

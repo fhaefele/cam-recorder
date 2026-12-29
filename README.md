@@ -76,7 +76,10 @@ sh install.sh --channel main --cameras
 By default the installer selects the newest complete, supported
 `FramegrabberSDK<version>` under `/opt/Basler`. To select one explicitly,
 export `BASLER_FG_SDK_DIR` with its absolute path before installing or
-updating. An invalid override blocks the build.
+updating. An invalid override blocks the build. With a custom location
+or multiple SDKs, keep the same variable exported in each shell where
+you run `list`, `check` or `record`. The camera helper looks up `gpioTool`
+again when it checks the board outputs.
 
 ### Check the installation without opening the board
 
@@ -90,9 +93,10 @@ cam-recorder self status
 cam-recorder record --help
 ```
 
-For camera support, look for `cameras: used here` and the expected SDK
-directory. If the build failed, check the first error above the installer
-summary.
+For camera support, look for `cameras: used here`. Check the SDK version
+used to build the camera program and the version and directory detected
+in the current shell. If the build failed, check the first error above
+the installer summary.
 
 | Problem | What to check |
 | --- | --- |

@@ -19,7 +19,9 @@ Omit `--json` for text. Use `--effective-toml` on a single file to print its
 embedded settings when available. Reports and settings can contain private
 identifiers and paths.
 
-1. In the session report, check `outcome` and match `requests` by `event_id`.
+1. In the session report, check both `outcome` and `has_errors`. They
+   answer different questions. Review `errors` and `warnings` even if the
+   session is complete. Match `requests` by `event_id`.
    A `complete` session accounts for every accepted request as `valid`.
    An `explained` session can include invalid recordings. A `doubtful`
    request can have a file marked valid. Read `reason` and investigate any
