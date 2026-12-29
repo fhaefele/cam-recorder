@@ -883,7 +883,7 @@ fn check_and_record_explain_an_enabled_rate_limit_before_changing_settings() {
     assert_eq!(failed, ["camera1.data_rate_hz"]);
     let reason = "AcquisitionFrameRateEnable is on";
     assert!(reasons.contains(reason), "{reasons}");
-    rig.refused(3, reason);
+    rig.refused_command(rig.record(), 3, &[reason, "100 Hz", "99.5 Hz", "125 Hz"]);
     assert!(rig.board().is_safe());
 }
 
