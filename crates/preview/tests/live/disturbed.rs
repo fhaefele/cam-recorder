@@ -926,3 +926,86 @@ fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     assert_eq!(first.run(empty), true);
     assert_eq!(recorder.state()["focus"]["camera"], "camera2");
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    let reports = tab.run(
+        r#"import('/live/connection.js').then(async ({Connection}) => {
+          const wish = {independent: 1, quality: 'auto'};
+          const live = new Connection({wish: () => wish});
+          live.remote = true;
+          live.session = 'cafe-20';
+          live.generation = '2';
+          live.version = 9;
+          const packet = n => {
+            const header = {parts: [], session: live.session, generation: '2', number: n, waited_ms: 0};
+            const data = new TextEncoder().encode(JSON.stringify(header));
+            const wire = new Uint8Array(4 + data.length);
+            new DataView(wire.buffer).setUint32(0, data.length);
+            wire.set(data, 4);
+            return wire.buffer;
+          };
+          const sent = [];
+          let socket;
+          window.WebSocket = class {
+            constructor(url) { this.url = url; socket = this; }
+            send(value) { sent.push(value); }
+            close() { this.closed = true; }
+          };
+          const first = live.ask();
+          socket.onopen();
+          const start = performance.now();
+          for (const n of [10, 15, 20]) socket.onmessage({data: packet(n)});
+          const a = await first;
+          const b = await live.ask();
+          const c = await live.ask();
+          live.seen = c.header.number;
+          const pending = live.ask().catch(() => null);
+          socket.onclose();
+          const ended = await pending;
+          const queries = [];
+          live.receive = async url => {
+            queries.push(new URL(url, location).searchParams);
+            return packet(21);
+          };
+          await live.ask();
+          // Five slow intervals lower resolution. Recovery takes 60 fast intervals.
+          const q = live.quality;
+          q.reset();
+          for (let n = 0; n <= 5; n++) q.observe(n * 100, 0);
+          const reduced = q.factor;
+          for (let n = 1; n <= 59; n++) q.observe(500 + n * 25, 0);
+          const before = q.factor;
+          q.observe(2000, 0);
+          const recovered = q.factor;
+          wish.crop = 'camera1:0,0,20,20';
+          await live.ask();
+          delete wish.crop;
+          wish.quality = 'original';
+          await live.ask();
+          return [socket.url === 'wss://' + location.host + '/api/stream',
+            sent[0].endsWith('&session=cafe-20&generation=2&seen=0&version=9&independent=1&quality=1'),
+            sent.slice(1), [a,b,c].map(reply => reply.header.number),
+            c.made <= start, ended, socket.closed, queries[0].get('seen'),
+            queries.map(query => query.get('quality')), [reduced,before,recovered]];
+        })"#,
+    );
+    assert_eq!(
+        reports,
+        json!([
+            true,
+            true,
+            ["1", "2", "3"],
+            [10, 15, 20],
+            true,
+            null,
+            true,
+            "20",
+            ["1", null, null],
+            [2, 2, 1]
+        ])
+    );
+}
