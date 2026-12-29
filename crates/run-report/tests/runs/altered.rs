@@ -210,6 +210,39 @@ fn tells_counters_alone(events: &[Value], line: usize) -> bool {
             .any(|one| one["event"] == "publication-continuity")
 }
 
+/// A rise of these alone is no fault, whatever a later line tells.
+fn hint_rose(place: &str, old: &Value, new: &Value) -> bool {
+    let key = place.rsplit('/').next().unwrap();
+    new.as_f64() > old.as_f64()
+        && HINTS.contains(&key)
+        && (place.starts_with("/transport_counters_after/")
+            || place.starts_with("/transport_counters/"))
+}
+
+#[test]
+fn a_missing_acknowledgement_before_handover_does_not_prove_loss() {
+    for (counter, expected) in [
+        ("overflow_count", Outcome::Doubtful),
+        ("trigger_ack_missing_count", Outcome::Complete),
+    ] {
+        let mut run = session(&[Step::Tune, Step::Record(End::Valid), Step::HandOver]);
+        assert_eq!(run.report().outcome(), Outcome::Complete);
+        let handover = run
+            .events
+            .iter_mut()
+            .find(|event| event["event"] == "publication-continuity")
+            .unwrap();
+        let place = format!("/transport_counters_before/SYN-C/{counter}");
+        let old = handover.pointer_mut(&place).unwrap();
+        assert_eq!(*old, json!(0));
+        let new = json!(1_000_000_000);
+        let is_hint = hint_rose(&place, old, &new);
+        *old = new;
+        assert_eq!(run.report().outcome(), expected, "{counter}");
+        assert_eq!(is_hint, expected == Outcome::Complete, "{counter}");
+    }
+}
+
 /// Returns what was changed, if some other line or a file has to contradict it.
 fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
     match damage {
@@ -227,7 +260,7 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
             let says_something = !matches!(new, Value::Null) && new != json!({});
             let is_other = new != *old && (new.as_f64().is_none() || new.as_f64() != old.as_f64());
             let change = format!("{place} from {old} to {new}");
-            let is_rise = new.as_f64() > old.as_f64();
+            let is_hint = hint_rose(place, old, &new);
             *old = new;
             let key = place.rsplit('/').next().unwrap();
             // Only recordings have them too.
@@ -238,11 +271,6 @@ fn apply(damage: &Damage, events: &mut Vec<Value>) -> Option<String> {
             let is_of_rejected = event["event"] == "request"
                 && event["decision"] != "accepted"
                 && ["detected_ns", "configured_input", "decision_timestamp_ns"].contains(&key);
-            // A rise of these alone is no fault, whatever a later line tells.
-            let is_hint = is_rise
-                && HINTS.contains(&key)
-                && (place.starts_with("/transport_counters_after/")
-                    || place.starts_with("/transport_counters/"));
             // The output was not switched back yet.
             let is_early = event["phase"] == "command-issued" && key.starts_with("low_");
             let is_told_once = TOLD_ONCE.contains(&key)
