@@ -6,7 +6,7 @@ use cam_recorder_config::Settings;
 pub(super) const BOARD_INDEX: &str = "recording.acknowledgement_board_index";
 
 /// Of the frame grabber.
-const BOARD: [&str; 3] = ["applet", "model", "data_rate_hz"];
+const BOARD: [&str; 4] = ["applet", "model", "data_rate_hz", "front_reference_high"];
 
 /// Of a camera that was found.
 const CAMERA: [&str; 5] = [
@@ -18,7 +18,7 @@ const CAMERA: [&str; 5] = [
 ];
 
 /// Of a camera whose capabilities are known.
-const CAPABILITIES: [&str; 16] = [
+const CAPABILITIES: [&str; 17] = [
     "pixel_format",
     "offset_x",
     "offset_y",
@@ -35,6 +35,7 @@ const CAPABILITIES: [&str; 16] = [
     "roi_x_bounds",
     "roi_y_bounds",
     "data_rate_hz",
+    "transfer_clock_hz",
 ];
 
 /// The names of all comparisons of a session with hardware that fits, see

@@ -11,14 +11,22 @@ use crate::{
     region::smaller_region,
 };
 
-/// Between two images a camera also needs time that does not depend on the height of
-/// the region. The cameras that were measured need as long as for 268 more rows.
-const EXTRA_ROWS: f64 = 280.0;
-/// The time that the measured cameras need after an exposure before the next one. They
-/// report whole microseconds.
-const AFTER_EXPOSURE_US: f64 = 263.0;
+/// The pause measured between the end of one Mono8 exposure and the next.
+pub const AFTER_EXPOSURE_US: f64 = 263.0;
+/// The fixed part of the measured readout takes as long as this many rows.
+const EXTRA_ROWS: f64 = 268.0;
+/// Allow twelve more rows when suggesting a crop. This reduces the target
+/// height before rounding down to the camera step.
+const CROP_EXTRA_ROWS: f64 = EXTRA_ROWS + 12.0;
 /// Two periods with a smaller difference are the same one, calculated in two ways.
 const PERIOD_NOISE_US: f64 = 0.01;
+
+/// Estimate readout time from the measured time per row and fixed overhead.
+/// Use the camera's own reading when available.
+pub fn estimated_readout_us(region: ReadoutRegion) -> f64 {
+    const ROW_US: f64 = 2.0205;
+    (region.height() as f64 + EXTRA_ROWS) * ROW_US
+}
 
 /// What a camera reports for exactly the settings that it has.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,8 +270,8 @@ pub fn check_rate(
             .flatten()
             .and_then(|ranges| {
                 let region = camera.settings.readout_region;
-                let rows = (region.height() as f64 + EXTRA_ROWS) * period_us / shortest_us;
-                smaller_region(region, rows - EXTRA_ROWS, ranges)
+                let rows = (region.height() as f64 + CROP_EXTRA_ROWS) * period_us / shortest_us;
+                smaller_region(region, rows - CROP_EXTRA_ROWS, ranges)
             });
         collect(&mut smaller, *name, region);
     }

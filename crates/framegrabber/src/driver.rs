@@ -13,8 +13,8 @@ use basler_framegrabber::{
 use cam_recorder_camera_process::{CameraDriver, OpenFailure, SHORT_RUN_LIMIT};
 use cam_recorder_camera_protocol::{
     BoardConnection, CameraError, CameraFacts, CameraLimits, Discovery, Fact, Inventory,
-    OpenRefusal, OpenRequest, Opened, ReleaseReport, RequestedCamera, board_serial,
-    check_camera_model, driver_buffers,
+    OpenRefusal, OpenRequest, Opened, ReleaseReport, RequestedCamera, TRANSFER_CLOCK_HZ,
+    board_serial, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Hardware, TimingLimit};
 use cam_recorder_images::ImageShape;
@@ -38,8 +38,6 @@ const REPORTING: Duration = Duration::from_secs(1);
 /// The board that the library opens, as the number for the vendor's tool. A cleanup and a
 /// discovery have no settings that could name it.
 const OPENED_BOARD: u64 = 0;
-/// With this clock a tick is a nanosecond.
-const CLOCK_HZ: u64 = 1_000_000_000;
 /// Front input 1 is wired high, so that the acknowledgement can follow it.
 pub const HIGH_REFERENCE: u32 = 1 << 1;
 
@@ -248,10 +246,10 @@ impl<I: Installation> Driver<I> {
         }
         for (name, connected) in &cameras {
             let hz = grabber.clock_hz(connected.observed.dma).map_err(library)?;
-            if hz != CLOCK_HZ {
+            if hz != TRANSFER_CLOCK_HZ {
                 return Err(CameraError::failed(format_args!(
                     "the clock for the transfers of {name} counts {hz} ticks per second, \
-                     expected {CLOCK_HZ}"
+                     expected {TRANSFER_CLOCK_HZ}"
                 ))
                 .into());
             }
@@ -368,9 +366,15 @@ impl<I: Installation> Driver<I> {
     }
 }
 
+pub fn front_reference_high(grabber: &impl FrameGrabber, channels: &Channels) -> Fact<bool> {
+    grabber
+        .read(FRONT_CONNECTOR, FRONT_INPUTS)
+        .map(|inputs| inputs & HIGH_REFERENCE != 0)
+        .map_err(|error| channels.error(error))
+}
+
 fn check_reference(grabber: &impl FrameGrabber, channels: &Channels) -> Result<(), CameraError> {
-    let inputs = grabber.read(FRONT_CONNECTOR, FRONT_INPUTS);
-    if inputs.map_err(|error| channels.error(error))? & HIGH_REFERENCE == 0 {
+    if !front_reference_high(grabber, channels)? {
         return Err(CameraError::failed(
             "Front GPI1 known-high reference is low, so the acknowledgement cannot work",
         ));

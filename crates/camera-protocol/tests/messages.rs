@@ -347,6 +347,7 @@ fn inventory() -> Inventory {
         })
     };
     let state = CameraState {
+        transfer_clock_hz: Ok(218),
         settings: CurrentSettings {
             offset_x: Ok(211),
             offset_y: Ok(212),
@@ -359,6 +360,7 @@ fn inventory() -> Inventory {
             gamma: Err(CameraError::Failed("no gamma".to_owned())),
             reverse_horizontal: Ok(false),
             reverse_vertical: Ok(true),
+            acquisition_frame_rate_enable: Err(CameraError::failed("no rate switch")),
         },
         pixel_formats: Ok(vec![PixelFormat::Mono8, PixelFormat::Mono12]),
         limits: Ok(CameraLimits {
@@ -400,6 +402,7 @@ fn inventory() -> Inventory {
     };
     Inventory {
         board: board(),
+        front_reference_high: Ok(false),
         connection: Some(BoardConnection {
             current: link(4),
             highest: Some(link(16)),
@@ -488,7 +491,7 @@ fn a_change_of_what_the_programs_agree_on_needs_a_new_version() {
             fingerprint(structure.as_bytes()),
             fingerprint(&examples)
         ),
-        (19, 10_210_724_382_735_736_392, 4_213_606_162_641_855_607),
+        (20, 9_433_065_142_272_993_286, 11_576_129_891_460_845_429),
         "{structure}"
     );
 }
