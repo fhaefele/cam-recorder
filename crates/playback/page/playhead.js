@@ -35,7 +35,7 @@ export class Playhead {
     this.shown = null;
     /** What is wrong with the frame that is shown. */
     this.problem = '';
-    /** `{position, message}` if the wanted position could not be shown. */
+    /** `{position, message, temporary, retry}` if the wanted position could not be shown. */
     this.failure = null;
     this.wanted = 0;
     this.look = 0;
@@ -73,13 +73,13 @@ export class Playhead {
     return this.shown !== null && this.shownLook === this.look;
   }
 
-  seek(position) {
+  seek(position, retry = 0) {
     if (!this.source) return;
     this.pause();
     this.wanted = this.clamp(position);
     // Asking for it once more is a new attempt.
     if (this.failure?.position === this.wanted) this.requested = null;
-    this.request();
+    this.request(retry);
   }
 
   /** From a position that could not be loaded, the steps go on. */
@@ -158,10 +158,10 @@ export class Playhead {
     this.newest = null;
   }
 
-  request() {
+  request(retry = 0) {
     if (this.requested === this.wanted || this.loading === MAX_LOADING) return;
     const {look, signal, wanted: position} = this;
-    const request = this.newest = {position, look, signal};
+    const request = this.newest = {position, look, signal, retry};
     this.requested = position;
     this.failure = null;
     this.loading += 1;
@@ -187,7 +187,7 @@ export class Playhead {
       this.loading -= 1;
       // Only the last wish of somebody who moves the handle matters.
       const isWanted = request === this.newest && position === this.wanted;
-      if (this.isPlaying || isWanted) this.fail(position, problem);
+      if (this.isPlaying || isWanted) this.fail(request, problem);
     } finally {
       if (frame) release(frame);
     }
@@ -195,12 +195,12 @@ export class Playhead {
   }
 
   /** The images before it stay, but the next step starts from here. */
-  fail(position, problem) {
+  fail({position, retry}, problem) {
     this.pause();
     // There are no images to go back to, and no later ones take their place.
     if (this.shown === null) this.restart();
     this.wanted = this.requested = position;
-    this.failure = {position, message: problem.message};
+    this.failure = {position, message: problem.message, temporary: problem.temporary, retry};
     this.changed();
     this.failed();
   }
