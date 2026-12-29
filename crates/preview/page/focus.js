@@ -125,9 +125,10 @@ class FocusHistory {
       const x = width - 5 - (time - point.time) * (width - 10) / 10000;
       const row = y(point.score);
       // Leave holes across missing samples, including at a one-Hz preview rate.
-      if (!point.gap && previous !== null && point.time - previous <= Math.max(175, 1500 / target)) ctx.lineTo(x, row);
+      const joined = !point.gap && previous !== null && point.time - previous <= Math.max(175, 1500 / target);
+      if (joined) ctx.lineTo(x, row);
       else ctx.moveTo(x, row);
-      if (target <= 5 || previous === null || point.time === time) ctx.fillRect(x - 3, row - 3, 6, 6);
+      if (!joined || target <= 5 || point.time === time) ctx.fillRect(x - 3, row - 3, 6, 6);
       previous = point.time;
     }
     ctx.stroke();

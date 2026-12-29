@@ -681,6 +681,38 @@ fn replace_cameras_during_decode(wait_for_timeout: bool) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn sparse_focus_samples_remain_visible_without_a_line_across_the_gaps() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "?panel=focus");
+    tab.run(
+        "window.points = 0;
+         window.answer = withHeader(header => {
+           const sample = header.cameras[0]?.focus;
+           if (!sample) return;
+           Object.assign(sample, {score: 1, peak: 2, quality: 'reliable',
+             time_ms: Math.min(3, window.points++) * 250,
+             sweep: 'confirmed', relative_percent: 50});
+         }); 0",
+    );
+    tab.click("#focus-enabled");
+    tab.wait_for(
+        "window.points >= 5 && document.querySelector('#focus-ratio').textContent === '50.0%'",
+    );
+    // All four dots must survive even at a fraction of the preview target.
+    // The sample row is half way between zero and the dashed peak line.
+    let marks = tab.run(
+        "(() => {
+           const plot = document.querySelector('#focus-history');
+           const row = plot.getContext('2d').getImageData(0, plot.height/2, plot.width, 1).data;
+           const hits = Array.from({length:plot.width}, (_,x) => row[4*x+1] > 200);
+           return hits.filter((hit,x) => hit && !hits[x-1]).length;
+         })()",
+    );
+    assert_eq!(marks, 4);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn focus_values_require_a_fresh_matching_sample_even_after_a_late_reset() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", |_, camera, x, _| {
         if camera == CameraName::Camera2 {
