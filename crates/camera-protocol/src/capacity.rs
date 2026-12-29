@@ -95,7 +95,12 @@ impl CameraLimits {
     fn longest_exposure_us(&self, frame_rate_hz: f64) -> Option<f64> {
         let shortest_us = 1e6 / self.reported_hz();
         let period_us = 1e6 / (frame_rate_hz * (1.0 + RATE_MARGIN));
-        if self.link_hz < self.sensor_hz || period_us < self.readout_us {
+        // Equal readings can both include the current exposure. A separate
+        // transfer rate must allow the requested rate even with less exposure.
+        let transfer_too_slow = self.link_hz < self.sensor_hz
+            || (self.link_hz > self.sensor_hz
+                && frame_rate_hz > self.link_hz / (1.0 + RATE_MARGIN));
+        if transfer_too_slow || period_us < self.readout_us {
             return None;
         }
         // The shortest period follows a long exposure one to one.
