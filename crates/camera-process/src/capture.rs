@@ -805,7 +805,8 @@ impl<C: Cameras> Context<C> {
             let helpers = copying.start_helpers(scope);
             let _helpers = helpers.map_err(|error| boxed(CameraError::failed(error)))?;
             let mut boundary = None;
-            while self.deliver_group(pool, group_limit, &copying, &mut boundary)? {
+            let mut slot_wait = Some(|| self.send(FromCameras::SlotWait(self.id)));
+            while self.deliver_group(pool, group_limit, &copying, &mut boundary, &mut slot_wait)? {
                 if let Some(Boundary { groups, .. }) = &mut boundary {
                     *groups = groups.saturating_sub(1);
                 }
@@ -852,6 +853,7 @@ impl<C: Cameras> Context<C> {
         limit: Duration,
         copying: &Copying<'a, C::Image<'a>>,
         boundary: &mut Option<Boundary>,
+        slot_wait: &mut Option<impl FnOnce()>,
     ) -> Result<bool, Box<CaptureFault>> {
         // All cameras come before the first copy. A copy in between would delay
         // the later cameras and make their driver buffers run out.
@@ -877,9 +879,11 @@ impl<C: Cameras> Context<C> {
         let give_up = failures.any().then(|| Instant::now() + limit);
         let measure = C::SUPPORTS_COPY_TIMING && self.cameras.measure_copies();
         let requested = measure.then(MonotonicNanos::now);
-        let slot = self.shared.slots.begin(pool, || {
-            self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up)
-        });
+        let slot = self.shared.slots.begin(
+            pool,
+            || self.ending() || give_up.is_some_and(|give_up| Instant::now() >= give_up),
+            slot_wait,
+        );
         let slot = match slot {
             Ok(Some(slot)) => slot,
             Ok(None) => return failures.into_result().map(|()| false),

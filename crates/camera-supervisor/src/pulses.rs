@@ -8,6 +8,8 @@ pub struct Pulses {
     starting: bool,
     stopping: bool,
     capture: Capture,
+    /// A rejected second Start does not reset the running capture's notice.
+    slot_wait: Option<u64>,
     /// The answer to a stop comes before these readings. The recorder can
     /// already have asked for the next start when they arrive.
     links: Option<u64>,
@@ -116,6 +118,15 @@ impl Pulses {
                 self.capture = Capture::Faulted(*id);
                 // The process stops pulses itself then, and ends if it cannot.
                 self.running = false;
+            }
+            SlotWait(id) => {
+                if self.delivering() != Some(*id) {
+                    return Err("a slot wait outside its capture");
+                }
+                if self.slot_wait == Some(*id) {
+                    return Err("a second slot wait in one capture");
+                }
+                self.slot_wait = Some(*id);
             }
             Group(id, _) | BoundaryFound { capture: id, .. } => {
                 if self.delivering() != Some(*id) {
@@ -343,6 +354,33 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_wait_belongs_to_one_delivery_thread_even_before_start_answers() {
+        let mut pulses = Pulses::default();
+        let wait = FromCameras::SlotWait;
+        assert!(pulses.note(&wait(1)).is_err());
+        pulses.starting();
+        pulses.note(&wait(1)).unwrap();
+        pulses.note(&started(1)).unwrap();
+        assert!(pulses.note(&wait(1)).is_err());
+        pulses.starting();
+        assert!(pulses.note(&wait(2)).is_err());
+        pulses
+            .note(&FromCameras::Started(2, Err(refused())))
+            .unwrap();
+        assert!(pulses.note(&wait(1)).is_err());
+        pulses.stopping();
+        pulses.note(&stopped(Ok(()))).unwrap();
+        pulses
+            .note(&FromCameras::LinkErrors(1, BTreeMap::new()))
+            .unwrap();
+        pulses.starting();
+        assert!(pulses.note(&wait(1)).is_err());
+        pulses.note(&started(3)).unwrap();
+        pulses.note(&wait(3)).unwrap();
+        assert!(pulses.note(&wait(3)).is_err());
+    }
+
+    #[test]
     fn a_baseline_retry_accepts_early_readings_only_from_the_new_attempt() {
         let mut pulses = Pulses::default();
         assert_eq!(pulses.starting(), 1);
@@ -384,6 +422,7 @@ mod tests {
                 to: at,
             },
             FromCameras::InputFailed(1, failed()),
+            FromCameras::SlotWait(1),
             FromCameras::BoundaryFound {
                 capture: 1,
                 request: 7,

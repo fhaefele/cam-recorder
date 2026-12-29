@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::{Disposition, core::TuningStart};
-use cam_recorder_camera_protocol::driver_buffers;
+use cam_recorder_camera_protocol::{CameraError, driver_buffers};
+use cam_recorder_camera_supervisor::Event as CameraEvent;
 use cam_recorder_events::{ConfigurationApplied, TuningRoiContext};
 
 const PREVIEW: RestartPurpose = RestartPurpose::Preview(CameraName::Camera1);
@@ -409,6 +410,36 @@ fn a_refused_open_or_start_restores_only_the_previous_revision() {
         assert_eq!(done.count("tuning-operation-failed"), 1);
         assert_eq!(done.accepted[0].acquisition, if started { 4 } else { 3 });
     }
+}
+
+#[test]
+fn a_slot_wait_rules_out_restoring_after_a_refused_start() {
+    failed_start_after_slot_wait(CameraError::failed("refused restart"));
+}
+
+#[test]
+fn a_slot_wait_rules_out_retrying_an_unsettled_baseline() {
+    failed_start_after_slot_wait(CameraError::UnsettledBaseline);
+}
+
+fn failed_start_after_slot_wait(error: CameraError) {
+    let (mut bench, root) = retired(vec![]);
+    stage(&mut bench);
+    let now = HostNanos(bench.now);
+    // The helper has an image in hand but cannot send the group yet.
+    bench.core.camera(CameraEvent::SlotWait, now);
+    bench.perform(true);
+    assert!(bench.events.iter().any(|e| matches!(&e.body,
+        EventBody::Notice(n) if n.message.contains("free image slot"))));
+    bench.core.camera(CameraEvent::Started(Err(error)), now);
+    assert_eq!(bench.core.disposition, Disposition::Stopping);
+    assert!(bench.core.can_close_cameras());
+    let directory = bench.run.path().to_owned();
+    let done = bench.finish(directory, root);
+    assert!(done.outcome.problem.is_some());
+    assert_eq!(done.count("startup"), 1);
+    assert_eq!(done.count("configuration-applied"), 0);
+    assert_eq!(done.count("tuning-operation-failed"), 1);
 }
 
 #[test]

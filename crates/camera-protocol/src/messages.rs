@@ -73,6 +73,9 @@ pub enum ToCameras {
     },
 }
 
+/// How long a group must be waiting for a grant before [`FromCameras::SlotWait`].
+pub const SLOT_WAIT_THRESHOLD: Duration = Duration::from_millis(10);
+
 /// What the camera process sends.
 ///
 /// Capture reports repeat the number of the [start](ToCameras::Start) as
@@ -104,6 +107,9 @@ pub enum FromCameras {
     Closed(Option<ReleaseReport>),
 
     Group(u64, CompletedGroup),
+    /// Once per capture at most. A group has waited at least [`SLOT_WAIT_THRESHOLD`]
+    /// for a free image slot. It still waits, and the notice proves no delivery.
+    SlotWait(u64),
     /// After [`ToCameras::FindBoundary`], every group in hand was sent and the driver
     /// reported no complete group waiting. New images can arrive after that check.
     ///
@@ -913,6 +919,7 @@ wire_enum!(FromCameras {
     17 => LinkErrors(attempt, errors),
     18 => Found(discovery),
     19 => BoundaryFound { capture, request },
+    20 => SlotWait(attempt),
     21 => Surveyed(result),
 });
 wire_struct!(OpenRequest {
