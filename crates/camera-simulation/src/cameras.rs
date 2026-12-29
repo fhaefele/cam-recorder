@@ -14,7 +14,8 @@ use cam_recorder_camera_process::{
 };
 use cam_recorder_camera_protocol::{
     CameraCounters, CameraError, CameraFacts, CounterReading, Discovery, FailedImage, Frame,
-    ImageStatus, Inventory, MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport, driver_buffers,
+    ImageStatus, Inventory, MonotonicNanos, OpenRefusal, OpenRequest, Opened, ReleaseReport,
+    driver_buffers,
 };
 use cam_recorder_config::{CameraReadback, Readback};
 use cam_recorder_images::ImageShape;

@@ -4,8 +4,8 @@ use std::{
 };
 
 use cam_recorder_camera_protocol::{
-    CameraCounters, CameraError, Discovery, FailedImage, Frame, FrameFacts, Inventory, MonotonicNanos,
-    OpenRequest, Opened, RejectedSettings, ReleaseReport,
+    CameraCounters, CameraError, Discovery, FailedImage, Frame, FrameFacts, Inventory,
+    MonotonicNanos, OpenRequest, Opened, RejectedSettings, ReleaseReport,
 };
 use cam_recorder_model::CameraName;
 
