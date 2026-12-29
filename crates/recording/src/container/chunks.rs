@@ -274,9 +274,10 @@ fn walk_tree(
             continue;
         }
         if recover {
+            // Even a misaligned closing key can narrow the range. It
+            // never supplies a chunk position or extends the parent.
             let end = keys
                 .get(children)
-                .filter(|key| key.usable)
                 .map_or(&within.end, |key| (&key.position).min(&within.end));
             let bounds = grid.before(&within.start, total)..grid.before(end, total);
             exclude_crowded(&mut keys[..children], grid, bounds);
