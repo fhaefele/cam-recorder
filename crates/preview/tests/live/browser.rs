@@ -1293,6 +1293,96 @@ fn a_missing_settings_module_tells_the_viewer_to_reload() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn a_remote_viewer_can_pan_without_tuning_or_changing_the_operator_view() {
+    let recorder = Recorder::start_with(
+        &[(1, 64, 64, 0), (2, 640, 480, 0)],
+        PixelFormat::Mono8,
+        "port = 0\nmax_width = 160",
+        |_, _, x, _| (x % 128) as u16 + 32,
+        cam_recorder_preview::Services::default().presentation(|_, _, _, epoch| epoch == Some("7")),
+    );
+    // The gateway marks the root element before the page module runs.
+    let remote = |role: &str| {
+        let mut tab = Chromium::start();
+        tab.prepare(&format!(
+            "document.addEventListener('readystatechange', () =>
+               document.documentElement.dataset.remote = '{role}', {{once:true}})"
+        ));
+        tab
+    };
+    let mut operator = remote("operator");
+    operator.prepare(include_str!("settings.js"));
+    operator.prepare("fixture.unclaimed_epoch = '7'");
+    operator.open(&format!("{}?panel=focus", recorder.preview.url()));
+    operator.wait_for("!byId('focus-enabled').disabled && !byId('show-settings').hidden");
+    operator.click("#focus-enabled");
+    operator.wait_for("!byId('focus-loupe').hidden");
+    operator.run("field('clipping').click()");
+    assert_eq!(
+        operator.run("byId('read-only').hidden && !byId('remote-display').hidden"),
+        true
+    );
+
+    let mut viewer = remote("viewer");
+    viewer.prepare(
+        "window.forbidden = [];
+         window.byId = id => document.getElementById(id);
+         const load = window.fetch;
+         window.fetch = (url, options) => {
+           if (String(url).startsWith('/api/tuning') || options?.method === 'POST') forbidden.push(url);
+           return load(url, options);
+         }",
+    );
+    viewer.open(&format!(
+        "{}?panel=settings#settings",
+        recorder.preview.url()
+    ));
+    wait_for_images(&mut viewer);
+    assert_eq!(
+        viewer.run(
+            "!byId('read-only').hidden && byId('settings').hidden && byId('show-settings').hidden"
+        ),
+        true
+    );
+    viewer.click("#display");
+    viewer.wait_for("document.querySelector('[name=clipping]').checked");
+    assert_eq!(
+        viewer.run(
+            "byId('low-bandwidth').disabled && !byId('remote-display').hidden
+             && byId('remote-quality').value === 'auto' && !byId('remote-quality').disabled
+             && !byId('display-settings').querySelector('input:enabled,select:enabled,button:enabled')"
+        ),
+        true
+    );
+    viewer.run("byId('remote-quality').value = 'original'");
+    viewer.click("#show-focus");
+    viewer.wait_for("!byId('focus-loupe').hidden && byId('focus-enabled').disabled && byId('focus-reset').disabled");
+    viewer.click(".card:nth-child(2) .view");
+    viewer.wait_for("byId('focus-loupe').hidden && byId('focus-camera').textContent === 'camera2'");
+    viewer.run(
+        "const view = document.querySelector('.card[data-selected] .view');
+         const sample = (x,y) => view.querySelector('canvas').getContext('2d').getImageData(x,y,1,1).data[0];
+         Object.assign(view.style, {flex:'none', width:'192px', height:'160px'}); 0",
+    );
+    viewer.click("#zoom-in");
+    viewer.run("view.scrollTo(0,0)");
+    viewer.wait_for(
+        "view.querySelector('canvas').width === 640 && sample(0,0) === 32 && sample(639,479) === 0",
+    );
+    assert_eq!(recorder.state()["viewport"]["revision"], 1);
+    operator.click("#native");
+    operator.wait_for(
+        "fetch('/api/state').then(r => r.json()).then(s => s.viewport.mode === 'native')",
+    );
+    viewer.run("view.scrollTo(5000,5000)");
+    viewer.wait_for("sample(639,479) === 159 && sample(0,0) === 0");
+    assert_eq!(text(&mut viewer, "#zoom-scale"), "125%");
+    assert_eq!(recorder.state()["viewport"]["camera"], "camera1");
+    assert_eq!(viewer.run("forbidden"), json!([]));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn live_zoom_shares_rotated_pixels_and_tracks_a_new_controller() {
     use crate::{
         recorder::PATIENCE,

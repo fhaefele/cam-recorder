@@ -54,6 +54,15 @@
 
 <aside id="adjustments" class="panel" aria-label="Display adjustments" hidden>
   <header><h2>Display</h2><button class="close" aria-label="Close sidebar panel">✕</button></header>
+  <section id="remote-display" hidden>
+    <label>Quality in this tab
+      <select id="remote-quality" aria-describedby="remote-help">
+        <option value="auto">Auto</option>
+        <option value="original">Original</option>
+      </select>
+    </label>
+    <small id="remote-help">Auto can reduce overview detail on a slow link. Original uses the local stream quality.</small>
+  </section>
   <p class="note"><strong id="adjusted-camera"></strong> · Shared by all live viewers. Recordings are unchanged.</p>
   <section>
     <label><input id="low-bandwidth" type="checkbox" aria-describedby="bandwidth-help" disabled> Low bandwidth (JPEG)</label>
@@ -149,7 +158,7 @@
   <section>
     <h3>Region in stored pixels</h3>
     <p id="focus-region"></p>
-    <p class="note">Click outside the box to centre it there, or drag the box. Drag a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
+    <p id="focus-edit-help" class="note">Click outside the box to centre it there, or drag the box. Drag a corner to resize it. You can also use the arrow keys on the box. Hold Shift to resize.</p>
     <p class="note">Only the central 512 × 512 pixels of a larger region contribute. Moving or resizing the box resets the peak.</p>
   </section>
 </aside>
@@ -280,6 +289,7 @@
 
 <header id="status-bar">
   <i id="connection" data-state="connecting"></i>
+  <strong id="read-only" hidden title="Select, pan and zoom in this tab without changing the operator’s view.">Read-only viewer</strong>
   <strong id="bandwidth-status" title="JPEG for reduced images without overlays" hidden>Low bandwidth (JPEG)</strong>
   <span id="status" role="status">Connecting…</span>
   <span id="capture" title="Camera groups copied per second before preview sampling. Each group counts once across all cameras. Measured over 0.5 to 2.5 seconds using at least three groups.">Capture <span id="capture-rate">—</span> groups/s</span>
