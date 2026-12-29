@@ -1,7 +1,7 @@
 //! The thread that turns borrowed images into pictures.
 
 use crate::{
-    board::{Board, Crop, End, Frame, Sent},
+    board::{Board, Comparison, Crop, End, Frame, Sent},
     configuration::Shown,
     focus::live::{Pending, SCRATCH_BYTES, Sampler},
     handover::Handover,
@@ -129,7 +129,7 @@ impl ImageThread {
     }
 
     fn can_encode(&self, pixels: usize) -> bool {
-        let bytes = (pixels as f64 * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
+        let bytes = file_limit(pixels);
         !self.board.is_stopping() && self.memory.has_room(bytes)
     }
 
@@ -145,7 +145,8 @@ impl ImageThread {
             return None;
         }
         let display = settings.get(&patch.camera).copied().unwrap_or_default();
-        let file = patch.loupe(&display);
+        // Leave fine detail visible beside the highlighted overview.
+        let file = patch.loupe(&display.without_peaking());
         self.memory
             .has_room(file.len())
             .then(|| (region, Arc::new(self.memory.count(file))))
@@ -175,6 +176,7 @@ impl ImageThread {
                 step,
                 analysis,
                 file,
+                comparison: Comparison::NotRequested,
             })
         };
         let whole = excerpts.cameras.iter();
@@ -185,8 +187,59 @@ impl ImageThread {
         let crops = excerpts.crops.iter();
         let crops =
             crops.filter_map(|(crop, excerpt)| Some((*crop, make(&crop.camera, excerpt, false)?)));
-        Some((whole?, crops.collect()))
+        let mut pictures = (whole?, crops.collect());
+        self.compare(excerpts, settings, &mut pictures);
+        Some(pictures)
     }
+
+    /// The ordinary pictures come first. Use the same copied samples and
+    /// CPU allowance, and leave room for another regular group.
+    fn compare(
+        &self,
+        excerpts: &Excerpts,
+        settings: &BTreeMap<CameraName, Display>,
+        (whole, crops): &mut Pictures,
+    ) {
+        let wanted = self.board.comparisons();
+        if wanted.is_empty() {
+            return;
+        }
+        let reserve: usize = excerpts
+            .cameras
+            .values()
+            .chain(excerpts.crops.iter().map(|(_, excerpt)| excerpt))
+            .map(|excerpt| file_limit(excerpt.pixels()))
+            .sum();
+        let render = |name, crop, excerpt: &Excerpt, sent: &mut Sent| {
+            if !wanted.contains(&(name, crop)) || self.board.is_stopping() {
+                return;
+            }
+            let display = settings.get(&name).copied().unwrap_or_default();
+            let plain = display.without_peaking();
+            if plain == display {
+                return;
+            }
+            sent.comparison = if self.memory.has_room(reserve + file_limit(excerpt.pixels())) {
+                // Reuse the regular histogram. Even a reduced comparison is lossless.
+                let picture = excerpt.picture(&plain, false, false);
+                Comparison::Ready(Arc::new(self.memory.count(picture.file)))
+            } else {
+                Comparison::Unavailable
+            };
+        };
+        for (&name, sent) in whole {
+            render(name, None, &excerpts.cameras[&name], sent);
+        }
+        for (crop, sent) in crops {
+            if let Some((_, excerpt)) = excerpts.crops.iter().find(|(made, _)| made == crop) {
+                render(crop.camera, Some(*crop), excerpt, sent);
+            }
+        }
+    }
+}
+
+fn file_limit(pixels: usize) -> usize {
+    (pixels as f64 * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES
 }
 
 type Pictures = (BTreeMap<CameraName, Sent>, Vec<(Crop, Sent)>);
@@ -414,6 +467,70 @@ mod tests {
             worker.memory = Memory::new(0);
             assert!(worker.loupe(&patch, &display).is_none());
         }
+    }
+
+    #[test]
+    fn only_a_waiting_page_can_spend_spare_memory_on_a_comparison() {
+        use crate::{board::Wish, configuration::Generation, presentation::Edit};
+
+        let settings = settings(&[(1, 16, 8, 0)], PixelFormat::Mono8, 200, "");
+        let cameras = Cameras::new(&settings, 1);
+        let board = board(&settings);
+        let mut images = ImageThread::new(
+            &settings,
+            Arc::clone(&board),
+            handover::channel(Duration::ZERO).1,
+        );
+        let mut excerpts = Excerpts::default();
+        excerpts
+            .copy(
+                &cameras.group(|_, _, _| 7).unwrap(),
+                &board.page(|page| Arc::clone(&page.config)).cameras,
+                &[],
+                || false,
+            )
+            .unwrap();
+
+        let camera = CameraName::Camera1;
+        let generation = Generation::INITIAL;
+        let edit = Edit {
+            generation,
+            credentials: None,
+        };
+        let peaking = Display::from_json(r#"{"edges":true}"#).unwrap();
+        board
+            .set_display(edit, camera, Default::default(), peaking)
+            .unwrap();
+        let (version, _, display) = board.settings();
+        let regular = images.pictures(&excerpts, &display, false).unwrap();
+        assert!(matches!(
+            regular.0[&camera].comparison,
+            Comparison::NotRequested
+        ));
+        drop(regular);
+
+        let page = board.enter("viewer").unwrap();
+        let wish = Wish {
+            generation,
+            seen: 0,
+            version,
+            crop: None,
+            compare: Some(camera),
+        };
+        page.wait(&wish, Duration::ZERO);
+        let both = images.pictures(&excerpts, &display, false).unwrap();
+        assert!(matches!(both.0[&camera].comparison, Comparison::Ready(_)));
+        drop(both);
+        assert_eq!(images.memory.used(), 0);
+
+        let limit = file_limit(excerpts.cameras[&camera].pixels()) as u64;
+        images.memory = Memory::new(2 * limit);
+        let regular = images.pictures(&excerpts, &display, false).unwrap();
+        assert!(matches!(
+            regular.0[&camera].comparison,
+            Comparison::Unavailable
+        ));
+        assert!(images.memory.has_room(limit as usize));
     }
 
     #[test]

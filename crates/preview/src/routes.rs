@@ -3,7 +3,7 @@
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
 //! | `GET /` | | The page |
-//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `crop`, `histogram` | A [packet](cam_recorder_web::packet) with the newest images |
+//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `crop`, `histogram`, `compare` | A [packet](cam_recorder_web::packet) with the newest images |
 //! | `GET /api/state` | | The state as JSON, for scripts |
 //! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
 //! | `POST /api/bandwidth` | `session`, `generation`, `revision`, `enabled` | JPEG for reduced grayscale views on all pages |
@@ -27,7 +27,10 @@
 //! of the last answer. `crop` is `camera1:x,y,width,height` in sensor pixels of
 //! the image that is not turned. That camera is then shown pixel by pixel.
 //! `histogram` names a camera for the source histogram and, when there is
-//! enough variation, an automatic CLAHE recommendation.
+//! enough variation, an automatic CLAHE recommendation. `compare` requests a
+//! lossless image without peaking for the named camera on this page alone.
+//! Only a picture actually shown without peaking carries `compared: true`.
+//! When memory is tight, the page still gets the regular image.
 //!
 //! Send the current `encoding_version` as the bandwidth revision. A different
 //! encoding version invalidates older images, even those still being decoded.
@@ -44,7 +47,7 @@
 //! and 503 if it can be repeated soon.
 
 use crate::{
-    board::{Board, Crop, End, MAX_CLIENTS, PageState, Refusal, Sent, Wish},
+    board::{Board, Comparison, Crop, End, MAX_CLIENTS, PageState, Refusal, Sent, Wish},
     configuration::{Configuration, Generation},
     handover::Handover,
     image_thread::ImageThread,
@@ -157,6 +160,12 @@ impl Routes {
             version: number("version")?,
             generation,
             crop,
+            compare: query
+                .get("compare")
+                .filter(|_| session == self.session)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| "unknown camera")?,
         };
         if session != self.session {
             // The page comes from an earlier session or is new.
@@ -190,7 +199,12 @@ impl Routes {
                     Some((camera, sent)) if camera == name => sent,
                     _ => whole,
                 };
-                let file: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(&sent.file) as _;
+                let comparison = match &sent.comparison {
+                    Comparison::Ready(file) if update.compare == Some(name) => Some(file),
+                    _ => None,
+                };
+                let file: Arc<dyn AsRef<[u8]> + Send + Sync> =
+                    Arc::clone(comparison.unwrap_or(&sent.file)) as _;
                 files.push(Piece::Shared(file));
                 let analysis = whole.analysis.as_ref().filter(|_| histogram == Some(name));
                 cameras.push(ImageDocument {
@@ -199,6 +213,7 @@ impl Routes {
                     age_ms: age.as_secs_f64() * 1000.0,
                     region: sent.region,
                     step: sent.step,
+                    compared: comparison.map(|_| true),
                     histogram: analysis.map(|source| &source.histogram[..]),
                     auto_clahe: analysis.and_then(|source| source.auto_clahe),
                     focus: update
@@ -431,6 +446,8 @@ struct ImageDocument<'a> {
     age_ms: f64,
     region: Region,
     step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compared: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     histogram: Option<&'a [u32]>,
     #[serde(skip_serializing_if = "Option::is_none")]
