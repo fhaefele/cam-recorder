@@ -15,7 +15,7 @@ pub struct Settings {
     pub hardware: Hardware,
     /// Shared by all cameras of the group.
     pub pixel_format: PixelFormat,
-    /// Two to four cameras.
+    /// One to four cameras.
     pub cameras: BTreeMap<CameraName, Camera>,
     pub recording: Recording,
     pub preview: Preview,
