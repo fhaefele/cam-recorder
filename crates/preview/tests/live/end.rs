@@ -87,6 +87,12 @@ fn a_page_learns_the_state_and_the_outcome() {
     page.images();
     assert_eq!(page.state["status"], json!(null));
     assert_eq!(page.state["run_directory"], "/runs/run-7");
+    assert_eq!(
+        page.state["filename_template"],
+        "cam-<timestamp>-<recording:06>"
+    );
+    assert_eq!(page.state["writer_workers"], 1);
+    assert!(page.state.get("session_file").is_none());
     recorder.reporter.report(status("arming"));
     recorder.reporter.report(status("armed"));
     let start = Instant::now();

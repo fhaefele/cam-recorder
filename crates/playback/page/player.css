@@ -32,10 +32,12 @@ footer button { width: 36px; height: 36px; flex: none; }
 #play { width: 42px; border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
 #play[aria-label="Play"] .when-playing, #play[aria-label="Pause"] .when-paused { display: none; }
 #recordings { width: 210px; height: 36px; min-width: 0; padding: 0 8px; text-overflow: ellipsis; }
-.timeline { flex: 1 1 260px; gap: 12px; }
+/* Wrap below the controls before the track gets too short to scrub. */
+.timeline { flex: 1 1 740px; gap: 12px; }
 .track { position: relative; display: flex; flex: 1; }
 #timeline { width: 100%; height: 24px; margin: 0; }
 #trigger {
+  pointer-events: none;
   position: absolute; top: 0;
   /* The middle of the handle, which is 16 pixels wide, cannot reach the ends. */
   left: calc(8px + (100% - 16px) * var(--place));

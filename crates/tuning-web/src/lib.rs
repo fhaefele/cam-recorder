@@ -58,6 +58,7 @@ type Published = Arc<Mutex<Arc<Snapshot>>>;
 #[derive(Clone)]
 pub struct Routes {
     owner: Weak<()>,
+    session_file: Option<Arc<str>>,
     limits: Arc<serde_json::Value>,
     sender: SyncSender<Message>,
     published: Published,
@@ -93,6 +94,8 @@ pub fn connect(tuning: &Tuning, file: LoadedSession) -> io::Result<(Routes, Owne
     let lifetime = Arc::new(());
     let routes = Routes {
         owner: Arc::downgrade(&lifetime),
+        // Show only the path the operator opened, without resolving links.
+        session_file: file.opened.to_str().map(Arc::from),
         limits: Arc::new(protocol::limits(tuning.limits())),
         sender,
         published: published.clone(),
@@ -176,6 +179,7 @@ impl Routes {
                     &self.limits,
                     snapshot.control.unclaimed_epoch(),
                 );
+                status["session_file"] = self.session_file.as_deref().into();
                 if let (Some(client), Some(id)) =
                     (request.query.get("client"), request.query.get("id"))
                 {
