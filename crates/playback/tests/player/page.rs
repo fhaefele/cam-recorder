@@ -1489,6 +1489,124 @@ fn returning_from_history_reloads_an_unfinished_first_frame_and_keeps_errors() {
     status(&mut browser, "Paused · position 3 · trigger-relative 0");
 }
 
+/// Provide the same marker as the remote gateway before Player modules run.
+fn remote(browser: &mut Chromium, role: &str) {
+    browser.prepare(&format!(
+        "document.addEventListener('readystatechange', () => {{
+           document.documentElement.dataset.remote = {role:?};
+         }}, {{once: true}});"
+    ));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn remote_selection_is_local_to_each_tab_for_both_roles() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    for role in ["viewer", "operator"] {
+        let (_directory, mut browser) = start(
+            |browser| {
+                remote(browser, role);
+                with_answers(
+                    browser,
+                    "async (url, load) => {
+                       if (window.drop && url.startsWith('/api/recording')) {
+                         window.drop = false;
+                         throw new TypeError('offline');
+                       }
+                       return load();
+                     }",
+                );
+            },
+            &recordings,
+        );
+        status(&mut browser, "Paused · position 1 · trigger-relative -2");
+        browser.run("window.drop = true");
+        browser.click("#next-recording");
+        browser.wait_for("document.title === 'clip-1.h5 · Player'");
+        assert_eq!(browser.run("window.drop"), false);
+        browser.click("#previous-recording");
+        browser.wait_for("document.title === 'clip-0.h5 · Player'");
+        choose(&mut browser, "clip-1.h5");
+        browser.wait_for("document.title === 'clip-1.h5 · Player'");
+        assert_eq!(
+            browser.run("window.asked.some(url => url.startsWith('/api/selection'))"),
+            false
+        );
+        let default = "fetch('/api/recording').then(r => r.json()).then(r => r.label)";
+        assert_eq!(browser.run(default), "clip-0.h5");
+        browser.reload();
+        browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    }
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn remote_reads_resume_the_same_image_and_stop_on_a_changed_session() {
+    let recordings = [Recording::simple(0), Recording::simple(120)];
+    let (_directory, mut browser) = start(
+        |browser| {
+            remote(browser, "viewer");
+            with_answers(
+                browser,
+                "async (url, load) => {
+                   if (url.includes('position=2&')) {
+                     const count = window.asked.filter(u => u === url).length;
+                     if (count === 1) return new Response(null, {status: 502});
+                     if (count === 2) return {ok: true, arrayBuffer: async () => {
+                       throw new TypeError('disconnected');
+                     }};
+                   }
+                   if (url.includes('position=3&') && window.offline) throw new TypeError('offline');
+                   if (url.includes('position=4&')) {
+                     return new Response(JSON.stringify({error: 'changed'}), {status: 410});
+                   }
+                   return load();
+                 }",
+            );
+        },
+        &recordings,
+    );
+    browser.click("#next-recording");
+    browser.wait_for("document.title === 'clip-1.h5 · Player'");
+    status(&mut browser, "Paused · position 1 · trigger-relative -2");
+    seek(&mut browser, &[2]);
+    status(&mut browser, "Paused · position 3 · trigger-relative 0");
+    let attempts = "window.asked.filter(url => url.includes('position=2&'))";
+    assert_eq!(browser.run(&format!("{attempts}.length")), 3);
+    assert_eq!(browser.run(&format!("new Set({attempts}).size")), 1);
+    let camera = &recordings[1].cameras[0];
+    assert_eq!(browser.run(SHOWN)[0], image(camera, 120, 2));
+
+    // Let the overall request deadline expire while offline, then reconnect.
+    browser.run(
+        "window.offline = true;
+         window.deadline = AbortSignal.timeout;
+         AbortSignal.timeout = () => window.deadline(200);",
+    );
+    seek(&mut browser, &[3]);
+    status(
+        &mut browser,
+        "Cannot display position 4: no answer before the time limit",
+    );
+    browser.run(
+        "AbortSignal.timeout = window.deadline;
+         window.offline = false;
+         dispatchEvent(new Event('online'));",
+    );
+    status(&mut browser, "Paused · position 4 · trigger-relative 1");
+    assert_eq!(browser.run(SHOWN)[0], image(camera, 120, 3));
+
+    seek(&mut browser, &[4]);
+    status(&mut browser, "Cannot display position 5: changed");
+    browser.run("dispatchEvent(new Event('online'))");
+    seek(&mut browser, &[5]);
+    status(&mut browser, "Paused · position 6 · trigger-relative 3");
+    assert_eq!(
+        browser.run("window.asked.filter(url => url.includes('position=4&')).length"),
+        1
+    );
+}
+
 /// Changes what the page gets. `change(url, load)` returns the answer.
 fn with_answers(browser: &mut Chromium, change: &str) {
     browser.prepare(&format!(

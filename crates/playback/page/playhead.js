@@ -35,7 +35,7 @@ export class Playhead {
     this.shown = null;
     /** What is wrong with the frame that is shown. */
     this.problem = '';
-    /** `{position, message}` if the wanted position could not be shown. */
+    /** `{position, message, temporary}` if the wanted position could not be shown. */
     this.failure = null;
     this.wanted = 0;
     this.look = 0;
@@ -200,7 +200,7 @@ export class Playhead {
     // There are no images to go back to, and no later ones take their place.
     if (this.shown === null) this.restart();
     this.wanted = this.requested = position;
-    this.failure = {position, message: problem.message};
+    this.failure = {position, message: problem.message, temporary: problem.temporary};
     this.changed();
     this.failed();
   }

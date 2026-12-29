@@ -1,6 +1,6 @@
 // The Player: one recording at a time, shown in one order.
 
-import {about, bindCollection, getFrame, getJson, release} from './api.js';
+import {about, bindCollection, getFrame, getJson, release, remote} from './api.js';
 import {Collection} from './collection.js';
 import {Latest} from './latest.js';
 import {Playhead} from './playhead.js';
@@ -56,6 +56,7 @@ const collection = new Collection({
 // ---- The recording ----
 
 function openRecording(opened) {
+  if (remote) bindCollection(opened.collection_id);
   comparing = false;
   shownPeaking = null;
   endRetry();
@@ -387,6 +388,10 @@ addEventListener('pageshow', event => {
   if (event.persisted && playhead.source && !playhead.failure) playhead.request();
 });
 addEventListener('offline', endComparison);
+if (remote) addEventListener('online', () => {
+  // Only resume a timed-out image if it is still the one the operator wants.
+  if (!change && playhead.failure?.temporary) playhead.seek(playhead.failure.position);
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) endComparison();
 });
@@ -437,9 +442,9 @@ function showVerdict(opened, invalidation) {
   verdict.textContent = opened.invalidation ?? '';
 }
 
-async function checkPublication() {
+async function checkPublication(refused = null) {
   const opened = recording;
-  if (opened && !opened.invalidation) {
+  if (opened && opened !== refused && !opened.invalidation) {
     const {collection_id, recording_id} = opened;
     try {
       const result = await getJson('/api/publication', {collection_id, recording_id},
@@ -447,12 +452,13 @@ async function checkPublication() {
       showVerdict(opened, about(opened, result).invalidation);
     } catch (problem) {
       if (recording === opened) {
+        if (remote && !problem.temporary) refused = opened;
         $('session-verdict').hidden = false;
         $('session-verdict').textContent = `Cannot verify recording. ${problem.message}`;
       }
     }
   }
-  setTimeout(checkPublication, 500);
+  setTimeout(checkPublication, 500, refused);
 }
 
 // A stalled frame or selection must never hide a lost connection.
@@ -464,7 +470,8 @@ if (embedded) {
   recorder.textContent = 'Checking recorder…';
   const refreshStatus = async () => {
     try {
-      const state = await getJson('/api/state', {}, {signal: AbortSignal.timeout(1500)});
+      const options = remote && !initialCollection ? {} : {signal: AbortSignal.timeout(1500)};
+      const state = await getJson('/api/state', {}, options);
       if (!state.player_id || (initialCollection && state.player_id !== initialCollection)) {
         recorder.textContent = 'Recorder restarted. Reload the Player.';
         return;
@@ -484,8 +491,9 @@ if (embedded) {
         if (status.warnings.length || status.omitted_warnings) notes.push('Check warnings in Live');
         recorder.textContent = notes.join(' · ');
       }
-    } catch {
+    } catch (problem) {
       recorder.textContent = 'Recorder status unavailable';
+      if (remote && !problem.temporary) return;
     }
     if (initialCollection) setTimeout(refreshStatus, 500);
   };

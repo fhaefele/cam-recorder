@@ -3,8 +3,9 @@
 import {byName, decodeAll, unpack} from '/shared/packet.js';
 
 const LONGEST_WAIT_MS = 10_000;
+export const remote = document.documentElement.hasAttribute('data-remote');
 
-// Embedded tabs keep their first collection even when a new recorder
+// Embedded and remote tabs keep their first collection even when a new recorder
 // takes over the same port. Reloading the tab starts a new binding.
 let bound = null;
 export function bindCollection(id) {
@@ -16,8 +17,7 @@ const GAPS = ['missing', 'uncertain', 'unreadable'];
 
 /** The answer as JSON. */
 export async function getJson(path, fields = {}, {method, signal} = {}) {
-  const response = await request(path, fields, {method, signal: limited(signal)});
-  const answer = await response.json();
+  const answer = await request(path, fields, {method, signal: limited(signal)});
   if (bound && answer?.collection_id && answer.collection_id !== bound) {
     throw Error('Recorder restarted. Reload the Player.');
   }
@@ -38,8 +38,8 @@ export function about({collection_id, recording_id}, answer) {
  */
 export async function getFrame(fields, {cameras, reductions, triggerRelative}, wanted) {
   const signal = limited(wanted);
-  const response = await request('/api/frame', {...fields, reduction: reductions.join()}, {signal});
-  const {header, parts} = unpack(await response.arrayBuffer());
+  const body = await request('/api/frame', {...fields, reduction: reductions.join()}, {signal, read: 'arrayBuffer'});
+  const {header, parts} = unpack(body);
   for (const name of ['collection_id', 'recording_id', 'position', 'alignment']) {
     if (header[name] !== fields[name]) throw Error('the answer is about another image');
   }
@@ -80,8 +80,10 @@ function limited(signal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-/** Asks again for a while if the viewer is busy, for example with another tab. */
-async function request(path, fields, {method = 'GET', signal}) {
+/** Retry busy responses and interrupted remote reads within one deadline.
+ * The URL, including any recording and position, stays fixed across retries.
+ */
+async function request(path, fields, {method = 'GET', signal, read = 'json'}) {
   if (bound && path !== '/api/state') {
     if (fields?.collection_id && fields.collection_id !== bound) {
       throw Error('Recorder restarted. Reload the Player.');
@@ -89,32 +91,33 @@ async function request(path, fields, {method = 'GET', signal}) {
     fields = {...fields, collection_id: bound};
   }
   const url = `${path}?${new URLSearchParams(fields)}`;
+  const reconnect = remote && method === 'GET';
   for (let pause = 40; ; pause = Math.min(2 * pause, 500)) {
+    if (signal.aborted) throw explained(signal.reason, signal);
     let response;
     try {
       response = await fetch(url, {method, signal});
+      // An interruption can also come after the response headers.
+      if (response.ok) return await response[read]();
     } catch (error) {
-      throw explained(error, signal);
+      if (!reconnect || signal.aborted || !(error instanceof TypeError)) throw explained(error, signal);
+      response = null;
     }
-    if (response.ok) return whole(response, signal);
-    if (response.status !== 503 || signal.aborted) {
+    if (response && response.status !== 503 && !(reconnect && [502, 504].includes(response.status))) {
       const {error} = await response.json().catch(() => ({}));
       const problem = Error(error ?? `the viewer answered with ${response.status}`);
       problem.status = response.status;
       throw problem;
     }
+    if (response?.body) await response.body.cancel().catch(() => {});
     await new Promise(resolve => setTimeout(resolve, pause));
   }
 }
 
-/** The time limit also ends an answer that stops in the middle. */
-function whole(response, signal) {
-  const read = name => () => response[name]().catch(error => { throw explained(error, signal); });
-  return {json: read('json'), arrayBuffer: read('arrayBuffer')};
-}
-
 function explained(error, signal) {
-  if (signal.reason?.name === 'TimeoutError') return Error('no answer before the time limit');
+  if (signal.reason?.name === 'TimeoutError') {
+    return Object.assign(Error('no answer before the time limit'), {temporary: true});
+  }
   if (signal.aborted) return signal.reason;
   if (error instanceof TypeError) return Error('the viewer does not answer, it may have been stopped');
   return error;
