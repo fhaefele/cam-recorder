@@ -1,13 +1,15 @@
 //! Random sessions against a model that knows which images belong together.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-use cam_recorder_events::{AcknowledgementPhase, Decision, EventBody, RejectionReason};
+use cam_recorder_events::{
+    AcknowledgementPhase, Decision, EventBody, FaultEvidence, RejectionReason,
+};
 use cam_recorder_run_report::{Outcome as RunOutcome, RequestState};
 use proptest::{collection::vec, prelude::*};
 
 use super::{
-    bench::{DiskTurn, Done, Fate, LIMIT_MS, Story, WRITER_WAIT_MS, play, pulses},
+    bench::{Accepted, DiskTurn, Done, Fate, LIMIT_MS, Story, WRITER_WAIT_MS, play, pulses},
     camera::{MS, Trouble},
 };
 
@@ -175,6 +177,52 @@ fn waited_in_vain(event: &EventBody) -> bool {
     matches!(reason, BoundaryUnavailable | FilenameUnavailable)
 }
 
+/// Only overflow can rise as a transport fault on this bench. The session can
+/// publish without a counter it has never seen. At the first rise, inspect
+/// needs a baseline on every camera. The sample that found the rise follows
+/// the fault in the log and cannot supply that baseline.
+fn missing_overflow_baseline(done: &Done, accepted: &Accepted) -> bool {
+    let mut last = BTreeMap::new();
+    let mut capture = None;
+    for event in &done.events {
+        if event.acquisition_index.get() != accepted.acquisition {
+            continue;
+        }
+        match &event.body {
+            EventBody::IntegrityCounters(report) => {
+                assert!(report.error.is_none());
+                let at = report.sampled_at_ns.unwrap();
+                for (camera, missing) in &report.unavailable {
+                    if !missing.iter().any(|name| name == "overflow_count") {
+                        last.insert(camera, at);
+                    }
+                }
+            }
+            EventBody::CaptureComplete(end) if end.segment.event_id.as_str() == accepted.path => {
+                capture = Some(end);
+            }
+            EventBody::IntegrityFault(fault) => {
+                let FaultEvidence::Transport(rise) = &fault.fault.evidence else {
+                    continue;
+                };
+                let Some(end) = capture else { return false };
+                let received = end.last_received_ns.unwrap();
+                return rise
+                    .increments
+                    .get("overflow_count")
+                    .is_some_and(|&n| n > 0)
+                    && last.get(&rise.camera_id).is_some_and(|&at| at > received)
+                    && end
+                        .frame_counts
+                        .keys()
+                        .any(|camera| !last.contains_key(camera));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// What has to be true for every session.
 pub fn check(story: &Story, done: &Done) {
     let show = || format!("{story:?}\n{}\n{}", done.report.text(), done.log());
@@ -203,7 +251,7 @@ pub fn check(story: &Story, done: &Done) {
         Trouble::BoardLoss { camera, ms } if !is_blind(*camera) => Some(ms * MS),
         _ => None,
     });
-    let mut stored_valid = 0;
+    let mut stored_valid = Vec::new();
     for accepted in &done.accepted {
         let path = Path::new(&accepted.path);
         // An accepted recording is followed by its images after the boundary.
@@ -217,7 +265,9 @@ pub fn check(story: &Story, done: &Done) {
         }
         // If the disk hangs, the session cannot know that it has finished one after all.
         let incomplete = accepted.path.replace(".h5", ".incomplete.h5");
-        stored_valid += u64::from(!done.outcome.unfinished.contains(&incomplete));
+        if !done.outcome.unfinished.contains(&incomplete) {
+            stored_valid.push(accepted);
+        }
         let right: Vec<_> = (last + 1 - window as u64..=last).collect();
         assert_eq!(pulses.len(), story.cameras);
         for pulses in pulses {
@@ -228,7 +278,11 @@ pub fn check(story: &Story, done: &Done) {
         }
     }
     // A later fault can refute the file's verdict without changing its contents.
-    let expected_valid = if done.was_accused { 0 } else { stored_valid };
+    let expected_valid = if done.was_accused {
+        0
+    } else {
+        stored_valid.len() as u64
+    };
     assert_eq!(summary.saved_valid, expected_valid, "{}", show());
 
     if done.has_died {
@@ -247,7 +301,7 @@ pub fn check(story: &Story, done: &Done) {
     assert!(done.outcome.unfinished.is_empty());
     // Recordings that were published before keep their names, but the operator and the log say
     // which they are.
-    let contradicted = stored_valid - expected_valid;
+    let contradicted = stored_valid.len() as u64 - expected_valid;
     if contradicted > 0 {
         assert!(done.outcome.problem.is_some());
         let is_named = |path: &str| done.outcome.notices.iter().any(|one| one.contains(path));
@@ -260,8 +314,23 @@ pub fn check(story: &Story, done: &Done) {
         "{}",
         show()
     );
+    let mut doubtful = 0;
+    for accepted in stored_valid {
+        let expected = if done.was_accused {
+            RequestState::Contradictory
+        } else if missing_overflow_baseline(done, accepted) {
+            doubtful += 1;
+            RequestState::Doubtful
+        } else {
+            RequestState::Valid
+        };
+        let mut requests = done.report.requests().iter();
+        let request = requests.find(|one| one.event_id == accepted.path).unwrap();
+        assert_eq!(request.state, expected, "{}\n{}", accepted.path, show());
+    }
     let states = [
-        (RequestState::Valid, summary.saved_valid),
+        (RequestState::Valid, summary.saved_valid - doubtful),
+        (RequestState::Doubtful, doubtful),
         (RequestState::Contradictory, contradicted),
         (RequestState::Incomplete, summary.incomplete),
         (RequestState::Failed, summary.publication_failures),
@@ -334,7 +403,9 @@ pub fn check(story: &Story, done: &Done) {
                 | Trouble::NoResponse { .. }
         ),
     };
-    if !has_disk_trouble && !done.was_accused && story.troubles.iter().all(is_healthy) {
+    if doubtful > 0 {
+        assert_eq!(done.report.outcome(), RunOutcome::Doubtful, "{}", show());
+    } else if !has_disk_trouble && !done.was_accused && story.troubles.iter().all(is_healthy) {
         assert_eq!(summary.saved_valid, summary.accepted(), "{}", show());
         assert_eq!(done.outcome.problem, None, "{}", show());
         // The report mentions values that are missing in between.

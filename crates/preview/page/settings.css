@@ -20,8 +20,20 @@
 #settings .coordinates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 #settings .coordinates label { display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
 #settings .coordinates input { width: 100%; }
-#settings #region { width: 100%; height: auto; background: var(--dark); border-radius: 4px; }
-#settings #region[data-editable] { cursor: crosshair; touch-action: none; }
+#region-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+#region-dialog { width: 96vw; max-width: none; background: var(--surface); color: var(--text); border: 1px solid var(--line); }
+#region-dialog::backdrop { background: #000a; }
+#region-frame {
+  display: grid;
+  place-items: center;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  height: min(45dvh, 380px);
+  background: var(--dark);
+  border-radius: 4px;
+}
+#region-dialog #region-frame { height: max(45dvh, 90dvh - 200px); }
+#region[data-editable] { cursor: crosshair; touch-action: none; }
+#region:focus-visible { outline: 2px solid var(--accent); }
 #settings :is(#field-errors, #command-error, #export-error) { color: var(--problem); }
 #settings :is(#settings-link, #local-changes, #rounded, [data-warning]) { color: var(--warning); }
 #settings #settings-state { display: grid; gap: 3px; }

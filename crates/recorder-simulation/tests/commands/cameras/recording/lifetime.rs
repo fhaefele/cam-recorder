@@ -189,14 +189,51 @@ impl Drop for Resume {
     }
 }
 
-fn stop(fd: OwnedFd) -> Resume {
+fn process_id(fd: &OwnedFd) -> u32 {
     use std::os::fd::AsRawFd;
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
-    let pid = info
-        .lines()
+    info.lines()
         .find_map(|line| line.strip_prefix("Pid:"))
         .unwrap()
-        .trim();
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn the_helper_maps_images_while_camera_configuration_is_blocked_then_cancels() {
+    let mut rig = Rig::recording();
+    rig.script
+        .faults
+        .push(PlannedFault::new(Step::Open, Fault::Hang));
+    let mut recorder = Recorder(Some(rig.start()));
+    rig.wait_on_board(|board| board.has_begun(Step::Open));
+    let helper = watch(recorder.child(), CAMERAS).expect("camera process");
+    let pid = process_id(&helper);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(!ended(&helper));
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        if maps.contains("memfd:cam-recorder-images") {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the image pool was not mapped during Open"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    signal(recorder.child(), Signal::INT);
+    rig.finish(recorder.into_child(), 130);
+    assert!(ended(&helper));
+    let board = rig.board();
+    assert!(board.is_safe() && board.has_begun(Step::CleanUp));
+    assert!(!board.has_begun(Step::StartAcquisition));
+    assert!(!board.has_begun(Step::StartTriggers));
+}
+
+fn stop(fd: OwnedFd) -> Resume {
+    let pid = process_id(&fd);
     let guard = Resume(fd);
     pidfd_send_signal(&guard.0, Signal::STOP).unwrap();
     let begin = Instant::now();

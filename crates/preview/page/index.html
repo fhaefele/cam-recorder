@@ -41,6 +41,9 @@
     Settings</button>
   <hr>
   <span class="spring"></span>
+  <button class="action" id="show-run" aria-label="Recording details" aria-controls="run">
+    <svg viewBox="0 0 24 24"><path d="M3 19V5h7l2 3h9v11zM3 11h18"/></svg>
+    Run</button>
   <button class="action" id="show-warnings" aria-label="Warnings" aria-controls="warnings">
     <svg viewBox="0 0 24 24"><path d="M12 4 3 19.5h18zM12 10v4.5M12 17v.2"/></svg>
     Warnings<b id="warning-count" hidden></b></button>
@@ -176,9 +179,16 @@
     <section>
       <h3>Recording</h3>
       <div id="common-fields"></div>
+      <h3>Nominal window per camera</h3>
+      <div role="status">
+        <p id="draft-window"></p>
+        <p class="note" id="applied-window"></p>
+      </div>
+      <p class="note" id="window-limit"></p>
     </section>
     <section>
       <label class="camera-choice">Camera <select id="settings-camera"></select></label>
+      <p class="note">Ranges come from the startup survey. Exposure and black level steps use earlier measurements when the camera reports no increment. Apply checks the combination and shows any rounding.</p>
       <div id="camera-fields"></div>
       <h3>Readout region</h3>
       <div class="row">
@@ -186,8 +196,25 @@
         <button id="end-region-edit" hidden disabled>Restore applied view</button>
       </div>
       <p class="note" id="region-status" role="status"></p>
-      <canvas id="region" width="560" height="360" role="img" aria-label="Sensor and selected readout region" hidden></canvas>
-      <p class="note" id="region-hint"></p>
+      <div id="region-editor">
+        <div class="row" id="region-tools" hidden>
+          <button id="expand-region" aria-haspopup="dialog">Expand</button>
+          <button id="region-fit">Fit</button>
+          <button id="region-pixels" title="One screen pixel per sensor pixel, using the preview image">1:1</button>
+          <button id="region-out" aria-label="Zoom readout region out">−</button>
+          <button id="region-in" aria-label="Zoom readout region in">+</button>
+        </div>
+        <div id="region-frame" hidden>
+          <canvas id="region" aria-label="Sensor and selected readout region" aria-describedby="region-hint" hidden></canvas>
+        </div>
+        <p class="note" id="region-hint"></p>
+        <p id="region-size"></p>
+        <div class="row">
+          <button id="cancel-region" disabled>Undo region edits</button>
+          <button id="applied-region" disabled>Restore applied region</button>
+        </div>
+      </div>
+      <dialog id="region-dialog" aria-label="Readout region"></dialog>
       <div id="region-fields"></div>
       <p class="note">Copy sends a staged value to every camera. Reset uses the last value read from the session file.</p>
     </section>
@@ -221,6 +248,27 @@
       </div>
     </section>
   </div>
+</aside>
+
+<aside id="run" class="panel" aria-label="Recording details" hidden>
+  <header><h2>Recording details</h2><button class="close" aria-label="Close recording details">✕</button></header>
+  <section id="run-files" hidden>
+    <h3>Run directory</h3>
+    <code id="run-directory"></code>
+    <button id="copy-directory" aria-describedby="run-directory">Copy run directory</button>
+    <dl>
+      <dt>Filename template without extension</dt>
+      <dd><code id="filename-template"></code></dd>
+      <dt>Configured writers</dt>
+      <dd id="writer-workers"></dd>
+    </dl>
+  </section>
+  <section id="session-source" hidden>
+    <h3>Session file opened at startup</h3>
+    <code id="session-file"></code>
+    <button id="copy-session" aria-describedby="session-file">Copy session path</button>
+  </section>
+  <p id="copy-result" role="status"></p>
 </aside>
 
 <aside id="warnings" class="panel" aria-label="Warnings" hidden>

@@ -4,7 +4,7 @@ use std::{process::Command, time::Duration};
 
 use cam_recorder_camera_simulation::{Fault, Incident, PlannedFault, Step};
 use cam_recorder_camera_supervisor::Limits as CameraLimits;
-use cam_recorder_events::{AcknowledgementPhase, EventBody, FaultEvidence};
+use cam_recorder_events::{AcknowledgementPhase, EventBody, FaultEvidence, FrameStatus};
 use cam_recorder_model::CameraName::{Camera1, Camera2};
 use cam_recorder_recording::Recording;
 use cam_recorder_requests::StopCause;
@@ -296,38 +296,64 @@ fn images_that_are_lost_or_damaged_never_give_a_valid_recording() {
 /// The camera process sends nothing more, so the window cannot become full.
 #[test]
 fn damaged_images_end_an_open_window_at_once() {
+    // At 20 Hz the ten driver buffers cover 500 ms of scheduling delay.
+    // After five settling groups and five pre-trigger frames there are still
+    // fifteen periods for the operator to start the recording.
+    const DAMAGED_PULSE: u64 = 25;
     both(|base| {
-        let damage = |camera| Incident::CorruptImage { camera, pulse: 60 };
+        let damage = |camera| Incident::CorruptImage {
+            camera,
+            pulse: DAMAGED_PULSE,
+        };
         for (damaged, extra_pulses) in [
             (vec![Camera1], false),
             (vec![Camera1, Camera2], false),
             (vec![Camera1], true),
         ] {
-            // At 200 Hz, pulses can still arrive between the reader giving
-            // up on a damaged group and the generator switching off.
-            let mut setup = with(base, damaged.into_iter().map(damage).collect());
+            let mut setup = Setup {
+                rate_hz: 20,
+                post: 100,
+                incidents: damaged.iter().copied().map(damage).collect(),
+                ..base.clone()
+            };
             if extra_pulses {
+                // Three more periods between the reader giving up and the
+                // generator switching off leave images waiting in the driver.
                 setup.faults.push(PlannedFault::new(
                     Step::StopTriggers,
-                    Fault::Slow(Duration::from_millis(30)),
+                    Fault::Slow(Duration::from_millis(150)),
                 ));
             }
-            let done = fails(Setup { post: 100, ..setup });
-            if extra_pulses {
-                assert!(done.board.is_safe());
-                assert!(
-                    done.events.iter().any(|event| matches!(
-                        &event.body,
-                        EventBody::AcquisitionStopped(end) if end.frame_triggers_stopped == Some(true)
-                            && end.ready_frame_counts.as_ref()
-                                .is_some_and(|counts| counts.values().any(|&count| count > 0))
-                    )),
-                    "{}",
-                    done.log()
-                );
+            let done = fails(setup);
+            for (camera, id) in [(Camera1, "SYN-1"), (Camera2, "SYN-2")] {
+                let corrupt = has_fault(&done, |fault| {
+                    matches!(
+                        fault,
+                        FaultEvidence::FailedObservation(frame)
+                            if frame.camera_id == id && frame.frame_id == Some(DAMAGED_PULSE)
+                                && frame.status == FrameStatus::Corrupt
+                    )
+                });
+                assert_eq!(corrupt, damaged.contains(&camera), "{id}: {}", done.log());
             }
+            assert!(done.board.is_safe());
+            assert!(
+                done.events.iter().any(|event| matches!(
+                    &event.body,
+                    EventBody::AcquisitionStopped(end) if end.frame_triggers_stopped == Some(true)
+                        && (!extra_pulses || end.ready_frame_counts.as_ref()
+                            .is_some_and(|counts| counts.values().any(|&count| count > 0)))
+                )),
+                "{}",
+                done.log()
+            );
             let summary = &done.outcome.summary;
-            assert_eq!((summary.accepted(), summary.saved_valid), (1, 0));
+            assert_eq!(
+                (summary.accepted(), summary.saved_valid, summary.incomplete),
+                (1, 0, 1),
+                "{}",
+                done.log()
+            );
             assert!(!done.log().contains("pulse counter"), "{}", done.log());
             let time = |name| {
                 let at = done.position(name, |body| body.name() == name);
@@ -365,7 +391,8 @@ fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
             counters: Duration::from_millis(1200),
             ..Limits::default()
         };
-        let hang = PlannedFault::new(Step::ReadPulseCount, Fault::Hang).after(40);
+        const GOOD_READS: u32 = 40;
+        let hang = PlannedFault::new(Step::ReadPulseCount, Fault::Hang).after(GOOD_READS);
         let setups = [
             with(base, vec![Incident::NoPulseCount]),
             Setup {
@@ -379,15 +406,24 @@ fn a_pulse_counter_that_cannot_be_read_ends_the_session() {
             },
         ];
         for setup in setups {
+            let hangs = !setup.faults.is_empty();
+            // At 20 Hz the ten driver buffers cover a 500 ms scheduling pause.
+            // Pulse reads are 0.618 periods apart. Keep the recording open
+            // through the first 40 reads and the subsequent 1.2 s timeout.
             let done = fails(Setup {
+                rate_hz: 20,
+                post: 100,
                 limits: limits.clone(),
                 ..setup
             });
+            if hangs {
+                assert!(done.board.calls(Step::ReadPulseCount) > GOOD_READS as usize);
+            }
             assert_eq!(done.outcome.summary.saved_valid, 0);
-            let problem = done.outcome.problem.as_ref().unwrap();
-            // The hanging call can also hold up the other counters.
-            let is_named = problem.message.contains("could not be read for 1.2 s");
-            assert!(is_named, "{}", problem.message);
+            // The board report also reads the pulse counter. Either can time out.
+            let message = &done.outcome.problem.as_ref().unwrap().message;
+            assert!(message.contains("could not be read for 1.2 s"), "{message}");
+            assert!(!message.contains("front input"), "{message}");
         }
     });
 }

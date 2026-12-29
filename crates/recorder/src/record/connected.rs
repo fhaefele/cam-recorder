@@ -540,7 +540,8 @@ fn capture<'a, 'b>(
     } = preflight;
     let player_enabled = space.player_enabled();
     let preview_warning = space.preview_warning.take();
-    let verified = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory) {
+    let verified = match wait_for_cameras(&mut process, controls, &loaded.session, &inventory, pool)
+    {
         Ok(verified) => verified,
         Err(mut error) => {
             // Abort an unanswered open without waiting for its full driver timeout.
@@ -566,7 +567,6 @@ fn capture<'a, 'b>(
         loaded.clone(),
         run,
         verified.opened,
-        pool,
         controls,
         log,
     );
@@ -754,11 +754,23 @@ fn prepare(
     loaded: LoadedSession,
     run: RunDirectory,
     opened: Opened,
-    pool: cam_recorder_images::ImagePool,
     controls: &Controls<'_>,
     log: &mut Log<'_>,
 ) -> Result<Ready> {
-    let applied = startup::read_back(&loaded, &opened, &pool)?;
+    // The camera worker can answer before the reader finishes mapping.
+    let pool = loop {
+        if let Some(pool) = process.prepared_pool() {
+            break pool;
+        }
+        controls.check()?;
+        let until = Instant::now() + Duration::from_millis(10);
+        if process.next(until).map_err(hardware)?.is_some() {
+            return Err(hardware(
+                "unexpected camera event while preparing image memory",
+            ));
+        }
+    };
+    let applied = startup::read_back(&loaded, &opened, pool)?;
     let settings = applied.settings().clone();
     let recording = &settings.recording;
     let binding = recording
@@ -770,9 +782,7 @@ fn prepare(
     for warning in &opened.warnings {
         log.notice(warning);
     }
-    let active_pool = ActivePool::from(&pool);
-    controls.check()?;
-    process.hand_over(pool).map_err(hardware)?;
+    let active_pool = ActivePool::from(pool);
     let startup::Saved {
         run,
         plan,
@@ -781,6 +791,7 @@ fn prepare(
     } = controls.step("save-settings", move || {
         startup::save(run, loaded, opened, applied)
     })?;
+    process.accept_pool().map_err(hardware)?;
     Ok(Ready {
         pool: active_pool,
         run,
@@ -797,7 +808,12 @@ fn wait_for_cameras(
     controls: &Controls<'_>,
     requested: &RequestedSession,
     inventory: &Inventory,
+    pool: cam_recorder_images::ImagePool,
 ) -> Result<readback::Verified> {
+    // Open must reach the camera worker first. Mapping the reserved pages on
+    // the reader can then overlap configuration without granting any slots.
+    controls.check()?;
+    process.prepare_pool(pool).map_err(hardware)?;
     loop {
         controls.check()?;
         let until = Instant::now() + Duration::from_millis(10);

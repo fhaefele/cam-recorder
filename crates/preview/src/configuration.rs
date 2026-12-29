@@ -72,6 +72,8 @@ impl Configuration {
         let description = json!({
             "target_rate_hz": limits.frame_rate_hz,
             "frame_rate_hz": settings.hardware.frame_rate_hz,
+            "filename_template": settings.recording.filename.as_str(),
+            "writer_workers": settings.recording.writer_workers,
             "cameras": descriptions,
         });
         Self {
