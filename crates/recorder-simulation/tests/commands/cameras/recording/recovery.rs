@@ -184,6 +184,45 @@ fn live_follows_the_gate_and_new_images_across_a_replacement() {
 }
 
 #[test]
+fn one_camera_rebuilds_history_for_the_same_camera_after_recovery() {
+    let mut rig = Rig::recording();
+    rig.select_one_camera();
+    rig.script.incidents.push(Incident::CorruptImage {
+        camera: CameraName::ALL[3],
+        pulse: 80,
+    });
+    rig.reopen(Script {
+        pace: Pace::RealTime,
+        front_input: vec![(Duration::from_secs(2), true)],
+        ..Script::default()
+    });
+    let mut recorder = Recorder(Some(rig.start()));
+    rig.wait_for_event(recorder.child(), "capacity-released", 1);
+    signal(recorder.child(), Signal::INT);
+    let last = rig.finish(recorder.into_child(), 0);
+    assert_eq!(last["summary"]["accepted"], 1);
+    assert_eq!(last["summary"]["saved_valid"], 1);
+    assert_eq!(rig.board().calls(Step::RaiseAcknowledgement), 1);
+
+    let log = rig.log();
+    check_run(&log);
+    let history = one(&log, "recovery-history-ready");
+    let complete = one(&log, "recovery-complete");
+    let request = one(&log, "request");
+    assert!(
+        history["monotonic_ns"].as_u64().unwrap() <= complete["monotonic_ns"].as_u64().unwrap()
+    );
+    assert!(complete["monotonic_ns"].as_u64().unwrap() <= request["detected_ns"].as_u64().unwrap());
+    let saved = one(&log, "writer-complete");
+    assert_eq!(saved["capture_acquisition_index"], 2);
+    // The replacement process marks every pixel pattern with the new opening.
+    let file = check_stored_window(saved["path"].as_str().unwrap(), 1 << 24, None, 1);
+    let camera = &file.contents().cameras[0];
+    assert_eq!(camera.name, "camera4");
+    assert_eq!(camera.hardware_id.as_deref(), Some("synthetic-1"));
+}
+
+#[test]
 fn two_missing_opens_then_a_new_request_keeps_the_cut_and_new_images_apart() {
     let mut rig = Rig::damaged_image();
     rig.trigger();
