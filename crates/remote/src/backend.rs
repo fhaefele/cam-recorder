@@ -28,6 +28,7 @@ pub(crate) struct Backend {
     port: u16,
     instance: Arc<str>,
     requests: Arc<Semaphore>,
+    encoders: Arc<Semaphore>,
     // Bound complete response bodies, including those still in the TLS writer.
     memory: Arc<Semaphore>,
 }
@@ -41,6 +42,7 @@ impl Backend {
             port,
             instance: instance.into(),
             requests: Arc::new(Semaphore::new(8)),
+            encoders: Arc::new(Semaphore::new(2)),
             memory: Arc::new(Semaphore::new(192 << 20)),
         })
     }
@@ -156,7 +158,21 @@ impl Backend {
                 .try_acquire_many_owned(length.max(1) as u32)
                 .map_err(|_| BUSY)?;
             let (parts, body) = reply.into_parts();
-            let data = read(body, length).await?;
+            let mut data = read(body, length).await?;
+            // Finish reading and release the local image before doing any
+            // optional work for the remote browser. Never queue encoding jobs.
+            if parts.status.is_success()
+                && length <= crate::stream::MAX_PACKET
+                && let Some(factor) = overview_factor(target)
+                && let Ok(slot) = self.encoders.clone().try_acquire_owned()
+            {
+                data = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    crate::reduce::overview(&data, factor).unwrap_or(data)
+                })
+                .await
+                .map_err(|_| BAD)?;
+            }
             Ok((
                 parts,
                 Bytes::from_owner(Reserved {
@@ -168,6 +184,23 @@ impl Backend {
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
     }
+}
+
+// Both the HTTP and streaming paths use this check. Reject unknown or
+// escaped field names rather than mistake an inspection view for a grid.
+fn overview_factor(target: &PathAndQuery) -> Option<usize> {
+    if target.path() != "/api/live" {
+        return None;
+    }
+    let mut factor = None;
+    for field in target.query()?.split('&') {
+        match field.split_once('=')? {
+            ("quality", n @ ("2" | "4" | "8")) if factor.is_none() => factor = n.parse().ok(),
+            ("client" | "session" | "generation" | "seen" | "version" | "independent", _) => {}
+            _ => return None,
+        }
+    }
+    factor
 }
 
 struct Reserved {
@@ -263,6 +296,29 @@ mod tests {
     use super::*;
     use cam_recorder_web::{Response as Page, Server};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn only_a_plain_live_overview_can_be_reduced() {
+        let plain = "/api/live?client=abc&independent=1&quality=4";
+        assert_eq!(overview_factor(&plain.parse().unwrap()), Some(4));
+        for other in [
+            "crop",
+            "%63rop",
+            "histogram",
+            "compare",
+            "quality",
+            "unknown",
+        ] {
+            assert_eq!(
+                overview_factor(&format!("{plain}&{other}=2").parse().unwrap()),
+                None
+            );
+        }
+        assert_eq!(
+            overview_factor(&PathAndQuery::from_static("/api/frame?quality=8")),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn relay_marks_pages_and_never_switches_instances() {

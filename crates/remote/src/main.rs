@@ -3,6 +3,7 @@
 
 mod access;
 mod backend;
+mod reduce;
 mod stream;
 
 use access::Access;
