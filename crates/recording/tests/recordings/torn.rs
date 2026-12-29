@@ -360,9 +360,9 @@ fn gaps_in_a_sparse_leaf_need_room_between_their_neighbours() {
 
 #[test]
 fn a_blank_last_slot_needs_room_below_the_leaf_closing_key() {
-    // All three exclusive bounds leave room for rows 0 through 3.
-    // The last two aren't themselves the start of a chunk.
-    for bound in [[4_u64, 0, 0, 0], [3, 5, 7, 1], [3, 0, 0, 1]] {
+    // Each exclusive bound leaves room for rows 0 through 3. Only
+    // the first starts a chunk, and the last is not even aligned.
+    for bound in [[4_u64, 0, 0, 0], [3, 5, 7, 1], [3, 0, 0, 1], [3, 1, 0, 0]] {
         for claimed in [2, 3] {
             let copy = unfinished().patch(|bytes| {
                 let entries = first_camera_entries(bytes);
