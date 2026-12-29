@@ -13,8 +13,9 @@
 //!
 //! Stop with Ctrl+C 20 or 600 seconds after Armed. The simulated front input
 //! rises at 5 seconds in the short trial and at 50, 150, 250, 350, 450 and
-//! 550 seconds in the long trial. Require one valid clip and one acknowledgement
-//! per request. With `--preview`, connect a Live client to exercise image delivery.
+//! 550 seconds in the long trial. These times start when acquisition begins,
+//! before Armed. Require one valid clip and one acknowledgement per request.
+//! With `--preview`, connect a Live client to exercise image delivery.
 //! The simulator uses a compressible pattern and a fixed poll interval, without DMA.
 //! Never compare these as hardware timings. Without `CAMERA_PROGRAM`, the lightweight
 //! simulator ignores `CAMERA_SCRIPT` and `BOARD`.
