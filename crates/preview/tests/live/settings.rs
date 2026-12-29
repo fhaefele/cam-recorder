@@ -170,6 +170,8 @@ fn a_lost_answer_repeats_the_same_draft_and_lock_waits_for_history() {
 #[ignore = "needs a Chromium"]
 fn stale_settings_and_takeover_cannot_submit_local_edits() {
     let (_recorder, mut tab) = open();
+    tab.run("fixture.session_file = '/examples/original.toml'; advance()");
+    tab.wait_for("byId('session-file').textContent === '/examples/original.toml'");
     tab.run("edit('camera1.gain_db', -1)");
     click(&mut tab, "stage-edits");
     tab.wait_for("byId('field-errors').textContent.includes('Gain must be positive')");
@@ -186,9 +188,19 @@ fn stale_settings_and_takeover_cannot_submit_local_edits() {
     assert_eq!(tab.run("byId('lock').disabled"), true);
     tab.run("offline = false");
     tab.wait_for("!byId('lock').disabled");
-    tab.run("fixture.session_file = '/other/session.toml'; fixture.version.run = '1'.repeat(32)");
+    tab.run(
+        "window.delayRead = true;
+         fixture.session_file = '/other/session.toml';
+         fixture.version.run = '1'.repeat(32)",
+    );
+    tab.wait_for("typeof window.resumeRead === 'function'");
+    tab.run("delayRead = false; resumeRead()");
     tab.wait_for("byId('settings-link').textContent.includes('run changed')");
-    assert_eq!(tab.run("byId('session-source').hidden"), true);
+    assert_eq!(tab.run("byId('session-source').hidden"), false);
+    assert_eq!(
+        tab.run("byId('session-file').textContent"),
+        "/examples/original.toml"
+    );
     assert_eq!(tab.run("byId('lock').disabled"), true);
     assert_eq!(tab.run("sent.length"), 4);
 }
