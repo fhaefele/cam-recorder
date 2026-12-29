@@ -117,6 +117,29 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_unread_result_releases_the_running_continuation() {
+        let (progress, observed) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let step = Step::start_then("setup", move || {
+            // The result owns the only sender, like a stream owning its queue.
+            let (stream, lines) = mpsc::channel::<()>();
+            (stream, move || {
+                progress.send("running").unwrap();
+                assert_eq!(
+                    lines.recv_timeout(limit),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
+                progress.send("finished").unwrap();
+            })
+        })
+        .unwrap();
+        // Wait for delivery, but never take the result out of the step.
+        assert_eq!(observed.recv_timeout(limit), Ok("running"));
+        drop(step);
+        assert_eq!(observed.recv_timeout(limit), Ok("finished"));
+    }
+
+    #[test]
     fn a_step_gives_its_result_or_its_panic() {
         let forever = Duration::from_secs(60);
         assert_eq!(Step::start("step", || 7).unwrap().within(forever), Some(7));
