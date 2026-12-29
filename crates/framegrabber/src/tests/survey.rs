@@ -98,7 +98,7 @@ fn the_survey_finds_the_actual_board_and_cameras_but_cannot_apply_a_mismatch() {
             request.cameras.get_mut(&Camera1).unwrap().hardware_id = "missing".into();
         }
         let (board, inventory) = Driver::new(fake.clone()).survey().unwrap();
-        assert_eq!(fake.state().calls[1], "open None []");
+        assert_eq!(fake.state().calls[1], "open parallel None []");
         assert_eq!(inventory.board.serial, "00ab12");
         let mut found: Vec<_> = inventory
             .cameras

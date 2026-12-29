@@ -55,16 +55,19 @@ pub fn on_channels<T: Copy + Send, R: Send>(
     })
 }
 
-/// The board in this computer, before it is opened.
+/// The board in this computer. A process can open it once.
 pub trait Installation: Send + 'static {
     type Grabber: FrameGrabber;
 
-    /// See [`Board::open`]. A process can do this once.
-    fn open(
+    /// [`Board::open_parallel`] connects eligible pairs concurrently.
+    fn open_parallel(
         &self,
         board_serial: Option<&str>,
         cameras: &[String],
     ) -> std::result::Result<Self::Grabber, OpenFailure>;
+
+    /// Emergency cleanup uses [`Board::open`] without starting helpers.
+    fn open_for_cleanup(&self) -> std::result::Result<Self::Grabber, OpenFailure>;
 
     /// [`Board::scan`] returns the identities separately from the unconnected board.
     fn scan(&self) -> std::result::Result<(Self::Grabber, Vec<Camera>), OpenFailure>;
@@ -136,12 +139,18 @@ pub struct InstalledBoard;
 impl Installation for InstalledBoard {
     type Grabber = Board;
 
-    fn open(
+    fn open_parallel(
         &self,
         board_serial: Option<&str>,
         cameras: &[String],
     ) -> std::result::Result<Board, OpenFailure> {
-        phases::measure("board-open", None, || Board::open(board_serial, cameras))
+        phases::measure("board-open", None, || {
+            Board::open_parallel(board_serial, cameras)
+        })
+    }
+
+    fn open_for_cleanup(&self) -> std::result::Result<Board, OpenFailure> {
+        phases::measure("board-open", None, || Board::open(None, &[]))
     }
 
     fn scan(&self) -> std::result::Result<(Board, Vec<Camera>), OpenFailure> {

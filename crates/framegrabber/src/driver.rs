@@ -129,7 +129,7 @@ impl<I: Installation> CameraDriver for Driver<I> {
         // Not knowing it is no reason to hide the cameras.
         let connection = self.installation.connection().ok();
         self.search(|installation| {
-            let grabber = installation.open(None, &[])?;
+            let grabber = installation.open_parallel(None, &[])?;
             let found = discovery::inventory(&grabber, connection);
             Ok((grabber, found))
         })
@@ -145,7 +145,7 @@ impl<I: Installation> CameraDriver for Driver<I> {
 
     fn clean_up(self) -> ReleaseReport {
         let begin = Instant::now();
-        match self.installation.open(None, &[]) {
+        match self.installation.open_for_cleanup() {
             Ok(grabber) => {
                 // Nothing comes before this, because the outputs may be on.
                 let report = give_back(grabber, &Channels::default());
@@ -200,7 +200,7 @@ impl<I: Installation> Driver<I> {
         // This stops the generators and puts both outputs to ground before it searches
         // the cameras. It is done with a wrong or unknown bank as well, because an earlier
         // process may have left an output on.
-        let opened = self.installation.open(expected, required);
+        let opened = self.installation.open_parallel(expected, required);
         let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
         Ok(Survey {
             driver: self,
