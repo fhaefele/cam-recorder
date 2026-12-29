@@ -555,3 +555,34 @@ fn readout_zoom_stays_in_the_dialog_and_small_handles_use_the_nearest_corner() {
     );
     assert_eq!(tab.run("sent.length"), 2);
 }
+
+#[test]
+#[ignore = "needs a Chromium"]
+fn readout_keys_stay_local_when_a_focused_button_becomes_disabled() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("byId('region').hasAttribute('data-editable')");
+    click(&mut tab, "region-pixels");
+    click(&mut tab, "region-in");
+    tab.run("byId('region-out').focus()");
+    tab.press("Enter");
+    tab.wait_for("byId('region-out').disabled && document.activeElement === byId('region')");
+    tab.run(
+        "document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+            {key: '+', bubbles: true, cancelable: true}))",
+    );
+    assert_eq!(tab.run("byId('region').clientWidth"), 160);
+    assert_eq!(tab.run("byId('fit').ariaPressed"), "true");
+
+    click(&mut tab, "expand-region");
+    tab.press_with("ArrowRight", true);
+    tab.wait_for("!byId('cancel-region').disabled");
+    tab.run("byId('cancel-region').focus()");
+    tab.press("Enter");
+    tab.wait_for("byId('cancel-region').disabled && document.activeElement === document.body");
+    tab.press("Escape");
+    assert_eq!(
+        tab.run("byId('region-dialog').open || byId('settings').hidden"),
+        false
+    );
+    assert_eq!(tab.run("sent.length"), 2);
+}

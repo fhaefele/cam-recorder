@@ -57,14 +57,6 @@ class View {
     this.repaint = repaint;
     this.reset();
     $('expand-region').addEventListener('click', () => this.expand(!this.dialog.open));
-    this.dialog.addEventListener('keydown', event => {
-      // Escape belongs to the dialog before it can close Settings.
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        this.expand(false);
-      }
-    });
     this.dialog.addEventListener('cancel', event => {
       event.preventDefault();
       this.expand(false);
@@ -73,9 +65,17 @@ class View {
     $('region-pixels').addEventListener('click', () => this.zoom(1 / this.fit));
     $('region-in').addEventListener('click', () => this.zoom(this.factor * 2));
     $('region-out').addEventListener('click', () => this.zoom(this.factor / 2));
-    // A zoom button can lose focus when it reaches its limit. Keep the
-    // shortcut here even then, before it bubbles to the Live stage.
+    // Disabling a focused control can send the next key to the document
+    // body. Keep Live shortcuts out of the modal even after that happens.
     document.addEventListener('keydown', event => {
+      if (this.dialog.open) {
+        event.stopPropagation();
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          this.expand(false);
+          return;
+        }
+      }
       if (event.key !== '+' && event.key !== '-') return;
       if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
       if (!this.dialog.open && !$('region-editor').contains(event.target)) return;
@@ -130,8 +130,14 @@ class View {
     this.minimum = Math.min(1, 1 / this.fit);
     this.maximum = Math.max(1, 16 / this.fit);
     this.factor = Math.min(this.maximum, Math.max(this.minimum, this.factor));
-    $('region-in').disabled = this.factor >= this.maximum;
-    $('region-out').disabled = this.factor <= this.minimum;
+    const focused = document.activeElement;
+    const more = $('region-in'), less = $('region-out');
+    more.disabled = this.factor >= this.maximum;
+    less.disabled = this.factor <= this.minimum;
+    // Keep subsequent zoom keys local in the inline editor too.
+    if ((focused === more || focused === less) && focused.disabled) {
+      canvas.focus({preventScroll: true});
+    }
     this.scale = this.fit * this.factor;
     this.width = Math.min(this.fit, this.scale) * columns;
     this.height = Math.min(this.fit, this.scale) * rows;
