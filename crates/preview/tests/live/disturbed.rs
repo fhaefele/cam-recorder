@@ -80,6 +80,10 @@ fn camera_cadence_tracks_each_live_feed_and_expires_even_while_images_arrive() {
         "window.phase = 'live';
          window.cadence = n => document.querySelectorAll('.cadence')[n].textContent;
          window.answer = withHeader(header => {
+           if (phase === 'images-only') {
+             delete header.state;
+             return;
+           }
            header.state = latest;
            latest.cameras.forEach((camera, i) => {
              camera.timing = {age_ms: 0, clock_source: 'simulated-transfer',
@@ -110,6 +114,19 @@ fn camera_cadence_tracks_each_live_feed_and_expires_even_while_images_arrive() {
         tab.run("window.phase = 'live'");
         tab.wait_for(fresh);
     }
+    // The last timing was fresh when received. Keep drawing new images
+    // without new state long enough for that reading to expire on the page.
+    tab.run("window.phase = 'images-only'; window.lastUpdate = performance.now()");
+    tab.wait_for(
+        "performance.now() - lastUpdate >= 2000
+         && !document.querySelector('.card[data-stale]')
+         && document.querySelectorAll('.card').length === 4
+         && [...document.querySelectorAll('.card')].every(card =>
+              !card.querySelector('.rate').textContent.includes('Viewing 0.0 fps')
+              && card.querySelector('.cadence').textContent.includes('Camera timing unavailable'))",
+    );
+    tab.run("window.phase = 'live'");
+    tab.wait_for(fresh);
     recorder.stall(true);
     tab.wait_for("document.querySelectorAll('[data-stale]').length === 4");
     assert_eq!(
