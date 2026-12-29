@@ -1,0 +1,135 @@
+# Reading a recording
+
+Keep the session directory together. Each recording file covers one accepted
+Recording Trigger. The session log `runtime.jsonl` can report a later fault
+that changes what you can conclude from that file.
+
+## Check the session and the file
+
+Both `cam-recorder` and `cam-recorder-viewer` provide `inspect` without
+cameras. Substitute the original session directory and filename.
+
+```sh
+cam-recorder-viewer inspect session/ --json
+cam-recorder-viewer inspect session/take-000001.h5 --json
+cam-recorder-viewer inspect session/take-000001.h5 --effective-toml
+```
+
+Omit `--json` for text. Use `--effective-toml` on a single file to print its
+embedded settings when available. Reports and settings can contain private
+identifiers and paths.
+
+1. In the session report, check `outcome` and match `requests` by `event_id`.
+   For an intact recording, look for `state` equal to `valid`. Read `reason`
+   for other states. A `doubtful` request can have a file marked valid.
+   An `explained` session can include invalid recordings. An `unknown`
+   outcome leaves results provisional. Check again after shutdown.
+2. In the file report, check `errors`, `warnings` and `camera_list_complete`.
+   Require all three flags below for a complete, valid recording. Missing
+   or null values leave the corresponding questions open.
+3. Check that the samples you need are readable. Inspection checks metadata
+   and locates image chunks. It skips pixel values and image checksums.
+   Even an invalid or unpublished recording can give exit status zero.
+
+| File report field | What true means |
+| --- | --- |
+| `published` | The file has a final name and `completion_state` is `complete`. |
+| `recording.capture_complete` | The capture reached the end of the requested window, possibly with losses. |
+| `recording.valid` | The recorder reports no loss or other invalidating failure. |
+
+**Never use a temporary `*.incomplete.h5` file as evidence.** The writer can
+mark it `complete` before publication. The standalone viewer skips
+temporary files in directory scans but can show images when given a file
+directly. **Damaged temporary files can return incorrect images** even
+when a read succeeds ([issue #78](https://github.com/fhaefele/cam-recorder/issues/78)).
+
+## Find the data in HDF5
+
+The reader supports `/Video` with attributes `source = "cam-recorder"` and
+`cam_recorder_schema_version = 4`, including older recordings with that
+layout. It refuses unversioned layouts. The JSON `report_format_version`
+is separate. Older files can lack the embedded TOML or some timing evidence.
+
+| Under `/Video` | Contents |
+| --- | --- |
+| `recording` | Completion and validity attributes, `failure_cause`, text `losses` and JSON entries in `evidence`. Read any omission notices. |
+| `recording/configuration` | `fps`, window lengths, `configuration_revision`, `requested_configuration_json`, `resolved_configuration_json` (applied settings), their digests and `effective-session.toml`. |
+| `recording/recording_trigger` | Accepted request, decision, boundary and acknowledgement details. Pair `boundary_camera_id` and `boundary_frame_id` by row. |
+| `recording/rejected_triggers` | Refusals during the recording. Check `omitted_count` and `limit` before counting them. |
+| `Camera_N` | One configured slot, such as `Camera_3` for `camera3`. Slots can have gaps. Use the `id` attribute to match the physical camera. |
+
+Within each camera group, `images` has shape `[stored images, height, width]`.
+The Rust writer stores Mono8 as unsigned bytes and Mono10 or Mono12
+right-aligned in little-endian unsigned 16-bit samples. Image chunks span one
+image's full width and up to 256 rows. They use shuffle, gzip and Fletcher32.
+In `settings`, `roi` is `[x, y, width, height]` and `image_shape` is
+`[height, width]`. Check exposure, gain and axis reversal there. The Player
+rotates the view for the configured orientation. Stored pixels stay in camera
+order.
+
+The camera's `frame_id` and `timestamp_ns` have one row per stored image.
+`observations` also includes failed frames. Walk its rows in order and advance
+the image index only for status `accepted`. For example, the statuses
+`accepted, dropped, accepted` map to image 0, no image and image 1.
+Decode `status` and clock names as zero-based codes into the corresponding
+`*_dictionary` byte dataset. Each UTF-8 entry starts with its byte length as a
+little-endian unsigned 32-bit integer. Check `*_available` before using IDs,
+device times or ticks.
+
+## Place frames and assess coverage
+
+A Frame Trigger requests an exposure. A Recording Trigger selects a window.
+Let `P` be `pre_trigger_frames` and `Q` be `post_trigger_frames`.
+Positions run from `-P` through `Q - 1`. Position zero is the first group
+after the boundary and counts toward `Q`. In a lossless window it has
+zero-based image index `P`. Never align cameras by stored row after a loss.
+
+- `recording/recording_trigger` records request detection, decision and
+  boundary commitment separately. The `trigger_timestamp_ns` attribute of
+  `recording` is the latest host receipt in the boundary group, the last
+  complete group before commitment. Check `acknowledgement_failure` before
+  using the acknowledgement times. When a switch report is missing, the
+  recorder writes zero for both times of that switch. Even a successful
+  command records software timing only. Verify electrical edges separately.
+- The Rust writer uses host monotonic nanoseconds for image `timestamp_ns`
+  and trigger times. Check `clock_source` in older files. In `observations`,
+  `received_timestamp_ns` is `-1` when missing and `timestamp_ns` can then
+  be a placeholder to preserve order.
+  `device_timestamp_ns` measures DMA transfer on a separate clock. Neither
+  clock measures physical exposure time or gives a UTC date.
+- Read `frame_id` with its `source`. The current writer records SDK DMA
+  numbers. They can stay consecutive across a missed pulse. Scope comparisons
+  to one camera and acquisition. Match the file's `event_id` to an entry
+  in `requests` in the session report. Use that entry's
+  `capture_acquisition_index` and `configuration_revision` even if writing
+  finished after a restart.
+- `timing` summarizes cadence and gaps. In the Rust writer, `accounting`
+  derives `expected_input_pulses` and `generated_camera_triggers` from
+  observations. These fields provide no independent pulse count.
+
+A transport counter rise can cast doubt on an earlier recording. A reading
+reported late can predate the final image. Session inspection checks whether
+prior samples cover the last image across all cameras. For dated coverage it
+requires `sampled_at_ns` strictly after `last_received_ns` for each loss
+counter. Older logs can have only event times.
+
+## View the images
+
+```sh
+cam-recorder-viewer session/take-000001.h5
+cam-recorder-viewer --directory session/ --watch
+```
+
+Choose one file or watch a directory for new `.h5` and `.hdf5` files.
+Use `--recursive` with `--directory` to include subdirectories. Open the
+printed address on the same computer. Stop with Ctrl+C.
+
+Recorded positions show frame order relative to the trigger. **Align by frame
+timestamps** estimates common pulses from transfer times. Keep the matching
+session log beside the recording for camera settings used in alignment. A
+delay of one period can mimic a missed pulse. Keep missing, uncertain and
+unreadable positions distinct. Neither view verifies physical synchronization.
+Use the HDF5 samples for measurements.
+
+See the [project overview](../README.md), [configuration](configuration.md)
+and [operating instructions](operation.md).
