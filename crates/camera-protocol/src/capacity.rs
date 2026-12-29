@@ -401,6 +401,25 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_exposure_also_needs_a_fast_enough_connection() {
+        // At 300 Hz there are 3316.7 us available. Both transfers are
+        // faster than the sensor, but only one fits in that time.
+        for (link_us, helps) in [(3330.0, false), (3310.0, true)] {
+            let limits = CameraLimits {
+                sensor_hz: 1e6 / 3363.0,
+                link_hz: 1e6 / link_us,
+                exposure_us: 3100.0,
+                readout_us: 1754.0,
+            };
+            let text = limits.check(Camera3, 300.0).unwrap_err().to_string();
+            assert_eq!(text.contains("or an exposure"), helps, "{text}");
+            if helps {
+                assert!(text.contains("at most 3053 us at 300 Hz"), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn the_rate_stays_below_the_limits_of_the_camera_by_a_margin() {
         // As measured: both rates are the same, and the shortest period is 263 us longer
         // than a long exposure.
