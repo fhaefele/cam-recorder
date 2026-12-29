@@ -279,6 +279,7 @@ fn the_transfer_clock_and_reference_are_required_before_opening_a_session() {
         ),
     ] {
         let rig = Rig::with(found);
+        rig.short_window();
         let (code, reasons, failed) = rig.check();
         assert_eq!(code, 3);
         assert_eq!(failed, [name]);
@@ -848,6 +849,15 @@ fn ctrl_c_waits_for_the_end_of_the_search() {
 }
 
 impl Rig {
+    fn short_window(&self) {
+        // The recorder can reserve the image pool during the survey. A full
+        // window would request over 1.5 GiB just to reject the frame rate.
+        self.session
+            .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
+        self.session
+            .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+    }
+
     fn record(&self) -> Command {
         self.command(&["record", "--config", &self.session.config, "--json"])
     }
@@ -909,10 +919,7 @@ fn check_and_record_explain_an_enabled_rate_limit_before_changing_settings() {
         "roi = [16, 32, 800, 600]",
         "roi = [0, 0, 2448, 2048]\nexposure_time_us = 1000",
     );
-    rig.session
-        .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
-    rig.session
-        .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+    rig.short_window();
     let (code, reasons, failed) = rig.check();
     assert_eq!(code, 3);
     assert_eq!(failed, ["camera1.data_rate_hz"]);
@@ -925,12 +932,7 @@ fn check_and_record_explain_an_enabled_rate_limit_before_changing_settings() {
 #[test]
 fn record_refuses_rate_exposure_and_format_before_creating_a_run() {
     fn refuse_after_survey(rig: &Rig, reason: &str) {
-        // The recorder can reserve the image pool during the survey. A full
-        // window would request over 1.5 GiB just to reject the frame rate.
-        rig.session
-            .change("pre_trigger_frames = 40", "pre_trigger_frames = 0");
-        rig.session
-            .change("post_trigger_frames = 85", "post_trigger_frames = 1");
+        rig.short_window();
         rig.refused(3, reason);
         let board = rig.board();
         assert!(

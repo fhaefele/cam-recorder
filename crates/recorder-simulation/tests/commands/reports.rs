@@ -185,8 +185,13 @@ fn a_check_reports_everything_and_changes_nothing() {
         json!({"record": {"status": "ready", "reasons": []}})
     );
     assert_eq!(
-        document["hardware_comparisons"][26],
-        json!({"name": "camera2.hardware_id", "expected": "cam-right", "actual": ["cam-right"],
+        document["hardware_comparisons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "camera2.hardware_id")
+            .unwrap(),
+        &json!({"name": "camera2.hardware_id", "expected": "cam-right", "actual": ["cam-right"],
             "passed": true})
     );
     assert_eq!(document["timing_checks"].as_array().unwrap().len(), 3);
