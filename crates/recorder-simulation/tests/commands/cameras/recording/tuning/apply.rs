@@ -327,7 +327,10 @@ fn stopping_while_apply_waits_for_an_open_cancels_the_replacement() {
     assert_eq!(events(&log, "tuning-restarting").len(), 1);
     assert!(events(&log, "configuration-applied").is_empty());
     assert_eq!(one(&log, "shutdown-requested")["reason"], "sigterm");
-    assert_eq!(one(&log, "shutdown-complete")["acknowledgement_output"], "low");
+    assert_eq!(
+        one(&log, "shutdown-complete")["acknowledgement_output"],
+        "low"
+    );
 }
 
 #[test]
