@@ -233,7 +233,8 @@ fn change(events: &mut [Value], line: usize, place: &str, new: Value) -> Option<
     // A rise of these alone is no fault, whatever a later line tells.
     let is_hint = is_rise
         && HINTS.contains(&key)
-        && (place.starts_with("/transport_counters_after/")
+        && (place.starts_with("/transport_counters_before/")
+            || place.starts_with("/transport_counters_after/")
             || place.starts_with("/transport_counters/"));
     // The output was not switched back yet.
     let is_early = event["phase"] == "command-issued" && key.starts_with("low_");
