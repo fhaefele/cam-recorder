@@ -224,7 +224,7 @@ fn a_session_that_fits_is_ready_and_its_exact_rate_is_left_to_the_start() {
     let (code, document) = rig.json("check");
     assert_eq!(code, 0, "{document}");
     let comparisons = document["hardware_comparisons"].as_array().unwrap();
-    assert_eq!(comparisons.len(), 49);
+    assert_eq!(comparisons.len(), 52);
     let rate = comparison(&document, "camera1.data_rate_hz");
     assert_eq!(rate["estimated"], true);
     // Estimated readout for 600 lines, with the margin of 0.5 %.
@@ -252,6 +252,41 @@ fn a_board_without_cameras_is_a_good_list_and_no_session() {
     assert_eq!(code, 3);
     assert_eq!(failed, ["camera1.hardware_id", "camera2.hardware_id"]);
     assert!(reasons.contains("no other camera is"), "{reasons}");
+}
+
+#[test]
+fn the_transfer_clock_and_reference_are_required_before_opening_a_session() {
+    let mut low = inventory();
+    low.front_reference_high = Ok(false);
+    let mut unknown = inventory();
+    unknown.front_reference_high = Err(CameraError::Failed("no input reading".into()));
+    let reference = "hardware.front_reference_high";
+    let clock = "camera1.transfer_clock_hz";
+    for (found, name, reason) in [
+        (low, reference, "Front GPI1 is low"),
+        (unknown, reference, "no input reading"),
+        (
+            changed_state(|state| state.transfer_clock_hz = Ok(125_000_000)),
+            clock,
+            "125000000 Hz",
+        ),
+        (
+            changed_state(|state| {
+                state.transfer_clock_hz = Err(CameraError::Failed("no clock reading".into()))
+            }),
+            clock,
+            "no clock reading",
+        ),
+    ] {
+        let rig = Rig::with(found);
+        let (code, reasons, failed) = rig.check();
+        assert_eq!(code, 3);
+        assert_eq!(failed, [name]);
+        assert!(reasons.contains(reason), "{reasons}");
+        assert!(rig.board().is_safe());
+        rig.refused(3, reason);
+        assert!(rig.board().is_safe());
+    }
 }
 
 #[test]

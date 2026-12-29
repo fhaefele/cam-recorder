@@ -4,8 +4,8 @@ use super::{Comparison, HardwareFindings, required::BOARD_INDEX};
 use crate::inventory::{has_generator, interface_id, ranges};
 use cam_recorder_camera_protocol::{
     BLACK_LEVEL_STEP, BOARD_MODELS, BoardConnection, CAMERA_MODEL, CameraState, EXPOSURE_STEP_US,
-    Fact, FoundCamera, Inventory, RATE_MARGIN, SettingRange, board_serial, camera_link_rate_hz,
-    check_camera_link, check_camera_model, driver_buffers,
+    Fact, FoundCamera, Inventory, RATE_MARGIN, SettingRange, TRANSFER_CLOCK_HZ, board_serial,
+    camera_link_rate_hz, check_camera_link, check_camera_model, driver_buffers,
 };
 use cam_recorder_config::{Camera, Hardware, Settings};
 use cam_recorder_images::ImageShape;
@@ -143,7 +143,21 @@ fn board(
             is_model,
         ),
         board_rate(hardware.frame_rate_hz, found, shapes),
+        reference(&found.front_reference_high),
     ]
+}
+
+/// A low input prevents acknowledgement. It says nothing about whether
+/// the outputs were safely lowered when the board was released.
+fn reference(high: &Fact<bool>) -> Comparison {
+    let name = "hardware.front_reference_high";
+    match high {
+        Ok(true) => Comparison::new(name, true, true, true),
+        Ok(false) => Comparison::new(name, true, false, false)
+            .refused("Front GPI1 is low. Check the high reference for acknowledgement"),
+        Err(error) => Comparison::new(name, true, (), false)
+            .refused(format!("Cannot read the Front GPI1 reference. {error}")),
+    }
 }
 
 /// Whether the board can pass on the images of all cameras.
@@ -327,6 +341,19 @@ impl OneCamera<'_> {
                 Err(error) => bounds.refused(error),
             });
         }
+        let clock = name("transfer_clock_hz");
+        comparisons.push(match state.transfer_clock_hz {
+            Ok(hz) if hz == TRANSFER_CLOCK_HZ => {
+                Comparison::new(clock, TRANSFER_CLOCK_HZ, hz, true)
+            }
+            Ok(hz) => Comparison::new(clock, TRANSFER_CLOCK_HZ, hz, false).refused(format!(
+                "{} has a transfer clock of {hz} Hz, expected {TRANSFER_CLOCK_HZ} Hz",
+                self.name
+            )),
+            Err(ref error) => Comparison::new(clock, TRANSFER_CLOCK_HZ, (), false).refused(
+                format!("Cannot read the transfer clock for {}. {error}", self.name),
+            ),
+        });
         comparisons.push(self.rate(state));
         comparisons
     }

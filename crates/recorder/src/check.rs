@@ -44,8 +44,9 @@ use std::{
 /// maximum rate. This can include a camera rate limit. Otherwise the rate is
 /// estimated. `record` checks the applied settings again during setup.
 ///
-/// Not checked are the front inputs, the acknowledgement output and the
-/// terminal. Only `record` can do that.
+/// Checks the transfer clocks and samples the high reference on Front GPI1.
+/// The trigger input, acknowledgement output and terminal still need to
+/// be checked when recording.
 #[derive(Args)]
 pub(crate) struct Arguments {
     /// The session TOML with all camera and recording settings
