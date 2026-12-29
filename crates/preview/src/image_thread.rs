@@ -5,7 +5,7 @@ use crate::{
     configuration::Shown,
     focus::live::{Pending, SCRATCH_BYTES, Sampler},
     handover::Handover,
-    limits::{Memory, ProcessorShare},
+    limits::{Counted, Memory, ProcessorShare},
     picture::{Excerpt, Picture, Region},
 };
 use cam_recorder_config::Settings;
@@ -77,6 +77,7 @@ impl ImageThread {
 
     fn show_images(&self) -> Result<(), String> {
         let mut excerpts = Excerpts::default();
+        let mut focus = Sampler::default();
         let mut previous = None;
         loop {
             self.handover.want_nothing();
@@ -93,6 +94,7 @@ impl ImageThread {
             let work = self.share.start();
             if previous != Some(generation) {
                 excerpts = Excerpts::default();
+                focus = Sampler::default();
                 previous = Some(generation);
             }
             let since = group.since;
@@ -100,9 +102,8 @@ impl ImageThread {
             excerpts.copy(group.images(), &config.cameras, &wanted, || {
                 self.board.is_stopping()
             })?;
-            let patch = excerpts.focus.copy(selection, group.images(), since);
+            let patch = focus.copy(selection, group.images(), since);
             drop(group);
-            let sample = patch.map(Pending::measure);
             let (display_version, low_bandwidth, settings) = self.board.settings();
             match self.pictures(&excerpts, &settings, low_bandwidth) {
                 Some((cameras, crops)) => self.board.publish_measured(
@@ -113,8 +114,9 @@ impl ImageThread {
                         display_version,
                         cameras,
                         crops,
+                        loupe: patch.as_ref().and_then(|p| self.loupe(p, &settings)),
                     },
-                    sample,
+                    patch.map(Pending::measure),
                 ),
                 None if self.board.is_stopping() => return Ok(()),
                 None => {
@@ -126,6 +128,29 @@ impl ImageThread {
         }
     }
 
+    fn can_encode(&self, pixels: usize) -> bool {
+        let bytes = (pixels as f64 * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
+        !self.board.is_stopping() && self.memory.has_room(bytes)
+    }
+
+    /// Encode last, using the same working space as a crop. Omit the
+    /// loupe alone if clients still hold too many files.
+    fn loupe(
+        &self,
+        patch: &Pending<'_>,
+        settings: &BTreeMap<CameraName, Display>,
+    ) -> Option<(Region, Arc<Counted>)> {
+        let region = patch.region();
+        if !self.can_encode(region.pixels()) {
+            return None;
+        }
+        let display = settings.get(&patch.camera).copied().unwrap_or_default();
+        let file = patch.loupe(&display);
+        self.memory
+            .has_room(file.len())
+            .then(|| (region, Arc::new(self.memory.count(file))))
+    }
+
     /// Nothing on stop or if browsers hold too many pictures.
     fn pictures(
         &self,
@@ -134,9 +159,7 @@ impl ImageThread {
         low_bandwidth: bool,
     ) -> Option<Pictures> {
         let make = |camera: &CameraName, excerpt: &Excerpt, whole| {
-            let pixels = excerpt.pixels() as f64;
-            let bytes = (pixels * FILE_BYTES_PER_PIXEL) as usize + FILE_OVERHEAD_BYTES;
-            if self.board.is_stopping() || !self.memory.has_room(bytes) {
+            if !self.can_encode(excerpt.pixels()) {
                 return None;
             }
             let settings = settings.get(camera).copied().unwrap_or_default();
@@ -171,7 +194,6 @@ type Pictures = (BTreeMap<CameraName, Sent>, Vec<(Crop, Sent)>);
 /// Copies of what will be shown of one group.
 #[derive(Default)]
 struct Excerpts {
-    focus: Sampler,
     cameras: BTreeMap<CameraName, Excerpt>,
     crops: Vec<(Crop, Excerpt)>,
 }
@@ -319,6 +341,82 @@ mod tests {
     }
 
     #[test]
+    fn the_loupe_uses_the_measured_native_pixels_after_releasing_the_camera_slot() {
+        use crate::focus::live::{Comparisons, Selection};
+
+        for format in PixelFormat::ALL {
+            let settings = settings(&[(1, 520, 16, 90)], format, 60, "max_width = 16");
+            let source = Cameras::new(&settings, 1);
+            let mut worker = ImageThread::new(
+                &settings,
+                board(&settings),
+                handover::channel(Duration::ZERO).1,
+            );
+            let name = CameraName::Camera1;
+            let area = Region {
+                x: 1,
+                y: 3,
+                width: 517,
+                height: 8,
+            };
+            let choice = worker.board.page(|page| {
+                Comparisons::default()
+                    .change(
+                        Selection::default(),
+                        name,
+                        &page.config.cameras[&name],
+                        Some(area),
+                        false,
+                    )
+                    .unwrap()
+            });
+            let sample = |x: usize, y: usize| (x + 521 * y) as u16 & format.max_sample();
+            let group = source.group(|_, x, y| sample(x, y)).unwrap();
+            let mut sampler = Sampler::default();
+            let patch = sampler
+                .copy(choice, &group, std::time::Instant::now())
+                .unwrap();
+            drop(group);
+            // The one camera slot can already hold a different image.
+            let _next = source.group(|_, _, _| 0).unwrap();
+            let display = BTreeMap::new();
+            let (region, file) = worker.loupe(&patch, &display).unwrap();
+            assert_eq!(
+                region,
+                Region {
+                    x: 3,
+                    width: 512,
+                    ..area
+                }
+            );
+            let bytes: &[u8] = file.as_ref().as_ref();
+            assert!(worker.memory.used() >= bytes.len() as u64);
+            let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!((info.width, info.height), (512, 8));
+            assert_eq!(info.buffer_size(), 512 * 8 * format.bytes_per_sample());
+            for (i, code) in pixels.chunks_exact(format.bytes_per_sample()).enumerate() {
+                let expected = sample(3 + i % 512, 3 + i / 512);
+                if format == PixelFormat::Mono8 {
+                    assert_eq!(code, [expected as u8]);
+                } else {
+                    assert_eq!(
+                        code,
+                        (expected << (16 - format.significant_bits())).to_be_bytes()
+                    );
+                }
+            }
+            drop(file);
+            assert_eq!(worker.memory.used(), 0);
+            worker.memory = Memory::new(0);
+            assert!(worker.loupe(&patch, &display).is_none());
+        }
+    }
+
+    #[test]
     fn an_absent_camera_costs_no_crop_pixels() {
         let settings = settings(&[(2, 16, 8, 0), (3, 16, 8, 0)], PixelFormat::Mono8, 200, "");
         let cameras = Cameras::new(&settings, 1);
@@ -381,7 +479,7 @@ mod tests {
         let board = board(&settings);
         let images = ImageThread::new(&settings, board, handover::channel(Duration::ZERO).1);
         // Two groups with the largest pictures there can be.
-        let pixels = MAX_CROP_PIXELS + 2 * 1920 * 1080;
+        let pixels = MAX_CROP_PIXELS + 2 * 1920 * 1080 + 512 * 512;
         let bytes = 2.0 * pixels as f64 * FILE_BYTES_PER_PIXEL;
         assert!(images.memory.has_room(bytes as usize));
     }

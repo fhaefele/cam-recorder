@@ -37,6 +37,8 @@
 //! Omit the region when disabling. Send the revision from the current state
 //! and optionally `reset=true` to clear the peak. The reading belongs only
 //! to its camera image and inherits its age, even when viewing a crop.
+//! When present, `focus.loupe` indexes a lossless PNG of `focus.region`,
+//! the native pixels measured at the centre of the selection.
 //!
 //! Errors have a text for the operator: 422 if the request cannot be fulfilled
 //! and 503 if it can be repeated soon.
@@ -180,6 +182,9 @@ impl Routes {
             let crop = update
                 .crop
                 .and_then(|crop| Some((crop.camera, frame.crop(crop)?)));
+            // The optional PNG follows the camera files so their indices
+            // stay the same whether or not a focus reading is available.
+            let mut loupe = None;
             for (&name, whole) in &frame.cameras {
                 let sent: &Sent = match crop {
                     Some((camera, sent)) if camera == name => sent,
@@ -199,9 +204,18 @@ impl Routes {
                     focus: update
                         .focus
                         .filter(|report| report.camera == name)
-                        .map(|report| report.document()),
+                        .map(|report| {
+                            let mut reading = report.document();
+                            if let Some((region, file)) = &frame.loupe {
+                                reading["region"] = json!(region);
+                                reading["loupe"] = frame.cameras.len().into();
+                                loupe = Some(Piece::Shared(file.clone()));
+                            }
+                            reading
+                        }),
                 });
             }
+            files.extend(loupe);
         }
         let state = update.page.as_ref().map(|page| self.document(page));
         let header = UpdateDocument {

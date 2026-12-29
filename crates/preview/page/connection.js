@@ -161,6 +161,7 @@ export class Connection {
     this.generation = state.generation;
     this.changed(state);
     this.cameras = state.cameras;
+    this.focus = state.focus;
     this.isOver = state.is_over;
     this.version = state.version;
   }
@@ -181,12 +182,28 @@ export class Connection {
       this.seen = number;
       const files = cameras.map(({image, region, step}) => (
         {part: parts[image], width: Math.ceil(region.width / step), height: Math.ceil(region.height / step)}));
+      const measured = cameras.find(camera => camera.name === this.focus?.camera
+        && camera.focus?.revision === this.focus.revision);
+      const focus = measured?.focus;
+      if (focus?.loupe != null) {
+        const part = parts[focus.loupe];
+        if (focus.loupe !== cameras.length || cameras.some(camera => camera.image === focus.loupe)
+            || part?.[0] !== 0x89 || !matchesArea(focus.region, this.focus.region)) {
+          throw Error('the loupe does not match the focus area');
+        }
+        files.push({part, width: focus.region.width, height: focus.region.height});
+      }
       bitmaps = await decodeAll(files);
       // A newer selection or camera generation can arrive during decoding.
       if (this.isStuck || header.generation !== this.generation
           || header.viewport?.revision !== this.viewportRevision) return;
-      const images = cameras.map((camera, index) => (
-        {...camera, taken: made - camera.age_ms, bitmap: bitmaps[index]}));
+      // Like the camera bitmaps, the loupe is valid only during draw().
+      const reading = focus && focus.revision === this.focus?.revision
+        ? {...focus, loupe: bitmaps[cameras.length] ?? null} : null;
+      const images = cameras.map((camera, index) => ({
+        ...camera, taken: made - camera.age_ms, bitmap: bitmaps[index],
+        focus: camera === measured ? reading : null,
+      }));
       this.draw(images, header.display_version, header.capture_rate_hz, header.viewport);
       this.imageProblem = null;
     } catch (error) {
@@ -224,6 +241,16 @@ export class Connection {
       if (!isWanted) throw Error('the answer has another part of an image');
     }
   }
+}
+
+// Both rectangles are in the stored orientation, before the page turns them.
+function matchesArea(area, selected) {
+  if (!area || !selected) return false;
+  const width = Math.min(512, selected.width);
+  const height = Math.min(512, selected.height);
+  return area.width === width && area.height === height
+    && area.x === selected.x + Math.floor((selected.width - width) / 2)
+    && area.y === selected.y + Math.floor((selected.height - height) / 2);
 }
 
 const isTime = value => Number.isFinite(value) && value >= 0;

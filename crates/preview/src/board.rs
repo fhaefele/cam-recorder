@@ -45,6 +45,8 @@ pub(crate) struct Frame {
     pub(crate) display_version: u64,
     pub(crate) cameras: BTreeMap<CameraName, Sent>,
     pub(crate) crops: Vec<(Crop, Sent)>,
+    /// Sent only with the focus report for this group and selection.
+    pub(crate) loupe: Option<(Region, Arc<Counted>)>,
 }
 
 /// A picture on its way to browsers.
@@ -794,6 +796,7 @@ mod tests {
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
+            loupe: None,
         }
     }
 
@@ -906,6 +909,63 @@ mod tests {
         let patch = sampler.copy(active, &images, Instant::now()).unwrap();
         drop(images);
         patch.measure()
+    }
+
+    #[test]
+    fn disabling_focus_retires_the_loupe_even_for_a_new_viewer_of_the_same_frame() {
+        use crate::{handover, image_thread::ImageThread, routes::Routes};
+        use cam_recorder_web::{Method, Request};
+        use serde_json::json;
+
+        let settings = focus_settings();
+        let config = Configuration::new(&settings, &settings.preview);
+        let board = Arc::new(Board::new(status::channel().1, config));
+        let worker = ImageThread::new(
+            &settings,
+            Arc::clone(&board),
+            handover::channel(Duration::ZERO).1,
+        );
+        let routes = Routes::new("", &worker);
+        let read = |client: &str| {
+            let request = Request {
+                method: Method::Get,
+                path: "/api/live".into(),
+                query: [("client", client)].into_iter().collect(),
+                body: vec![],
+            };
+            let bytes = routes.answer(&request, false).unwrap().body();
+            let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            serde_json::from_slice::<Value>(&bytes[4..4 + size]).unwrap()
+        };
+        let initial = Generation::INITIAL;
+        let active = select(&board, initial).unwrap();
+        let source = Cameras::new(&settings, 1);
+        let sample = focus_sample(&source, &mut Sampler::default(), active);
+        let mut group = frame(vec![]);
+        group.cameras.insert(CameraName::Camera2, sent());
+        let area = Region::whole(16, 8);
+        group.loupe = Some((area, Arc::new(worker.memory.count(vec![1, 2, 3]))));
+        board.publish_measured(group, Some(sample));
+        let before = read("before");
+        assert_eq!(before["parts"], json!([0, 0, 3]));
+        assert_eq!(before["cameras"][0]["focus"]["loupe"], 2);
+        assert_eq!(before["cameras"][0]["focus"]["region"], json!(area));
+        assert_eq!(before["cameras"][1]["image"], 1);
+        assert!(before["cameras"][1].get("focus").is_none());
+
+        board
+            .set_focus(
+                edit(initial),
+                active.revision,
+                CameraName::Camera1,
+                None,
+                false,
+            )
+            .unwrap();
+        let after = read("after");
+        assert_eq!(after["number"], before["number"]);
+        assert_eq!(after["parts"], json!([0, 0]));
+        assert!(after["cameras"][0].get("focus").is_none());
     }
 
     #[test]

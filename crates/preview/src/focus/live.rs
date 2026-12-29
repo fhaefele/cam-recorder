@@ -3,6 +3,7 @@
 
 use super::{Area, Frame, ImageShape, MAX_ROW, MAX_SIDE, Meter, Quality, Reading, Region};
 use crate::configuration::Shown;
+use cam_recorder_display::{Image, Reduction, Samples, Settings, png};
 use cam_recorder_images::{ImageLease, LeaseIdentity};
 use cam_recorder_model::CameraName;
 use serde_json::{Value, json};
@@ -75,6 +76,7 @@ impl Sampler {
         let frame = self.frame.as_ref()?;
         self.last = Some((since, identity));
         Some(Pending {
+            camera: target.camera,
             revision: choice.revision,
             captured: since,
             frame,
@@ -83,12 +85,44 @@ impl Sampler {
 }
 
 pub(crate) struct Pending<'a> {
+    pub camera: CameraName,
     revision: u64,
     captured: Instant,
     frame: &'a Frame,
 }
 
 impl Pending<'_> {
+    pub fn region(&self) -> Region {
+        self.frame.area.0
+    }
+
+    /// Use exactly the samples the meter sees, even when the main image
+    /// is reduced, cropped elsewhere or sent as JPEG.
+    pub fn loupe(&self, settings: &Settings) -> Vec<u8> {
+        let Region { width, height, .. } = self.region();
+        let bits = self.frame.shape.format().significant_bits() as u8;
+        let native = &self.frame.samples;
+        let bytes;
+        let samples = if bits == 8 {
+            bytes = native.iter().map(|&code| code as u8).collect::<Vec<_>>();
+            Samples::Eight(&bytes)
+        } else {
+            Samples::Sixteen {
+                samples: native,
+                bits,
+            }
+        };
+        png(
+            &Image {
+                width,
+                height,
+                samples,
+            },
+            settings,
+            Reduction::None,
+        )
+    }
+
     /// Only after returning the group. No board lock during scoring.
     pub fn measure(self) -> Sample {
         Sample {
