@@ -781,14 +781,16 @@ impl<C: Cameras> Open<C> {
         }
         capture.expect_images(&boundaries);
         let waiting = Phase::start();
-        let first = capture.await_first_images();
-        let label = match first {
-            Ok(false) => "helper-first-image-timeout",
-            _ => "helper-first-image-wait",
-        };
-        waiting.end(label, None, Some(first.is_ok()));
-        first
+        // On error turn off pulses first. The outer helper-start reports the failure.
+        capture
+            .await_first_images()
             .and_then(|has_first_images| {
+                let label = if has_first_images {
+                    "helper-first-image-wait"
+                } else {
+                    "helper-first-image-timeout"
+                };
+                waiting.end(label, None, Some(true));
                 capture.announce(CaptureStart {
                     boundaries,
                     has_first_images,
