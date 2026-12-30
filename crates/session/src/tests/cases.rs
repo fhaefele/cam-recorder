@@ -523,10 +523,37 @@ fn a_delayed_counter_report_and_a_later_rise_are_logged_on_the_same_turn() {
     };
     let done = play(&story);
     assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
-    assert_eq!(
-        time_of(&done, "writer-complete"),
-        time_of(&done, "integrity-fault")
-    );
+    let fault = done
+        .events
+        .iter()
+        .position(|event| matches!(&event.body, EventBody::IntegrityFault(_)))
+        .unwrap();
+    let logged = done.events[fault].monotonic_ns;
+    assert_eq!(time_of(&done, "writer-complete"), logged.0);
+    let earlier = &done.events[..fault];
+    let received = earlier
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::CaptureComplete(end) => end.last_received_ns,
+            _ => None,
+        })
+        .unwrap();
+    let fresh = earlier.iter().any(|event| {
+        let EventBody::IntegrityCounters(report) = &event.body else {
+            return false;
+        };
+        event.monotonic_ns == logged
+            && report.error.is_none()
+            && report.unavailable.len() == story.cameras
+            && report
+                .unavailable
+                .values()
+                .all(|missing| !missing.iter().any(|name| name == "overflow_count"))
+            && report
+                .sampled_at_ns
+                .is_some_and(|at| received < at && at < logged)
+    });
+    assert!(fresh, "{}", done.log());
     check(&story, &done);
 }
 
