@@ -271,16 +271,26 @@ fn allowed(role: Role, method: &Method, path: &str) -> bool {
         "/api/tuning" | "/api/tuning/tuned-session.toml" => role == Role::Operator,
         STREAM | "/api/live" | "/api/state" | "/api/collection" | "/api/recording"
         | "/api/publication" | "/api/frame" => true,
-        _ => static_page(path),
+        _ => static_page(path) || versioned_asset(path).is_some(),
     }
 }
 
 /// The HTML pages and the files browsers fetch to start them.
 pub(crate) fn static_page(path: &str) -> bool {
+    matches!(path, "/" | "/player") || asset(path)
+}
+
+/// Both roles still need to sign in. The backend checks that this prefix
+/// belongs to the current gateway before fetching the file.
+pub(crate) fn versioned_asset(path: &str) -> Option<(&str, &str)> {
+    let (prefix, file) = path.split_at_checked("/assets/".len() + 32)?;
+    (hex(prefix.strip_prefix("/assets/")?, 32) && asset(file)).then_some((prefix, file))
+}
+
+pub(crate) fn asset(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/player"
-            | "/live/commands.js"
+        "/live/commands.js"
             | "/live/connection.js"
             | "/live/display.js"
             | "/live/fields.js"
