@@ -1,0 +1,4 @@
+interface:
+  display_name: "Convert camera recordings"
+  short_description: "Convert trusted cam-recorder v1 clips to v4"
+  default_prompt: "Use $cam-recorder-convert to convert these recordings into a new directory and verify the copies."
