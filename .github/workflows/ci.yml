@@ -70,6 +70,14 @@ jobs:
         if: matrix.group == 'workspace' && fromJSON(needs.select.outputs.plan).playback
       - run: cargo test --locked -p cam-recorder-preview --test live -- --ignored
         if: matrix.group == 'workspace' && fromJSON(needs.select.outputs.plan).preview
+      - name: Check the HTTPS gateway in Chrome
+        if: matrix.group == 'workspace' && fromJSON(needs.select.outputs.plan).remote
+        run: |
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libnss3-tools
+          fi
+          cargo test --locked -p cam-recorder-remote --test live_tls -- --ignored
       - if: matrix.checks != ''
         run: |
           read -ra checks <<< "$CHECKS"

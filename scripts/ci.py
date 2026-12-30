@@ -14,7 +14,7 @@ def packages(names):
 CAMERAS = packages("camera-simulation timing segments tuning")
 REPORTS = packages("events install run-report")
 VIEWER = packages("viewer cli recording run-report model events install web display playback")
-BROWSERS = packages("playback preview")
+BROWSERS = packages("playback preview remote")
 INSTALL = "cam-recorder-install"
 
 
@@ -53,6 +53,7 @@ def plan(affected=None, *, archives="", dependencies=False, installer_tests=Fals
         "viewer": arguments(viewer),
         "playback": "cam-recorder-playback" in browsers,
         "preview": "cam-recorder-preview" in browsers,
+        "remote": "cam-recorder-remote" in browsers,
         "archive": archives,
         "dependencies": dependencies,
     }
