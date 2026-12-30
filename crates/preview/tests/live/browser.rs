@@ -451,6 +451,10 @@ fn pausing_images_keeps_status_and_retires_a_decode_even_after_resume() {
     tab.click("#pause-images");
     tab.wait_for("window.pausedPoll === true");
     assert_eq!(text(&mut tab, "#pause-images"), "Resume images");
+    assert_eq!(
+        tab.run("document.querySelector('#display-progress').hidden"),
+        true
+    );
     assert_eq!(tab.run(SHOWN), json!([null]));
     assert_eq!(tab.run(GAPS), json!(["images paused in this tab"]));
     assert_eq!(text(&mut tab, "#capture-rate"), "—");
@@ -465,6 +469,10 @@ fn pausing_images_keeps_status_and_retires_a_decode_even_after_resume() {
     wait_for_images(&mut tab);
     tab.wait_for("!byId('low-bandwidth').disabled");
     assert_eq!(text(&mut tab, "#pause-images"), "Pause images");
+    assert_eq!(
+        tab.run("document.querySelector('#display-progress').hidden"),
+        false
+    );
     tab.run("window.pausedPoll = false");
     tab.click("#pause-images");
     tab.wait_for("window.pausedPoll === true");

@@ -174,6 +174,7 @@ if (!remote) {
     connection.pauseImages(paused);
     pauseImages.textContent = paused ? 'Resume images' : 'Pause images';
     pauseImages.toggleAttribute('data-paused', paused);
+    $('display-progress').hidden = paused;
     updatePresentation();
     if (paused) stage.discard();
     showState();
