@@ -229,22 +229,31 @@ impl Live<'_> {
         if self.upstream.is_none() {
             self.upstream = Some(dial(backend.port).await?);
         }
-        let (client, connection) = self.upstream.as_mut().ok_or(BAD)?;
-        let poll = async {
-            client.ready().await.map_err(|_| BAD)?;
-            let reply = client.send_request(request).await.map_err(|_| BAD)?;
-            let (parts, bytes) = backend
-                .receive(&target, reply, crate::stream::MAX_PACKET)
-                .await?;
-            if !parts.status.is_success() {
-                return Err(BAD);
+        let last = {
+            let (client, connection) = self.upstream.as_mut().ok_or(BAD)?;
+            let poll = async {
+                client.ready().await.map_err(|_| BAD)?;
+                let reply = client.send_request(request).await.map_err(|_| BAD)?;
+                let (parts, bytes) = backend
+                    .receive(&target, reply, crate::stream::MAX_PACKET)
+                    .await?;
+                if !parts.status.is_success() {
+                    return Err(BAD);
+                }
+                Ok(bytes)
+            };
+            // A graceful HTTP close can coincide with the final status.
+            // Hyper may already have handed all bytes to the response future.
+            // Still check the instance, content length and complete body.
+            tokio::pin!(poll);
+            tokio::select! {
+                result = &mut poll => return result,
+                _ = connection => poll.await,
             }
-            Ok(bytes)
         };
-        tokio::select! {
-            result = poll => result,
-            _ = connection => Err(BAD),
-        }
+        // Never poll a completed driver again.
+        self.upstream = None;
+        last
     }
 }
 
@@ -443,6 +452,46 @@ mod tests {
         .unwrap();
         assert_eq!(backend.requests.available_permits(), slots);
         assert!(workers.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_the_http_connection_does_not_discard_a_complete_reply() {
+        use hyper::{server::conn::http1, service::service_fn};
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = async {
+            let instance = "a".repeat(48);
+            let probe = serde_json::json!({"instance":instance}).to_string();
+            for body in [probe, "last status".to_owned()] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let service = service_fn(|_| async {
+                    Ok::<_, Infallible>(
+                        axum::http::Response::builder()
+                            .header(INSTANCE, instance.as_str())
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap(),
+                    )
+                });
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let receive = async {
+            let backend = Backend::connect(port).await.unwrap();
+            let mut live = backend.live().unwrap();
+            assert_eq!(live.next("seen=1").await.unwrap(), "last status");
+        };
+        timeout(LIMIT, async {
+            tokio::join!(serve, receive);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
