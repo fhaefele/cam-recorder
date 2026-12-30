@@ -88,14 +88,14 @@ except for `write_duration_seconds`.
 - `startup.writer_helpers_per_worker` gives the helper budget per writer.
   Individual stages in `writer-complete.timing` report how many helpers
   actually started.
-- `camera-timing.delivery` describes up to 256 recent groups from this
+- `camera-timing.delivery` describes up to 256 recent fully delivered groups from this
   acquisition. For each group, `slot` measures getting a destination,
   `copy` measures copying the images and `backlog` measures the time from
   arrival at the recorder until the session takes the group. Each reports
   the median, 99th percentile, maximum and count over one frame period
   (`late`). Windows can overlap. A late group alone does not establish loss.
 - `camera-timing.preview` gives a client count and cumulative Live counters.
-  Divide the change in `encoded_groups` by the change in `elapsed_ns` in
+  The count includes paused pages. Divide the change in `encoded_groups` by the change in `elapsed_ns` in
   seconds to estimate the preview rate. `encode_ns` covers preparation of
   published groups. `image_responses` counts replies selected for delivery.
   The browser can still discard a reply. Live can drop groups while the
