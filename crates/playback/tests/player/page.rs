@@ -1350,7 +1350,22 @@ fn returning_from_history_keeps_the_last_displayed_position_paused() {
     seek(&mut browser, &[2]);
     status(&mut browser, "Paused · position 3 · trigger-relative 0");
     let before = browser.run(SHOWN);
-    browser.run(HOLD_DECODE);
+    // Playback loads positions concurrently. A later one can reach the
+    // decoder first, so hold all of them until the page returns.
+    browser.run(
+        "(() => {
+            const decode = window.createImageBitmap;
+            let release;
+            const gate = new Promise(done => { release = done; });
+            window.createImageBitmap = async (...args) => {
+                const bitmap = await decode(...args);
+                window.held ??= bitmap;
+                window.finishDecode ??= () => { window.createImageBitmap = decode; release(); };
+                await gate;
+                return bitmap;
+            };
+        })()",
+    );
     browser.click("#play");
     status(&mut browser, "Playing · position 3 · trigger-relative 0");
     finish_after_return(&mut browser);
