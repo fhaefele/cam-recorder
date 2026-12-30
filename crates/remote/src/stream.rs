@@ -24,6 +24,9 @@ pub(crate) async fn serve(mut socket: WebSocket, backend: Backend) {
     let Some(mut grid) = Grid::parse(&first) else {
         return;
     };
+    let Ok(mut live) = backend.live() else {
+        return;
+    };
     for sent in 0..u64::MAX {
         if sent >= WINDOW {
             let Some(reply) = text(&mut socket).await else {
@@ -34,19 +37,41 @@ pub(crate) async fn serve(mut socket: WebSocket, backend: Backend) {
             }
         }
         let query = grid.query();
-        let Ok(Ok(packet)) = timeout(LIMIT, backend.live(&query)).await else {
+        let Ok(Ok(packet)) = timeout(LIMIT, live.next(&query)).await else {
             break;
         };
-        if grid.advance(&packet).is_none() {
+        let Some(delivery) = grid.advance(&packet) else {
             break;
-        }
+        };
         if !matches!(
             timeout(LIMIT, socket.send(Message::Binary(packet))).await,
             Ok(Ok(()))
         ) {
             break;
         }
+        if delivery == Delivery::Last {
+            // The browser drops queued packets on disconnect. It acknowledges
+            // each consumed group on the next read, but after seeing the final
+            // status it closes instead. Give the whole window one deadline.
+            drop(live);
+            let _ = timeout(LIMIT, async {
+                for expected in outstanding(sent + 1) {
+                    let Some(reply) = text(&mut socket).await else {
+                        break;
+                    };
+                    if !grid.acknowledge(expected, &reply) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            return;
+        }
     }
+}
+
+fn outstanding(sent: u64) -> std::ops::RangeInclusive<u64> {
+    sent.saturating_sub(WINDOW) + 1..=sent
 }
 
 async fn text(socket: &mut WebSocket) -> Option<String> {
@@ -64,6 +89,12 @@ fn factor(value: &str) -> Option<u8> {
         "8" => Some(8),
         _ => None,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    More,
+    Last,
 }
 
 /// Limit the subscription to a single grid, already identified over HTTPS.
@@ -143,7 +174,7 @@ impl<'a> Grid<'a> {
         query
     }
 
-    fn advance(&mut self, packet: &[u8]) -> Option<()> {
+    fn advance(&mut self, packet: &[u8]) -> Option<Delivery> {
         if packet.len() > MAX_PACKET {
             return None;
         }
@@ -160,18 +191,34 @@ impl<'a> Grid<'a> {
         }
         if let Some(state) = header.get("state") {
             if state["generation"] != self.generation
-                || state["is_over"] != false
                 || !state["failure"].is_null()
                 || !state["focus"]["camera"].is_null()
             {
                 return None;
             }
-            self.version = state["version"].as_u64()?;
+            let version = state["version"].as_u64()?;
+            if state["is_over"].as_bool()? {
+                // A recorder stop publishes a new state without any images.
+                // Only relay that exact packet. An explicit null outcome means
+                // the recorder did not say how the session ended.
+                return (version > self.version
+                    && packet.len() == 4 + length
+                    && header.get("number")?.is_null()
+                    && header.get("display_version")?.is_null()
+                    && header.get("capture_rate_hz")?.is_null()
+                    && state.get("failure")?.is_null()
+                    && header["waited_ms"].as_f64()? >= 0.0
+                    && header["parts"].as_array()?.is_empty()
+                    && header["cameras"].as_array()?.is_empty()
+                    && matches!(state.get("outcome")?, Value::Null | Value::Object(_)))
+                .then_some(Delivery::Last);
+            }
+            self.version = version;
         }
         if !header.get("number")?.is_null() {
             self.seen = header["number"].as_u64().filter(|n| *n > self.seen)?;
         }
-        Some(())
+        Some(Delivery::More)
     }
 }
 
@@ -242,7 +289,7 @@ mod tests {
         let mut grid = Grid::parse(QUERY).unwrap();
         let state = json!({"generation":"4", "version":9, "is_over":false});
         let mut header = json!({"session":"88-a","generation":"4","state":state,"number":null});
-        grid.advance(&packet(header.clone())).unwrap();
+        assert_eq!(grid.advance(&packet(header.clone())), Some(Delivery::More));
         assert_eq!(grid.query(), QUERY.replace("version=6", "version=9"));
         header.as_object_mut().unwrap().remove("state");
         header["number"] = 41.into();
@@ -252,6 +299,61 @@ mod tests {
         assert!(grid.advance(&frame).is_none());
         assert!(grid.advance(&frame[..frame.len() - 1]).is_none());
         assert!(grid.advance(&vec![0; MAX_PACKET + 1]).is_none());
+    }
+
+    #[test]
+    fn only_a_fresh_complete_status_can_end_a_stream() {
+        let end = json!({
+            "session":"88-a", "generation":"4", "number":null, "waited_ms":2,
+            "display_version":null, "capture_rate_hz":null, "parts":[], "cameras":[],
+            "state":{"generation":"4", "version":7, "is_over":true, "failure":null,
+                "outcome":{"title":"Stopped by operator", "is_failure":false, "cause":null,
+                    "accepted":1,"saved_valid":1,"saved_invalid":0,"incomplete":0,
+                    "publication_failures":0,"rejected":0}}
+        });
+        let mut grid = Grid::parse(QUERY).unwrap();
+        assert_eq!(grid.advance(&packet(end.clone())), Some(Delivery::Last));
+        let mut failed = end.clone();
+        let outcome = &mut failed["state"]["outcome"];
+        outcome["title"] = "Publication failed".into();
+        outcome["is_failure"] = true.into();
+        outcome["saved_valid"] = 0.into();
+        outcome["publication_failures"] = 1.into();
+        assert_eq!(grid.advance(&packet(failed)), Some(Delivery::Last));
+        let mut unknown = end.clone();
+        unknown["state"]["outcome"] = Value::Null;
+        assert_eq!(grid.advance(&packet(unknown.clone())), Some(Delivery::Last));
+        unknown["state"].as_object_mut().unwrap().remove("outcome");
+        assert!(grid.advance(&packet(unknown)).is_none());
+        for (field, invalid) in [
+            ("/session", json!("88-b")),
+            ("/generation", json!("3")),
+            ("/state/generation", json!("5")),
+            ("/state/version", json!(6)),
+            ("/state/failure", json!("preview failed")),
+            ("/state/outcome", json!(true)),
+            ("/number", json!(24)),
+            ("/waited_ms", json!(-1)),
+            ("/display_version", json!(2)),
+            ("/capture_rate_hz", json!(60)),
+            ("/parts", json!([1])),
+            ("/cameras", json!([{}])),
+        ] {
+            let mut bad = end.clone();
+            *bad.pointer_mut(field).unwrap() = invalid;
+            assert!(grid.advance(&packet(bad)).is_none(), "{field}");
+        }
+        let mut extra = packet(end);
+        extra.push(0);
+        assert!(grid.advance(&extra).is_none());
+    }
+
+    #[test]
+    fn the_final_window_includes_only_credits_not_already_consumed() {
+        assert_eq!(outstanding(1), 1..=1);
+        assert_eq!(outstanding(2), 1..=2);
+        assert_eq!(outstanding(3), 1..=3);
+        assert_eq!(outstanding(5), 3..=5);
     }
 
     #[test]
