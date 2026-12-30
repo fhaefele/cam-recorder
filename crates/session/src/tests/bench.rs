@@ -1089,6 +1089,99 @@ fn assert_shutdown(log: SessionLog, report: crate::Report, output: Acknowledgeme
 }
 
 #[test]
+fn writer_counts_one_rewrite_after_withdrawal_and_excludes_it_from_waiting() {
+    // Keep the full window queued until the counters allow publication.
+    let (mut bench, _root) = captured(
+        &Story {
+            requests_ms: vec![400],
+            report_every_us: 100_000,
+            disk_hangs_ms: Some(420),
+            tuning: vec![(650, Command::ControlTurn)],
+            ..Story::default()
+        },
+        true,
+        false,
+    );
+    let Some((_, _, DiskWork::Write(job, _))) = bench.work.pop_front() else {
+        panic!("no queued recording");
+    };
+    assert!(job.outcome.is_valid());
+    let number = job.number;
+    let now = HostNanos(bench.now);
+    let queued = MonotonicNanos::now();
+    let (event, finished, turns) = std::thread::scope(|scope| {
+        let (send, orders) = mpsc::channel();
+        let (answer, replies) = mpsc::channel();
+        scope.spawn(move || {
+            work(*job, queued, &orders, &|result| {
+                answer.send((result, MonotonicNanos::now().0)).unwrap();
+            });
+        });
+        let next = || replies.recv_timeout(Duration::from_secs(30)).unwrap();
+        let mut turns = [(0, 0); 3];
+        for (index, turn) in turns.iter_mut().enumerate() {
+            let (answer, stored) = next();
+            assert!(matches!(answer, WriterAnswer::Stored), "{answer:?}");
+            bench.core.writer(number, answer, now);
+            bench.perform(true);
+            let Some((_, _, DiskWork::Order(id, order, _))) = bench.work.pop_front() else {
+                panic!("no order after storage {index}");
+            };
+            assert_eq!(id, number);
+            match (index, &order) {
+                // Invalidate the recording before the worker takes permission.
+                (0, WriterOrder::Publish(_)) => bench.core.accuse_everything(now),
+                (1, WriterOrder::Rewrite(outcome)) => assert!(!outcome.is_valid()),
+                (2, WriterOrder::Publish(_)) => {}
+                _ => panic!("unexpected order {index}: {order:?}"),
+            }
+            *turn = (stored, MonotonicNanos::now().0);
+            send.send(order).unwrap();
+        }
+        let (answer, finished) = next();
+        let WriterAnswer::Finished(Publication::Complete(event), Some(_)) = answer else {
+            panic!("publication failed: {answer:?}");
+        };
+        (event, finished, turns)
+    });
+    assert!(matches!(event.validity, Validity::Invalid { .. }));
+    let timing = event.timing.unwrap();
+    assert_eq!(timing.worker_started_ns.0, queued.0 + timing.queue_wait_ns);
+    let stored = timing.worker_started_ns.0 + timing.initial_store_ns;
+    let [
+        (first_stored, _),
+        (_, rewrite_sent),
+        (rewritten, publish_sent),
+    ] = turns;
+    assert!(stored <= first_stored);
+    assert_eq!(timing.store.compression_helpers, 1);
+    assert_eq!(timing.store.verify_incomplete_helpers, 1);
+    assert_eq!(timing.store.verify_complete_helpers, 1);
+    let store = timing.store;
+    let measured = store.image_stage_ns
+        + store.verify_incomplete_ns
+        + store.verify_complete_ns
+        + store.sync_ns;
+    assert!((1..=timing.initial_store_ns).contains(&measured));
+
+    // The callbacks bracket each order on the same monotonic clock. Even a
+    // stalled writer must account for the rewrite exactly once before naming.
+    let rewrite = timing.rewrite_ns.unwrap();
+    assert!((1..=rewritten - rewrite_sent).contains(&rewrite));
+    let waited = turns
+        .iter()
+        .map(|(received, sent)| sent - received)
+        .sum::<u64>();
+    assert!(timing.publication_wait_ns >= waited);
+    let publish = stored + timing.publication_wait_ns + rewrite;
+    assert!(publish >= publish_sent);
+    assert!(publish + timing.publication_ns <= finished);
+    let active = timing.initial_store_ns + rewrite + timing.publication_ns;
+    assert!(event.write_duration_seconds.as_nanos() <= u128::from(active));
+    assert!(bench.log.close(Duration::from_secs(20)).failure.is_none());
+}
+
+#[test]
 fn retire_returns_the_pool_before_a_writer_finishes_and_service_takes_a_stop() {
     use crate::{Disposition, Session};
 
