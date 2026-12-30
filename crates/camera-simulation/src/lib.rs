@@ -13,6 +13,7 @@ mod board;
 mod cameras;
 mod inventory;
 mod picture;
+mod replay;
 mod script;
 mod timings;
 
@@ -25,6 +26,7 @@ pub use cameras::{
 };
 pub use inventory::inventory;
 pub use picture::{sample, stored};
+pub use replay::{MAX_SOURCE_BYTES, MAX_SOURCES, Source, inspect_sources, run_debug};
 pub use script::{
     DifferentSetting, Fault, Incident, Moment, Pace, PlannedFault, Script, Setting, Step,
 };
