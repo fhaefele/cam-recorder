@@ -149,10 +149,14 @@ impl<I: Installation> CameraDriver for Driver<I> {
             Ok(grabber) => {
                 // Nothing comes before this, because the outputs may be on.
                 let report = give_back(grabber, &Channels::default());
-                judged(report, self.bank_after(begin))
+                self.after_close(report, begin)
             }
             Err(failure) => {
-                let failure = not_opened(failure, || self.bank_after(begin));
+                let failure = not_opened(failure, |released, cause| {
+                    // Cleanup has no separate field for the opening error.
+                    self.bank_after(begin, released)
+                        .map_err(|bank| CameraError::failed(format_args!("{bank}. {cause}")))
+                });
                 let unknown = || Err(failure.error.clone());
                 failure.released.map_or_else(
                     || ReleaseReport {
@@ -178,11 +182,11 @@ impl<I: Installation> Driver<I> {
                 let report = give_back(grabber, &Channels::default());
                 Discovery {
                     found: Ok(inventory),
-                    released: Some(judged(report, self.bank_after(begin))),
+                    released: Some(self.after_close(report, begin)),
                 }
             }
             Err(failure) => {
-                let failure = not_opened(failure, || self.bank_after(begin));
+                let failure = not_opened(failure, |released, _| self.bank_after(begin, released));
                 Discovery {
                     found: Err(failure.error),
                     released: failure.released.map(|report| *report),
@@ -201,7 +205,7 @@ impl<I: Installation> Driver<I> {
         // the cameras. It is done with a wrong or unknown bank as well, because an earlier
         // process may have left an output on.
         let opened = self.installation.open_parallel(expected, required);
-        let grabber = opened.map_err(|failure| not_opened(failure, || bank.clone()))?;
+        let grabber = opened.map_err(|failure| not_opened(failure, |_, _| bank.clone()))?;
         Ok(Survey {
             driver: self,
             grabber,
@@ -359,8 +363,23 @@ impl<I: Installation> Driver<I> {
         Ok(())
     }
 
-    /// [`Self::check_bank`] with the time that is left in a search or a cleanup that began then.
-    fn bank_after(&self, begin: Instant) -> Result<(), CameraError> {
+    fn after_close(&self, report: ReleaseReport, begin: Instant) -> ReleaseReport {
+        let bank = self.bank_after(begin, &report.released);
+        judged(report, bank)
+    }
+
+    /// The SDK can keep the board open after a failed disconnect, even if it
+    /// grounded the outputs before trying to disconnect the cameras.
+    fn bank_after(
+        &self,
+        begin: Instant,
+        released: &Result<(), CameraError>,
+    ) -> Result<(), CameraError> {
+        if released.is_err() {
+            return Err(CameraError::failed(
+                "front GPIO settings unknown because the board may still be open",
+            ));
+        }
         let left = (SHORT_RUN_LIMIT - REPORTING).saturating_sub(begin.elapsed());
         self.check_bank(OPENED_BOARD, left)
     }
@@ -571,14 +590,14 @@ pub fn ground_trigger_output(grabber: &impl FrameGrabber) -> Result<(), Error> {
 /// ground.
 fn not_opened(
     NotOpened { error, outputs }: NotOpened,
-    bank: impl FnOnce() -> Result<(), CameraError>,
+    bank: impl FnOnce(&Result<(), CameraError>, &CameraError) -> Result<(), CameraError>,
 ) -> OpenFailure {
     let none = Channels::default();
     let (cause, released) = match error {
         Error::Cleanup {
             cause: Some(cause),
             failures,
-        } => {
+        } if outputs != OutputState::Untouched => {
             let cause = none.error(*cause);
             let failures = Error::Cleanup {
                 cause: None,
@@ -588,21 +607,21 @@ fn not_opened(
         }
         error => (none.error(error), Ok(())),
     };
-    let report = |safe: Result<(), CameraError>| {
-        Some(Box::new(ReleaseReport {
-            triggers_stopped: safe.clone(),
-            acknowledgement_low: safe,
-            released,
-        }))
+    let safe = match outputs {
+        OutputState::Untouched => None,
+        // The board was open for this, which has stopped its generators.
+        OutputState::Grounded => Some(bank(&released, &cause)),
+        OutputState::Unknown => Some(Err(cause.clone())),
     };
     OpenFailure {
         readback: None,
-        released: match outputs {
-            OutputState::Untouched => None,
-            // The board was open for this, which has stopped its generators.
-            OutputState::Grounded => report(bank()),
-            OutputState::Unknown => report(Err(cause.clone())),
-        },
+        released: safe.map(|safe| {
+            Box::new(ReleaseReport {
+                triggers_stopped: safe.clone(),
+                acknowledgement_low: safe,
+                released,
+            })
+        }),
         error: cause,
     }
 }
