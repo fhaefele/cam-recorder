@@ -4,6 +4,22 @@ Keep the session directory together. Each recording file covers one accepted
 Recording Trigger. The session log `runtime.jsonl` can report a later fault
 that changes what you can conclude from that file.
 
+## Convert a recording from Video schema 1
+
+The optional [conversion skill](../.agents/skills/cam-recorder-convert/SKILL.md)
+makes verified schema 4 copies of trusted, complete schema 1 recordings.
+Install just that skill in your project with the [skills CLI](https://github.com/vercel-labs/skills).
+
+```sh
+npx skills add fhaefele/cam-recorder --skill cam-recorder-convert
+```
+
+Ask your agent to use `cam-recorder-convert` on a clip or one run directory.
+Choose a new destination outside the original run. Keep the originals and
+the session log. Conversion needs Linux, Python 3.11 or later, h5py, NumPy
+and the Rust recorder for offline inspection. The recorder and viewer
+themselves need no Python installation.
+
 ## Check the session and the file
 
 Both `cam-recorder` and `cam-recorder-viewer` provide `inspect` without
