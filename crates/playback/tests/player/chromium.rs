@@ -31,16 +31,24 @@ pub struct Chromium {
 
 impl Chromium {
     pub fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+
+    /// Keep a test browser's environment private to its own process.
+    pub fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
         let profile = tempfile::tempdir().unwrap();
         // The browser expects the pipes as files 3 and 4.
         let script = r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null 2>&1"#;
-        let mut process = Command::new("sh")
+        let mut browser = Command::new("sh");
+        browser
             .args(["-c", script])
             .arg(find_browser())
             .args(["--headless", "--remote-debugging-pipe", "--no-first-run"])
             // Only pages of this test are opened, and not every system allows it.
             .arg("--no-sandbox")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg(format!("--user-data-dir={}", profile.path().display()));
+        configure(&mut browser);
+        let mut process = browser
             .arg("about:blank")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
