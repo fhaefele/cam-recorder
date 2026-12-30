@@ -121,7 +121,7 @@ group supplies the Trigger Frame.
 | `boundary_timeout_ms` | `1000` | Positive time in ms for filename reservation and draining together. A timeout rejects the request. |
 | `recording_capacity` | `1` | Positive integer limit on outstanding recordings. More slots need more memory and disk. |
 | `writer_workers` | `1` | Integer from 1 to `recording_capacity` for simultaneous writers. |
-| `gzip_compression_level` | `4` | Integer from 0 to 9 for image compression. |
+| `gzip_compression_level` | `1` | Integer from 0 to 9. All levels are lossless and include checksums. |
 | `auto_recovery` | `true` | Try a fresh acquisition after recoverable faults once outputs are safe. Incomplete recordings stay incomplete. |
 | `keyboard_enabled` | `true` | Listen on a foreground terminal supporting the Kitty keyboard protocol. |
 | `keyboard_binding` | `"Ctrl+R"` | `Ctrl+` and one ASCII letter, case-insensitive. Ctrl+C is reserved for stopping. |
@@ -151,6 +151,16 @@ while their files are written in turn. Two writers can save both files
 concurrently and need additional memory. A spare slot alone does not mean
 the recorder is ready. Wait for the pre-trigger history and the readiness
 message. Run `check` again after changing either limit.
+
+### Image compression
+
+After upgrading, session files that omit `gzip_compression_level` use level 1.
+This favours faster saving and can produce larger files. Level 0 stores the
+image data without compressing it. Check disk space for the full run.
+
+To keep the previous default and reproduce the same configuration hash,
+set `gzip_compression_level = 4` under `[recording]`. Explicit levels stay
+in effect. Existing recordings need no conversion.
 
 ### Filename tags
 
