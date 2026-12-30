@@ -491,6 +491,45 @@ fn counter_coverage_survives_delayed_acknowledgement_and_pairing() {
     }
 }
 
+/// The recorder catches up on the same turn with both the 200 ms reading
+/// after the last image and the rise found at 300 ms.
+#[test]
+fn a_delayed_counter_report_and_a_later_rise_are_logged_on_the_same_turn() {
+    let story = Story {
+        capacity: 1,
+        pre: 1,
+        post: 1,
+        report_every_us: 100_000,
+        auto_recovery: false,
+        requests_ms: vec![100],
+        stop_ms: 493,
+        troubles: vec![
+            Trouble::Away {
+                ms: 97,
+                until_ms: 789,
+            },
+            Trouble::BoardLoss { camera: 0, ms: 189 },
+        ],
+        pauses_us: vec![
+            918, 288, 1690, 394, 708, 951, 1991, 1407, 1790, 2612, 1746, 2515, 1691, 647, 930,
+            3588, 1026, 1894, 1035, 958, 1409, 816, 599,
+        ],
+        disk: vec![DiskTurn {
+            before_ms: 0,
+            after_ms: 0,
+            fate: Fate::Written,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    assert_eq!(
+        time_of(&done, "writer-complete"),
+        time_of(&done, "integrity-fault")
+    );
+    check(&story, &done);
+}
+
 /// Nobody knows of a loss that the board counts before it is asked again.
 #[test]
 fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {
