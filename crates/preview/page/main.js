@@ -345,7 +345,7 @@ function headline(link) {
     ? `Peaking hidden here on ${comparison.camera}` : 'Waiting for comparison…'));
   if (settingsProblem) {
     items.push(strong(settingsProblem));
-  } else if (state.viewport && !authority) {
+  } else if (state.viewport && !authority && !connection.imagesPaused) {
     items.push(plain(settings?.commands.status?.controller && !settings.commands.mine
       ? 'Following the controlling tab' : 'Checking view control…'));
   }

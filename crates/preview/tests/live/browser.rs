@@ -410,9 +410,19 @@ fn capture_rate_and_browser_clock_follow_the_live_group() {
 #[test]
 #[ignore = "needs a Chromium"]
 fn pausing_images_keeps_status_and_retires_a_decode_even_after_resume() {
-    let mut recorder = Recorder::start(&[(1, 64, 64, 0)], PixelFormat::Mono8, "port = 0", still);
-    let mut tab = open(&recorder, "");
+    let mut recorder = Recorder::start_with(
+        &[(1, 64, 64, 0)],
+        PixelFormat::Mono8,
+        "port = 0",
+        still,
+        cam_recorder_preview::Services::default().presentation(|_, _, _, epoch| epoch == Some("7")),
+    );
+    let mut tab = Chromium::start();
+    tab.prepare(include_str!("settings.js"));
+    tab.prepare("fixture.unclaimed_epoch = '7'");
+    tab.open(recorder.preview.url());
     wait_for_images(&mut tab);
+    tab.wait_for("!byId('low-bandwidth').disabled");
     tab.run(
         r#"const request = window.fetch;
            window.edits = 0;
@@ -444,10 +454,8 @@ fn pausing_images_keeps_status_and_retires_a_decode_even_after_resume() {
     assert_eq!(tab.run(SHOWN), json!([null]));
     assert_eq!(tab.run(GAPS), json!(["images paused in this tab"]));
     assert_eq!(text(&mut tab, "#capture-rate"), "—");
-    assert_eq!(
-        tab.run("document.querySelector('#low-bandwidth').disabled"),
-        true
-    );
+    assert_eq!(tab.run("byId('low-bandwidth').disabled"), true);
+    assert!(!text(&mut tab, "#status").contains("Checking view control"));
 
     recorder.reporter.report(status("capturing_post"));
     tab.wait_for("document.querySelector('#status').textContent.includes('capturing post')");
@@ -455,6 +463,7 @@ fn pausing_images_keeps_status_and_retires_a_decode_even_after_resume() {
     tab.run("finishDecode()");
     tab.wait_for("window.wasBlank === true");
     wait_for_images(&mut tab);
+    tab.wait_for("!byId('low-bandwidth').disabled");
     assert_eq!(text(&mut tab, "#pause-images"), "Pause images");
     tab.run("window.pausedPoll = false");
     tab.click("#pause-images");
@@ -1033,8 +1042,13 @@ fn the_page_fits_a_narrow_window_and_keeps_its_theme() {
     browser.resize(430, 800);
     wait_for_images(&mut browser);
     let fits = "document.documentElement.scrollWidth <= innerWidth
-                && document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth";
+                && [...document.querySelectorAll('main, #status-bar, #status, #pause-images')]
+                   .every(element => element.scrollWidth <= element.clientWidth)";
     assert_eq!(browser.run(fits), true);
+    browser.click("#pause-images");
+    assert_eq!(browser.run(fits), true);
+    browser.click("#pause-images");
+    wait_for_images(&mut browser);
     browser.click("#display");
     assert_eq!(browser.run(fits), true);
     let colour = "getComputedStyle(document.body).backgroundColor";
