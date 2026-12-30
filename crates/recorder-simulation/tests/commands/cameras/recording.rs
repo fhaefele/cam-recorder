@@ -1287,10 +1287,10 @@ fn text_reports_arming_the_saved_path_and_totals() {
     let mut command = Command::new(PROGRAM);
     command.args(["record", "--config", &rig.session.config, "--color=never"]);
     rig.configure(&mut command);
-    let child = rig.spawn(command);
+    let mut child = Recorder(Some(rig.spawn(command)));
     wait_for(&rig.session, "request");
-    signal(&child, Signal::INT);
-    let status = end_of(child);
+    signal(child.child(), Signal::INT);
+    let status = end_of(child.into_child());
     let log = rig.log();
     let lost = || {
         let stop = log
