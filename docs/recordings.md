@@ -79,6 +79,38 @@ identify the acquisition that supplied the images and `configuration_revision`
 (1) to find the [stored settings](#find-the-data-in-hdf5). The current
 session TOML may have changed since capture.
 
+## Measure recording delays
+
+Use `runtime.jsonl` from the same run. Older logs can lack these optional
+fields. Missing measurements are unknown. Read durations in nanoseconds
+except for `write_duration_seconds`.
+
+- `startup.writer_helpers_per_worker` gives the helper budget per writer.
+  Individual stages in `writer-complete.timing` report how many helpers
+  actually started.
+- `camera-timing.delivery` describes up to 256 recent groups from this
+  acquisition. For each group, `slot` measures getting a destination,
+  `copy` measures copying the images and `backlog` measures the time from
+  arrival at the recorder until the session takes the group. Each reports
+  the median, 99th percentile, maximum and count over one frame period
+  (`late`). Windows can overlap. A late group alone does not establish loss.
+- `camera-timing.preview` gives a client count and cumulative Live counters.
+  Divide the change in `encoded_groups` by the change in `elapsed_ns` in
+  seconds to estimate the preview rate. `encode_ns` covers preparation of
+  published groups. `image_responses` counts replies selected for delivery.
+  The browser can still discard a reply. Live can drop groups while the
+  recorder retains every frame.
+- For a saved clip, `writer-complete.timing.worker_started_ns` is a host
+  timestamp. `queue_wait_ns` starts at dispatch to the worker queue.
+  `initial_store_ns` covers the first write through verification and sync.
+  Look inside that interval at `image_stage_ns`, `verify_incomplete_ns`,
+  `verify_complete_ns` and `sync_ns`. Compression work sums elapsed time
+  across helpers and overlaps chunk writes. Adding `compression_work_ns`
+  and `chunk_write_ns` can therefore exceed the image stage's wall time.
+  A changed verdict can add `rewrite_ns`. The remaining time is split into
+  `publication_wait_ns` and `publication_ns`, which includes making the
+  final name durable.
+
 ## Find the data in HDF5
 
 The reader supports `/Video` with attributes `source = "cam-recorder"` and
