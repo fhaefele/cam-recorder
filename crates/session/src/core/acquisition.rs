@@ -690,7 +690,15 @@ impl Core {
         capture.watch.group(group.finished, group.arrived, limit);
         capture.counters.first_group_received();
         let is_delivered = |frame: &Frame| matches!(frame, Frame::Delivered(_));
-        capture.is_last_group_known = !group.frames.values().all(is_delivered);
+        let complete = group.frames.values().all(is_delivered);
+        capture.is_last_group_known = !complete;
+        if complete {
+            capture.deliveries.recent.observe(
+                group.copy_ns,
+                group.slot_ns,
+                self.now.0.saturating_sub(group.arrived.0),
+            );
+        }
         let losses = groups::losses(&self.cameras, &capture.deliveries, &group.frames);
         let group = capture.deliveries.take(&self.cameras, capture.id, group);
         // It has the name of this capture, so it is not refused.

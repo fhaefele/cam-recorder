@@ -39,6 +39,34 @@ fn failure(publication: Publication) -> String {
 }
 
 #[test]
+fn initial_timing_describes_both_checks_only_for_a_full_window() {
+    let mut rig = Rig::new(Setup::small());
+    rig.threads = NonZeroUsize::MIN;
+    let (reservation, handoff) = rig.record();
+    let (slot, written) = rig.write(reservation, handoff);
+    let initial = written.initial_timing().unwrap();
+    assert_eq!(initial.compression_helpers, 1);
+    assert_eq!(initial.verify_incomplete_helpers, 1);
+    assert_eq!(initial.verify_complete_helpers, 1);
+    assert!(initial.compression_work_ns <= initial.image_stage_ns);
+    assert!(initial.chunk_write_ns <= initial.image_stage_ns);
+    let (slot, written) = rig.rewrite(slot, written, "a late fault");
+    assert_eq!(written.initial_timing(), Some(initial));
+    let (event, _) = complete(rig.publish(slot, Ok(written)));
+    // No dispatch or worker clock for a direct call to the writer.
+    assert!(event.timing.is_none());
+
+    let mut rig = Rig::new(Setup::small());
+    let (reservation, handoff) = rig.record_stopped(1, "stopped early");
+    let (slot, written) = rig.write(reservation, handoff);
+    assert!(written.initial_timing().is_none());
+    assert!(matches!(
+        rig.publish(slot, Ok(written)),
+        Publication::Incomplete(_)
+    ));
+}
+
+#[test]
 fn what_is_found_out_while_the_file_is_written_gets_into_it() {
     let mut rig = Rig::new(Setup::small());
     let (reservation, handoff) = rig.record();

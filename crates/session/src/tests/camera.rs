@@ -746,6 +746,8 @@ impl Cameras {
             CameraEvent::Group(Group {
                 images,
                 frames,
+                slot_ns: 0,
+                copy_ns: 0,
                 finished,
                 arrived: finished,
             }),

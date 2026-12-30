@@ -341,6 +341,7 @@ impl Setup {
                 run_directory: name.clone(),
             }),
             EventBody::Startup(Box::new(Startup {
+                writer_helpers_per_worker: None,
                 configuration_path: "/etc/synthetic.toml".into(),
                 run_directory: name,
                 run_id: run_id.to_string(),

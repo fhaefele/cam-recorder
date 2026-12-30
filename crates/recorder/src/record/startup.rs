@@ -219,6 +219,7 @@ struct Run {
     run_directory: String,
     run_id: String,
     machine: Machine,
+    writer_helpers_per_worker: Option<u64>,
 }
 
 pub(super) fn save(
@@ -236,7 +237,14 @@ pub(super) fn save(
         .save_settings(0, applied.effective_toml())
         .map_err(resources)?;
     run.check_location().map_err(resources)?;
+    let recording = &applied.settings().recording;
+    let available = thread::available_parallelism().ok();
+    let writer_threads = writer_threads(
+        available.map_or(1, NonZeroUsize::get),
+        recording.writer_workers,
+    );
     let origin = Run {
+        writer_helpers_per_worker: Some(writer_threads.get() as u64),
         configuration_path: loaded.path.display().to_string(),
         run_directory: run.path().display().to_string(),
         run_id: run_id.to_string(),
@@ -246,14 +254,9 @@ pub(super) fn save(
                 .trim()
                 .into(),
             platform: std::env::consts::OS.into(),
-            cpu_count: thread::available_parallelism()
-                .ok()
-                .map(|count| count.get() as u64),
+            cpu_count: available.map(|count| count.get() as u64),
         },
     };
-    let recording = &applied.settings().recording;
-    let processors = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let writer_threads = writer_threads(processors, recording.writer_workers);
     let capacity = Capacity {
         recording_capacity: recording
             .recording_capacity
@@ -328,6 +331,7 @@ impl Run {
             configuration_sha256: applied.sha256().into(),
             effective_configuration_path: path.display().to_string(),
             camera_count: settings.cameras.len() as u64,
+            writer_helpers_per_worker: self.writer_helpers_per_worker,
             capacity,
             frame_rate_hz: Some(settings.hardware.frame_rate_hz),
             pre_trigger_frames: recording.window.pre_trigger_frames().into(),
@@ -397,6 +401,7 @@ impl Facts {
             run_directory: current.run_directory.clone(),
             run_id: current.run_id.clone(),
             machine: current.machine.clone(),
+            writer_helpers_per_worker: current.writer_helpers_per_worker,
         };
         let mut candidate = origin.prepare(
             requested,
@@ -623,6 +628,7 @@ mod tests {
             );
         }
         let run = Run {
+            writer_helpers_per_worker: Some(2),
             configuration_path: "/session.toml".into(),
             run_directory: "/recordings/run".into(),
             run_id: RunId::from_bytes([7; 16]).to_string(),
@@ -648,6 +654,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first.events.len(), 4);
+        assert_eq!(first.facts.startup.writer_helpers_per_worker, Some(2));
         (first.facts, opened)
     }
 

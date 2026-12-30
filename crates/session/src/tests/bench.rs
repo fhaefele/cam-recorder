@@ -863,10 +863,17 @@ impl Bench {
             Fate::Panics => {
                 let last = Cell::new(None);
                 let (_orders, received) = mpsc::channel();
-                work(job, &received, &|answer| match answer {
-                    WriterAnswer::Stored => panic::resume_unwind(Box::new("a synthetic mistake")),
-                    answer => last.set(Some(answer)),
-                });
+                work(
+                    job,
+                    MonotonicNanos::now(),
+                    &received,
+                    &|answer| match answer {
+                        WriterAnswer::Stored => {
+                            panic::resume_unwind(Box::new("a synthetic mistake"))
+                        }
+                        answer => last.set(Some(answer)),
+                    },
+                );
                 return DiskAnswer::Writer(number, last.take().unwrap());
             }
         };
@@ -978,6 +985,7 @@ fn opening_events(
             run_directory: text(directory),
         }),
         EventBody::Startup(Box::new(Startup {
+            writer_helpers_per_worker: None,
             configuration_path: "/etc/synthetic.toml".into(),
             run_directory: text(directory),
             run_id: run_id.to_string(),

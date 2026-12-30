@@ -24,7 +24,7 @@ pub(super) fn compare(
     recording: &Recording,
     content: &Content,
     threads: NonZeroUsize,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     let stored = &recording.contents().cameras;
     let mut cameras = Vec::new();
     for camera in &content.cameras {
@@ -56,19 +56,21 @@ pub(super) fn compare(
         }
     };
     let work = &work;
-    thread::scope(|scope| {
+    let helpers = thread::scope(|scope| {
+        let mut helpers = 0;
         for number in 0..threads.get() {
             let started = thread::Builder::new()
                 .name("verify images".into())
                 .spawn_scoped(scope, work);
             // Fewer threads only take longer.
+            helpers += usize::from(started.is_ok());
             if number == 0 {
                 started?;
             }
         }
-        Ok::<_, Failure>(())
+        Ok::<_, Failure>(helpers)
     })?;
-    problem().take().map_or(Ok(()), Err)
+    problem().take().map_or(Ok(helpers), Err)
 }
 
 impl Task<'_> {

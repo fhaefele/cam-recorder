@@ -112,7 +112,7 @@ pub trait Cameras: Send + Sync + Sized + 'static {
     where
         Self: 'a;
 
-    /// Only the simulator can opt in. Keep its extra clock reads out of the driver.
+    /// Only the simulator opts into a separate trace of each group.
     const SUPPORTS_COPY_TIMING: bool = false;
 
     fn measure_copies(&self) -> bool {

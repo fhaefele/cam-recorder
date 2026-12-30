@@ -366,6 +366,8 @@ fn send_frames(socket: &UnixStream, mut next: impl FnMut() -> ToCameras, case: &
         CompletedGroup {
             slot: slot.finish(),
             frames: [(Camera1, delivered)].into_iter().chain(second).collect(),
+            slot_ns: 0,
+            copy_ns: 0,
             finished: MonotonicNanos::now(),
         },
     );

@@ -136,6 +136,46 @@ fn a_word_of_a_later_version_does_not_cost_the_event() {
 }
 
 #[test]
+fn timing_diagnostics_are_optional_and_keep_their_units_in_the_log() {
+    use cam_recorder_events::{DeliveryTiming, GroupDuration, PreviewTiming};
+
+    let mut startup = event("startup");
+    let mut timing = event("camera-timing");
+    let (EventBody::Startup(facts), EventBody::CameraTiming(sample)) =
+        (&mut startup.body, &mut timing.body)
+    else {
+        unreachable!()
+    };
+    assert_eq!(facts.writer_helpers_per_worker, None);
+    assert_eq!(sample.delivery, None);
+    assert_eq!(sample.preview, None);
+
+    facts.writer_helpers_per_worker = Some(3);
+    let duration = |ns| GroupDuration {
+        p50_ns: ns,
+        p99_ns: ns,
+        max_ns: ns,
+        late: 0,
+    };
+    sample.delivery = Some(DeliveryTiming {
+        groups: 1,
+        copy: duration(70_000),
+        slot: duration(80),
+        backlog: duration(2_000),
+    });
+    sample.preview = Some(PreviewTiming {
+        elapsed_ns: 7_000_000_000,
+        clients: 2,
+        encoded_groups: 9,
+        encode_ns: 3_500_000,
+        image_responses: 15,
+        dropped_groups: 1,
+    });
+    let text = format!("{}\n{}\n", startup.to_json(), timing.to_json());
+    assert_eq!(events(&text), [startup, timing]);
+}
+
+#[test]
 fn a_number_that_is_not_finite_reads_back_as_unknown() {
     let mut startup = event("startup");
     let mut timing = event("camera-timing");

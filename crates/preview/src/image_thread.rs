@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Of all parts together that one group is shown in, sensor pixel by sensor
@@ -105,9 +105,11 @@ impl ImageThread {
             let patch = focus.copy(selection, group.images(), since);
             drop(group);
             let (display_version, low_bandwidth, settings) = self.board.settings();
+            let encoding = Instant::now();
             match self.pictures(&excerpts, &settings, low_bandwidth) {
                 Some((cameras, crops)) => self.board.publish_measured(
                     Frame {
+                        encode: encoding.elapsed(),
                         generation,
                         since,
                         capture_rate_hz,

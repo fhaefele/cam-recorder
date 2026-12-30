@@ -89,10 +89,58 @@ pub struct FrameTiming {
 
 pub type CameraTimings = PerCamera<FrameTiming>;
 
-/// Written at most once per second.
+/// Written with the counter reports at startup, about once per second during
+/// capture and with the last reading after pulses stop.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraTiming {
     pub cameras: CameraTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryTiming>,
+    /// Missing if Live is disabled or its state was busy at this sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewTiming>,
+}
+
+/// Cumulative since Live started, across camera restarts. Subtract snapshots
+/// to measure rates and average encoding time over an interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewTiming {
+    pub elapsed_ns: u64,
+    /// Pages present at this sample, including requests still in progress.
+    pub clients: u64,
+    /// Image groups published by the preview thread.
+    pub encoded_groups: u64,
+    /// Wall time preparing the overview, crops and comparisons of published
+    /// groups. Excludes copying from capture, the focus loupe and network I/O.
+    pub encode_ns: u64,
+    /// Replies selected with images, counted once per client request. A
+    /// response can still fail in transit or be discarded by the browser.
+    pub image_responses: u64,
+    /// Groups missed by Live under load, independent of recording integrity.
+    pub dropped_groups: u64,
+}
+
+/// Host-clock durations for the last 256 fully delivered image groups at most,
+/// within this acquisition. Windows may overlap. Omitted before the first group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryTiming {
+    pub groups: u64,
+    /// Copying all cameras of a group into the recorder's image pool.
+    pub copy: GroupDuration,
+    /// Obtaining the destination slot, including any wait for a free one.
+    pub slot: GroupDuration,
+    /// From the group's arrival in the recorder to the session taking it.
+    pub backlog: GroupDuration,
+}
+
+/// Nearest-rank percentiles. A duration over one configured frame period
+/// counts as late. This is diagnostic only and does not imply a lost image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDuration {
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+    pub late: u64,
 }
 
 /// Evidence that frames were lost, damaged or assigned to the wrong Frame

@@ -14,6 +14,7 @@ use crate::{
     status::{Outcome, Reports, Status},
 };
 use cam_recorder_display::Settings;
+use cam_recorder_events::PreviewTiming;
 use cam_recorder_model::CameraName;
 use serde_json::{Map, Value};
 use std::{
@@ -40,6 +41,7 @@ pub(crate) struct Frame {
     pub(crate) generation: Generation,
     /// When the camera process finished copying them.
     pub(crate) since: Instant,
+    pub(crate) encode: Duration,
     pub(crate) capture_rate_hz: Option<f64>,
     /// The version of the state whose display settings the pictures have.
     pub(crate) display_version: u64,
@@ -96,6 +98,9 @@ pub(crate) struct Board {
 }
 
 struct State {
+    started: Instant,
+    encode: Duration,
+    image_responses: u64,
     number: u64,
     frame: Option<Arc<Frame>>,
     /// When the pictures of the frame were ready.
@@ -209,6 +214,9 @@ impl Board {
             standalone: AtomicBool::new(false),
             generation: AtomicU64::new(Generation::INITIAL.0),
             state: Mutex::new(State {
+                started: Instant::now(),
+                encode: Duration::ZERO,
+                image_responses: 0,
                 number: 0,
                 frame: None,
                 published: Instant::now(),
@@ -401,6 +409,7 @@ impl Board {
             }
         }
         state.number += 1;
+        state.encode = state.encode.saturating_add(frame.encode);
         state.published = now;
         let selection = state.page.focus;
         state.focus.publish(selection, &frame.cameras, sample);
@@ -455,9 +464,20 @@ impl Board {
 
     /// Pages that show the live images now.
     pub(crate) fn clients(&self) -> usize {
-        let state = self.lock();
-        let clients = state.clients.iter();
-        clients.filter(|client| client.is_present()).count()
+        self.lock().clients()
+    }
+
+    pub(crate) fn timing(&self, dropped_groups: u64) -> Option<PreviewTiming> {
+        let state = self.state.try_lock().ok()?;
+        let ns = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        Some(PreviewTiming {
+            elapsed_ns: ns(state.started.elapsed()),
+            clients: state.clients() as u64,
+            encoded_groups: state.number,
+            encode_ns: ns(state.encode),
+            image_responses: state.image_responses,
+            dropped_groups,
+        })
     }
 
     /// Reads the state of the page, or what `read` makes of it.
@@ -636,6 +656,13 @@ impl Board {
 }
 
 impl State {
+    fn clients(&self) -> usize {
+        self.clients
+            .iter()
+            .filter(|client| client.is_present())
+            .count()
+    }
+
     /// Each part once and the longest wait first.
     fn wanted_crops(&self) -> Vec<Crop> {
         let mut wanted: Vec<_> = self
@@ -765,6 +792,9 @@ impl Visit {
                         client.last_turn = Instant::now();
                     }
                 }
+                if frame.is_some() {
+                    state.image_responses = state.image_responses.saturating_add(1);
+                }
                 let frame = frame.map(|frame| (number, frame));
                 // Read the descriptions under the same lock as the frame.
                 let page = changed.then(|| PageState {
@@ -857,12 +887,46 @@ mod tests {
         Frame {
             generation: Generation::INITIAL,
             since: Instant::now(),
+            encode: Duration::from_nanos(31),
             capture_rate_hz: None,
             display_version: 1,
             cameras: BTreeMap::from([(CameraName::Camera1, sent())]),
             crops,
             loupe: None,
         }
+    }
+
+    #[test]
+    fn preview_timing_skips_busy_state_and_counts_one_encoding_for_two_pages() {
+        let board = Arc::new(Board::new(status::channel().1, Configuration::default()));
+        let held = board.lock();
+        assert!(board.timing(0).is_none());
+        drop(held);
+        let first = board.enter("first").unwrap();
+        let second = board.enter("second").unwrap();
+        let request = Wish {
+            crop: None,
+            ..wish(0, 0)
+        };
+        assert!(first.wait(&request, Duration::ZERO).frame.is_none());
+        board.publish(frame(vec![]));
+        for page in [&first, &second] {
+            assert!(page.wait(&request, Duration::ZERO).frame.is_some());
+        }
+        let timing = board.timing(3).unwrap();
+        assert_eq!(timing.clients, 2);
+        assert_eq!(timing.image_responses, 2);
+        assert_eq!(timing.encoded_groups, 1);
+        assert_eq!(timing.encode_ns, 31);
+        assert_eq!(timing.dropped_groups, 3);
+
+        board.restart();
+        board.publish(frame(vec![])); // A late group from the old generation.
+        let later = board.timing(4).unwrap();
+        assert_eq!(later.encoded_groups, 1);
+        assert_eq!(later.encode_ns, 31);
+        assert_eq!(later.image_responses, 2);
+        assert_eq!(later.dropped_groups, 4);
     }
 
     #[test]

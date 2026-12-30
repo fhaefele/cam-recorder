@@ -9,9 +9,9 @@ mod writeback;
 
 #[cfg(test)]
 pub(crate) use change::PAGE;
-pub(crate) use images::CHUNK_ROWS;
+pub(crate) use images::{CHUNK_ROWS, ImageTiming};
 
-use std::{fs, num::NonZeroUsize, ops::Range, path::Path};
+use std::{fs, num::NonZeroUsize, ops::Range, path::Path, time::Instant};
 
 use change::{Start, change};
 
@@ -37,7 +37,7 @@ pub(crate) fn write(
     probe: &dyn Probe,
     images: &mut Range<u64>,
     spare: Option<fs::File>,
-) -> Result<(), Failure> {
+) -> Result<ImageTiming, Failure> {
     *images = 0..0;
     let file = File::create(path)?;
     let datasets = metadata::write_metadata(&file, content)?;
@@ -46,20 +46,23 @@ pub(crate) fn write(
     file.flush()?;
     *images = fs::metadata(path)?.len()..u64::MAX;
     probe.reached(Step::MetadataWritten)?;
+    let started = Instant::now();
     let write = |flushed: &mut dyn FnMut(usize) -> std::io::Result<()>| {
         images::write_images(content, &file, &datasets, threads, probe, flushed)
     };
     #[cfg(target_os = "linux")]
-    writeback::during(path, probe, write)?;
+    let mut timing = writeback::during(path, probe, write)?;
     #[cfg(not(target_os = "linux"))]
-    write(&mut |_| Ok(()))?;
+    let mut timing = write(&mut |_| Ok(()))?;
+    timing.stage_ns = started.elapsed().as_nanos() as u64;
     drop(spare);
     for dataset in datasets {
         dataset.close()?;
     }
     file.close()?;
     images.end = fs::metadata(path)?.len();
-    Ok(probe.reached(Step::Written)?)
+    probe.reached(Step::Written)?;
+    Ok(timing)
 }
 
 /// What a recording says about its own publication.

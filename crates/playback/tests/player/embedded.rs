@@ -28,6 +28,7 @@ fn completed(request: &Event, path: &Path) -> Event {
             path: path.to_str().unwrap().into(),
             validity: Validity::Valid,
             uncompressed_bytes: 700,
+            timing: None,
             write_duration_seconds: Duration::from_secs(1),
         }),
         ..request.clone()
