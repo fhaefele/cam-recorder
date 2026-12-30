@@ -51,7 +51,7 @@ fn log(path: &Path) -> Result<LogReader<BufReader<File>>, String> {
     Ok(LogReader::with_limits(BufReader::new(file), limits))
 }
 
-/// The first request in a log coincides with arming. An explicit schedule
+/// The earliest detection in a log coincides with arming. An explicit schedule
 /// instead names every offset from arming, including the first one.
 pub(super) fn schedule(
     runtime: Option<&Path>,
@@ -84,7 +84,7 @@ pub(super) fn schedule(
             }
         }
         (Some(path), None) => {
-            let mut first = None;
+            let mut detections = Vec::new();
             for entry in log(path)? {
                 let line = entry.line;
                 let event = entry
@@ -93,13 +93,17 @@ pub(super) fn schedule(
                     .and_then(|row| row.into_event())
                     .ok_or_else(|| format!("Cannot read runtime log event at line {line}"))?;
                 if let EventBody::Request(request) = event.body {
-                    // Rejections carry the same timing information as acceptances.
-                    let time = request.detected_ns.0;
-                    let offset = time
-                        .checked_sub(*first.get_or_insert(time))
-                        .ok_or("Request time precedes the first request")?;
-                    add(Duration::from_nanos(offset))?;
+                    if detections.len() == MAX_REQUESTS {
+                        return Err("At most 4096 trigger requests can be simulated".into());
+                    }
+                    detections.push(request.detected_ns.0);
                 }
+            }
+            // A newer request can be refused while the earlier request
+            // still waits for a filename. Events arrive in decision order.
+            detections.sort_unstable();
+            for time in &detections {
+                add(Duration::from_nanos(*time - detections[0]))?;
             }
         }
     }
@@ -158,7 +162,7 @@ pub(super) fn report(
         input: serde_json::to_value(input).map_err(|error| error.to_string())?,
         ..Summary::default()
     };
-    let mut requests = 0;
+    let mut detections = Vec::new();
     let mut pending = HashMap::<EventId, Accepted>::new();
     for entry in reader.by_ref() {
         let row = entry
@@ -177,10 +181,11 @@ pub(super) fn report(
                 summary.writer_helpers_per_worker = start.writer_helpers_per_worker;
             }
             EventBody::Request(request) => {
-                requests += 1;
-                if requests > MAX_REQUESTS {
+                if detections.len() == MAX_REQUESTS {
                     return Err("The simulation logged too many requests".into());
                 }
+                let index = detections.len();
+                detections.push((request.detected_ns.0, index));
                 match request.decision {
                     Decision::Rejected { reason, .. } => {
                         let name = match &reason {
@@ -194,7 +199,7 @@ pub(super) fn report(
                         pending.insert(
                             segment.event_id,
                             Accepted {
-                                request: requests,
+                                request: index,
                                 detected_ns: request.detected_ns.0,
                                 writer: None,
                             },
@@ -263,6 +268,16 @@ pub(super) fn report(
             return Err(format!("Cannot verify the simulation because {reason}"));
         }
     };
+    // Rank every detection, including refusals. The decision index breaks
+    // ties and links a writer to its request even if writers finish out of order.
+    detections.sort_unstable();
+    let mut numbers = vec![0; detections.len()];
+    for (rank, (_, index)) in detections.into_iter().enumerate() {
+        numbers[index] = rank + 1;
+    }
+    for writer in &mut summary.writers {
+        writer.request = numbers[writer.request];
+    }
     summary.session_trouble = reader.reported_trouble().is_some();
     summary.ok = !summary.session_trouble
         && !summary.acquisition_error
@@ -270,7 +285,7 @@ pub(super) fn report(
         && summary.loss_events == 0
         && summary.frame_id_gaps == 0
         && summary.integrity_faults == 0
-        && summary.input["requests"].as_u64() == Some(requests as u64)
+        && summary.input["requests"].as_u64() == Some(numbers.len() as u64)
         && pending.is_empty()
         && summary.counts.saved_valid > 0
         && summary.counts.accepted() == summary.counts.saved_valid;

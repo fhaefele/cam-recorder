@@ -38,7 +38,6 @@ fn replay_rejects_ambiguous_truncated_or_unbounded_input() {
         r#""detected_ns":null"#,
         r#""detected_ns":5100.5"#,
         r#""detected_ns":5100,"detected_ns":5200"#,
-        r#""detected_ns":4999"#,
         r#""detected_ns":3600000005001"#,
     ] {
         let changed = first.replace(r#""detected_ns":5000"#, replacement);
@@ -117,6 +116,42 @@ fn clean_session() -> String {
         writeln!(log, "{row}").unwrap();
     }
     log
+}
+
+#[test]
+fn refusal_before_an_older_acceptance_preserves_detection_order() {
+    // At equal timestamps, keep the order in which the decisions were logged.
+    for (refused, offsets, number) in [
+        (5100, [0, 100, 1100], 1),
+        (5000, [0, 0, 1100], 2),
+        (4900, [0, 100, 1200], 2),
+    ] {
+        let mut rows: Vec<Value> = clean_session()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let accepted = rows
+            .iter()
+            .position(|row| row["decision"] == "accepted")
+            .unwrap();
+        let busy = rows
+            .iter()
+            .position(|row| row["decision"] == "writer_busy")
+            .unwrap();
+        let mut refusal = rows.remove(busy);
+        refusal["detected_ns"] = json!(refused);
+        refusal["decision_timestamp_ns"] = json!(5150);
+        refusal["decision"] = json!("trigger-boundary-processing");
+        refusal["rejection_reason"] = json!("trigger-boundary-processing");
+        refusal["outstanding_segments"] = json!(0);
+        rows.insert(accepted, refusal);
+        let log: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        assert_eq!(replay(&log).unwrap(), offsets.map(Duration::from_nanos));
+        let (text, ok) = run_report(&log, 3, true).unwrap();
+        assert!(ok);
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["writers"][0]["request"], number);
+    }
 }
 
 #[test]
