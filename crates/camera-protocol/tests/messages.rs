@@ -245,6 +245,8 @@ fn from_cameras() -> Vec<FromCameras> {
                     (CameraName::Camera3, Frame::Failed(failed())),
                 ]
                 .into(),
+                slot_ns: 150,
+                copy_ns: 123_456,
                 finished: MonotonicNanos(u64::MAX),
             },
         ),

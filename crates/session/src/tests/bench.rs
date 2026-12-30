@@ -985,6 +985,7 @@ fn opening_events(
             run_directory: text(directory),
         }),
         EventBody::Startup(Box::new(Startup {
+            writer_helpers_per_worker: None,
             configuration_path: "/etc/synthetic.toml".into(),
             run_directory: text(directory),
             run_id: run_id.to_string(),
