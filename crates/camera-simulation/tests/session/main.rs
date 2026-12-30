@@ -4,4 +4,5 @@ mod endings;
 mod faults;
 mod kills;
 mod normal;
+mod replay;
 mod rig;

@@ -28,6 +28,7 @@ use crate::{
         PULSES_OFF, PULSES_ON, TRIGGER_OUTPUT_LOW, begun,
     },
     inventory, picture,
+    replay::{DebugInput, Replay},
     timings::Timings,
 };
 
@@ -55,11 +56,22 @@ pub fn readout_us(height: u64) -> f64 {
 #[derive(Debug)]
 pub struct SimulatedDriver {
     script: Script,
+    debug: Option<DebugInput>,
 }
 
 impl SimulatedDriver {
     pub fn new(script: Script) -> Self {
-        Self { script }
+        Self {
+            script,
+            debug: None,
+        }
+    }
+
+    pub(crate) fn for_debug(script: Script, input: DebugInput) -> Self {
+        Self {
+            script,
+            debug: Some(input),
+        }
     }
 
     fn search(self, step: Step) -> Discovery {
@@ -81,6 +93,7 @@ impl SimulatedDriver {
 }
 
 pub struct SimulatedSurvey {
+    debug: Option<DebugInput>,
     hardware: Hardware,
     safe: ReleaseReport,
 }
@@ -101,13 +114,17 @@ impl CameraDriver for SimulatedDriver {
 
     fn open(self, request: &OpenRequest) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let hardware = Hardware::connect(self.script).map_err(untouched)?;
-        hardware.open(request, None)
+        hardware.open(request, None, self.debug)
     }
 
     fn survey(self) -> Result<(Self::Survey, Inventory), OpenFailure> {
         let hardware = Hardware::connect(self.script).map_err(untouched)?;
         let (safe, found) = hardware.search(Step::Discover);
-        let board = SimulatedSurvey { hardware, safe };
+        let board = SimulatedSurvey {
+            hardware,
+            safe,
+            debug: self.debug,
+        };
         match found.and_then(|inventory| {
             board.safe.triggers_stopped.clone()?;
             board.safe.acknowledgement_low.clone()?;
@@ -133,7 +150,7 @@ impl CameraDriver for SimulatedDriver {
         board: Self::Survey,
         request: &OpenRequest,
     ) -> Result<(Self::Cameras, Opened), OpenFailure> {
-        board.hardware.open(request, Some(board.safe))
+        board.hardware.open(request, Some(board.safe), board.debug)
     }
 
     fn discover(self) -> Discovery {
@@ -244,6 +261,7 @@ impl Hardware {
         mut self,
         request: &OpenRequest,
         surveyed: Option<ReleaseReport>,
+        debug: Option<DebugInput>,
     ) -> Result<(SimulatedCameras, Opened), OpenFailure> {
         let mut is_open = false;
         let opened = self.select_script().and_then(|()| {
@@ -285,12 +303,22 @@ impl Hardware {
             });
         }
 
-        match set_up(&self.script, request) {
-            Ok((opened, cameras)) => {
+        let configured = set_up(&self.script, request).and_then(|(opened, cameras)| {
+            let replay = match debug {
+                Some(input) => match input.load(request) {
+                    Ok(replay) => replay,
+                    Err(error) => return Err(opened.refused(CameraError::failed(error))),
+                },
+                None => None,
+            };
+            Ok((opened, cameras, replay))
+        });
+        match configured {
+            Ok((opened, cameras, replay)) => {
                 if request.hardware.frame_trigger_output_enabled {
                     self.board.note(PASSES_PULSES_ON);
                 }
-                let cameras = SimulatedCameras::new(self, &opened, cameras);
+                let cameras = SimulatedCameras::new(self, &opened, cameras, replay);
                 Ok((cameras, opened))
             }
             Err(OpenRefusal { error, readback }) => Err(OpenFailure {
@@ -416,6 +444,7 @@ fn print(bytes: u64) {
 
 #[derive(Debug)]
 pub struct SimulatedCameras {
+    replay: Option<Replay>,
     hardware: Hardware,
     period_ns: f64,
     generator: CameraName,
@@ -579,7 +608,12 @@ fn set_up(
 }
 
 impl SimulatedCameras {
-    fn new(hardware: Hardware, opened: &Opened, cameras: BTreeMap<CameraName, Camera>) -> Self {
+    fn new(
+        hardware: Hardware,
+        opened: &Opened,
+        cameras: BTreeMap<CameraName, Camera>,
+        replay: Option<Replay>,
+    ) -> Self {
         // Drawing a whole image takes too long during a capture.
         let streams = cameras.iter().map(|(&name, camera)| {
             let buffers = opened.cameras[&name].driver_buffers as usize;
@@ -590,6 +624,7 @@ impl SimulatedCameras {
             (name, stream)
         });
         Self {
+            replay,
             period_ns: 1e9 / opened.applied.frame_rate_hz,
             generator: opened.generator,
             state: Mutex::new(State {
@@ -932,12 +967,15 @@ impl Cameras for SimulatedCameras {
             drop(state);
             if let Some((pulse, facts, buffer)) = arrived {
                 let mut pixels = buffer.unwrap_or_else(|| picture::new_buffer(camera, shape));
-                picture::deliver(
-                    &mut pixels,
-                    camera,
-                    pulse + self.hardware.picture_offset,
-                    shape,
-                );
+                // Keep the same driver credit and release path for borrowed images.
+                if self.replay.is_none() {
+                    picture::deliver(
+                        &mut pixels,
+                        camera,
+                        pulse + self.hardware.picture_offset,
+                        shape,
+                    );
+                }
                 // Dropping it gives the buffer back if the script lets this fail.
                 let image = SimulatedImage {
                     cameras: self,
@@ -1128,6 +1166,9 @@ impl CapturedImage for SimulatedImage<'_> {
 
     fn pixels(&self) -> &[u8] {
         let (camera, pulse) = (self.camera, self.pulse);
+        if let Some(replay) = &self.cameras.replay {
+            return replay.image(camera, pulse);
+        }
         let missing = self.cameras.has(&Incident::ShortImage { camera, pulse });
         &self.pixels[usize::from(missing)..]
     }
