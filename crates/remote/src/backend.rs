@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit},
     time::{sleep, timeout},
 };
 
@@ -22,6 +22,7 @@ const BAD: StatusCode = StatusCode::BAD_GATEWAY;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INSTANCE: &str = "x-cam-instance";
 const LIMIT: Duration = Duration::from_secs(10);
+const PAGE_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct Backend {
@@ -66,21 +67,14 @@ impl Backend {
         }
     }
 
-    pub(crate) async fn live(&self, query: &str) -> Result<Bytes, ()> {
-        let target = format!("/api/live?{query}").parse().map_err(|_| ())?;
-        let (parts, bytes) = self
-            .fetch(
-                Method::GET,
-                &target,
-                Bytes::new(),
-                crate::stream::MAX_PACKET,
-            )
-            .await
-            .map_err(|_| ())?;
-        if !parts.status.is_success() {
-            return Err(());
-        }
-        Ok(bytes)
+    /// One connection slot for the lifetime of a single WebSocket, including
+    /// time spent waiting for acknowledgements. Never pool it across viewers.
+    pub(crate) fn live(&self) -> Result<Live<'_>, StatusCode> {
+        Ok(Live {
+            backend: self,
+            _slot: self.requests.try_acquire().map_err(|_| BUSY)?,
+            upstream: None,
+        })
     }
 
     pub(crate) async fn proxy(
@@ -140,51 +134,126 @@ impl Backend {
         body: Bytes,
         limit: usize,
     ) -> Result<(axum::http::response::Parts, Bytes), StatusCode> {
-        let _slot = self.requests.try_acquire().map_err(|_| BUSY)?;
         timeout(LIMIT, async {
-            let reply = local(self.port, method, target, body, Some(&self.instance)).await?;
-            if reply.headers().get(INSTANCE).map(|h| h.as_bytes()) != Some(self.instance.as_bytes())
+            // Three streams leave five slots. A browser can fetch six modules
+            // at once and a single failed import prevents the page starting.
+            // Only static reads can wait. Never queue commands or image polls.
+            let _slot = if method == Method::GET
+                && body.is_empty()
+                && crate::access::static_page(target.path())
             {
-                return Err(if reply.status() == StatusCode::GONE {
-                    StatusCode::GONE
-                } else {
-                    BAD
-                });
-            }
-            let length = size(&reply, limit)?;
-            let permit = self
-                .memory
-                .clone()
-                .try_acquire_many_owned(length.max(1) as u32)
-                .map_err(|_| BUSY)?;
-            let (parts, body) = reply.into_parts();
-            let mut reserved = Reserved {
-                data: read(body, length).await?,
-                _permit: permit,
+                let Ok(Ok(slot)) = timeout(PAGE_WAIT, self.requests.acquire()).await else {
+                    return Err(BUSY);
+                };
+                slot
+            } else {
+                self.requests.try_acquire().map_err(|_| BUSY)?
             };
-            // Finish reading and release the local image before doing any
-            // optional work for the remote browser. Never queue encoding jobs.
-            if parts.status.is_success()
-                && length <= crate::stream::MAX_PACKET
-                && let Some(factor) = overview_factor(target)
-                && let Ok(slot) = self.encoders.clone().try_acquire_owned()
-            {
-                // A cancelled request does not stop a running blocking task.
-                // Keep both budgets until the encoder has let go of the input.
-                reserved = tokio::task::spawn_blocking(move || {
-                    let _slot = slot;
-                    if let Some(smaller) = crate::reduce::overview(&reserved.data, factor) {
-                        reserved.data = smaller;
-                    }
-                    reserved
-                })
-                .await
-                .map_err(|_| BAD)?;
-            }
-            Ok((parts, Bytes::from_owner(reserved)))
+            let reply = local(self.port, method, target, body, Some(&self.instance)).await?;
+            self.receive(target, reply, limit).await
         })
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    }
+
+    async fn receive(
+        &self,
+        target: &PathAndQuery,
+        reply: axum::http::Response<Incoming>,
+        limit: usize,
+    ) -> Result<(axum::http::response::Parts, Bytes), StatusCode> {
+        if reply.headers().get(INSTANCE).map(|h| h.as_bytes()) != Some(self.instance.as_bytes()) {
+            return Err(if reply.status() == StatusCode::GONE {
+                StatusCode::GONE
+            } else {
+                BAD
+            });
+        }
+        let length = size(&reply, limit)?;
+        let permit = self
+            .memory
+            .clone()
+            .try_acquire_many_owned(length.max(1) as u32)
+            .map_err(|_| BUSY)?;
+        let (parts, body) = reply.into_parts();
+        let mut reserved = Reserved {
+            data: read(body, length).await?,
+            _permit: permit,
+        };
+        // Finish reading and release the local image before doing any
+        // optional work for the remote browser. Never queue encoding jobs.
+        if parts.status.is_success()
+            && length <= crate::stream::MAX_PACKET
+            && let Some(factor) = overview_factor(target)
+            && let Ok(slot) = self.encoders.clone().try_acquire_owned()
+        {
+            // A cancelled request does not stop a running blocking task.
+            // Keep both budgets until the encoder has let go of the input.
+            reserved = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                if let Some(smaller) = crate::reduce::overview(&reserved.data, factor) {
+                    reserved.data = smaller;
+                }
+                reserved
+            })
+            .await
+            .map_err(|_| BAD)?;
+        }
+        Ok((parts, Bytes::from_owner(reserved)))
+    }
+}
+
+type Upstream = (
+    http1::SendRequest<Full<Bytes>>,
+    http1::Connection<TokioIo<TcpStream>, Full<Bytes>>,
+);
+
+pub(crate) struct Live<'a> {
+    backend: &'a Backend,
+    _slot: SemaphorePermit<'a>,
+    upstream: Option<Upstream>,
+}
+
+impl Live<'_> {
+    /// One poll at a time under the stream's deadline, including the first
+    /// connect. Drive Hyper here so dropping the stream closes the socket
+    /// without leaving a background task. Any failure ends the stream.
+    pub(crate) async fn next(&mut self, query: &str) -> Result<Bytes, StatusCode> {
+        let target = format!("/api/live?{query}").parse().map_err(|_| BAD)?;
+        let backend = self.backend;
+        let request = local_request(backend.port, &target, Some(&backend.instance))
+            .method(Method::GET)
+            .header(header::CONNECTION, "keep-alive")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| BAD)?;
+        if self.upstream.is_none() {
+            self.upstream = Some(dial(backend.port).await?);
+        }
+        let last = {
+            let (client, connection) = self.upstream.as_mut().ok_or(BAD)?;
+            let poll = async {
+                client.ready().await.map_err(|_| BAD)?;
+                let reply = client.send_request(request).await.map_err(|_| BAD)?;
+                let (parts, bytes) = backend
+                    .receive(&target, reply, crate::stream::MAX_PACKET)
+                    .await?;
+                if !parts.status.is_success() {
+                    return Err(BAD);
+                }
+                Ok(bytes)
+            };
+            // A graceful HTTP close can coincide with the final status.
+            // Hyper may already have handed all bytes to the response future.
+            // Still check the instance, content length and complete body.
+            tokio::pin!(poll);
+            tokio::select! {
+                result = &mut poll => return result,
+                _ = connection => poll.await,
+            }
+        };
+        // Never poll a completed driver again.
+        self.upstream = None;
+        last
     }
 }
 
@@ -259,6 +328,32 @@ async fn read(mut body: Incoming, length: usize) -> Result<Vec<u8>, StatusCode> 
     Ok(data)
 }
 
+async fn dial(port: u16) -> Result<Upstream, StatusCode> {
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|_| BAD)?;
+    http1::handshake(TokioIo::new(tcp)).await.map_err(|_| BAD)
+}
+
+fn local_request(
+    port: u16,
+    target: &PathAndQuery,
+    instance: Option<&str>,
+) -> axum::http::request::Builder {
+    let path = if instance.is_some() {
+        format!("/remote{target}")
+    } else {
+        target.to_string()
+    };
+    let mut request = Request::builder()
+        .uri(path)
+        .header(header::HOST, format!("127.0.0.1:{port}"));
+    if let Some(id) = instance {
+        request = request.header(INSTANCE, id);
+    }
+    request
+}
+
 async fn local(
     port: u16,
     method: Method,
@@ -266,24 +361,11 @@ async fn local(
     body: Bytes,
     instance: Option<&str>,
 ) -> Result<axum::http::Response<Incoming>, StatusCode> {
-    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
-        .map_err(|_| BAD)?;
-    let (mut client, connection) = http1::handshake(TokioIo::new(tcp)).await.map_err(|_| BAD)?;
+    let (mut client, connection) = dial(port).await?;
     tokio::spawn(timeout(LIMIT, connection));
-    let path = if instance.is_some() {
-        format!("/remote{target}")
-    } else {
-        target.to_string()
-    };
-    let mut request = Request::builder()
+    let mut request = local_request(port, target, instance)
         .method(method)
-        .uri(path)
-        .header(header::HOST, format!("127.0.0.1:{port}"))
         .header(header::CONNECTION, "close");
-    if let Some(id) = instance {
-        request = request.header(INSTANCE, id);
-    }
     if !body.is_empty() {
         request = request.header(header::CONTENT_TYPE, "application/json");
     }
@@ -320,6 +402,150 @@ mod tests {
             overview_factor(&PathAndQuery::from_static("/api/frame?quality=8")),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn live_reuses_one_worker_per_stream_and_releases_the_slot_on_disconnect() {
+        let server = Server::bind(0).unwrap();
+        let port = server.port();
+        let (send, workers) = std::sync::mpsc::channel();
+        let running = server
+            .start(move |request| {
+                assert_eq!(request.path, "/api/live");
+                assert_eq!(request.method, cam_recorder_web::Method::Get);
+                assert!(request.body.is_empty());
+                send.send(std::thread::current().id()).unwrap();
+                Page::json(&request.query.get("seen"))
+            })
+            .unwrap();
+        let backend = Backend::connect(port).await.unwrap();
+        let slots = backend.requests.available_permits();
+        let budget = backend.memory.available_permits();
+
+        timeout(LIMIT, async {
+            let mut first = backend.live().unwrap();
+            let mut second = backend.live().unwrap();
+            assert_eq!(backend.requests.available_permits(), slots - 2);
+
+            let one = first.next("seen=1").await.unwrap();
+            assert_eq!(one, "\"1\"");
+            let worker = workers.try_recv().unwrap();
+            assert_eq!(second.next("seen=2").await.unwrap(), "\"2\"");
+            assert_ne!(workers.try_recv().unwrap(), worker);
+            drop(second);
+
+            for seen in 3..9 {
+                let packet = first.next(&format!("seen={seen}")).await.unwrap();
+                assert_eq!(packet.as_ref(), format!("\"{seen}\"").as_bytes());
+                assert_eq!(workers.try_recv().unwrap(), worker);
+            }
+            assert_eq!(backend.requests.available_permits(), slots - 1);
+            assert_eq!(backend.memory.available_permits(), budget - one.len());
+            drop(one);
+            assert_eq!(backend.memory.available_permits(), budget);
+
+            // The server can stop even with the gateway waiting between polls.
+            assert!(running.stop(Duration::ZERO));
+            assert!(first.next("seen=9").await.is_err());
+        })
+        .await
+        .unwrap();
+        assert_eq!(backend.requests.available_permits(), slots);
+        assert!(workers.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_the_http_connection_does_not_discard_a_complete_reply() {
+        use hyper::{server::conn::http1, service::service_fn};
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve = async {
+            let instance = "a".repeat(48);
+            let probe = serde_json::json!({"instance":instance}).to_string();
+            for body in [probe, "last status".to_owned()] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let service = service_fn(|_| async {
+                    Ok::<_, Infallible>(
+                        axum::http::Response::builder()
+                            .header(INSTANCE, instance.as_str())
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap(),
+                    )
+                });
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let receive = async {
+            let backend = Backend::connect(port).await.unwrap();
+            let mut live = backend.live().unwrap();
+            assert_eq!(live.next("seen=1").await.unwrap(), "last status");
+        };
+        timeout(LIMIT, async {
+            tokio::join!(serve, receive);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sixth_module_can_wait_for_a_slot_with_three_live_streams() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let server = Server::bind(0).unwrap();
+        let port = server.port();
+        let running = server
+            .start(|request| {
+                assert_eq!(request.path, "/live/main.js");
+                assert_eq!(request.method, cam_recorder_web::Method::Get);
+                assert!(request.body.is_empty());
+                Page::new("application/javascript", vec![b"export {}".to_vec().into()])
+            })
+            .unwrap();
+        let backend = Backend::connect(port).await.unwrap();
+        let streams: [_; 3] = std::array::from_fn(|_| backend.live().unwrap());
+        let four = backend.requests.try_acquire_many(4).unwrap();
+        let fifth = backend.requests.try_acquire().unwrap();
+        assert_eq!(backend.requests.available_permits(), 0);
+
+        // Poll once, without sleeping or depending on scheduler timing.
+        let module = PathAndQuery::from_static("/live/main.js");
+        let mut sixth = pin!(backend.proxy(Method::GET, &module, Bytes::new(), Role::Viewer));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sixth.as_mut().poll(&mut cx).is_pending());
+        for (method, path, body) in [
+            (Method::GET, "/api/live", Bytes::new()),
+            (Method::GET, "/api/tuning", Bytes::new()),
+            (Method::POST, "/api/tuning", Bytes::from_static(b"{}")),
+            (Method::POST, "/api/focus", Bytes::new()),
+            (Method::GET, "/live/main.js", Bytes::from_static(b"body")),
+        ] {
+            let target = PathAndQuery::from_static(path);
+            let mut request = pin!(backend.proxy(method, &target, body, Role::Operator));
+            assert!(
+                matches!(request.as_mut().poll(&mut cx), Poll::Ready(Err(BUSY))),
+                "{path}"
+            );
+        }
+        drop(fifth);
+        let page = sixth.await.unwrap();
+        assert_eq!(
+            page.into_body().collect().await.unwrap().to_bytes(),
+            "export {}"
+        );
+        assert_eq!(backend.requests.available_permits(), 1);
+        drop((four, streams));
+        assert_eq!(backend.requests.available_permits(), 8);
+        assert!(running.stop(Duration::from_secs(1)));
     }
 
     #[tokio::test]
