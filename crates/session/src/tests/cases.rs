@@ -528,9 +528,19 @@ fn a_delayed_counter_report_and_a_later_rise_are_logged_on_the_same_turn() {
         .iter()
         .position(|event| matches!(&event.body, EventBody::IntegrityFault(_)))
         .unwrap();
+    let EventBody::IntegrityFault(event) = &done.events[fault].body else {
+        unreachable!()
+    };
+    let cam_recorder_events::FaultEvidence::Transport(rise) = &event.fault.evidence else {
+        panic!("{}", done.log())
+    };
+    assert_eq!(rise.camera_id, "SYN-0");
+    assert_eq!(rise.increments.get("overflow_count"), Some(&1));
     let logged = done.events[fault].monotonic_ns;
-    assert_eq!(time_of(&done, "writer-complete"), logged.0);
     let earlier = &done.events[..fault];
+    assert!(earlier.iter().any(|event| {
+        event.monotonic_ns == logged && matches!(event.body, EventBody::WriterComplete(_))
+    }));
     let received = earlier
         .iter()
         .find_map(|event| match &event.body {
