@@ -114,6 +114,29 @@ fn a_failure_at_any_step_costs_only_one_recording() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn writeback_failure_at_the_last_flush_prevents_publication() {
+    // At level zero, 128 chunks of 128 KiB reach the writeback threshold.
+    let setup = Setup {
+        cameras: vec![(ONE, 512, 256), (THREE, 512, 256)],
+        pre: 2,
+        post: 62,
+        capacity: 1,
+        level: 0,
+        ..Setup::small()
+    };
+    let mut rig = Rig::new(setup).with_images(Box::new(|group, camera, shape, bytes| {
+        bytes.resize(shape.bytes(), group as u8 ^ camera as u8);
+    }));
+    let fail = At::new(Step::Writeback, || {
+        Err(io::Error::other("writeback failed"))
+    });
+    let error = failure(rig.store_with(Arc::new(fail)));
+    assert!(error.contains("writeback failed"), "{error}");
+    assert_only_one_is_lost(rig, Step::Writeback);
+}
+
 #[test]
 fn a_panic_at_any_step_costs_only_one_recording() {
     for step in STEPS {

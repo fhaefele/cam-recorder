@@ -24,6 +24,9 @@ rustix = { workspace = true, features = ["fs"] }
 serde_json.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 cam-recorder-run-report.workspace = true
 proptest.workspace = true

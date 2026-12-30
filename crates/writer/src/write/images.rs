@@ -76,6 +76,7 @@ pub(super) fn write_images(
     datasets: &[hdf5::Images],
     threads: NonZeroUsize,
     probe: &dyn Probe,
+    flushed: &mut dyn FnMut(usize) -> std::io::Result<()>,
 ) -> Result<(), Failure> {
     let level = content
         .session
@@ -139,6 +140,7 @@ pub(super) fn write_images(
 
         let mut waiting = BTreeMap::new();
         let mut next = 0;
+        let mut image_bytes = 0_usize;
         for encoded in finished {
             let encoded = encoded.unwrap_or_else(|panic| resume_unwind(panic));
             let (number, place, stored) = encoded?;
@@ -151,9 +153,11 @@ pub(super) fn write_images(
                         place.row as u64,
                         stored.bytes(),
                     )?;
+                    image_bytes = image_bytes.saturating_add(stored.bytes().len());
                 }
                 if next % CHUNKS_PER_FLUSH == 0 {
                     file.flush()?;
+                    flushed(image_bytes)?;
                 }
                 probe.reached(Step::ChunkWritten)?;
                 // Fails if all threads have found that nothing is left to do.
