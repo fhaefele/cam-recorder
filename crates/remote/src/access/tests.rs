@@ -141,7 +141,16 @@ async fn only_the_operator_can_request_changes_and_neither_role_changes_player_s
     let access = gateway();
     for (code, role) in [("a", Role::Viewer), ("b", Role::Operator)] {
         let cookie = signed_in(&access, &code.repeat(64), "/").await;
+        let asset = "/assets/0123456789abcdef0123456789abcdef/live/main.js";
+        let mut unsigned = request(Method::GET, asset, "");
+        assert_eq!(
+            access.authorize(&mut unsigned).await.unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut post = request(Method::POST, asset, &cookie);
+        assert!(access.authorize(&mut post).await.is_err());
         for path in [
+            asset,
             "/api/state",
             "/api/live?client=test",
             STREAM,
@@ -176,7 +185,14 @@ async fn only_the_operator_can_request_changes_and_neither_role_changes_player_s
                 role == Role::Operator
             );
         }
-        for path in ["/api/selection", "/api/new", "/live/new.js"] {
+        for path in [
+            "/api/selection",
+            "/api/new",
+            "/live/new.js",
+            "/assets/0123456789abcdef0123456789abcdef/player",
+            "/assets/0123456789abcdef0123456789abcdef/api/live",
+            "/assets/0123456789abcdef0123456789abcdef/live/new.js",
+        ] {
             for method in [Method::GET, Method::POST] {
                 let mut other = request(method, path, &cookie);
                 assert!(access.authorize(&mut other).await.is_err());
