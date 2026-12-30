@@ -8,6 +8,8 @@ body { grid-template-rows: minmax(40px, auto) minmax(0, 1fr); }
 /* The panel and JPEG indicator can leave little room even on a wide screen. */
 #status-bar { justify-content: flex-start; flex-wrap: wrap; gap: 4px 10px; }
 #status { flex: 1 1 34ch; white-space: normal; overflow-wrap: anywhere; }
+#pause-images { flex: none; width: 9.5em; padding: 3px 6px; }
+#pause-images[data-paused] { color: var(--warning); border-color: currentColor; }
 #capture, #clock { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #capture { margin-left: auto; }
 #connection { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #8a97a8; }

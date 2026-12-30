@@ -74,6 +74,8 @@ pub(crate) struct Crop {
 
 /// What a page has and what it wants.
 pub(crate) struct Wish {
+    /// Keep following the recorder without requesting or receiving images.
+    pub(crate) status_only: bool,
     /// Use the page's own crop even when the recorder shares a viewport.
     pub(crate) independent: bool,
     pub(crate) generation: Generation,
@@ -718,7 +720,8 @@ impl Visit {
             self.board.refresh(&mut state);
             let generation = state.page.generation;
             let current = wish.generation == generation;
-            let is_new = current
+            let is_new = !wish.status_only
+                && current
                 && !state.is_stopping()
                 && state.number > wish.seen
                 && state.published.elapsed() <= LONGEST_SHELF_LIFE;
@@ -740,8 +743,8 @@ impl Visit {
             let frame = frame
                 .filter(|frame| is_new && frame.has(crop, compare))
                 .cloned();
-            // Also if the answer is only a new state.
-            let needs_images = frame.is_none() && state.page.end.is_none();
+            // An image request still needs images if only the state changed.
+            let needs_images = !wish.status_only && frame.is_none() && state.page.end.is_none();
             if let Some(client) = state.client(&self.id) {
                 if needs_images && !client.needs_images {
                     self.board.changed.notify_all();
@@ -830,6 +833,7 @@ mod tests {
 
     fn wish(seen: u64, x: usize) -> Wish {
         Wish {
+            status_only: false,
             independent: false,
             generation: Generation::INITIAL,
             seen,
@@ -1407,6 +1411,7 @@ mod tests {
                 }
             });
             let mut wish = Wish {
+                status_only: false,
                 independent: false,
                 generation: Generation::INITIAL,
                 seen: 0,
@@ -1475,6 +1480,7 @@ mod tests {
         board.end(End::Session(None));
         let visit = board.enter("late").unwrap();
         let wish = Wish {
+            status_only: false,
             independent: false,
             generation: Generation::INITIAL,
             seen: 0,
@@ -1503,11 +1509,44 @@ mod tests {
     }
 
     #[test]
+    fn status_only_withdraws_image_demand_and_follows_the_session() {
+        let (_reporter, reports) = status::channel();
+        let board = Arc::new(Board::new(reports, Configuration::default()));
+        let local = board.enter("local").unwrap();
+        let active = wish(0, 1);
+        local.wait(&active, Duration::ZERO);
+        assert_eq!(board.lock().wanted_crops(), [crop(1)]);
+
+        let paused = Wish {
+            status_only: true,
+            version: 0,
+            ..wish(0, 1)
+        };
+        assert!(local.wait(&paused, Duration::ZERO).page.is_some());
+        assert!(!board.lock().clients[0].wants_images());
+        assert!(board.lock().wanted_crops().is_empty());
+
+        let other = board.enter("other").unwrap();
+        other.wait(&active, Duration::ZERO);
+        local.wait(&paused, Duration::ZERO);
+        assert_eq!(board.lock().wanted_crops(), [crop(1)]);
+        board.publish(frame(vec![(crop(1), sent())]));
+        assert!(local.wait(&paused, Duration::ZERO).frame.is_none());
+        assert!(other.wait(&active, Duration::ZERO).frame.is_some());
+        assert!(local.wait(&active, Duration::ZERO).frame.is_some());
+
+        board.end(End::Session(None));
+        let page = local.wait(&paused, Duration::ZERO).page.unwrap();
+        assert!(matches!(page.end, Some(End::Session(_))));
+    }
+
+    #[test]
     fn a_page_that_left_wants_no_images() {
         let (_reporter, reports) = status::channel();
         let board = Arc::new(Board::new(reports, Configuration::default()));
         let visit = board.enter("page").unwrap();
         let wish = Wish {
+            status_only: false,
             independent: false,
             generation: Generation::INITIAL,
             seen: 0,
