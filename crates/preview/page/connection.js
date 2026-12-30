@@ -129,14 +129,17 @@ export class Connection {
     const {hold, quality, ...wish} = request;
     if (hold) wish.compare = hold.camera;
     const grid = this.imagesPaused ? null : this.grid(request);
-    if (grid && quality === 'auto') wish.quality = this.quality.factor;
-    else this.quality.reset();
-    const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
-    let asked = performance.now();
-    let data;
     // Slow sources don't need queued packets. Avoid charging their long
     // pauses to the browser or buffering several seconds of older groups.
     const slow = this.targetRate < 10 || this.captureRate < 10;
+    if (grid && quality === 'auto') {
+      // Slow cameras keep full detail unless an image itself timed out.
+      if (slow && performance.now() >= this.quality.retry) this.quality.reset(1);
+      wish.quality = this.quality.factor;
+    } else this.quality.reset(quality === 'auto' ? 4 : 1);
+    const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
+    let asked = performance.now();
+    let data, factor = wish.quality;
     const key = session && !slow && grid !== this.largeGrid && grid;
     if (this.stream && this.stream.key !== key) {
       this.disconnect();
@@ -145,8 +148,8 @@ export class Connection {
     }
     if (key && asked >= this.retry && typeof WebSocket === 'function') {
       try {
-        this.stream ??= new Stream(key, fields);
-        ({data, asked} = await this.stream.next(wish.quality));
+        this.stream ??= new Stream(key, fields, factor);
+        ({data, asked, factor} = await this.stream.next(factor));
       } catch {
         // Retry over HTTPS, using only the last state the browser accepted.
         this.disconnect();
@@ -193,10 +196,12 @@ export class Connection {
       this.quality.reset();
     }
     if (Number.isFinite(header.capture_rate_hz)) this.captureRate = header.capture_rate_hz;
-    if (wish.quality) {
+    if (factor && !slow) {
       // A status-only reply breaks the interval between consecutive images.
       if (header.number === null) this.quality.last = null;
-      else this.quality.observe(this.answered, header.waited_ms);
+      else if (factor === this.quality.factor) {
+        this.quality.observe(this.answered, header.waited_ms, this.targetRate, this.captureRate);
+      }
     }
     // Each loopback request starts after the preceding packet was made.
     // Use only that lower bound, never its arrival time, so that previous
@@ -356,37 +361,49 @@ export class Connection {
   }
 }
 
-// Only remote Auto overviews are reduced. Use five complete groups to
-// smooth out jitter. Require 60 fast samples before trying a finer resolution.
+// Only remote Auto overviews are reduced. Start with a small copy, then
+// try one step more detail at a time while delivery keeps up.
 class Quality {
-  constructor() { this.reset(); }
+  constructor() {
+    this.intervals = [];
+    // The first request establishes the session and generation.
+    this.reset(1);
+  }
 
-  reset() {
-    this.factor = 1;
+  reset(factor = 4) {
+    this.factor = factor;
     this.last = null;
-    this.samples = 0;
-    this.elapsed = 0;
-    this.fast = 0;
+    this.intervals.length = 0;
+    this.retry = 0;
   }
 
   reduce() {
-    this.factor = Math.min(8, this.factor * 2);
-    this.samples = this.elapsed = this.fast = 0;
+    this.reset(Math.min(8, this.factor * 2));
+    // A failed upgrade can cost several large packets already in flight.
+    this.retry = performance.now() + 20_000;
   }
 
-  observe(now, waited) {
+  observe(now, waited, target, capture) {
     const previous = this.last;
     this.last = now;
     if (previous === null) return;
-    this.elapsed += Math.max(0, now - previous - waited);
-    if (++this.samples < 5) return;
-    const average = this.elapsed / this.samples;
-    this.samples = this.elapsed = 0;
-    this.fast = average < 40 ? this.fast + 5 : 0;
-    if (average > 80) this.reduce();
-    if (this.fast >= 60) {
-      this.factor = Math.max(1, this.factor / 2);
-      this.fast = 0;
+    // A stream can wait for the next image while the last one travels.
+    // Discount only recorder waits beyond a normal preview interval.
+    const period = 1000 / Math.min(target || 30, capture || 30, 30);
+    const interval = Math.max(0, now - previous - Math.max(0, waited - period));
+    const times = this.intervals;
+    times.push(interval);
+    // React quickly to a collapse in bandwidth, but ignore one stall.
+    if (interval > 3 * period && times.at(-2) > 3 * period) return this.reduce();
+    if (times.length < 6) return;
+    // Leave out one stall and one catch-up packet.
+    const total = times.reduce((sum, time) => sum + time, 0);
+    const average = (total - Math.max(...times) - Math.min(...times)) / 4;
+    times.length = 0;
+    // Keep a useful overview at around 20 fps before resorting to 1/8.
+    if (average > period * (this.factor >= 4 ? 2.4 : 1.4)) this.reduce();
+    else if (this.factor > 1 && average < period * 1.15 && interval < period * 1.4 && now >= this.retry) {
+      this.reset(this.factor / 2);
     }
   }
 }
@@ -395,10 +412,11 @@ class Quality {
 // pays for one more. Keep the corresponding request times in order so that
 // time spent in flight or waiting for the decoder counts toward image age.
 class Stream {
-  constructor(key, fields) {
+  constructor(key, fields, factor) {
     this.key = key;
     this.ready = [];
-    this.sent = Array(3).fill(performance.now());
+    // Credit also identifies which resolution a queued answer used.
+    this.sent = Array(3).fill({asked: performance.now(), factor});
     this.consumed = 0;
     const socket = this.socket = new WebSocket(`wss://${location.host}/api/stream`);
     socket.binaryType = 'arraybuffer';
@@ -409,7 +427,7 @@ class Stream {
         this.close();
         return;
       }
-      this.ready.push({data, asked: this.sent.shift()});
+      this.ready.push({data, ...this.sent.shift()});
       this.wake?.();
     };
   }
@@ -424,7 +442,7 @@ class Stream {
 
   async next(factor) {
     if (!this.closed && this.consumed) {
-      this.sent.push(performance.now());
+      this.sent.push({asked: performance.now(), factor});
       // Auto adjusts the next available group. Switching out of Auto
       // changes the grid key and never sends an update on this socket.
       const change = factor !== this.factor ? `:${factor}` : '';
