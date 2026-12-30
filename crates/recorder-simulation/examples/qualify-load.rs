@@ -120,7 +120,7 @@ front_gpio_enabled = true
 auto_recovery = false
 recording_capacity = 1
 writer_workers = 1
-gzip_compression_level = 4
+gzip_compression_level = 1
 pre_trigger_frames = 8
 post_trigger_frames = 24
 
@@ -209,6 +209,7 @@ mod tests {
             assert_eq!(settings.hardware.board_serial, inventory.board.serial);
             assert_eq!(settings.recording.recording_capacity, 1);
             assert_eq!(settings.recording.writer_workers, 1);
+            assert_eq!(settings.recording.gzip_compression_level, 1);
             assert_eq!(settings.recording.keyboard_enabled, keyboard);
             assert!(settings.recording.front_gpio_enabled && !settings.recording.auto_recovery);
             assert_eq!(settings.hardware.frame_rate_hz, 210.0);

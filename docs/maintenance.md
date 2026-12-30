@@ -96,8 +96,9 @@ build and label each build's first measured launch separately.
    and 4 µs Frame Trigger pulses. Disable forwarding to Front GPO0,
    the front trigger input and automatic recovery. Use keyboard triggers,
    1 ms acknowledgements, 120 frames before and 120 after each trigger,
-   one recording slot, one writer and gzip level 4. Enable Live with
-   the default overview limits of 640 × 480 pixels and 30 Hz.
+   one recording slot and one writer. Set `gzip_compression_level = 4`
+   explicitly to match the reference runs. Enable Live with the default
+   overview limits of 640 × 480 pixels and 30 Hz.
 2. Use an external monotonic clock. Time `list --json` from launch to exit.
    Time `record --json --config session.toml` from launch to the first
    observed `armed` state. Read the stream continuously. At `preview-ready`,

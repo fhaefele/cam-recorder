@@ -402,7 +402,7 @@ fn recording(table: Table<'_>, frame_rate: &Decimal) -> Result<(Recording, Strin
             &table.entry("gzip_compression_level"),
             &[],
             (0, 9, "level"),
-            4,
+            1,
         )?,
         filename: FilenameTemplate::parse(
             &table
