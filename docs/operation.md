@@ -203,13 +203,17 @@ viewing device, paste the code into **Access code** and choose **Sign in**.
   to request a recording. [Stop the recorder](#recover-or-stop) in its terminal.
 - The limit of four Live pages includes local and remote viewers together.
 
-In **Display**, **Quality in this tab** defaults to **Auto**. On a slow
-link, the gateway can send smaller JPEG copies of whole 8-bit grayscale
-PNG overviews. The original packet must fit in 4 MiB and its images must
-total at most 4,194,304 decoded pixels across all cameras. **Auto** leaves
-existing JPEGs, RGB overlays, inspection and focus views unchanged.
-**Original** uses the local stream quality. Use **1:1** for fine detail.
-Neither choice changes recorded pixels.
+In **Display**, **Quality in this tab** defaults to **Auto**. For a quick
+first view, the gateway can send a JPEG at a quarter of the overview's
+width and height. **Auto** adds detail when images arrive fast enough
+and reduces it if delivery slows. Choose **Original** to use the local
+stream quality. Use **1:1** for fine detail. Neither
+choice changes recorded pixels.
+
+Only whole 8-bit grayscale PNG overviews can be reduced. The original
+packet must fit in 4 MiB and its images must total at most 4,194,304
+decoded pixels across all cameras. Existing JPEGs, RGB overlays,
+inspection and focus views keep their original quality.
 
 #### Reconnect or stop sharing
 
