@@ -19,7 +19,7 @@ mod chromium;
 mod simulation;
 
 use cam_recorder_model::{CameraName, PixelFormat};
-use cam_recorder_preview::{Preview, Started};
+use cam_recorder_preview::{Ending, Outcome, Preview, Started};
 use chromium::Chromium;
 use serde_json::json;
 use std::{
@@ -288,6 +288,17 @@ fn two_trusted_browsers_receive_live_groups_and_reconnect() {
         further_groups(&mut operator);
         viewer.wait_for("stream !== previous && stream.readyState === WebSocket.OPEN");
         further_groups(&mut viewer);
+        // The last update may be the only copy of the recording outcome.
+        // A new HTTP request after shutdown cannot recover it.
+        assert!(preview.stop(Some(Outcome {
+            ending: Ending::StoppedByOperator,
+            summary: Default::default(),
+        })));
         drop(stop);
+        for page in [&mut viewer, &mut operator] {
+            page.wait_for(
+                "document.querySelector('#status').textContent.includes('Stopped by operator')",
+            );
+        }
     });
 }
