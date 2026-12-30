@@ -7,6 +7,12 @@ fn shells_complete_commands_options_values_and_paths() {
     shells::check(
         env!("CARGO_BIN_EXE_cam-recorder"),
         &[
+            ("debug ", &["simulate"], &["record"]),
+            (
+                "debug simulate --",
+                &["--session", "--source", "--output"],
+                &["--effective-toml"],
+            ),
             ("rec", &["record"], &["check"]),
             ("record --", &["--config", "--json"], &["--effective-toml"]),
             ("list --color al", &["always"], &["never"]),
