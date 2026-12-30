@@ -1305,13 +1305,16 @@ fn text_reports_arming_the_saved_path_and_totals() {
     };
     assert!(
         status.success(),
-        "{status}, frames lost per camera {:?}",
-        lost()
+        "{status}, frames lost per camera {:?}\n{}",
+        lost(),
+        rig.output("stderr")
     );
+    let board = rig.board();
     assert!(
-        rig.board().is_safe(),
-        "unsafe outputs, frames lost per camera {:?}",
-        lost()
+        board.closed && board.is_safe(),
+        "board still open or outputs unsafe, frames lost per camera {:?}\n{}",
+        lost(),
+        rig.output("stderr")
     );
     let shown = rig.output("stdout");
     check_images(one(&log, "writer-complete")["path"].as_str().unwrap());
