@@ -491,6 +491,82 @@ fn counter_coverage_survives_delayed_acknowledgement_and_pairing() {
     }
 }
 
+/// The recorder catches up on the same turn with both the 200 ms reading
+/// after the last image and the rise found at 300 ms.
+#[test]
+fn a_delayed_counter_report_and_a_later_rise_are_logged_on_the_same_turn() {
+    let story = Story {
+        capacity: 1,
+        pre: 1,
+        post: 1,
+        report_every_us: 100_000,
+        auto_recovery: false,
+        requests_ms: vec![100],
+        stop_ms: 493,
+        troubles: vec![
+            Trouble::Away {
+                ms: 97,
+                until_ms: 789,
+            },
+            Trouble::BoardLoss { camera: 0, ms: 189 },
+        ],
+        pauses_us: vec![
+            918, 288, 1690, 394, 708, 951, 1991, 1407, 1790, 2612, 1746, 2515, 1691, 647, 930,
+            3588, 1026, 1894, 1035, 958, 1409, 816, 599,
+        ],
+        disk: vec![DiskTurn {
+            before_ms: 0,
+            after_ms: 0,
+            fate: Fate::Written,
+        }],
+        ..Story::default()
+    };
+    let done = play(&story);
+    assert_eq!(done.outcome.summary.saved_valid, 1, "{}", done.log());
+    let fault = done
+        .events
+        .iter()
+        .position(|event| matches!(&event.body, EventBody::IntegrityFault(_)))
+        .unwrap();
+    let EventBody::IntegrityFault(event) = &done.events[fault].body else {
+        unreachable!()
+    };
+    let cam_recorder_events::FaultEvidence::Transport(rise) = &event.fault.evidence else {
+        panic!("{}", done.log())
+    };
+    assert_eq!(rise.camera_id, "SYN-0");
+    assert_eq!(rise.increments.get("overflow_count"), Some(&1));
+    let logged = done.events[fault].monotonic_ns;
+    let earlier = &done.events[..fault];
+    assert!(earlier.iter().any(|event| {
+        event.monotonic_ns == logged && matches!(event.body, EventBody::WriterComplete(_))
+    }));
+    let received = earlier
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::CaptureComplete(end) => end.last_received_ns,
+            _ => None,
+        })
+        .unwrap();
+    let fresh = earlier.iter().any(|event| {
+        let EventBody::IntegrityCounters(report) = &event.body else {
+            return false;
+        };
+        event.monotonic_ns == logged
+            && report.error.is_none()
+            && report.unavailable.len() == story.cameras
+            && report
+                .unavailable
+                .values()
+                .all(|missing| !missing.iter().any(|name| name == "overflow_count"))
+            && report
+                .sampled_at_ns
+                .is_some_and(|at| received < at && at < logged)
+    });
+    assert!(fresh, "{}", done.log());
+    check(&story, &done);
+}
+
 /// Nobody knows of a loss that the board counts before it is asked again.
 #[test]
 fn a_recording_waits_for_a_counter_report_from_after_its_last_image() {
