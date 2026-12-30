@@ -4,6 +4,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Mutex, PoisonError, mpsc},
     thread,
+    time::Instant,
 };
 
 use super::chunk::Encoder;
@@ -64,6 +65,14 @@ fn chunks<'a>(
     })
 }
 
+#[derive(Default)]
+pub(crate) struct ImageTiming {
+    pub stage_ns: u64,
+    pub compression_ns: u64,
+    pub helpers: usize,
+    pub write_ns: u64,
+}
+
 /// Compresses the images on `threads` threads and writes them on this one.
 ///
 /// `datasets` belong to the cameras of `content` in their order. Chunks are
@@ -77,7 +86,7 @@ pub(super) fn write_images(
     threads: NonZeroUsize,
     probe: &dyn Probe,
     flushed: &mut dyn FnMut(usize) -> std::io::Result<()>,
-) -> Result<(), Failure> {
+) -> Result<ImageTiming, Failure> {
     let level = content
         .session
         .applied
@@ -103,11 +112,13 @@ pub(super) fn write_images(
                 let first = chunk.place.row;
                 let rows = first..first + chunk.rows;
                 let image = chunk.frame.image;
+                let started = Instant::now();
                 let samples = encoder.load(&image, rows, chunk.chunk_rows);
                 probe.samples(chunk.place, samples);
                 let has_two_bytes = image.shape().format().bytes_per_sample() == 2;
                 let encoded = encoder.encode(has_two_bytes, buffer);
-                Some(encoded.map(|stored| (number, chunk.place, stored)))
+                let elapsed = started.elapsed().as_nanos() as u64;
+                Some(encoded.map(|stored| (number, chunk.place, stored, elapsed)))
             }));
             let Some(encoded) = encoded.transpose() else {
                 break;
@@ -126,12 +137,14 @@ pub(super) fn write_images(
         for _ in 0..buffers {
             return_buffer.send(Vec::new())?;
         }
+        let mut timing = ImageTiming::default();
         for number in 0..threads.get() {
             let finish = finish.clone();
             let started = thread::Builder::new()
                 .name("compress images".into())
                 .spawn_scoped(scope, move || compress(finish));
             // Fewer threads only take longer.
+            timing.helpers += usize::from(started.is_ok());
             if number == 0 {
                 started?;
             }
@@ -143,20 +156,25 @@ pub(super) fn write_images(
         let mut image_bytes = 0_usize;
         for encoded in finished {
             let encoded = encoded.unwrap_or_else(|panic| resume_unwind(panic));
-            let (number, place, stored) = encoded?;
+            let (number, place, stored, elapsed) = encoded?;
+            timing.compression_ns = timing.compression_ns.saturating_add(elapsed);
             waiting.insert(number, (place, stored));
             while let Some((place, stored)) = waiting.remove(&next) {
                 next += 1;
                 if let Some(place) = probe.place(place) {
+                    let started = Instant::now();
                     datasets[place.camera].write_chunk(
                         place.image,
                         place.row as u64,
                         stored.bytes(),
                     )?;
+                    timing.write_ns += started.elapsed().as_nanos() as u64;
                     image_bytes = image_bytes.saturating_add(stored.bytes().len());
                 }
                 if next % CHUNKS_PER_FLUSH == 0 {
+                    let started = Instant::now();
                     file.flush()?;
+                    timing.write_ns += started.elapsed().as_nanos() as u64;
                     flushed(image_bytes)?;
                 }
                 probe.reached(Step::ChunkWritten)?;
@@ -164,7 +182,7 @@ pub(super) fn write_images(
                 let _ = return_buffer.send(stored.into_buffer());
             }
         }
-        Ok(())
+        Ok(timing)
     })
 }
 

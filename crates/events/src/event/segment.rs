@@ -138,6 +138,50 @@ pub struct WriterComplete {
     pub uncompressed_bytes: u64,
     #[serde(with = "seconds")]
     pub write_duration_seconds: Duration,
+    /// Present for a measured session writer. Earlier logs lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Box<WriterTiming>>,
+}
+
+/// One segment on a session writer, including time waiting for permission.
+/// Durations are elapsed nanoseconds on the same host clock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterTiming {
+    /// Actual entry on the worker, after dispatch by the session.
+    pub worker_started_ns: HostNanos,
+    pub queue_wait_ns: u64,
+    /// From worker entry through verification and sync of the temporary file.
+    pub initial_store_ns: u64,
+    #[serde(flatten)]
+    pub store: StoreTiming,
+    /// Additional work if the session changed the verdict before publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_ns: Option<u64>,
+    /// From initial storage until the successful publish order, excluding rewrites.
+    pub publication_wait_ns: u64,
+    /// Taking permission, giving the file its name and making that name durable.
+    pub publication_ns: u64,
+}
+
+/// Selected parts of the initial store, in nanoseconds. Helper counts are the
+/// numbers of threads successfully started for each stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreTiming {
+    /// Wall time for all image chunks, including joining the workers.
+    pub image_stage_ns: u64,
+    /// Sum of elapsed times loading and encoding chunks across helpers. This
+    /// overlaps writes and can exceed the elapsed time of the entire stage.
+    pub compression_work_ns: u64,
+    pub compression_helpers: usize,
+    /// HDF5 chunk writes and periodic flushes. The disk may still be busy.
+    pub chunk_write_ns: u64,
+    /// Comparing the file before and after marking it complete.
+    pub verify_incomplete_ns: u64,
+    pub verify_incomplete_helpers: usize,
+    pub verify_complete_ns: u64,
+    pub verify_complete_helpers: usize,
+    /// Final sync of the verified temporary file.
+    pub sync_ns: u64,
 }
 
 /// The keys `valid` and `failure_cause`.

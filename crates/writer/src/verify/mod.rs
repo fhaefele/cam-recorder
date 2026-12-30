@@ -9,11 +9,16 @@ mod images;
 mod metadata;
 mod stored;
 
-use std::{fmt, num::NonZeroUsize, path::Path};
+use std::{fmt, num::NonZeroUsize, path::Path, time::Instant};
 
 use cam_recorder_recording::{CompletionState, Recording};
 
 use crate::{Failure, content::Content};
+
+pub(crate) struct Verification {
+    pub elapsed_ns: u64,
+    pub helpers: usize,
+}
 
 /// Fails unless the file says exactly what the segment does, and nothing else.
 pub(crate) fn verify(
@@ -21,9 +26,14 @@ pub(crate) fn verify(
     content: &Content,
     state: CompletionState,
     threads: NonZeroUsize,
-) -> Result<(), Failure> {
-    compare(path, content, state, threads)
-        .map_err(|error| format!("recording verification failed: {error}").into())
+) -> Result<Verification, Failure> {
+    let started = Instant::now();
+    let helpers = compare(path, content, state, threads)
+        .map_err(|error| format!("recording verification failed: {error}"))?;
+    Ok(Verification {
+        elapsed_ns: started.elapsed().as_nanos() as u64,
+        helpers,
+    })
 }
 
 fn compare(
@@ -31,7 +41,7 @@ fn compare(
     content: &Content,
     state: CompletionState,
     threads: NonZeroUsize,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     let recording = Recording::open_intact(path)?;
     // An invalid segment can contradict itself, and its recording then has to
     // do so as well.

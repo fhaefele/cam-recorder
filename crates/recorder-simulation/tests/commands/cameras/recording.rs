@@ -243,6 +243,22 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
                 > 125.
         );
     }
+    let announced = one(&log, "writer-start")["monotonic_ns"].as_u64().unwrap();
+    let saved = one(&log, "writer-complete");
+    let timing: cam_recorder_events::WriterTiming =
+        serde_json::from_value(saved["timing"].clone()).unwrap();
+    let started = timing.worker_started_ns.0;
+    assert!(announced + timing.queue_wait_ns <= started);
+    let stored = started + timing.initial_store_ns;
+    assert!(saved["timing"].get("rewrite_ns").is_none());
+    let finished = stored + timing.publication_wait_ns + timing.publication_ns;
+    assert!(finished <= saved["monotonic_ns"].as_u64().unwrap());
+    let store = timing.store;
+    assert!(store.compression_helpers > 0);
+    assert!(store.verify_incomplete_helpers > 0 && store.verify_complete_helpers > 0);
+    let verified = store.verify_incomplete_ns + store.verify_complete_ns;
+    assert!(store.image_stage_ns + verified + store.sync_ns <= timing.initial_store_ns);
+    assert!(store.chunk_write_ns <= store.image_stage_ns);
     let report = rig.inspect();
     assert_eq!(report["outcome"], "complete", "{report}");
 }

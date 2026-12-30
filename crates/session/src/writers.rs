@@ -13,8 +13,9 @@ use std::{
     thread,
 };
 
-use cam_recorder_events::WriterFailure;
+use cam_recorder_events::{HostNanos, WriterFailure, WriterTiming};
 use cam_recorder_output::SegmentReservation;
+use cam_recorder_requests::MonotonicNanos;
 use cam_recorder_segments::{Segment, SegmentOutcome};
 use cam_recorder_writer::{
     CapturedImage, Publication, PublishedFile, SessionRecord, Written, write_segment,
@@ -55,8 +56,10 @@ pub(crate) enum WriterAnswer {
     Failed(WriterFailure),
 }
 
+type Queued = (WriteJob, Receiver<WriterOrder>, MonotonicNanos);
+
 pub(crate) struct Writers {
-    jobs: Sender<(WriteJob, Receiver<WriterOrder>)>,
+    jobs: Sender<Queued>,
     orders: HashMap<u64, Sender<WriterOrder>>,
 }
 
@@ -65,7 +68,7 @@ impl Writers {
         count: u64,
         answer: impl Fn(u64, WriterAnswer) + Clone + Send + 'static,
     ) -> io::Result<Self> {
-        let (jobs, received) = mpsc::channel::<(WriteJob, Receiver<WriterOrder>)>();
+        let (jobs, received) = mpsc::channel::<Queued>();
         let received = Arc::new(Mutex::new(received));
         for index in 1..=count {
             let received = Arc::clone(&received);
@@ -78,9 +81,11 @@ impl Writers {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .recv();
-                    let Ok((job, orders)) = next else { return };
+                    let Ok((job, orders, queued)) = next else {
+                        return;
+                    };
                     let number = job.number;
-                    work(job, &orders, &|result| answer(number, result));
+                    work(job, queued, &orders, &|result| answer(number, result));
                 }
             })?;
         }
@@ -94,7 +99,7 @@ impl Writers {
         let (sender, orders) = mpsc::channel();
         self.orders.insert(job.number, sender);
         // The threads end only after this.
-        let _ = self.jobs.send((job, orders));
+        let _ = self.jobs.send((job, orders, MonotonicNanos::now()));
     }
 
     pub fn order(&mut self, number: u64, order: WriterOrder) {
@@ -109,19 +114,54 @@ impl Writers {
 }
 
 /// Writes a segment and follows the orders about it until it has its last name.
-pub(crate) fn work(job: WriteJob, orders: &Receiver<WriterOrder>, answer: &dyn Fn(WriterAnswer)) {
+pub(crate) fn work(
+    job: WriteJob,
+    queued: MonotonicNanos,
+    orders: &Receiver<WriterOrder>,
+    answer: &dyn Fn(WriterAnswer),
+) {
+    let started = MonotonicNanos::now();
     let segment = job.segment.identity.clone();
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut written = write(job)?;
+        let stored = MonotonicNanos::now();
+        let initial = written.initial_timing();
+        let mut rewrite_ns = None;
         loop {
             answer(WriterAnswer::Stored);
             // Without a session nobody can permit anything. The file keeps its name.
             let Ok(order) = orders.recv() else {
                 return Ok(None);
             };
+            let rewrite = matches!(order, WriterOrder::Rewrite(_));
+            let ordered = MonotonicNanos::now();
             match follow(written, order)? {
-                Followed::Stored(again) => written = *again,
-                Followed::Finished(publication, file) => return Ok(Some((publication, file))),
+                Followed::Stored(again) => {
+                    // A withdrawn permission just extends the wait.
+                    if rewrite {
+                        let elapsed = MonotonicNanos::now().0.saturating_sub(ordered.0);
+                        *rewrite_ns.get_or_insert(0) += elapsed;
+                    }
+                    written = *again;
+                }
+                Followed::Finished(mut publication, file) => {
+                    if let (Publication::Complete(event), Some(store)) = (&mut publication, initial)
+                    {
+                        let finished = MonotonicNanos::now();
+                        let until_order = ordered.0.saturating_sub(stored.0);
+                        event.timing = Some(Box::new(WriterTiming {
+                            worker_started_ns: HostNanos(started.0),
+                            queue_wait_ns: started.0.saturating_sub(queued.0),
+                            initial_store_ns: stored.0.saturating_sub(started.0),
+                            store,
+                            rewrite_ns,
+                            publication_wait_ns: until_order
+                                .saturating_sub(rewrite_ns.unwrap_or(0)),
+                            publication_ns: finished.0.saturating_sub(ordered.0),
+                        }));
+                    }
+                    return Ok(Some((publication, file)));
+                }
             }
         }
     }));
