@@ -382,11 +382,18 @@ fn a_change_is_noticed_even_if_the_time_of_the_file_was_set_back() {
 fn an_image_that_was_overwritten_is_called_changed() {
     let copy = Copy::of("valid.h5");
     let recording = copy.open();
+    let comparison = copy.open();
     let bytes = std::fs::metadata(&copy.path).unwrap().len();
     std::fs::write(&copy.path, vec![0; bytes as usize + 1]).unwrap();
     let error = recording.read_image(0, 0).unwrap_err();
     let problem = "the recording changed after it was opened, open it again";
     assert_eq!(error.to_string(), problem);
+    let mut buffer = cam_recorder_recording::ImageBuffer::default();
+    let compared =
+        comparison.matches_image(0, 0, (7, 5, PixelFormat::Mono8), &mut buffer, |_, _| {
+            panic!("invalid image")
+        });
+    assert_eq!(compared.unwrap_err(), error);
 }
 
 /// This happens to whoever opens a recording at the moment of its publication.

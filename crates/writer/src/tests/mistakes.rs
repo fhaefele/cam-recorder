@@ -107,6 +107,24 @@ fn a_single_wrong_bit_is_refused() {
 }
 
 #[test]
+fn a_wrong_last_pixel_in_a_padded_strip_prevents_publication() {
+    struct LastPixel;
+    impl Probe for LastPixel {
+        fn samples(&self, place: Place, samples: &mut [u8]) {
+            if (place.camera, place.image, place.row) == (1, 4, 256) {
+                // Setup::small has 24 columns and four visible rows in this chunk.
+                samples[4 * 24 - 1] ^= 1;
+            }
+        }
+    }
+    assert_refused(
+        small(PixelFormat::Mono8),
+        LastPixel,
+        "image 4 of Camera_3 differs",
+    );
+}
+
+#[test]
 fn reversed_frames_are_refused() {
     let reversed = Placed(|place: Place| {
         let image = match place.camera {
