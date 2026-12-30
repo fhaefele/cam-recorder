@@ -127,6 +127,7 @@ fn writeback_failure_at_the_last_flush_prevents_publication() {
         ..Setup::small()
     };
     let mut rig = Rig::new(setup).with_images(Box::new(|group, camera, shape, bytes| {
+        bytes.clear();
         bytes.resize(shape.bytes(), group as u8 ^ camera as u8);
     }));
     let fail = At::new(Step::Writeback, || {
