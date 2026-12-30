@@ -229,6 +229,24 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
     assert_eq!(log[0]["event"], "session-start");
     assert_eq!(log.last().unwrap()["event"], "shutdown-complete");
     let startup = one(&log, "startup");
+    let cpus = startup["machine"]["cpu_count"].as_u64().unwrap_or(1);
+    assert_eq!(startup["writer_helpers_per_worker"], (cpus / 2).clamp(1, 6));
+    let timing = log
+        .iter()
+        .rev()
+        .find(|row| row["event"] == "camera-timing")
+        .unwrap();
+    let delivery = &timing["delivery"];
+    let groups = delivery["groups"].as_u64().unwrap();
+    assert!((1..=256).contains(&groups));
+    for field in ["copy", "slot", "backlog"] {
+        let duration = &delivery[field];
+        let p50 = duration["p50_ns"].as_u64().unwrap();
+        let p99 = duration["p99_ns"].as_u64().unwrap();
+        assert!(p50 <= p99 && p99 <= duration["max_ns"].as_u64().unwrap());
+        assert!(duration["late"].as_u64().unwrap() <= groups);
+    }
+    assert!(delivery["copy"]["max_ns"].as_u64().unwrap() > 0);
     assert_ne!(
         startup["configuration_sha256"],
         startup["requested_configuration_sha256"]
@@ -243,6 +261,22 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
                 > 125.
         );
     }
+    let announced = one(&log, "writer-start")["monotonic_ns"].as_u64().unwrap();
+    let saved = one(&log, "writer-complete");
+    let timing: cam_recorder_events::WriterTiming =
+        serde_json::from_value(saved["timing"].clone()).unwrap();
+    let started = timing.worker_started_ns.0;
+    assert!(announced + timing.queue_wait_ns <= started);
+    let stored = started + timing.initial_store_ns;
+    assert!(saved["timing"].get("rewrite_ns").is_none());
+    let finished = stored + timing.publication_wait_ns + timing.publication_ns;
+    assert!(finished <= saved["monotonic_ns"].as_u64().unwrap());
+    let store = timing.store;
+    assert!(store.compression_helpers > 0);
+    assert!(store.verify_incomplete_helpers > 0 && store.verify_complete_helpers > 0);
+    let verified = store.verify_incomplete_ns + store.verify_complete_ns;
+    assert!(store.image_stage_ns + verified + store.sync_ns <= timing.initial_store_ns);
+    assert!(store.chunk_write_ns <= store.image_stage_ns);
     let report = rig.inspect();
     assert_eq!(report["outcome"], "complete", "{report}");
 }

@@ -86,6 +86,10 @@ pub struct Group {
     pub images: ImageLease,
     /// Has an entry for every camera of the pool.
     pub frames: BTreeMap<CameraName, Frame>,
+    /// Host time the camera process spent obtaining the slot.
+    pub slot_ns: u64,
+    /// Host time the camera process spent copying this group.
+    pub copy_ns: u64,
     /// When the camera process had copied the images.
     pub finished: MonotonicNanos,
     /// When the message arrived here, also if the recorder has taken it later.
@@ -1058,6 +1062,8 @@ impl<'a> CameraProcess<'a> {
         Ok(Group {
             images,
             frames: group.frames,
+            slot_ns: group.slot_ns,
+            copy_ns: group.copy_ns,
             finished: group.finished,
             arrived,
         })

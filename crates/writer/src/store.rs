@@ -12,7 +12,7 @@ use std::{
 };
 
 use cam_recorder_events::{
-    EventBody, SegmentIncomplete, SegmentRef, Validity, WriterComplete, WriterFailure,
+    EventBody, SegmentIncomplete, SegmentRef, StoreTiming, Validity, WriterComplete, WriterFailure,
 };
 use cam_recorder_output::{
     NamedSegment, Published as LinkState, SegmentFile, SegmentReservation, SyncedSegment,
@@ -126,11 +126,12 @@ pub(crate) fn write_segment_with(
                 }
             })
         });
-        let file = match written {
-            Ok(()) => check(file, &images, &content, threads, &*probe)?,
+        let (file, timing) = match written {
+            Ok(first) => check(file, &images, &content, threads, &*probe, Some(first))?,
             Err(error) => return Err(mark_failed(file, &images, &error)),
         };
         Ok(Written {
+            timing,
             file_name: file_name.into_owned(),
             file,
             images,
@@ -152,6 +153,7 @@ pub(crate) fn write_segment_with(
 /// It keeps the images of the segment. Dropping it leaves the file as it is.
 #[must_use = "the recording is not published"]
 pub struct Written {
+    timing: Option<StoreTiming>,
     file: SyncedSegment,
     /// Where the file has nothing but images.
     images: Range<u64>,
@@ -168,6 +170,12 @@ pub struct Written {
 }
 
 impl Written {
+    /// Initial storage of a full window, before any later change of outcome.
+    /// A partial capture has no second verification pass.
+    pub fn initial_timing(&self) -> Option<StoreTiming> {
+        self.timing
+    }
+
     /// What the file says about the segment. A [`Clearance`] has to be for it.
     pub fn outcome(&self) -> &SegmentOutcome {
         &self.outcome
@@ -191,7 +199,7 @@ impl Written {
             let (report, file) = match replaced {
                 Ok((report, content)) => {
                     let (images, threads) = (&self.images, self.threads);
-                    let file = check(file, images, &content, threads, &*self.probe)?;
+                    let (file, _) = check(file, images, &content, threads, &*self.probe, None)?;
                     (report, file)
                 }
                 Err(error) => return Err(mark_failed(file, &self.images, &error)),
@@ -355,6 +363,7 @@ fn report(content: &Content) -> Publication {
         path: String::new(),
         validity,
         uncompressed_bytes: content.uncompressed_bytes(),
+        timing: None,
         write_duration_seconds: Duration::ZERO,
     })
 }
@@ -366,28 +375,47 @@ fn check(
     content: &Content,
     threads: NonZeroUsize,
     probe: &dyn Probe,
-) -> Result<SyncedSegment, Failure> {
+    initial: Option<write::ImageTiming>,
+) -> Result<(SyncedSegment, Option<StoreTiming>), Failure> {
     let path = file.library_path();
     let checked = contained(|| {
-        verify(path, content, CompletionState::Incomplete, threads)?;
+        let before = verify(path, content, CompletionState::Incomplete, threads)?;
         probe.reached(Step::Verified)?;
-        if content.is_complete() {
+        let after = if content.is_complete() {
             write::mark(path, images, write::CompletionState::Complete, probe)?;
             probe.reached(Step::MarkedComplete)?;
-            verify(path, content, CompletionState::Complete, threads)?;
-        }
-        Ok(probe.reached(Step::ReadyToSync)?)
+            Some(verify(path, content, CompletionState::Complete, threads)?)
+        } else {
+            None
+        };
+        probe.reached(Step::ReadyToSync)?;
+        Ok((before, after))
     });
-    if let Err(error) = checked {
-        return Err(mark_failed(file, images, &error));
-    }
-    file.sync().map_err(|error| {
+    let (before, after) = match checked {
+        Ok(passes) => passes,
+        Err(error) => return Err(mark_failed(file, images, &error)),
+    };
+    let started = Instant::now();
+    let file = file.sync().map_err(|error| {
         let problem = Failure::from(format!("cannot sync it: {}", error.source));
         match error.into_unpublished() {
             Some(file) => mark_failed(file, images, &problem),
             None => problem,
         }
-    })
+    })?;
+    let sync_ns = started.elapsed().as_nanos() as u64;
+    let timing = initial.zip(after).map(|(images, after)| StoreTiming {
+        image_stage_ns: images.stage_ns,
+        compression_work_ns: images.compression_ns,
+        compression_helpers: images.helpers,
+        chunk_write_ns: images.write_ns,
+        verify_incomplete_ns: before.elapsed_ns,
+        verify_incomplete_helpers: before.helpers,
+        verify_complete_ns: after.elapsed_ns,
+        verify_complete_helpers: after.helpers,
+        sync_ns,
+    });
+    Ok((file, timing))
 }
 
 /// A file without a name on the disk of the recording, which takes the room that

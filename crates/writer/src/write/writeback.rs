@@ -19,11 +19,11 @@ use crate::{
 /// Small or very compressible recordings need neither a descriptor nor a thread.
 const MIN_IMAGE_BYTES: usize = 16 << 20;
 
-pub(super) fn during(
+pub(super) fn during<T>(
     path: &Path,
     probe: &dyn Probe,
-    write: impl FnOnce(&mut dyn FnMut(usize) -> io::Result<()>) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+    write: impl FnOnce(&mut dyn FnMut(usize) -> io::Result<()>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     run(
         || {
             // Reopen the staged inode via its descriptor path. A duplicate
@@ -77,10 +77,10 @@ fn finish(worker: Option<Worker<'_>>) -> io::Result<()> {
     handle.join().unwrap_or_else(|panic| resume_unwind(panic))
 }
 
-fn run<F: FnMut() -> io::Result<()> + Send>(
+fn run<T, F: FnMut() -> io::Result<()> + Send>(
     open: impl FnOnce() -> io::Result<F>,
-    write: impl FnOnce(&mut dyn FnMut(usize) -> io::Result<()>) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+    write: impl FnOnce(&mut dyn FnMut(usize) -> io::Result<()>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     thread::scope(|scope| {
         // Even if writing panics, the sole sender drops before the scope joins.
         let mut worker: Option<Worker<'_>> = None;
@@ -120,7 +120,7 @@ fn run<F: FnMut() -> io::Result<()> + Send>(
         });
         match (written, finish(worker)) {
             (result, Ok(())) => result,
-            (Ok(()), Err(error)) => Err(error.into()),
+            (Ok(_), Err(error)) => Err(error.into()),
             (Err(write), Err(error)) => Err(format!("{write} (writeback: {error})").into()),
         }
     })
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn a_writer_error_keeps_the_worker_error_too() {
-        let error = run(
+        let error = run::<(), _>(
             || Ok(|| Err(io::Error::other("dirty pages"))),
             |flush| {
                 flush(MIN_IMAGE_BYTES)?;
@@ -228,7 +228,7 @@ mod tests {
     fn unwinding_the_writer_still_releases_and_joins_the_worker() {
         let (finished, read) = mpsc::channel();
         let panic = catch_unwind(|| {
-            run(
+            run::<(), _>(
                 || {
                     Ok(move || {
                         finished.send(()).unwrap();

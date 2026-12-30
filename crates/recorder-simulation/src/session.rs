@@ -191,6 +191,7 @@ fn startup(
     let settings = session.settings();
     let recording = &settings.recording;
     Ok(Startup {
+        writer_helpers_per_worker: None,
         configuration_path: text(&loaded.path),
         run_directory: run_directory.into(),
         run_id: run_id.to_string(),
@@ -346,6 +347,7 @@ fn store(
         path: path.into(),
         validity,
         uncompressed_bytes: 1,
+        timing: None,
         write_duration_seconds: Duration::from_millis(1),
     }))?;
     reporter.emit(EventBody::CapacityReleased(CapacityReleased {

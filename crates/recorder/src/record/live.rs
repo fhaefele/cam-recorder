@@ -262,6 +262,17 @@ impl Live {
         });
     }
 
+    pub fn timing(&mut self) -> Option<cam_recorder_events::PreviewTiming> {
+        let mut sample = None;
+        self.guard(|live| {
+            sample = live
+                .started
+                .as_ref()
+                .and_then(|started| started.preview.timing());
+        });
+        sample
+    }
+
     pub fn observe(&mut self, event: &Event) {
         // The camera and pool warnings precede startup.
         if self.started.is_none() && !matches!(event.body, EventBody::Notice(_)) {

@@ -531,14 +531,18 @@ fn a_late_display_reply_does_not_undo_another_pages_change() {
              window.version = Number(new URL(url, location.href).searchParams.get('version'));
            }
            const answer = await next();
-           if (url.startsWith('/api/display')) await new Promise(done => window.release = done);
+           if (url.startsWith('/api/display')) await new Promise(done => window.releaseDisplayReply = done);
            return answer;
          }; 0",
     );
     browser.run("document.querySelector('[name=edges]').scrollIntoView({block: 'nearest'})");
     browser.click("[name=edges]");
-    browser.wait_for("Boolean(window.release)");
-    let session = recorder.state()["session"].as_str().unwrap().to_owned();
+    // The release button is already available as window.release. Wait for the
+    // callback installed only after the recorder answered the first POST.
+    browser.wait_for("typeof window.releaseDisplayReply === 'function'");
+    let first = recorder.state();
+    assert_eq!(first["display"]["camera1"]["edges"], true);
+    let session = first["session"].as_str().unwrap();
     let target =
         format!("/api/display?session={session}&camera=camera1&settings={{%22clipping%22:true}}");
     let version = post(recorder.port, &target).json()["version"]
@@ -546,8 +550,9 @@ fn a_late_display_reply_does_not_undo_another_pages_change() {
         .unwrap();
     // The next live request acknowledges the other page's change.
     browser.wait_for(&format!("window.version >= {version}"));
-    browser.run("window.release(); 0");
+    browser.run("window.releaseDisplayReply(); 0");
     browser.wait_for("document.querySelector('#display-progress').textContent === ''");
+    assert_eq!(text(&mut browser, "#display-problem"), "");
     assert_eq!(
         browser.run("document.querySelector('[name=edges]').checked"),
         false
