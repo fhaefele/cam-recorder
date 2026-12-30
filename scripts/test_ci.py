@@ -30,6 +30,7 @@ METADATA = {
         package("playback", events="dev"),
         package("viewer", playback=None),
         package("preview"),
+        package("remote", preview="dev"),
         package("recording"),
         package("writer", recording=None),
         package("timing"),
@@ -61,6 +62,13 @@ class Selection(unittest.TestCase):
         path = "crates/playback/tests/player/chromium.rs"
         self.assertTrue(ci.select([path], METADATA)["preview"])
         self.assertFalse(ci.select(["crates/playback/page/main.js"], METADATA)["preview"])
+
+    def test_remote_browser(self):
+        for path in ("crates/remote/src/main.rs", "crates/preview/page/connection.js",
+                     "crates/playback/tests/player/chromium.rs"):
+            self.assertTrue(ci.select([path], METADATA)["remote"], path)
+        self.assertFalse(ci.select(["crates/writer/src/lib.rs"], METADATA)["remote"])
+        self.assertTrue(ci.plan()["remote"])
 
     def test_other_inputs(self):
         for path in ("install.sh", "scripts/check-archive.sh"):
@@ -104,7 +112,7 @@ class Selection(unittest.TestCase):
         output.side_effect = [b"crates/timing/old name\0crates/preview/new\nname\0",
                               json.dumps(METADATA)]
         chosen = ci.choose("pull_request", "base", "head")
-        self.assertEqual(chosen, ci.plan(ci.packages("timing preview")))
+        self.assertEqual(chosen, ci.plan(ci.packages("timing preview remote")))
         command = output.call_args_list[0].args[0]
         self.assertIn("base...head", command)
         self.assertIn("--no-renames", command)
