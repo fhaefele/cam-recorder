@@ -16,6 +16,7 @@
 
 mod cameras;
 mod check;
+mod debug;
 mod hardware;
 mod inventory;
 mod list;
@@ -58,6 +59,9 @@ enum Command {
     List(list::Arguments),
     Check(check::Arguments),
     Record(record::Arguments),
+    /// Exercise the recorder offline
+    #[command(subcommand)]
+    Debug(debug::Command),
     #[command(flatten)]
     Shared(SharedCommand),
 }
@@ -69,6 +73,11 @@ enum Command {
 /// seconds in any case, see
 /// [`StopSignals::keep_until_exit`](cam_recorder_requests::StopSignals::keep_until_exit).
 pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
+    if let [role, rest @ ..] = arguments
+        && role == debug::HELPER
+    {
+        return debug::helper(rest);
+    }
     // Every command writes something.
     refuse_too_large_files();
     keep_version_in_use();
@@ -77,6 +86,7 @@ pub fn run(arguments: &[OsString], cameras: &mut impl Cameras) -> ExitCode {
             Command::List(arguments) => list::run(&arguments, cameras),
             Command::Check(arguments) => check::run(&arguments, cameras),
             Command::Record(arguments) => record::run(&arguments, cameras),
+            Command::Debug(command) => command.run(),
             Command::Shared(command) => command.run::<Program>(),
         },
         Err(exit_code) => exit_code,

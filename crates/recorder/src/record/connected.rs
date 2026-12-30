@@ -223,11 +223,21 @@ pub(crate) fn record(
     status: &mut RecordStatus,
 ) -> Result<FinishedSession> {
     let cameras = cameras.clone();
-    let mut supervisor = controls.step("camera-search", move || {
+    let supervisor = controls.step("camera-search", move || {
         cameras
             .supervisor()
             .map_err(|reason| discovery(format!("{reason}; {}", unknown_outputs())))
     })?;
+    with_supervisor(supervisor, loaded, controls, status, None)
+}
+
+pub(crate) fn with_supervisor(
+    mut supervisor: Supervisor,
+    loaded: LoadedSession,
+    controls: Controls<'_>,
+    status: &mut RecordStatus,
+    simulation: Option<crate::debug::Schedule>,
+) -> Result<FinishedSession> {
     let mut process = supervisor.start().map_err(|error| {
         if let cam_recorder_camera_supervisor::StartError::NoAnswer { output, .. } = &error {
             report_output(status, output, true);
@@ -257,6 +267,10 @@ pub(crate) fn record(
         run_directory: run.path().display().to_string(),
     }));
     log.emit(preflight.space.event());
+    if let Some(schedule) = simulation {
+        log.notice(schedule.description.clone());
+        log.simulation = Some(schedule);
+    }
     if let Some(warning) = &preflight.space.player_warning {
         log.notice(warning);
     }
@@ -616,7 +630,9 @@ fn capture<'a, 'b>(
                     .is_some_and(|routes| routes.may_edit(client, run, lease, epoch))
             }),
     );
+    let simulated = session.sink_mut().simulation.is_some();
     let mut tuning = if live
+        && !simulated
         && let Some((controller, connected)) = Controller::connect(
             &mut session,
             run_id,
@@ -638,7 +654,11 @@ fn capture<'a, 'b>(
     for event in events {
         session.announce(event);
     }
-    let keyboard = match binding.map(|key| controls.keyboard(key)).transpose() {
+    let keyboard = match binding
+        .filter(|_| !simulated)
+        .map(|key| controls.keyboard(key))
+        .transpose()
+    {
         Ok(keyboard) => keyboard,
         // The stop is still in the channel for Session::capture.
         Err(_) if controls.signals.is_stopping() => None,

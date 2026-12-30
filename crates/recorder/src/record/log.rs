@@ -161,6 +161,7 @@ pub(super) struct Log<'a> {
     pub status: &'a mut RecordStatus,
     pub live: Live,
     pub keyboard: Option<Arc<KeyboardStatus>>,
+    pub simulation: Option<crate::debug::Schedule>,
     log: SessionLog,
     saved: Receiver<[u8; 32]>,
     acquisition_index: NonZeroU64,
@@ -184,6 +185,7 @@ impl<'a> Log<'a> {
             status,
             live: Live::new(),
             keyboard: None,
+            simulation: None,
             log,
             saved,
             acquisition_index: NonZeroU64::MIN,
@@ -219,6 +221,9 @@ impl<'a> Log<'a> {
 
     fn write(&mut self, event: &Event) {
         self.live.observe(event);
+        if let Some(schedule) = &mut self.simulation {
+            schedule.observe(&event.body);
+        }
         // A failed start can request shutdown before there is a capture
         // to report an integrity fault against.
         if matches!(&event.body, EventBody::IntegrityFault(_))
