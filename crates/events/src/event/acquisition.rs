@@ -93,6 +93,31 @@ pub type CameraTimings = PerCamera<FrameTiming>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraTiming {
     pub cameras: CameraTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliveryTiming>,
+}
+
+/// Host-clock durations for the last 256 fully delivered image groups at most,
+/// within this acquisition. Windows may overlap. Omitted before the first group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryTiming {
+    pub groups: u64,
+    /// Copying all cameras of a group into the recorder's image pool.
+    pub copy: GroupDuration,
+    /// Obtaining the destination slot, including any wait for a free one.
+    pub slot: GroupDuration,
+    /// From the group's arrival in the recorder to the session taking it.
+    pub backlog: GroupDuration,
+}
+
+/// Nearest-rank percentiles. A duration over one configured frame period
+/// counts as late. This is diagnostic only and does not imply a lost image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDuration {
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub max_ns: u64,
+    pub late: u64,
 }
 
 /// Evidence that frames were lost, damaged or assigned to the wrong Frame

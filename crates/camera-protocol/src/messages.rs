@@ -513,6 +513,10 @@ pub struct CompletedGroup {
     pub slot: FilledSlot,
     /// Has an entry for every camera of the session.
     pub frames: BTreeMap<CameraName, Frame>,
+    /// Host time spent obtaining the slot, including any wait for a grant.
+    pub slot_ns: u64,
+    /// Host time spent copying all images into the slot, before releasing them.
+    pub copy_ns: u64,
     /// When the slot was full and this message was made.
     pub finished: MonotonicNanos,
 }
@@ -996,6 +1000,8 @@ wire_struct!(LinkErrorRise { counter, errors });
 wire_struct!(CompletedGroup {
     slot,
     frames,
+    slot_ns,
+    copy_ns,
     finished,
 });
 wire_enum!(Frame {

@@ -1,5 +1,7 @@
 //! Groups of the camera process as the selector takes them.
 
+mod delivery;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     time::Duration,
@@ -22,6 +24,7 @@ use crate::plan::Cameras;
 /// What the images of an acquisition were like until now.
 pub(crate) struct Deliveries {
     cadences: Vec<CameraCadence>,
+    pub recent: delivery::Window,
     warned_about_lag: bool,
     /// The last known number of each camera.
     pub numbers: Vec<Option<u64>>,
@@ -44,6 +47,7 @@ impl Deliveries {
         let cadence = |_| CameraCadence::new(cameras.rate, cameras.deadline);
         Self {
             cadences: (0..count).map(cadence).collect(),
+            recent: delivery::Window::new(cameras.rate.period_ns() as u64),
             warned_about_lag: false,
             numbers: vec![None; count],
             counts: vec![0; count],
