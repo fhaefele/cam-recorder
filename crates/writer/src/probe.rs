@@ -8,6 +8,9 @@ pub(crate) enum Step {
     /// Everything but the images was given to the library.
     MetadataWritten,
     ChunkWritten,
+    /// The helper is about to ask the kernel to write flushed pages.
+    #[cfg(target_os = "linux")]
+    Writeback,
     /// The library has closed the file.
     Written,
     /// The file was compared with the segment for the first time.

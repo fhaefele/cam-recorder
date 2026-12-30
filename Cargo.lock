@@ -682,6 +682,7 @@ dependencies = [
  "cam-recorder-segments",
  "cam-recorder-timing",
  "hdf5-metno-sys",
+ "libc",
  "libdeflater",
  "proptest",
  "rust-hdf5",

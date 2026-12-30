@@ -4,6 +4,8 @@ mod change;
 mod chunk;
 mod images;
 mod metadata;
+#[cfg(target_os = "linux")]
+mod writeback;
 
 #[cfg(test)]
 pub(crate) use change::PAGE;
@@ -44,7 +46,13 @@ pub(crate) fn write(
     file.flush()?;
     *images = fs::metadata(path)?.len()..u64::MAX;
     probe.reached(Step::MetadataWritten)?;
-    images::write_images(content, &file, &datasets, threads, probe)?;
+    let write = |flushed: &mut dyn FnMut(usize) -> std::io::Result<()>| {
+        images::write_images(content, &file, &datasets, threads, probe, flushed)
+    };
+    #[cfg(target_os = "linux")]
+    writeback::during(path, probe, write)?;
+    #[cfg(not(target_os = "linux"))]
+    write(&mut |_| Ok(()))?;
     drop(spare);
     for dataset in datasets {
         dataset.close()?;

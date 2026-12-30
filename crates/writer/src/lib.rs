@@ -81,7 +81,10 @@
 //! Each of the `threads` of a segment needs four chunks while it compresses, and
 //! about two images and a chunk while it verifies. The length of a recording
 //! matters only for its images, which the segment holds until it is published,
-//! and for some numbers per frame.
+//! and for some numbers per frame. On Linux one additional thread per large
+//! segment can ask the kernel to start writing dirty pages while compression
+//! continues. The writer joins it before closing the datasets. It holds no
+//! images and does not replace the final sync.
 //!
 //! Two segments that are written at once need all of that twice, and their
 //! threads compete with those that receive images. So divide the threads among
