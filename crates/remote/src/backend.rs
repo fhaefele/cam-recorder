@@ -1,7 +1,7 @@
 //! The upstream is fixed at startup. Never forward a browser's cookies, Host,
 //! credentials or routing headers, even to the selected local server.
 
-use crate::access::Role;
+use crate::access::{self, Role};
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header, uri::PathAndQuery},
@@ -22,12 +22,14 @@ const BAD: StatusCode = StatusCode::BAD_GATEWAY;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INSTANCE: &str = "x-cam-instance";
 const LIMIT: Duration = Duration::from_secs(10);
+const MAX_TEMPLATE: usize = 128 << 10;
 const PAGE_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct Backend {
     port: u16,
     instance: Arc<str>,
+    assets: Arc<str>,
     requests: Arc<Semaphore>,
     encoders: Arc<Semaphore>,
     // Bound complete response bodies, including those still in the TLS writer.
@@ -39,9 +41,14 @@ impl Backend {
         let instance = probe(port)
             .await
             .ok_or("local address must serve a running recorder or Player with remote support")?;
+        // This backend serves one fixed upstream instance. Give its files
+        // new URLs even if a different gateway later serves the same port.
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| "cannot generate the asset version")?;
         Ok(Self {
             port,
             instance: instance.into(),
+            assets: format!("/assets/{:032x}", u128::from_be_bytes(random)).into(),
             requests: Arc::new(Semaphore::new(8)),
             encoders: Arc::new(Semaphore::new(2)),
             memory: Arc::new(Semaphore::new(192 << 20)),
@@ -84,18 +91,34 @@ impl Backend {
         body: Bytes,
         role: Role,
     ) -> Result<Response, StatusCode> {
+        if target.as_str().len() > 4096 {
+            return Err(StatusCode::URI_TOO_LONG);
+        }
+        let file;
+        let versioned = access::versioned_asset(target.path());
+        let target = if let Some((prefix, path)) = versioned {
+            if method != Method::GET || target.query().is_some() || !body.is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if prefix != self.assets.as_ref() {
+                return Err(StatusCode::CONFLICT);
+            }
+            file = path.parse().map_err(|_| BAD)?;
+            &file
+        } else {
+            target
+        };
         let path = target.path();
         let limit = match path {
             "/api/frame" | "/api/live" => 137 << 20,
             // HTML gets a separate small copy to identify the role.
-            "/" | "/player" => 128 << 10,
+            "/" | "/player" => MAX_TEMPLATE,
             _ => 8 << 20,
         };
-        if target.as_str().len() > 4096 {
-            return Err(StatusCode::URI_TOO_LONG);
-        }
-
         let (parts, mut bytes) = self.fetch(method, target, body, limit).await?;
+        let cache = versioned.is_some()
+            && parts.status == StatusCode::OK
+            && cacheable(path, parts.headers.get(header::CONTENT_TYPE));
         if parts.status.is_success() && matches!(path, "/" | "/player") {
             let marker = match role {
                 Role::Viewer => "viewer",
@@ -103,9 +126,15 @@ impl Backend {
             };
             let template = std::str::from_utf8(&bytes).map_err(|_| BAD)?;
             let (before, after) = template.split_once("<html lang=\"en\">").ok_or(BAD)?;
-            bytes = Bytes::from(format!(
-                "{before}<html lang=\"en\" data-remote=\"{marker}\">{after}"
-            ));
+            let html = format!("{before}<html lang=\"en\" data-remote=\"{marker}\">{after}");
+            bytes = Bytes::from(version_links(&html, &self.assets).unwrap_or(html));
+        } else if cache
+            && path.ends_with(".js")
+            && bytes.len() <= MAX_TEMPLATE
+            && let Some(script) =
+                version_links(std::str::from_utf8(&bytes).map_err(|_| BAD)?, &self.assets)
+        {
+            bytes = Bytes::from(script);
         }
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = parts.status;
@@ -119,6 +148,12 @@ impl Backend {
             if let Some(value) = parts.headers.get(&key) {
                 response.headers_mut().insert(key, value.clone());
             }
+        }
+        if cache {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, max-age=600, immutable"),
+            );
         }
         response.headers_mut().insert(
             header::REFERRER_POLICY,
@@ -138,17 +173,15 @@ impl Backend {
             // Three streams leave five slots. A browser can fetch six modules
             // at once and a single failed import prevents the page starting.
             // Only static reads can wait. Never queue commands or image polls.
-            let _slot = if method == Method::GET
-                && body.is_empty()
-                && crate::access::static_page(target.path())
-            {
-                let Ok(Ok(slot)) = timeout(PAGE_WAIT, self.requests.acquire()).await else {
-                    return Err(BUSY);
+            let _slot =
+                if method == Method::GET && body.is_empty() && access::static_page(target.path()) {
+                    let Ok(Ok(slot)) = timeout(PAGE_WAIT, self.requests.acquire()).await else {
+                        return Err(BUSY);
+                    };
+                    slot
+                } else {
+                    self.requests.try_acquire().map_err(|_| BUSY)?
                 };
-                slot
-            } else {
-                self.requests.try_acquire().map_err(|_| BUSY)?
-            };
             let reply = local(self.port, method, target, body, Some(&self.instance)).await?;
             self.receive(target, reply, limit).await
         })
@@ -201,6 +234,50 @@ impl Backend {
         }
         Ok((parts, Bytes::from_owner(reserved)))
     }
+}
+
+fn cacheable(path: &str, content_type: Option<&header::HeaderValue>) -> bool {
+    let Some(value) = content_type.and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    match value.split(';').next() {
+        Some("text/javascript" | "application/javascript") => path.ends_with(".js"),
+        Some("text/css") => path.ends_with(".css"),
+        Some("image/svg+xml") => path.ends_with(".svg"),
+        _ => false,
+    }
+}
+
+/// Relative imports (including dynamic ones) already inherit the versioned
+/// directory. Only quoted absolute references to known static files need a
+/// prefix. Bound the extra copy even if a future page repeats many links.
+fn version_links(source: &str, prefix: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut copied = 0;
+    for (offset, quote) in source.match_indices(['\'', '"']) {
+        let start = offset + 1;
+        let rest = &source[start..];
+        if rest.starts_with('/')
+            && let Some((path, _)) = rest.split_once(quote)
+            && access::asset(path)
+        {
+            // The original, unversioned paths still work without caching.
+            if output.len() - copied + prefix.len() > 4096 {
+                return None;
+            }
+            if copied == 0 {
+                output.reserve_exact(source.len() + 4096);
+            }
+            output.push_str(&source[copied..start]);
+            output.push_str(prefix);
+            copied = start;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    output.push_str(&source[copied..]);
+    Some(output)
 }
 
 type Upstream = (
@@ -545,6 +622,112 @@ mod tests {
         assert_eq!(backend.requests.available_permits(), 1);
         drop((four, streams));
         assert_eq!(backend.requests.available_permits(), 8);
+        assert!(running.stop(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn only_known_file_references_change() {
+        let source = r#"import('/shared/view.js'); fetch('/api/state'); open("/player"); import('./settings.js');"#;
+        assert_eq!(
+            version_links(source, "/example").unwrap(),
+            r#"import('/example/shared/view.js'); fetch('/api/state'); open("/player"); import('./settings.js');"#
+        );
+    }
+
+    #[tokio::test]
+    async fn the_two_pages_share_versioned_assets_but_never_cache_private_replies() {
+        use cam_recorder_web::{Page as App, SCRIPT, SVG, file, shared_file};
+
+        let server = Server::bind(0).unwrap();
+        let port = server.port();
+        let running = server
+            .start(|request| match request.path.as_str() {
+                "/" => {
+                    App::Live.serve(request, include_str!("../../preview/page/index.html"), true)
+                }
+                "/player" => App::Player.serve(
+                    request,
+                    include_str!("../../playback/page/index.html"),
+                    true,
+                ),
+                "/live/main.js" => {
+                    file(request, SCRIPT, include_str!("../../preview/page/main.js"))
+                }
+                "/player/main.js" => {
+                    file(request, SCRIPT, include_str!("../../playback/page/main.js"))
+                }
+                "/live/settings.js" | "/player/api.js" => file(request, SCRIPT, "export {}"),
+                "/live/icon.svg" => file(request, SVG, "<svg/>"),
+                "/api/live" | "/api/frame" | "/api/state" | "/live/fields.js" => Page::json(&true),
+                _ => shared_file(request).unwrap_or_else(|| Page::error(404, "unknown file")),
+            })
+            .unwrap();
+        let backend = Backend::connect(port).await.unwrap();
+        let prefix = &backend.assets;
+        let get = async |path: &str, status, policy: &str| {
+            let target = path.parse().unwrap();
+            let response = backend
+                .proxy(Method::GET, &target, Bytes::new(), Role::Viewer)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], policy, "{path}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let cached = "private, max-age=600, immutable";
+        for (page, app, child) in [("/", "live", "settings"), ("/player", "player", "api")] {
+            let html = get(page, StatusCode::OK, "no-store").await;
+            assert!(html.contains(r#"data-remote="viewer""#));
+            assert!(html.contains(r#"href="/player""#));
+            assert!(html.contains(&format!(r#"href="{prefix}/shared/style.css""#)));
+            let entry = format!("{prefix}/{app}/main.js");
+            assert!(html.contains(&format!(r#"src="{entry}""#)));
+            let script = get(&entry, StatusCode::OK, cached).await;
+            assert!(script.contains(&format!("from '{prefix}/shared/view.js'")));
+            assert!(script.contains(&format!("'./{child}.js'")));
+            get(
+                &format!("{prefix}/{app}/{child}.js"),
+                StatusCode::OK,
+                cached,
+            )
+            .await;
+        }
+        for file in ["/shared/view.js", "/shared/style.css", "/live/icon.svg"] {
+            get(&format!("{prefix}{file}"), StatusCode::OK, cached).await;
+        }
+        for path in ["/api/live", "/api/frame", "/api/state", "/live/main.js"] {
+            get(path, StatusCode::OK, "no-store").await;
+        }
+        get(
+            &format!("{prefix}/live/fields.js"),
+            StatusCode::OK,
+            "no-store",
+        )
+        .await;
+        get(
+            &format!("{prefix}/player/icon.svg"),
+            StatusCode::NOT_FOUND,
+            "no-store",
+        )
+        .await;
+
+        let next = Backend::connect(port).await.unwrap();
+        let old = format!("{prefix}/live/main.js").parse().unwrap();
+        assert_eq!(
+            next.proxy(Method::GET, &old, Bytes::new(), Role::Viewer)
+                .await
+                .unwrap_err(),
+            StatusCode::CONFLICT
+        );
+        let query = format!("{prefix}/live/main.js?x=1").parse().unwrap();
+        assert_eq!(
+            backend
+                .proxy(Method::GET, &query, Bytes::new(), Role::Viewer)
+                .await
+                .unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
         assert!(running.stop(Duration::from_secs(1)));
     }
 
