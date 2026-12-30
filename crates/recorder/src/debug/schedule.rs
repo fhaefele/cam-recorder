@@ -13,6 +13,9 @@ use std::{
 
 pub(crate) struct Schedule {
     pub description: String,
+    // Startup waits do not consume the session's input queue. Give them
+    // the same absolute deadline as the timer waiting for the first arm.
+    pub arm_by: Instant,
     armed: Option<Sender<Instant>>,
     // Disconnect this channel to cancel a pending timer immediately.
     timer: Option<Sender<()>>,
@@ -21,12 +24,15 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    pub const ARM_TIMEOUT: &str = "simulation did not arm before the deadline";
+
     pub fn new(
         description: String,
         offsets: Vec<Duration>,
         signals: Receiver<Input>,
         deadline: Instant,
     ) -> io::Result<(Self, Receiver<Input>)> {
+        let arm_by = deadline.min(Instant::now() + Duration::from_secs(240));
         let pending = offsets.len();
         let (armed, start) = mpsc::channel::<Instant>();
         let (timer, cancelled) = mpsc::channel();
@@ -56,14 +62,19 @@ impl Schedule {
                     };
                     let _ = send.send(Input::Failed(io::Error::other(reason)));
                 };
-                let origin = match start.recv_timeout(remaining().min(Duration::from_secs(240))) {
-                    Ok(origin) => origin,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {
-                        timeout("simulation did not arm in four minutes");
-                        return;
-                    }
-                };
+                let origin =
+                    match start.recv_timeout(arm_by.saturating_duration_since(Instant::now())) {
+                        Ok(origin) => origin,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => {
+                            timeout(Self::ARM_TIMEOUT);
+                            return;
+                        }
+                    };
+                if origin >= arm_by {
+                    timeout(Self::ARM_TIMEOUT);
+                    return;
+                }
                 for offset in offsets {
                     let delay = (origin + offset)
                         .min(deadline)
@@ -94,6 +105,7 @@ impl Schedule {
         Ok((
             Self {
                 description,
+                arm_by,
                 armed: Some(armed),
                 timer: Some(timer),
                 pending,
