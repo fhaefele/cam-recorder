@@ -196,7 +196,7 @@ mod tests {
             configuration_revision: 0,
         };
         let decided = |decision| {
-            EventBody::Request(Request {
+            EventBody::Request(Box::new(Request {
                 source: cam_recorder_events::RequestSource::Keyboard,
                 detected_ns: HostNanos(1),
                 configured_input: "Ctrl+R".into(),
@@ -207,7 +207,7 @@ mod tests {
                     outstanding_segments: 1,
                 },
                 decision,
-            })
+            }))
         };
         for decision in [
             Decision::Accepted {
