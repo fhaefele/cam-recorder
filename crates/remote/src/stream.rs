@@ -24,6 +24,9 @@ pub(crate) async fn serve(mut socket: WebSocket, backend: Backend) {
     let Some(mut grid) = Grid::parse(&first) else {
         return;
     };
+    let Ok(mut live) = backend.live() else {
+        return;
+    };
     for sent in 0..u64::MAX {
         if sent >= WINDOW {
             let Some(reply) = text(&mut socket).await else {
@@ -34,7 +37,7 @@ pub(crate) async fn serve(mut socket: WebSocket, backend: Backend) {
             }
         }
         let query = grid.query();
-        let Ok(Ok(packet)) = timeout(LIMIT, backend.live(&query)).await else {
+        let Ok(Ok(packet)) = timeout(LIMIT, live.next(&query)).await else {
             break;
         };
         if grid.advance(&packet).is_none() {
