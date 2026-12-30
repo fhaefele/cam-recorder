@@ -22,6 +22,7 @@ const BAD: StatusCode = StatusCode::BAD_GATEWAY;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INSTANCE: &str = "x-cam-instance";
 const LIMIT: Duration = Duration::from_secs(10);
+const PAGE_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct Backend {
@@ -133,8 +134,21 @@ impl Backend {
         body: Bytes,
         limit: usize,
     ) -> Result<(axum::http::response::Parts, Bytes), StatusCode> {
-        let _slot = self.requests.try_acquire().map_err(|_| BUSY)?;
         timeout(LIMIT, async {
+            // Three streams leave five slots. A browser can fetch six modules
+            // at once and a single failed import prevents the page starting.
+            // Only static reads can wait. Never queue commands or image polls.
+            let _slot = if method == Method::GET
+                && body.is_empty()
+                && crate::access::static_page(target.path())
+            {
+                let Ok(Ok(slot)) = timeout(PAGE_WAIT, self.requests.acquire()).await else {
+                    return Err(BUSY);
+                };
+                slot
+            } else {
+                self.requests.try_acquire().map_err(|_| BUSY)?
+            };
             let reply = local(self.port, method, target, body, Some(&self.instance)).await?;
             self.receive(target, reply, limit).await
         })
@@ -429,6 +443,60 @@ mod tests {
         .unwrap();
         assert_eq!(backend.requests.available_permits(), slots);
         assert!(workers.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_sixth_module_can_wait_for_a_slot_with_three_live_streams() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let server = Server::bind(0).unwrap();
+        let port = server.port();
+        let running = server
+            .start(|request| {
+                assert_eq!(request.path, "/live/main.js");
+                assert_eq!(request.method, cam_recorder_web::Method::Get);
+                assert!(request.body.is_empty());
+                Page::new("application/javascript", vec![b"export {}".to_vec().into()])
+            })
+            .unwrap();
+        let backend = Backend::connect(port).await.unwrap();
+        let streams: [_; 3] = std::array::from_fn(|_| backend.live().unwrap());
+        let four = backend.requests.try_acquire_many(4).unwrap();
+        let fifth = backend.requests.try_acquire().unwrap();
+        assert_eq!(backend.requests.available_permits(), 0);
+
+        // Poll once, without sleeping or depending on scheduler timing.
+        let module = PathAndQuery::from_static("/live/main.js");
+        let mut sixth = pin!(backend.proxy(Method::GET, &module, Bytes::new(), Role::Viewer));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sixth.as_mut().poll(&mut cx).is_pending());
+        for (method, path, body) in [
+            (Method::GET, "/api/live", Bytes::new()),
+            (Method::GET, "/api/tuning", Bytes::new()),
+            (Method::POST, "/api/tuning", Bytes::from_static(b"{}")),
+            (Method::POST, "/api/focus", Bytes::new()),
+            (Method::GET, "/live/main.js", Bytes::from_static(b"body")),
+        ] {
+            let target = PathAndQuery::from_static(path);
+            let mut request = pin!(backend.proxy(method, &target, body, Role::Operator));
+            assert!(
+                matches!(request.as_mut().poll(&mut cx), Poll::Ready(Err(BUSY))),
+                "{path}"
+            );
+        }
+        drop(fifth);
+        let page = sixth.await.unwrap();
+        assert_eq!(
+            page.into_body().collect().await.unwrap().to_bytes(),
+            "export {}"
+        );
+        assert_eq!(backend.requests.available_permits(), 1);
+        drop((four, streams));
+        assert_eq!(backend.requests.available_permits(), 8);
+        assert!(running.stop(Duration::from_secs(1)));
     }
 
     #[tokio::test]

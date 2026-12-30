@@ -269,43 +269,44 @@ fn allowed(role: Role, method: &Method, path: &str) -> bool {
     }
     match path {
         "/api/tuning" | "/api/tuning/tuned-session.toml" => role == Role::Operator,
-        "/"
-        | "/player"
-        | STREAM
-        | "/api/live"
-        | "/api/state"
-        | "/api/collection"
-        | "/api/recording"
-        | "/api/publication"
-        | "/api/frame"
-        | "/live/commands.js"
-        | "/live/connection.js"
-        | "/live/display.js"
-        | "/live/fields.js"
-        | "/live/focus.js"
-        | "/live/icon.svg"
-        | "/live/live.css"
-        | "/live/main.js"
-        | "/live/region.js"
-        | "/live/settings.css"
-        | "/live/settings.js"
-        | "/live/stage.js"
-        | "/live/warnings.js"
-        | "/player/api.js"
-        | "/player/collection.js"
-        | "/player/latest.js"
-        | "/player/main.js"
-        | "/player/playhead.js"
-        | "/player/player.css"
-        | "/player/stage.js"
-        | "/player/icon.svg"
-        | "/shared/packet.js"
-        | "/shared/stage.js"
-        | "/shared/startup.js"
-        | "/shared/style.css"
-        | "/shared/view.js" => true,
-        _ => false,
+        STREAM | "/api/live" | "/api/state" | "/api/collection" | "/api/recording"
+        | "/api/publication" | "/api/frame" => true,
+        _ => static_page(path),
     }
+}
+
+/// The HTML pages and the files browsers fetch to start them.
+pub(crate) fn static_page(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/player"
+            | "/live/commands.js"
+            | "/live/connection.js"
+            | "/live/display.js"
+            | "/live/fields.js"
+            | "/live/focus.js"
+            | "/live/icon.svg"
+            | "/live/live.css"
+            | "/live/main.js"
+            | "/live/region.js"
+            | "/live/settings.css"
+            | "/live/settings.js"
+            | "/live/stage.js"
+            | "/live/warnings.js"
+            | "/player/api.js"
+            | "/player/collection.js"
+            | "/player/latest.js"
+            | "/player/main.js"
+            | "/player/playhead.js"
+            | "/player/player.css"
+            | "/player/stage.js"
+            | "/player/icon.svg"
+            | "/shared/packet.js"
+            | "/shared/stage.js"
+            | "/shared/startup.js"
+            | "/shared/style.css"
+            | "/shared/view.js"
+    )
 }
 
 fn form(player: bool, failed: bool) -> Response {
