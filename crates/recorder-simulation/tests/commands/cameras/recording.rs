@@ -1290,9 +1290,30 @@ fn text_reports_arming_the_saved_path_and_totals() {
     let child = rig.spawn(command);
     wait_for(&rig.session, "request");
     signal(&child, Signal::INT);
-    assert!(end_of(child).success(), "{}", rig.output("stderr"));
-    let shown = rig.output("stdout");
+    let status = end_of(child);
     let log = rig.log();
+    let lost = || {
+        let stop = log
+            .iter()
+            .rev()
+            .find(|line| line["event"] == "acquisition-stopped");
+        ["synthetic-1", "synthetic-2"].map(|camera| {
+            stop.and_then(|line| {
+                line["transport_counters"][camera]["camera_frame_lost_count"].as_u64()
+            })
+        })
+    };
+    assert!(
+        status.success(),
+        "{status}, frames lost per camera {:?}",
+        lost()
+    );
+    assert!(
+        rig.board().is_safe(),
+        "unsafe outputs, frames lost per camera {:?}",
+        lost()
+    );
+    let shown = rig.output("stdout");
     check_images(one(&log, "writer-complete")["path"].as_str().unwrap());
     let ready = one(&log, "preview-ready");
     for field in ["url", "ssh_forwarding"] {
