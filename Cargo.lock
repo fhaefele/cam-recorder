@@ -498,6 +498,10 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "bytes",
+ "cam-recorder-config",
+ "cam-recorder-images",
+ "cam-recorder-model",
+ "cam-recorder-preview",
  "cam-recorder-web",
  "clap",
  "getrandom 0.4.4",
@@ -507,6 +511,7 @@ dependencies = [
  "jpeg-encoder",
  "png",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
 ]
