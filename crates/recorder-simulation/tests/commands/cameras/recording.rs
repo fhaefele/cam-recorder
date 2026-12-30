@@ -1279,16 +1279,45 @@ fn a_failed_final_cleanup_names_the_outputs_that_may_be_on() {
 #[test]
 fn text_reports_arming_the_saved_path_and_totals() {
     let mut rig = live::configured("port = 0");
-    rig.trigger();
+    // At 20 Hz the simulated buffers cover half a second of scheduling delays.
+    // Give the recorder time to fill its history before the rising edge.
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 20");
+    rig.script.front_input = vec![(Duration::from_secs(1), true)];
     let mut command = Command::new(PROGRAM);
     command.args(["record", "--config", &rig.session.config, "--color=never"]);
     rig.configure(&mut command);
-    let child = rig.spawn(command);
+    let mut child = Recorder(Some(rig.spawn(command)));
     wait_for(&rig.session, "request");
-    signal(&child, Signal::INT);
-    assert!(end_of(child).success(), "{}", rig.output("stderr"));
-    let shown = rig.output("stdout");
+    signal(child.child(), Signal::INT);
+    let status = end_of(child.into_child());
     let log = rig.log();
+    let lost = || {
+        let stop = log
+            .iter()
+            .rev()
+            .find(|line| line["event"] == "acquisition-stopped");
+        ["synthetic-1", "synthetic-2"].map(|camera| {
+            stop.and_then(|line| {
+                line["transport_counters"][camera]["camera_frame_lost_count"].as_u64()
+            })
+        })
+    };
+    assert!(
+        status.success(),
+        "{status}, frames lost per camera {:?}\n{}",
+        lost(),
+        rig.output("stderr")
+    );
+    let board = rig.board();
+    assert!(
+        board.closed && board.is_safe(),
+        "board still open or outputs unsafe, frames lost per camera {:?}\n{}",
+        lost(),
+        rig.output("stderr")
+    );
+    let shown = rig.output("stdout");
+    check_images(one(&log, "writer-complete")["path"].as_str().unwrap());
     let ready = one(&log, "preview-ready");
     for field in ["url", "ssh_forwarding"] {
         assert_eq!(shown.matches(ready[field].as_str().unwrap()).count(), 1);
