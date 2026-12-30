@@ -179,6 +179,9 @@ window.WebSocket = class extends WebSocket {
     this.addEventListener('message', ({data}) => {
       const length = new DataView(data).getUint32(0);
       const header = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, length)));
+      if (header.state?.is_over && header.number === null && 4 + length === data.byteLength) {
+        window.finalStatus = header.state.outcome;
+      }
       if (header.number > latest && header.cameras.length === 2 &&
           header.parts.reduce((n, size) => n + size, 4 + length) === data.byteLength) {
         window.latest = header.number;
@@ -296,6 +299,7 @@ fn two_trusted_browsers_receive_live_groups_and_reconnect() {
         })));
         drop(stop);
         for page in [&mut viewer, &mut operator] {
+            page.wait_for("window.finalStatus?.is_failure === true");
             page.wait_for(
                 "document.querySelector('#status[data-problem]')?.textContent.includes('Publication failed') &&
                  document.querySelector('#status').textContent.includes('test destination unavailable')",
