@@ -11,6 +11,7 @@ mod startup;
 mod tuning;
 
 pub(crate) use connected::record as connected;
+pub(crate) use connected::with_supervisor;
 
 use crate::{
     Cameras, Controls, FinishedSession, RecordError, RecordProblem,

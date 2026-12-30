@@ -237,6 +237,7 @@ version = "1.0.0-dev"
 dependencies = [
  "cam-recorder-budget",
  "cam-recorder-camera-protocol",
+ "cam-recorder-camera-simulation",
  "cam-recorder-camera-supervisor",
  "cam-recorder-cli",
  "cam-recorder-config",
