@@ -4,7 +4,8 @@ use crate::{
     edit::{CAMERA_1, CAMERA_3, Copy, Edit, Images},
     reading::{first_camera, sample, second_camera, timeline},
 };
-use cam_recorder_recording::{Playback, Samples, report::Report};
+use cam_recorder_model::PixelFormat;
+use cam_recorder_recording::{ImageBuffer, Playback, Samples, report::Report};
 
 /// An entry of a chunk index has the stored size, the skipped filters, four
 /// offsets in the dataset and the address of the chunk.
@@ -340,6 +341,70 @@ pub fn first_camera_samples() -> Vec<u8> {
     samples.collect()
 }
 
+#[test]
+fn comparing_strips_covers_the_last_row_and_keeps_the_buffer_reusable() {
+    let source = first_camera_samples();
+    let mut buffer = ImageBuffer::default();
+    for width in [7, 4] {
+        let copy = Copy::of("valid.h5").edit(|root| {
+            let layout = Images::new([5, 5, 7], [2, 3, width], 1);
+            root.at(CAMERA_1)
+                .images(&layout)
+                .write_raw_bytes(&source)
+                .unwrap();
+        });
+        let recording = copy.open();
+        for frame in [1, 4, 0] {
+            let mut seen = Vec::new();
+            let shape = (7, 5, PixelFormat::Mono8);
+            let equal = recording
+                .matches_image(0, frame, shape, &mut buffer, |rows, target| {
+                    let start = frame as usize * 35 + rows.start * 7;
+                    target.copy_from_slice(&source[start..start + target.len()]);
+                    seen.push(rows);
+                })
+                .unwrap();
+            assert!(equal);
+            if width == 7 {
+                assert_eq!(seen, [0..3, 3..5]);
+            }
+            assert_eq!(
+                recording.read_image_into(0, frame, &mut buffer).unwrap(),
+                &first_camera(frame as usize)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_mismatch_does_not_hide_a_damaged_last_strip() {
+    let copy = Copy::of("valid.h5")
+        .edit(|root| {
+            let layout = Images::new([5, 5, 7], [1, 3, 7], 1);
+            root.at(CAMERA_1)
+                .images(&layout)
+                .write_raw_bytes(&first_camera_samples())
+                .unwrap();
+        })
+        .patch(|bytes| {
+            let entry = index_entries(bytes, 3)[1];
+            let address = u64::from_le_bytes(bytes[entry + 40..][..8].try_into().unwrap());
+            bytes[address as usize] ^= 1;
+        });
+    let recording = copy.open();
+    let error = recording
+        .matches_image(
+            0,
+            0,
+            (7, 5, PixelFormat::Mono8),
+            &mut ImageBuffer::default(),
+            |_, target| target.fill(0),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("checksum"), "{error}");
+    assert_eq!(recording.read_image(0, 0).unwrap_err(), error);
+}
+
 /// Every recorder writes checksums. Without them, damaged samples would be
 /// shown.
 #[test]
@@ -445,7 +510,14 @@ fn samples_above_the_bit_depth_are_refused() {
     one_sample[2 * 1200 * 2 + 1198 * 2 + 1] = 0x10;
     let one_sample = with(one_sample);
     for copy in [swapped, one_sample] {
-        let error = copy.open().read_image(1, 2).unwrap_err();
+        let recording = copy.open();
+        let error = recording.read_image(1, 2).unwrap_err();
+        let mut buffer = ImageBuffer::default();
+        let compared =
+            recording.matches_image(1, 2, (4, 300, PixelFormat::Mono12), &mut buffer, |_, _| {
+                panic!("out-of-range samples")
+            });
+        assert_eq!(compared.unwrap_err(), error);
         assert_eq!(
             error.to_string(),
             "the image has samples with more than 12 bits"

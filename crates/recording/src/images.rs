@@ -36,6 +36,7 @@ pub enum Samples {
 pub struct ImageBuffer {
     pub(crate) samples: Samples,
     wide_bytes: Vec<u8>,
+    expected: Vec<u8>,
     chunk: ChunkBuffer,
 }
 
@@ -51,6 +52,7 @@ impl Default for ImageBuffer {
         Self {
             samples: Samples::Eight(Vec::new()),
             wide_bytes: Vec::new(),
+            expected: Vec::new(),
             chunk: ChunkBuffer::default(),
         }
     }
@@ -326,13 +328,11 @@ impl Images {
         Ok(())
     }
 
-    /// Reads one image and nothing of the others except what shares its chunks.
-    pub(crate) fn read(
+    pub(crate) fn check_read(
         &self,
         container: &Container,
         row: u64,
         format: PixelFormat,
-        buffer: &mut ImageBuffer,
     ) -> Result<(), FrameError> {
         if row >= self.rows {
             return Err("there is no such image".into());
@@ -343,25 +343,92 @@ impl Images {
         if format.bytes_per_sample() != usize::from(self.sample_bytes) {
             return Err("the pixel format does not match the stored samples".into());
         }
-        let [rows, height, width] = self.chunk;
-        let sample_bytes = usize::from(self.sample_bytes);
-        let line_bytes = self.width as usize * sample_bytes;
-        let plane_bytes = (height * width) as usize * sample_bytes;
-        let (down, across) = (self.height.div_ceil(height), self.width.div_ceil(width));
-        let of_image = (row / rows * self.chunks_per_layer()) as usize;
-        let mut chunks = self.chunks[of_image..].iter();
-        buffer.prepare(sample_bytes);
+        Ok(())
+    }
+
+    pub(crate) fn read(
+        &self,
+        container: &Container,
+        row: u64,
+        format: PixelFormat,
+        buffer: &mut ImageBuffer,
+    ) -> Result<(), FrameError> {
+        let line_bytes = self.width as usize * usize::from(self.sample_bytes);
+        buffer.prepare(usize::from(self.sample_bytes));
         let frame = match &mut buffer.samples {
             Samples::Eight(samples) => samples,
             Samples::Sixteen(_) => &mut buffer.wide_bytes,
         };
         frame.resize(self.height as usize * line_bytes, 0);
+        self.tiles(container, row, &mut buffer.chunk, |tile, plane| {
+            tile.copy_visible(plane, frame, line_bytes);
+        })?;
+        buffer.finish(format)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        container: &Container,
+        row: u64,
+        format: PixelFormat,
+        buffer: &mut ImageBuffer,
+        mut copy: impl FnMut(Range<usize>, &mut [u8]),
+    ) -> Result<bool, FrameError> {
+        let line = self.width as usize * usize::from(self.sample_bytes);
+        // Keep the normal assembly for tiled images and all range and
+        // byte-order checks for samples wider than one byte.
+        let strips = format == PixelFormat::Mono8 && self.chunk[2] == self.width;
+        if !strips {
+            self.read(container, row, format, buffer)?;
+        }
+        let expected = &mut buffer.expected;
+        let mut next = 0;
+        let mut equal = true;
+        let mut compare = |bytes: &[u8]| {
+            for part in bytes.chunks(32 * line) {
+                let end = next + part.len() / line;
+                expected.resize(part.len(), 0);
+                copy(next..end, expected);
+                // Unlike slice equality on musl, this can be vectorized.
+                let pairs = part.iter().zip(expected.iter());
+                equal &= pairs.fold(0, |diff, (a, b)| diff | (a ^ b)) == 0;
+                next = end;
+            }
+        };
+        if strips {
+            // One tile across, in row order. Only the last can have padding.
+            self.tiles(container, row, &mut buffer.chunk, |tile, plane| {
+                let remaining = self.height as usize - tile.top;
+                compare(&plane[..plane.len().min(remaining * line)]);
+            })?;
+        } else {
+            compare(match &buffer.samples {
+                Samples::Eight(samples) => samples,
+                Samples::Sixteen(_) => &buffer.wide_bytes,
+            });
+        }
+        Ok(equal && next == self.height as usize)
+    }
+
+    /// Every declared tile of this image, in order, including edge padding.
+    fn tiles(
+        &self,
+        container: &Container,
+        row: u64,
+        stored: &mut ChunkBuffer,
+        mut visit: impl FnMut(Tile, &[u8]),
+    ) -> Result<(), FrameError> {
+        let [rows, height, width] = self.chunk;
+        let sample_bytes = usize::from(self.sample_bytes);
+        let plane_bytes = (height * width) as usize * sample_bytes;
+        let (down, across) = (self.height.div_ceil(height), self.width.div_ceil(width));
+        let of_image = (row / rows * self.chunks_per_layer()) as usize;
+        let mut chunks = self.chunks.iter().skip(of_image);
         for down in 0..down {
-            for (across, &chunk) in (0..across).zip(&mut chunks) {
-                let chunk = chunk.ok_or_else(|| {
+            for across in 0..across {
+                let chunk = chunks.next().copied().flatten().ok_or_else(|| {
                     FrameError(missing_image(row, self.missing_reason(container)))
                 })?;
-                let stored = &mut buffer.chunk;
                 container.read_chunk(chunk, &mut stored.data)?;
                 let decoded = stored.undo_filters(&self.filters, self.chunk_bytes() as usize)?;
                 let tile = Tile {
@@ -370,10 +437,10 @@ impl Images {
                     line_bytes: width as usize * sample_bytes,
                 };
                 let plane = &decoded[(row % rows) as usize * plane_bytes..][..plane_bytes];
-                tile.copy_visible(plane, frame, line_bytes);
+                visit(tile, plane);
             }
         }
-        buffer.finish(format)
+        Ok(())
     }
 }
 

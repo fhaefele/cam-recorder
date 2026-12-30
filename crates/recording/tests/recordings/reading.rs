@@ -387,6 +387,12 @@ fn an_image_that_was_overwritten_is_called_changed() {
     let error = recording.read_image(0, 0).unwrap_err();
     let problem = "the recording changed after it was opened, open it again";
     assert_eq!(error.to_string(), problem);
+    let mut buffer = cam_recorder_recording::ImageBuffer::default();
+    let compared =
+        recording.matches_image(0, 0, (7, 5, PixelFormat::Mono8), &mut buffer, |_, _| {
+            panic!("invalid image")
+        });
+    assert_eq!(compared.unwrap_err(), error);
 }
 
 /// This happens to whoever opens a recording at the moment of its publication.

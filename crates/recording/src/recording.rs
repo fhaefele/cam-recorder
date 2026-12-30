@@ -12,7 +12,8 @@ use crate::{
     timeline::Timeline,
     value::Value,
 };
-use std::{fmt, io, path::Path, sync::Arc, thread};
+use cam_recorder_model::PixelFormat;
+use std::{fmt, io, ops::Range, path::Path, sync::Arc, thread};
 
 /// The layout version that this program reads and writes.
 pub const SCHEMA_VERSION: i128 = 4;
@@ -273,16 +274,49 @@ impl Recording {
         image: u64,
         buffer: &'a mut ImageBuffer,
     ) -> Result<&'a Samples, FrameError> {
+        self.with_image(camera, image, |images, format| {
+            images.read(&self.container, image, format, buffer)
+        })?;
+        Ok(&buffer.samples)
+    }
+
+    /// Compares the image with rows supplied by the caller, without assembling
+    /// a whole frame for full-width Mono8 chunks. The expected shape is
+    /// (width, height, pixel format). Fill each requested range of rows in
+    /// order, with two-byte samples right-aligned and little-endian.
+    pub fn matches_image(
+        &self,
+        camera: usize,
+        image: u64,
+        shape: (usize, usize, PixelFormat),
+        buffer: &mut ImageBuffer,
+        copy: impl FnMut(Range<usize>, &mut [u8]),
+    ) -> Result<bool, FrameError> {
+        self.with_image(camera, image, |images, format| {
+            if shape != (images.width as usize, images.height as usize, format) {
+                return Ok(false);
+            }
+            images.matches(&self.container, image, format, buffer, copy)
+        })
+    }
+
+    fn with_image<T>(
+        &self,
+        camera: usize,
+        image: u64,
+        read: impl FnOnce(&Images, PixelFormat) -> Result<T, FrameError>,
+    ) -> Result<T, FrameError> {
         let images = self.images.as_ref().map_err(Clone::clone)?;
         let found = images.get(camera).zip(self.contents.cameras.get(camera));
         let (images, camera) = found.ok_or(FrameError::from("there is no such camera"))?;
         let format = camera.pixel_format();
         let format = format.ok_or(FrameError::from("the pixel format is unknown"))?;
-        let read = images.read(&self.container, image, format, buffer);
+        let read = images
+            .check_read(&self.container, image, format)
+            .and_then(|()| read(images, format));
         // A change can also be the reason of an error.
         self.file.require_unchanged()?;
-        read?;
-        Ok(&buffer.samples)
+        read
     }
 
     /// How large the parts of the file are, uncompressed, that have to be read as a
