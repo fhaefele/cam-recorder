@@ -9,7 +9,7 @@ mod tuning;
 use super::*;
 use cam_recorder_camera_simulation::{DifferentSetting, Incident, Pace, Setting, sample};
 use cam_recorder_model::CameraName;
-use cam_recorder_recording::{CompletionState, Recording, Samples};
+use cam_recorder_recording::{CompletionState, Compression, Recording, Samples};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{fcntl_getfl, fcntl_setfl},
@@ -216,7 +216,15 @@ fn record_uses_readback_and_inspect_confirms_every_recording() {
     let last = rig.finish(child, 0);
     assert_eq!(last["event"], "finished");
     assert_eq!(last["summary"]["saved_valid"], 1);
-    check_images(last["artifact_paths"][0].as_str().unwrap());
+    let file = check_window(last["artifact_paths"][0].as_str().unwrap(), 0, None);
+    for camera in &file.contents().cameras {
+        let images = camera.stored_images.as_ref().unwrap();
+        assert_eq!(
+            images.compression,
+            Some(Compression::Gzip { level: Some(1) })
+        );
+        assert!(images.shuffled && images.checksums);
+    }
     let log = rig.log();
     assert_eq!(log[0]["event"], "session-start");
     assert_eq!(log.last().unwrap()["event"], "shutdown-complete");

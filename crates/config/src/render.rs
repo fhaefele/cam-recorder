@@ -23,8 +23,8 @@ const CAMERA_DEFAULTS: &str = "camera";
 
 /// Compact JSON with all defaults filled in and all keys sorted.
 ///
-/// Recordings store its SHA-256, so its bytes must never change for a session
-/// that an earlier release could read.
+/// Recordings store its SHA-256. The same resolved settings must always
+/// yield identical bytes, even if a default changes.
 pub(crate) fn canonical_json(settings: &Settings, directory: &str) -> String {
     let sections: Vec<(&str, String)> = sections(settings, directory)
         .iter()

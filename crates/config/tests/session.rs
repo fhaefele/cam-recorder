@@ -70,8 +70,25 @@ fn pre_trigger_frames(frame_rate: &str, window: &str) -> u32 {
 }
 
 #[test]
+fn gzip_defaults_to_one_and_preserves_explicit_levels() {
+    let key = "recording.gzip_compression_level";
+    let default = requested(TWO_CAMERAS);
+    assert_eq!(default.settings().recording.gzip_compression_level, 1);
+    assert_eq!(default, requested(&edited(&[(key, "1")])));
+    for level in 0..=9 {
+        let session = requested(&edited(&[(key, &level.to_string())]));
+        let applied = session.applied(&readback()).unwrap();
+        assert_eq!(applied.settings().recording.gzip_compression_level, level);
+        let saved = applied.effective_toml();
+        assert!(saved.contains(&format!("gzip_compression_level = {level}\n")));
+        assert_eq!(requested(saved).canonical_json(), applied.canonical_json());
+    }
+}
+
+#[test]
 fn hash_and_json_equal_those_of_earlier_releases() {
-    let session = requested(TWO_CAMERAS);
+    // Reproduce the earlier default explicitly.
+    let session = requested(&edited(&[("recording.gzip_compression_level", "4")]));
     assert_eq!(
         session.canonical_json(),
         concat!(
