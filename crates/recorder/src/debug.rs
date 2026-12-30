@@ -14,6 +14,7 @@ use cam_recorder_camera_protocol::Role;
 use cam_recorder_camera_simulation::{inspect_sources, run_debug};
 use cam_recorder_camera_supervisor::{CameraProgram, Limits, Supervisor};
 use cam_recorder_cli::{console, path};
+use cam_recorder_config::LoadedSession;
 use cam_recorder_events::{ColorChoice, Failure, Outcome, RecordStatus, StatusStream};
 use cam_recorder_model::PixelFormat;
 use cam_recorder_requests::{Input, Step, StopSignals};
@@ -27,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc::Receiver,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) const HELPER: &str = "--simulate-cameras";
@@ -68,7 +69,7 @@ pub(crate) enum Command {
     /// in file order starting with the first pulse, including prehistory.
     /// Large inputs use a centered sample from each clip, shown in the report.
     /// Preview follows the configuration, with live editing disabled.
-    /// The simulation has a 65 minute time limit.
+    /// The simulation stops after 65 minutes and drains accepted recordings.
     Simulate(Arguments),
 }
 
@@ -124,17 +125,62 @@ impl Command {
 
 fn start(args: Arguments) -> Result<(Outcome, String), Failure> {
     let (signals, inputs) = StopSignals::install().map_err(failed)?;
-    let run =
-        Step::start("simulation", move || simulate(&args, &signals, inputs)).map_err(failed)?;
-    run.within(Duration::from_secs(65 * 60))
-        .ok_or_else(|| failed("simulation exceeded the 65 minute time limit"))?
+    let deadline = Instant::now() + Duration::from_secs(65 * 60);
+    let json = args.json;
+    let prepared = interruptible(&signals, deadline, "simulation-input", move || {
+        prepare(&args)
+    })?;
+    simulate(prepared, &signals, inputs, deadline, json)
 }
 
-fn simulate(
-    args: &Arguments,
+const TIMEOUT: &str = "simulation exceeded the 65 minute time limit";
+
+fn interrupted() -> Failure {
+    Failure::new(
+        Outcome::Interrupted,
+        "Simulation interrupted",
+        "stop requested",
+    )
+}
+
+fn check(signals: &StopSignals, deadline: Instant) -> Result<(), Failure> {
+    if signals.is_stopping() {
+        return Err(interrupted());
+    }
+    if Instant::now() >= deadline {
+        return Err(failed(TIMEOUT));
+    }
+    Ok(())
+}
+
+// Only for work that can be left behind. Never give these threads a way to
+// launch the camera process or start a recording after the caller has stopped.
+fn interruptible<T: Send + 'static>(
     signals: &StopSignals,
-    inputs: Receiver<Input>,
-) -> Result<(Outcome, String), Failure> {
+    deadline: Instant,
+    name: &str,
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    check(signals, deadline)?;
+    let step = Step::start(name, work).map_err(failed)?;
+    let bounded = Step::start("simulation-deadline", move || {
+        step.within(deadline.saturating_duration_since(Instant::now()))
+    })
+    .map_err(failed)?;
+    let result = bounded.unless_stopped(signals).map_err(|_| interrupted())?;
+    check(signals, deadline)?;
+    result.ok_or_else(|| failed(TIMEOUT))?
+}
+
+struct Prepared {
+    loaded: LoadedSession,
+    offsets: Vec<Duration>,
+    description: String,
+    input: serde_json::Value,
+    arguments: Vec<OsString>,
+}
+
+fn prepare(args: &Arguments) -> Result<Prepared, Failure> {
     let paths = inputs::resolve(
         args.session.as_deref(),
         args.config.as_deref(),
@@ -219,6 +265,29 @@ fn simulate(
         arguments.push(path.into_os_string());
         arguments.push(clip.id.into());
     }
+    Ok(Prepared {
+        loaded,
+        offsets,
+        description,
+        input,
+        arguments,
+    })
+}
+
+fn simulate(
+    prepared: Prepared,
+    signals: &StopSignals,
+    inputs: Receiver<Input>,
+    deadline: Instant,
+    json: bool,
+) -> Result<(Outcome, String), Failure> {
+    let Prepared {
+        loaded,
+        offsets,
+        description,
+        input,
+        arguments,
+    } = prepared;
     // Never use installed camera program lookup, environment overrides or
     // the real device. Keep the memfd live for the supervisor's path checks.
     let board = memfd_create("simulation", MemfdFlags::CLOEXEC).map_err(failed)?;
@@ -236,23 +305,34 @@ fn simulate(
         },
     )
     .map_err(failed)?;
-    config::create_output(&loaded).map_err(|error| {
-        invalid(format!(
-            "cannot create new output directory {}: {error}",
-            args.output.display()
-        ))
+    let stopping = signals.clone();
+    let loaded = interruptible(signals, deadline, "simulation-output", move || {
+        check(&stopping, deadline)?;
+        config::create_output(&loaded).map_err(|error| {
+            invalid(format!(
+                "cannot create new output directory {}: {error}",
+                loaded.session.directory().display()
+            ))
+        })?;
+        Ok(loaded)
     })?;
-    let (schedule, inputs) = Schedule::new(description, offsets, inputs).map_err(failed)?;
+    let (schedule, inputs) =
+        Schedule::new(description, offsets, inputs, deadline).map_err(failed)?;
     let controls = Controls { signals, inputs };
     let mut status = RecordStatus::json(StatusStream::disabled(), StatusStream::disabled());
+    // From launch through drain, the session itself must handle a stop.
+    check(signals, deadline)?;
     let finished =
         record::with_supervisor(supervisor, loaded, controls, &mut status, Some(schedule))?;
     let outcome = status.finished(finished.run_directory.as_deref(), &finished.recordings);
     status.close();
+    check(signals, deadline)?;
     let directory = finished
         .run_directory
         .ok_or_else(|| failed("simulation ended before any requests"))?;
-    let (text, valid) = report::report(Path::new(&directory), args.json, &input).map_err(failed)?;
+    let (text, valid) = interruptible(signals, deadline, "simulation-report", move || {
+        report::report(Path::new(&directory), json, &input).map_err(failed)
+    })?;
     Ok((
         if valid {
             outcome
@@ -261,4 +341,44 @@ fn simulate(
         },
         text,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::{Signal, getpid, kill_process};
+    use std::{env, sync::mpsc};
+
+    #[test]
+    fn a_stop_interrupts_held_input_preparation() {
+        // The signal handlers belong to the whole process. Isolate them
+        // from the tests of the recorder's other commands.
+        const CHILD: &str = "TEST_SIMULATION_INTERRUPTION";
+        if env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "debug::tests::a_stop_interrupts_held_input_preparation",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+
+        for signal in [Signal::INT, Signal::TERM] {
+            let (signals, _inputs) = StopSignals::install().unwrap();
+            let (release, held) = mpsc::channel();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let result = interruptible(&signals, deadline, "held-input", move || {
+                kill_process(getpid(), signal).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().outcome, Outcome::Interrupted);
+            // The input worker must still be waiting when we return.
+            release.send(()).unwrap();
+        }
+    }
 }

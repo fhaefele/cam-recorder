@@ -25,6 +25,7 @@ impl Schedule {
         description: String,
         offsets: Vec<Duration>,
         signals: Receiver<Input>,
+        deadline: Instant,
     ) -> io::Result<(Self, Receiver<Input>)> {
         let pending = offsets.len();
         let (armed, start) = mpsc::channel::<Instant>();
@@ -44,19 +45,34 @@ impl Schedule {
         thread::Builder::new()
             .name("simulation-requests".into())
             .spawn(move || {
-                let origin = match start.recv_timeout(Duration::from_secs(240)) {
+                // A deadline ends admission through the session's input queue.
+                // The recorder still owns the writers until they drain.
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let timeout = |reason: &'static str| {
+                    let reason = if remaining().is_zero() {
+                        super::TIMEOUT
+                    } else {
+                        reason
+                    };
+                    let _ = send.send(Input::Failed(io::Error::other(reason)));
+                };
+                let origin = match start.recv_timeout(remaining().min(Duration::from_secs(240))) {
                     Ok(origin) => origin,
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {
-                        let _ = send.send(Input::Failed(io::Error::other(
-                            "simulation did not arm in four minutes",
-                        )));
+                        timeout("simulation did not arm in four minutes");
                         return;
                     }
                 };
                 for offset in offsets {
-                    let delay = (origin + offset).saturating_duration_since(Instant::now());
+                    let delay = (origin + offset)
+                        .min(deadline)
+                        .saturating_duration_since(Instant::now());
                     if cancelled.recv_timeout(delay) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                    if remaining().is_zero() {
+                        timeout(super::TIMEOUT);
                         return;
                     }
                     if send
@@ -69,12 +85,10 @@ impl Schedule {
                         return;
                     }
                 }
-                if cancelled.recv_timeout(Duration::from_secs(180))
+                if cancelled.recv_timeout(remaining().min(Duration::from_secs(180)))
                     == Err(RecvTimeoutError::Timeout)
                 {
-                    let _ = send.send(Input::Failed(io::Error::other(
-                        "simulation did not finish within three minutes of the final request",
-                    )));
+                    timeout("simulation did not finish within three minutes of the final request");
                 }
             })?;
         Ok((
@@ -134,10 +148,31 @@ mod tests {
     use std::num::NonZeroU64;
 
     #[test]
+    fn a_deadline_goes_through_the_session_before_more_requests() {
+        let (_signals, receiver) = mpsc::channel();
+        let (_schedule, inputs) = Schedule::new(
+            String::new(),
+            vec![Duration::ZERO],
+            receiver,
+            Instant::now(),
+        )
+        .unwrap();
+        let Input::Failed(error) = inputs.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected the deadline to stop the session");
+        };
+        assert_eq!(error.to_string(), super::super::TIMEOUT);
+    }
+
+    #[test]
     fn final_refusal_waits_for_the_previous_recording() {
         let (_signals, receiver) = mpsc::channel();
-        let (mut schedule, inputs) =
-            Schedule::new(String::new(), vec![Duration::ZERO; 2], receiver).unwrap();
+        let (mut schedule, inputs) = Schedule::new(
+            String::new(),
+            vec![Duration::ZERO; 2],
+            receiver,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
         assert!(inputs.try_recv().is_err());
         schedule.observe(&EventBody::Lifecycle(Lifecycle {
             state: LifecycleState::Armed,
