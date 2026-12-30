@@ -140,6 +140,69 @@ fn only_requests_for_this_instance_reach_the_routes() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_live_connection_checks_the_route_and_instance_again_on_every_request() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = Server::bind(0).unwrap();
+    let port = server.port();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handled = calls.clone();
+    let running = server
+        .start(move |_| {
+            handled.fetch_add(1, Ordering::SeqCst);
+            Response::json(&true)
+        })
+        .unwrap();
+    let id = instance(port);
+    let live = format!(
+        "GET /remote/api/live?client=a HTTP/1.1\r\nHost: localhost:{port}\r\n\
+         X-Cam-Instance: {id}\r\nConnection: keep-alive\r\n\r\n"
+    );
+
+    for (second, status) in [
+        (live.replace(&id, "different"), 410),
+        (live.replace("/api/live", "/api/frame"), 400),
+        (live.replace("HTTP/1.1", "HTTP/1.0"), 400),
+        (
+            live.replace("keep-alive", "keep-alive\r\nCookie: unused"),
+            400,
+        ),
+        (
+            format!("GET /api/live HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+            400,
+        ),
+        (
+            format!(
+                "POST /remote/api/tuning HTTP/1.1\r\nHost: localhost:{port}\r\n\
+            X-Cam-Instance: {id}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            400,
+        ),
+    ] {
+        let mut reader = BufReader::new(send(port, &live));
+        let mut header = String::new();
+        while !header.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+        }
+        assert!(header.starts_with("HTTP/1.1 200 "));
+        assert!(header.contains("Connection: keep-alive\r\n"));
+        assert!(header.contains(&format!("X-Cam-Instance: {id}\r\n")));
+        let mut body = [0; 4];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"true");
+        let mut stream = reader.into_inner();
+        stream.write_all(second.as_bytes()).unwrap();
+        let reply = answer(stream);
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+        assert!(reply.contains("Connection: close\r\n"));
+        assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    }
+    assert!(running.stop(Duration::from_secs(1)));
+}
+
 #[test]
 fn answers_carry_their_status_length_and_protection() {
     let port = start(&Arc::default(), &Arc::default());

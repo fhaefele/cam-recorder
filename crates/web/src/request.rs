@@ -98,10 +98,15 @@ const TOO_LONG: Refusal = Refusal::Status(431, "request is too long");
 pub(crate) struct Incoming {
     pub request: Request,
     pub bound: bool,
+    pub live_stream: bool,
     size: usize,
 }
 
-pub(crate) fn read(stream: &TcpStream, instance: &str) -> Result<Incoming, Refusal> {
+pub(crate) fn read(
+    stream: &TcpStream,
+    instance: &str,
+    live_only: bool,
+) -> Result<Incoming, Refusal> {
     let end = Instant::now() + READ_TIME;
     let mut head = Vec::new();
     loop {
@@ -109,6 +114,11 @@ pub(crate) fn read(stream: &TcpStream, instance: &str) -> Result<Incoming, Refus
         let count = read_before(stream, &mut block, end)?;
         head.extend_from_slice(&block[..count]);
         if let Some(mut incoming) = parse_for(&head, instance)? {
+            // A second request must match the same narrow protocol before
+            // we even wait for a body, let alone dispatch a command.
+            if live_only && !incoming.live_stream {
+                return Err(MALFORMED);
+            }
             let body = &mut incoming.request.body;
             let mut used = body.len();
             body.resize(incoming.size, 0);
@@ -229,6 +239,23 @@ fn parse_for(head: &[u8], instance: &str) -> Result<Option<Incoming>, Refusal> {
     } else {
         return Err(refused);
     };
+    // Only the stream's explicit HTTP/1.1 request may keep a worker.
+    // The gateway sends no credentials, no body and no pipelined requests.
+    let live_stream = expected.is_some()
+        && parsed.version == Some(1)
+        && parsed.method == Some("GET")
+        && path == "/api/live"
+        && is(header("connection")?, "keep-alive");
+    if live_stream
+        && (length != head.len()
+            || !parsed.headers.iter().all(|h| {
+                ["host", "x-cam-instance", "connection", "content-length"]
+                    .iter()
+                    .any(|name| h.name.eq_ignore_ascii_case(name))
+            }))
+    {
+        return Err(MALFORMED);
+    }
     Ok(Some(Incoming {
         request: Request {
             body,
@@ -241,6 +268,7 @@ fn parse_for(head: &[u8], instance: &str) -> Result<Option<Incoming>, Refusal> {
             query: Query::parse(query).ok_or(Refusal::Status(400, "malformed address"))?,
         },
         bound: expected.is_some(),
+        live_stream,
         size,
     }))
 }
@@ -298,6 +326,26 @@ mod tests {
         assert_eq!(status(get("/remote/api/instance", &foreign)), 403);
         let head = format!("GET /remote/api/instance HTTP/1.1\r\nHost: example.org\r\n{valid}\r\n");
         assert_eq!(status(parse(head.as_bytes())), 403);
+    }
+
+    #[test]
+    fn only_a_single_bound_live_get_can_start_a_stream() {
+        let request = "GET /remote/api/live HTTP/1.1\r\nHost: localhost\r\n\
+            X-Cam-Instance: ca12\r\nConnection: keep-alive\r\n\r\n";
+        let stream = |head: &str| {
+            parse_for(head.as_bytes(), "ca12")
+                .unwrap()
+                .unwrap()
+                .live_stream
+        };
+        assert!(stream(request));
+        assert!(!stream(&request.replace("keep-alive", "close")));
+        assert!(!stream(&request.replace("/api/live", "/api/frame")));
+        assert!(!stream(
+            "GET /api/live HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+        ));
+        let pipelined = request.repeat(2);
+        assert!(parse_for(pipelined.as_bytes(), "ca12").is_err());
     }
 
     #[test]

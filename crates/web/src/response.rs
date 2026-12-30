@@ -25,8 +25,7 @@ const HEADERS: &str = "Cache-Control: no-store\r\n\
      Content-Security-Policy: default-src 'self'; img-src 'self' blob:; object-src 'none'; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
      Cross-Origin-Resource-Policy: same-origin\r\n\
-     Referrer-Policy: no-referrer\r\n\
-     Connection: close\r\n";
+     Referrer-Policy: no-referrer\r\n";
 
 /// A part of an answer. Several answers can share one.
 #[derive(Clone)]
@@ -117,11 +116,17 @@ impl Response {
         self.body.concat()
     }
 
-    pub(crate) fn send(&self, mut stream: &TcpStream, instance: Option<&str>) -> io::Result<()> {
+    pub(crate) fn send(
+        &self,
+        mut stream: &TcpStream,
+        instance: Option<&str>,
+        keep_alive: bool,
+    ) -> io::Result<()> {
         let length: u64 = self.body.iter().map(|piece| piece.len() as u64).sum();
         let echo = instance.map_or_else(String::new, |id| format!("X-Cam-Instance: {id}\r\n"));
+        let connection = if keep_alive { "keep-alive" } else { "close" };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {length}\r\n{echo}{HEADERS}\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {length}\r\n{echo}{HEADERS}Connection: {connection}\r\n\r\n",
             self.status,
             reason(self.status),
             self.content_type,
