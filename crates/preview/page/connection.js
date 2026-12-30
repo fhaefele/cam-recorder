@@ -133,10 +133,16 @@ export class Connection {
     // pauses to the browser or buffering several seconds of older groups.
     const slow = this.targetRate < 10 || this.captureRate < 10;
     if (grid && quality === 'auto') {
+      // Even after a retry or a hidden tab, establish the session at
+      // original quality before accepting any reduced images.
       // Slow cameras keep full detail unless an image itself timed out.
-      if (slow && performance.now() >= this.quality.retry) this.quality.reset(1);
+      if (!session || (slow && performance.now() >= this.quality.retry)) this.quality.reset(1);
       wish.quality = this.quality.factor;
-    } else this.quality.reset(quality === 'auto' ? 4 : 1);
+    } else {
+      // Original and inspection requests carry no factor. Start small
+      // when the next request returns to Auto.
+      this.quality.reset(session ? 4 : 1);
+    }
     const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
     let asked = performance.now();
     let data, factor = wish.quality;

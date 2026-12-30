@@ -953,7 +953,15 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
             send(value) { sent.push(value); }
             close() { this.closed = true; }
           };
-          live.receive = async () => packet(null);
+          Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          delete document.hidden;
+          document.dispatchEvent(new Event('visibilitychange'));
+          let handshake;
+          live.receive = async url => {
+            handshake = new URL(url, location).searchParams.get('quality');
+            return packet(null);
+          };
           const hello = await live.ask();
           live.take(hello.header.state, hello.made);
           const first = live.ask();
@@ -983,7 +991,7 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
           delete wish.crop;
           wish.quality = 'original';
           await live.ask();
-          return [socket.url === 'wss://' + location.host + '/api/stream',
+          return [handshake, socket.url === 'wss://' + location.host + '/api/stream',
             sent[0].endsWith('&session=cafe-20&generation=2&seen=0&version=9&independent=1&quality=4'),
             stayed, sent.slice(1), [a,b,c].map(reply => reply.header.number),
             c.made <= start, ended, socket.closed, queries[0].get('seen'),
@@ -993,6 +1001,7 @@ fn remote_live_bounds_push_and_resumes_polling_the_confirmed_grid() {
     assert_eq!(
         reports,
         json!([
+            "1",
             true,
             true,
             true,
@@ -1149,12 +1158,12 @@ fn only_a_timeout_partway_through_an_online_auto_image_reduces_the_grid() {
             return live.quality.factor;
           };
           const steps = [await interrupted(true, false), await interrupted(false, true),
-            await interrupted(true, true)];
+            await interrupted(true, true), await interrupted(true, false)];
           wish.quality = 'original';
           return [...steps, await interrupted(true, true)];
         })"#,
     );
-    assert_eq!(report, json!([1, 1, 2, 1]));
+    assert_eq!(report, json!([1, 1, 2, 1, 1]));
 }
 
 #[test]
@@ -1199,10 +1208,12 @@ fn a_late_reduced_https_image_cannot_replace_the_original_grid() {
           wish.quality = 'original';
           await pending;
           await poll();
+          wish.quality = 'auto';
+          await poll();
           return [requests, states, widths, live.imageProblem];
         })"#,
     );
-    assert_eq!(report, json!([[1, 2, 1], [1, 2, 3], [8, 8], null]));
+    assert_eq!(report, json!([[1, 2, 1, 4], [1, 2, 3, 4], [8, 8, 2], null]));
 }
 
 #[test]
@@ -1229,6 +1240,7 @@ fn an_oversized_remote_grid_polls_until_a_group_of_that_grid_fits() {
           };
           const sockets = [], queries = [];
           window.WebSocket = class {
+            closed = false;
             sent = [];
             constructor() { sockets.push(this); queueMicrotask(() => this.onopen()); }
             send(value) {
@@ -1261,7 +1273,13 @@ fn an_oversized_remote_grid_polls_until_a_group_of_that_grid_fits() {
           await live.ask();
           await live.ask();
           wish.histogram = 'camera1';
-          await live.ask(); // leave the Original stream for inspection
+          const inspection = live.ask(); // leave the Original stream for inspection
+          // Close Display in Auto while that histogram is on the way.
+          delete wish.histogram;
+          wish.quality = 'auto';
+          await inspection;
+          now += 1000;
+          await live.ask();
           return [before, queries, sockets.map(s => [s.closed,
             new URLSearchParams(s.sent[0]).get('quality'), s.sent.slice(1)])];
         })"#,
@@ -1278,7 +1296,7 @@ fn an_oversized_remote_grid_polls_until_a_group_of_that_grid_fits() {
                 [null, null],
                 [null, "camera1"]
             ],
-            [[true, "4", []], [true, null, ["1"]]]
+            [[true, "4", []], [true, null, ["1"]], [false, "4", []]]
         ])
     );
 }
