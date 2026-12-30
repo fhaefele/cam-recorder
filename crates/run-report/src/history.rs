@@ -441,7 +441,7 @@ impl History {
             .filter(|_| is_fault)
             .and_then(|cameras| {
                 self.faults
-                    .covered_until(record.acquisition_index, cameras, record.monotonic_ns)
+                    .coverage_at(record.acquisition_index, cameras, record.monotonic_ns)
             });
         for told in counters::told_by(body) {
             if !is_fault {

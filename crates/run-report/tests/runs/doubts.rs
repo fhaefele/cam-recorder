@@ -1560,6 +1560,91 @@ fn counter_coverage_includes_a_late_fresh_sample_before_the_fault() {
     }
 }
 
+/// Only the earlier line can supply a baseline for a fault on the same turn.
+#[test]
+fn counter_coverage_on_the_same_turn_needs_a_prior_dated_report() {
+    for case in [
+        "covered",
+        "equal to receipt",
+        "equal to fault",
+        "unconfigured camera",
+        "no receipt",
+        "undated",
+        "missing counter",
+        "other acquisition",
+        "reset",
+        "faulting sample",
+        "backward fault sample",
+    ] {
+        let mut run = counter_run();
+        run.finish("one", End::Valid);
+        matching_receipts(&run);
+        if case != "no receipt" {
+            let capture = run
+                .events
+                .iter_mut()
+                .find(|e| e["event"] == "capture-complete")
+                .unwrap();
+            capture["last_received_ns"] = json!(LAST_RECEIVED);
+        }
+        if case == "unconfigured camera" {
+            // Only the two configured cameras have a fresh reading.
+            let old = run.read_counters();
+            old["sampled_at_ns"] = json!(LAST_RECEIVED - 1);
+            old["unavailable"]["SYN-X"] = json!([]);
+        }
+        let sample = run.read_counters();
+        let logged = sample["monotonic_ns"].as_u64().unwrap();
+        if case != "undated" {
+            sample["sampled_at_ns"] = json!(match case {
+                "equal to receipt" => LAST_RECEIVED,
+                "equal to fault" => logged,
+                _ => LAST_RECEIVED + 1,
+            });
+        }
+        match case {
+            "missing counter" => sample["unavailable"]["SYN-C"] = json!(["overflow_count"]),
+            "other acquisition" => sample["acquisition_index"] = json!(2),
+            _ => {}
+        }
+        let fault = if case == "reset" {
+            overflow_reset()
+        } else {
+            transport(2)
+        };
+        let rise = run.event("integrity-fault", fault);
+        rise["monotonic_ns"] = json!(logged);
+        if case == "unconfigured camera" {
+            rise["camera_id"] = json!("SYN-X");
+        }
+        if case == "faulting sample" {
+            let end = run.events.len();
+            run.events.swap(end - 2, end - 1);
+        } else if case == "backward fault sample" {
+            run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED);
+        }
+        run.stop();
+        let report = run.report();
+        let expected = if case == "covered" { Valid } else { Doubtful };
+        assert_eq!(
+            states(&report),
+            [("one", expected)],
+            "{case}: {}",
+            report.text()
+        );
+        if case == "unconfigured camera" {
+            assert!(
+                report
+                    .errors()
+                    .iter()
+                    .any(|error| error.contains("names camera SYN-X")),
+                "{}",
+                report.text()
+            );
+        }
+    }
+}
+
 #[test]
 fn counter_coverage_rejects_an_invalid_receipt_even_without_a_later_fault() {
     for received in [0, time_of("one") + 1, time_of("one") + 2, u64::MAX] {
@@ -1678,6 +1763,8 @@ fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
         "still missing",
         "no baseline",
         "too late",
+        "tied at publication",
+        "tied at fault with stale counter",
         "published after recovery",
         "new acquisition only",
     ] {
@@ -1749,6 +1836,16 @@ fn counter_coverage_waits_for_an_unrelated_counter_until_publication() {
                 event["sampled_at_ns"] = time.clone();
             }
             event["monotonic_ns"] = time;
+        }
+        if case == "tied at publication" {
+            let time = queued[2]["monotonic_ns"].clone();
+            assert_eq!(queued[3]["event"], "writer-complete");
+            queued[3]["monotonic_ns"] = time;
+        }
+        if case == "tied at fault with stale counter" {
+            let time = queued[0]["monotonic_ns"].clone();
+            assert_eq!(queued[1]["event"], "integrity-fault");
+            queued[1]["monotonic_ns"] = time;
         }
         if case == "too late" {
             run.read_counters()["sampled_at_ns"] = json!(LAST_RECEIVED + 2);

@@ -110,6 +110,13 @@ pub(crate) struct Faults {
     latest_end: Option<HostNanos>,
 }
 
+/// How far every loss counter was covered by explicitly dated readings.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Coverage {
+    through: HostNanos,
+    same_turn: bool,
+}
+
 #[derive(Debug, Default)]
 struct Acquisition {
     /// Why no recording of the acquisition is beyond doubt.
@@ -468,29 +475,44 @@ impl Faults {
         ));
     }
 
-    /// A report can arrive after capture-complete. At the fault, check
-    /// how far every loss counter was covered by preceding reports. The
-    /// report in which the fault was found comes after the fault itself.
+    /// Only readings logged strictly before publication can settle a
+    /// counter that was still missing at the first rise.
     pub(crate) fn covered_until(
         &self,
         acquisition: NonZeroU64,
         cameras: &BTreeSet<String>,
         before: HostNanos,
     ) -> Option<HostNanos> {
+        self.coverage_at(acquisition, cameras, before)
+            .filter(|coverage| !coverage.same_turn)
+            .map(|coverage| coverage.through)
+    }
+
+    /// The recorder can process several reports on one turn. It logs
+    /// each fault before its own report, so a preceding line with the
+    /// same log time can still give an earlier, dated sample.
+    pub(crate) fn coverage_at(
+        &self,
+        acquisition: NonZeroU64,
+        cameras: &BTreeSet<String>,
+        before: HostNanos,
+    ) -> Option<Coverage> {
         let acquisition = self.acquisitions.get(&acquisition)?;
         let mut through = None;
+        let mut same_turn = false;
         for name in cameras {
             let camera = self.cameras.iter().position(|known| known == name)?;
             for counter in Counter::all().filter(|one| one.proves_loss()) {
                 let level = acquisition.levels.get(&(camera, counter))?;
                 let sample = level.covered?;
-                if sample >= before || level.read.is_some_and(|reading| reading.logged >= before) {
+                if sample >= before || level.read.is_some_and(|reading| reading.logged > before) {
                     return None;
                 }
+                same_turn |= level.read.is_some_and(|reading| reading.logged == before);
                 through = Some(sample.min(through.unwrap_or(sample)));
             }
         }
-        through
+        through.map(|through| Coverage { through, same_turn })
     }
 
     /// A rise after the last image can be reported while the writer
@@ -685,7 +707,7 @@ impl Faults {
         (name, values): (&str, &TransportCounters),
         told: &Told,
         end: Option<(NonZeroU64, Moment)>,
-        coverage: Option<HostNanos>,
+        coverage: Option<Coverage>,
     ) -> (Vec<String>, Vec<(usize, Doubt)>) {
         let (mut unexplained, mut affected) = (Vec::new(), Vec::new());
         let (now, time) = (record.acquisition_index, Some(record.monotonic_ns));
@@ -720,7 +742,11 @@ impl Faults {
                     // time the event was logged, limits what was checked.
                     let dated = level.covered.is_some() && told.increased(counter);
                     let through = read.map(|reading| reading.through);
-                    let covered = coverage.filter(|_| dated);
+                    let covered = coverage.filter(|coverage| {
+                        dated
+                            && (!coverage.same_turn
+                                || counter.proves_loss() && level.read.is_some())
+                    });
                     affected.extend(acquisition.rose(
                         at,
                         through,
@@ -1097,11 +1123,11 @@ impl Acquisition {
         at: Position,
         last: Option<HostNanos>,
         doubt: Doubt,
-        covered: Option<HostNanos>,
+        covered: Option<Coverage>,
     ) -> impl Iterator<Item = (usize, Doubt)> {
         if self.first.is_none() {
             self.first = Some(at);
-            self.covered_before_rise = covered;
+            self.covered_before_rise = covered.map(|coverage| coverage.through);
         }
         self.take_ended(doubt, move |end| match end.receipt {
             // Provisional until the last report of this acquisition.
@@ -1109,7 +1135,15 @@ impl Acquisition {
             // Every counter needs a dated baseline. The one that rose
             // must itself have been read after the last image, before
             // this fault. A later report can never change that decision.
-            Receipt::At(received) => covered.is_some() && Some(received) < last,
+            Receipt::At(received) => covered.is_some_and(|coverage| {
+                if coverage.same_turn {
+                    // With a tied log time require every counter to have
+                    // covered the last image before the rise itself.
+                    received < coverage.through
+                } else {
+                    Some(received) < last
+                }
+            }),
             Receipt::Invalid => false,
         })
     }
