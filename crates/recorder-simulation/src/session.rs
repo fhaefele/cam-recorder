@@ -346,6 +346,7 @@ fn store(
         path: path.into(),
         validity,
         uncompressed_bytes: 1,
+        timing: None,
         write_duration_seconds: Duration::from_millis(1),
     }))?;
     reporter.emit(EventBody::CapacityReleased(CapacityReleased {
