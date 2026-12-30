@@ -9,7 +9,7 @@ use crate::{
     status::{self, Outcome, Reporter},
 };
 use cam_recorder_config::Settings;
-use cam_recorder_events::{PreviewFailure, PreviewReady};
+use cam_recorder_events::{PreviewFailure, PreviewReady, PreviewTiming};
 use cam_recorder_web::{RunningServer, Server};
 use std::{path::Path, sync::Arc, thread, time::Duration};
 
@@ -149,6 +149,11 @@ impl Preview {
             },
             routes,
         ))
+    }
+
+    /// Sample Live activity without waiting for the server or image thread.
+    pub fn timing(&self) -> Option<PreviewTiming> {
+        self.board.timing(self.handover.dropped())
     }
 
     /// Use standalone Live controls for the rest of this run. Call only at

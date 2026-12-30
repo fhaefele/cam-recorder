@@ -454,6 +454,14 @@ impl EventSink for &mut Log<'_> {
         }
         if let EventBody::ShutdownComplete(shutdown) = &event.body {
             self.shutdown = Some(shutdown.clone());
+        } else if matches!(event.body, EventBody::CameraTiming(_))
+            && let Some(preview) = self.live.timing()
+        {
+            let mut measured = event.clone();
+            if let EventBody::CameraTiming(timing) = &mut measured.body {
+                timing.preview = Some(preview);
+            }
+            self.write(&measured);
         } else {
             self.write(event);
         }

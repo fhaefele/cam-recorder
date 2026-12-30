@@ -843,6 +843,10 @@ impl Core {
     fn log_timing(&mut self) {
         let cameras = self.capture.deliveries.timings(&self.cameras);
         let delivery = self.capture.deliveries.recent.timing();
-        self.log(EventBody::CameraTiming(CameraTiming { cameras, delivery }));
+        self.log(EventBody::CameraTiming(CameraTiming {
+            cameras,
+            delivery,
+            preview: None,
+        }));
     }
 }
