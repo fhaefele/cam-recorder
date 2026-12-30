@@ -1213,6 +1213,95 @@ fn a_fact_that_cannot_be_read_hides_no_other() {
     assert_eq!(settings, good.settings);
 }
 
+/// A failed disconnect leaves the SDK holding the board even with both outputs grounded.
+#[test]
+fn a_failed_disconnect_after_partial_connection_prevents_the_bank_read() {
+    let failed = || {
+        let connection = |channel, operation, code, message: &str| Error::Driver {
+            channel: Some(channel),
+            fault: Fault {
+                operation,
+                library: basler_framegrabber::Library::SisoGenicam,
+                code,
+                message: message.to_owned(),
+            },
+        };
+        let error = Error::Cleanup {
+            cause: Some(Box::new(connection(
+                1,
+                Operation::ConnectCamera,
+                -1010,
+                "No Interface",
+            ))),
+            failures: vec![connection(
+                0,
+                Operation::DisconnectCamera,
+                -1015,
+                "still connected",
+            )],
+        };
+        let fake = Fake::new(&SERIALS);
+        fake.state().open_error = Some((error, OutputState::Grounded));
+        fake
+    };
+    let check_release = |report: ReleaseReport| {
+        let error = report.released.unwrap_err().to_string();
+        assert!(
+            error.contains("DMA channel 0") && error.contains("-1015"),
+            "{error}"
+        );
+        assert!(report.triggers_stopped.is_err() && report.acknowledgement_low.is_err());
+    };
+
+    let fake = failed();
+    let search = Driver::new(fake.clone()).discover();
+    assert_eq!(fake.state().calls, ["open parallel None []"]);
+    let cause = search.found.unwrap_err().to_string();
+    assert!(
+        cause.contains("DMA channel 1") && cause.contains("-1010"),
+        "{cause}"
+    );
+    check_release(search.released.unwrap());
+
+    let fake = failed();
+    let cleanup = Driver::new(fake.clone()).clean_up();
+    assert_eq!(fake.state().calls, ["open for cleanup"]);
+    let reason = cleanup.triggers_stopped.as_ref().unwrap_err().to_string();
+    assert!(
+        reason.contains("GPIO") && reason.contains("-1010"),
+        "{reason}"
+    );
+    check_release(cleanup);
+
+    // A survey has already checked the bank before opening.
+    let fake = failed();
+    let Err(failure) = Driver::new(fake.clone()).survey() else {
+        panic!("survey succeeded with a failed connection");
+    };
+    assert_eq!(
+        fake.state().calls,
+        ["front GPIO bank 0", "open parallel None []"]
+    );
+    let report = failure.released.unwrap();
+    assert!(report.outputs_are_safe() && report.released.is_err());
+}
+
+#[test]
+fn a_failed_close_after_discovery_keeps_the_output_failure_and_skips_the_bank_read() {
+    for search in [Driver::<Fake>::discover, Driver::<Fake>::identities] {
+        let fake = installed();
+        fake.state().trigger_output_stays = true;
+        let discovery = search(Driver::new(fake.clone()));
+        assert!(discovery.found.is_ok());
+        assert_eq!(fake.state().calls.last().unwrap(), "close 0");
+        let report = discovery.released.unwrap();
+        let trigger = report.triggers_stopped.unwrap_err().to_string();
+        assert!(trigger.contains("TriggerOutSelectFrontGPO0"), "{trigger}");
+        assert!(report.acknowledgement_low.is_err());
+        assert!(report.released.is_err());
+    }
+}
+
 #[test]
 fn a_cleanup_tries_every_step_and_reports_each() {
     let fake = Fake::new(&SERIALS);
@@ -1235,16 +1324,17 @@ fn a_cleanup_tries_every_step_and_reports_each() {
         let fake = Fake::new(&SERIALS);
         fake.state().trouble = Some((number, Trouble::Error));
         let report = Driver::new(fake.clone()).clean_up();
-        assert_eq!(fake.state().calls, calls);
+        let expected_calls = if number == 5 { &calls[..6] } else { &calls[..] };
+        assert_eq!(fake.state().calls, expected_calls);
         let failed = [
             report.triggers_stopped.is_err(),
             report.acknowledgement_low.is_err(),
             report.released.is_err(),
         ];
-        // Without the last answer nobody knows what ground means.
+        // A failed close rules out a bank check, so neither level is known.
         let expected = [
-            [1, 2, 3, 6].contains(&number),
-            [4, 6].contains(&number),
+            [1, 2, 3, 5, 6].contains(&number),
+            [4, 5, 6].contains(&number),
             number == 5,
         ];
         assert_eq!(failed, expected, "{}", calls[number]);
