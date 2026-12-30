@@ -83,6 +83,18 @@ Check the recording result for evidence of frame loss. Confirm orientation
 and focus on an illuminated target before relying on the view. A preview
 cannot establish that different cameras exposed at the same instant.
 
+On the recorder computer or over SSH, choose **Pause images** in the
+status bar to clear the images and stop requesting them in this tab.
+The tab still occupies a Live slot and shows recorder status and warnings.
+Other viewers keep receiving images, so the recorder still prepares any
+images they need. Choose **Resume images** to see live frames and use the
+display controls again.
+
+Pausing images leaves recording and camera control unchanged. If you
+[unlocked settings](#tune-cameras-in-live), new recordings remain paused
+until you lock the settings again. You can still hand over control or
+restore the applied view from **Settings**.
+
 ### View over SSH
 
 Keep `record` running in its own foreground terminal on the camera host.

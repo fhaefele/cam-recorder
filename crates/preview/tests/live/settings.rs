@@ -81,6 +81,25 @@ fn click(tab: &mut Chromium, id: &str) {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn pausing_images_does_not_lock_settings_or_prevent_handover() {
+    let (_recorder, mut tab) = open();
+    tab.wait_for("!byId('edit-region').disabled");
+    click(&mut tab, "pause-images");
+    assert_eq!(
+        tab.run("byId('region').hidden && byId('edit-region').disabled && !byId('lock').disabled"),
+        true
+    );
+    click(&mut tab, "release");
+    tab.wait_for("fixture.controller === null && !byId('claim').hidden");
+    assert_eq!(tab.run("fixture.phase"), "Unlocked");
+    assert_eq!(
+        tab.run("sent.map(order => order.request)"),
+        json!(["claim", "unlock", "release"])
+    );
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn timing_guidance_separates_local_draft_and_applied_frames() {
     let (_recorder, mut tab) = open();
     assert_eq!(

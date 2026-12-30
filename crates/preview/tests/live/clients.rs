@@ -29,6 +29,24 @@ fn stalled(port: u16, name: &str) -> std::net::TcpStream {
 }
 
 #[test]
+fn status_only_sends_no_images_while_another_page_is_live() {
+    let recorder = Recorder::start(&[(1, 64, 64, 0)], PixelFormat::Mono8, "port = 0", noise);
+    let mut local = Page::new(recorder.port, "local");
+    let mut other = Page::new(recorder.port, "other");
+    local.images();
+    local.wish = "&status_only=1".into();
+    for _ in 0..2 {
+        other.images();
+        let (header, files) = local.ask();
+        assert_eq!(header["number"], json!(null));
+        assert_eq!(header["cameras"], json!([]));
+        assert!(files.is_empty());
+    }
+    local.wish.clear();
+    local.images();
+}
+
+#[test]
 fn only_pages_of_this_machine_are_served() {
     let small = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let recorder = Recorder::start(&small, PixelFormat::Mono8, "port = 0", noise);

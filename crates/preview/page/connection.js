@@ -51,6 +51,8 @@ export class Connection {
     this.isDrawing = false;
     this.isStuck = false;
     this.isOver = false;
+    this.imagesPaused = false;
+    this.imageTurn = 0;
     // A tab in the background asks for nothing, and that is no silence. But a
     // connection that was lost before stays lost.
     let left = null;
@@ -70,6 +72,14 @@ export class Connection {
     return this.answered === null ? null : Math.max(this.answered, this.arriving ?? 0);
   }
 
+  // Keep the poll in flight for status and the final outcome. Retire its
+  // images and any unfinished decode, even if the user resumes immediately.
+  pauseImages(paused) {
+    this.imagesPaused = paused;
+    this.imageTurn++;
+    if (!this.isStuck) this.imageProblem = null;
+  }
+
   async run() {
     let drawing = null;
     for (;;) {
@@ -82,7 +92,9 @@ export class Connection {
           // The next images are on their way while these are drawn, but no more.
           // A drawing that is stuck holds up neither the state nor the requests.
           await Promise.race([drawing, pause(LONGEST_TURN_MS)]);
-          if (!this.isDrawing) drawing = this.show(answer);
+          if (!this.isDrawing && !this.imagesPaused && answer.imageTurn === this.imageTurn) {
+            drawing = this.show(answer);
+          }
         }
       } catch (error) {
         if (this.stream) this.retry = performance.now() + 10_000;
@@ -92,7 +104,7 @@ export class Connection {
         continue;
       }
       if (this.isOver) await pause(PAUSE_AFTER_END_MS);
-      else if (this.imageProblem !== null) await pause(PAUSE_MS);
+      else if (!this.imagesPaused && this.imageProblem !== null) await pause(PAUSE_MS);
     }
   }
 
@@ -110,13 +122,13 @@ export class Connection {
   }
 
   async ask() {
-    const {client, session, generation, seen, version} = this;
+    const {client, session, generation, seen, version, imageTurn} = this;
     // A hold identifies this particular press, even if the same camera is
     // selected again by the time decoding finishes. Only send its name.
-    const request = this.wish();
+    const request = this.imagesPaused ? {status_only: 1} : this.wish();
     const {hold, quality, ...wish} = request;
     if (hold) wish.compare = hold.camera;
-    const grid = this.grid(request);
+    const grid = this.imagesPaused ? null : this.grid(request);
     if (grid && quality === 'auto') wish.quality = this.quality.factor;
     else this.quality.reset();
     const fields = new URLSearchParams({client, session, generation, seen, version, ...wish});
@@ -195,7 +207,7 @@ export class Connection {
     // A reduced HTTPS image can also arrive after leaving Auto. The first
     // request uses the original size and establishes the grid's identity.
     const checkGrid = this.stream || (wish.quality && session);
-    return {header, parts, wish, hold, made, grid: checkGrid ? grid : null};
+    return {header, parts, wish, hold, made, imageTurn, grid: checkGrid ? grid : null};
   }
 
   /** The whole answer. Ends if nothing comes any more, or no end. */
@@ -265,7 +277,7 @@ export class Connection {
   }
 
   /** Draws the images of an answer, all or none. */
-  async show({header, parts, wish, hold, grid, made}) {
+  async show({header, parts, wish, hold, grid, made, imageTurn}) {
     this.isDrawing = true;
     // createImageBitmap cannot be cancelled. Stop waiting for the group, but
     // don't start another until the decoder has actually freed this one.
@@ -293,7 +305,7 @@ export class Connection {
       }
       bitmaps = await decodeAll(files);
       // A newer selection or camera generation can arrive during decoding.
-      if (this.isStuck || header.generation !== this.generation
+      if (this.isStuck || imageTurn !== this.imageTurn || header.generation !== this.generation
           || header.viewport?.revision !== this.viewportRevision
           || (grid && grid !== this.grid(this.wish()))) return;
       // Like the camera bitmaps, the loupe is valid only during draw().
@@ -306,7 +318,8 @@ export class Connection {
       this.draw(images, header.display_version, header.capture_rate_hz, header.viewport, hold);
       this.imageProblem = null;
     } catch (error) {
-      if (header.generation === this.generation && header.viewport?.revision === this.viewportRevision) {
+      if (imageTurn === this.imageTurn && header.generation === this.generation
+          && header.viewport?.revision === this.viewportRevision) {
         this.imageProblem = error.message;
       }
     } finally {

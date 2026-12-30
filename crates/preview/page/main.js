@@ -94,7 +94,7 @@ window.addEventListener('keydown', event => {
       || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
       || event.target.closest?.('input:not([type=checkbox]), select, textarea, [contenteditable]')) return;
   const camera = stage.selected;
-  if (comparison || document.hidden || !display.known[camera]?.edges) return;
+  if (comparison || connection.imagesPaused || document.hidden || !display.known[camera]?.edges) return;
   event.preventDefault();
   comparison = {camera, card: stage.selectedCard, shown: false};
   showHeadline(connectionState());
@@ -166,13 +166,30 @@ const connection = new Connection({
   },
 });
 
+const pauseImages = $('pause-images');
+if (!remote) {
+  pauseImages.hidden = false;
+  pauseImages.addEventListener('click', () => {
+    const paused = !connection.imagesPaused;
+    connection.pauseImages(paused);
+    pauseImages.textContent = paused ? 'Resume images' : 'Pause images';
+    pauseImages.toggleAttribute('data-paused', paused);
+    $('display-progress').hidden = paused;
+    updatePresentation();
+    if (paused) stage.discard();
+    showState();
+    updateSettings();
+  });
+}
+
 // Object identity fences queued edits and replies, including a return to
 // the same lease after a period when the page could not verify control.
 function updatePresentation() {
   if (!state || viewer) return;
   const {session, generation} = connection;
   const proof = state.viewport ? settings?.commands.presentation(generation) : {};
-  const next = proof && !state.is_over && !state.failure ? {session, generation, ...proof} : null;
+  const next = proof && !connection.imagesPaused && !state.is_over && !state.failure
+    ? {session, generation, ...proof} : null;
   if (next !== authority && (!next || !authority
       || next.session !== authority.session || next.generation !== authority.generation
       || next.run !== authority.run || next.client !== authority.client
@@ -271,9 +288,11 @@ function showState() {
   const link = connectionState();
   if (stage.selected) display.select(stage.selected);
   $('connection').dataset.state = link;
+  pauseImages.disabled = Boolean(state?.is_over || state?.failure);
   const reason = link === 'over' ? 'the session is over'
     : link === 'lost' ? 'disconnected'
-    : state?.failure ? 'the preview has stopped' : null;
+    : state?.failure ? 'the preview has stopped'
+    : connection.imagesPaused ? 'images paused in this tab' : null;
   if (comparison && (reason || !display.known[comparison.camera]?.edges)) endComparison();
   stage.showAges(state?.target_rate_hz, reason, connection.imageProblem);
   if (reason || connection.imageProblem || !hasLiveGroup()) $('capture-rate').textContent = '—';
@@ -327,7 +346,7 @@ function headline(link) {
     ? `Peaking hidden here on ${comparison.camera}` : 'Waiting for comparison…'));
   if (settingsProblem) {
     items.push(strong(settingsProblem));
-  } else if (state.viewport && !authority) {
+  } else if (state.viewport && !authority && !connection.imagesPaused) {
     items.push(plain(settings?.commands.status?.controller && !settings.commands.mine
       ? 'Following the controlling tab' : 'Checking view control…'));
   }

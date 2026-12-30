@@ -353,7 +353,7 @@ export class FocusPanel {
     const changed = region !== this.region || this.step !== this.card?.step;
     this.region = region;
     this.step = this.card?.step;
-    if (this.panel.hidden || !this.region || !this.card || this.card.canvas.hidden) {
+    if (this.panel.hidden || !this.region || !this.card || this.card.canvas.hidden || this.card.taken === null) {
       this.stopDrag();
       this.box.remove();
     } else if (changed || this.box.parentNode !== this.card.view) {

@@ -3,7 +3,7 @@
 //! | Request | Fields | Answer |
 //! | --- | --- | --- |
 //! | `GET /` | | The page |
-//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `independent`, `crop`, `histogram`, `compare` | A [packet](cam_recorder_web::packet) with the newest images |
+//! | `GET /api/live` | `client`, `session`, `generation`, `seen`, `version`, `independent`, `crop`, `histogram`, `compare`, `status_only` | A [packet](cam_recorder_web::packet) with the newest images or state |
 //! | `GET /api/state` | | The state as JSON, for scripts |
 //! | `POST /api/display` | `session`, `generation`, `camera`, `settings` | How the images of a camera are shown, for all pages |
 //! | `POST /api/bandwidth` | `session`, `generation`, `revision`, `enabled` | JPEG for reduced grayscale views on all pages |
@@ -19,6 +19,9 @@
 //! shared viewport from the reply. This grants no control over any settings.
 //!
 //! # Images
+//!
+//! With `status_only=1` the page still waits for state changes and receives
+//! the final outcome, but withdraws its image request and receives no images.
 //!
 //! A page asks for images that are newer than those it has, and the answer waits
 //! for them, but not longer than half a second. So every page sets its own pace,
@@ -159,6 +162,7 @@ impl Routes {
                 .transpose()
         })?;
         let mut wish = Wish {
+            status_only: query.get("status_only") == Some("1"),
             independent,
             seen: number("seen")?,
             version: number("version")?,

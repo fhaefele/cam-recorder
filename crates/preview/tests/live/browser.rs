@@ -409,6 +409,81 @@ fn capture_rate_and_browser_clock_follow_the_live_group() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn pausing_images_keeps_status_and_retires_a_decode_even_after_resume() {
+    let mut recorder = Recorder::start_with(
+        &[(1, 64, 64, 0)],
+        PixelFormat::Mono8,
+        "port = 0",
+        still,
+        cam_recorder_preview::Services::default().presentation(|_, _, _, epoch| epoch == Some("7")),
+    );
+    let mut tab = Chromium::start();
+    tab.prepare(include_str!("settings.js"));
+    tab.prepare("fixture.unclaimed_epoch = '7'");
+    tab.open(recorder.preview.url());
+    wait_for_images(&mut tab);
+    tab.wait_for("!byId('low-bandwidth').disabled");
+    tab.run(
+        r#"const request = window.fetch;
+           window.edits = 0;
+           window.fetch = (url, options) => {
+             if (options?.method === 'POST') window.edits++;
+             if (String(url).startsWith('/api/live?') && String(url).includes('status_only=1')) {
+               window.pausedPoll = true;
+             }
+             return request(url, options);
+           };
+           const decode = window.createImageBitmap;
+           window.createImageBitmap = async (...args) => {
+             window.createImageBitmap = decode;
+             const bitmap = await decode(...args);
+             const close = bitmap.close.bind(bitmap);
+             bitmap.close = () => {
+               window.wasBlank = document.querySelector('#stage canvas').hidden;
+               close();
+             };
+             await new Promise(resolve => window.finishDecode = resolve);
+             return bitmap;
+           };
+           0"#,
+    );
+    tab.wait_for("!!window.finishDecode");
+    tab.click("#pause-images");
+    tab.wait_for("window.pausedPoll === true");
+    assert_eq!(text(&mut tab, "#pause-images"), "Resume images");
+    assert_eq!(
+        tab.run("document.querySelector('#display-progress').hidden"),
+        true
+    );
+    assert_eq!(tab.run(SHOWN), json!([null]));
+    assert_eq!(tab.run(GAPS), json!(["images paused in this tab"]));
+    assert_eq!(text(&mut tab, "#capture-rate"), "—");
+    assert_eq!(tab.run("byId('low-bandwidth').disabled"), true);
+    assert!(!text(&mut tab, "#status").contains("Checking view control"));
+
+    recorder.reporter.report(status("capturing_post"));
+    tab.wait_for("document.querySelector('#status').textContent.includes('capturing post')");
+    tab.click("#pause-images");
+    tab.run("finishDecode()");
+    tab.wait_for("window.wasBlank === true");
+    wait_for_images(&mut tab);
+    tab.wait_for("!byId('low-bandwidth').disabled");
+    assert_eq!(text(&mut tab, "#pause-images"), "Pause images");
+    assert_eq!(
+        tab.run("document.querySelector('#display-progress').hidden"),
+        false
+    );
+    tab.run("window.pausedPoll = false");
+    tab.click("#pause-images");
+    tab.wait_for("window.pausedPoll === true");
+    recorder.finish().stop(None);
+    tab.wait_for("document.querySelector('#connection').dataset.state === 'over'");
+    assert_eq!(tab.run(GAPS), json!(["the session is over"]));
+    assert_eq!(tab.run("window.edits"), 0);
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn an_image_that_is_not_live_says_so() {
     let cameras = [(1, 64, 64, 0), (2, 64, 64, 0)];
     let mut recorder = Recorder::start(&cameras, PixelFormat::Mono8, "port = 0", still);
@@ -975,8 +1050,13 @@ fn the_page_fits_a_narrow_window_and_keeps_its_theme() {
     browser.resize(430, 800);
     wait_for_images(&mut browser);
     let fits = "document.documentElement.scrollWidth <= innerWidth
-                && document.querySelector('main').scrollWidth <= document.querySelector('main').clientWidth";
+                && [...document.querySelectorAll('main, #status-bar, #status, #pause-images')]
+                   .every(element => element.scrollWidth <= element.clientWidth)";
     assert_eq!(browser.run(fits), true);
+    browser.click("#pause-images");
+    assert_eq!(browser.run(fits), true);
+    browser.click("#pause-images");
+    wait_for_images(&mut browser);
     browser.click("#display");
     assert_eq!(browser.run(fits), true);
     let colour = "getComputedStyle(document.body).backgroundColor";
@@ -1319,7 +1399,7 @@ fn a_remote_viewer_can_pan_without_tuning_or_changing_the_operator_view() {
     operator.wait_for("!byId('focus-loupe').hidden");
     operator.run("field('clipping').click()");
     assert_eq!(
-        operator.run("byId('read-only').hidden && !byId('remote-display').hidden"),
+        operator.run("byId('read-only').hidden && !byId('remote-display').hidden && byId('pause-images').hidden"),
         true
     );
 
@@ -1340,7 +1420,8 @@ fn a_remote_viewer_can_pan_without_tuning_or_changing_the_operator_view() {
     wait_for_images(&mut viewer);
     assert_eq!(
         viewer.run(
-            "!byId('read-only').hidden && byId('settings').hidden && byId('show-settings').hidden"
+            "!byId('read-only').hidden && byId('settings').hidden && byId('show-settings').hidden
+             && byId('pause-images').hidden"
         ),
         true
     );
