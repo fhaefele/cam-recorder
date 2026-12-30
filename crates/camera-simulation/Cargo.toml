@@ -9,19 +9,20 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cam-recorder-budget.workspace = true
 cam-recorder-camera-process.workspace = true
 cam-recorder-camera-protocol.workspace = true
 cam-recorder-config.workspace = true
 cam-recorder-images.workspace = true
 cam-recorder-model.workspace = true
+cam-recorder-recording.workspace = true
 rustix = { workspace = true, features = ["process"] }
+sha2.workspace = true
 
 [dev-dependencies]
-cam-recorder-budget.workspace = true
 cam-recorder-camera-supervisor.workspace = true
 cam-recorder-events.workspace = true
 cam-recorder-output.workspace = true
-cam-recorder-recording.workspace = true
 cam-recorder-requests.workspace = true
 cam-recorder-run-report.workspace = true
 cam-recorder-session.workspace = true

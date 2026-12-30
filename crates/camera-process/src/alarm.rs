@@ -171,8 +171,10 @@ pub fn answer(text: &str) -> ! {
 /// file of the board, which shall be free as soon as this process has ended.
 pub fn keep_files() -> io::Result<()> {
     const ALL: libc::c_uint = libc::c_uint::MAX;
-    // SAFETY: The call takes no pointer and closes nothing now.
-    let result = unsafe { libc::close_range(3, ALL, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) };
+    // musl has no close_range wrapper. Use the same syscall as the supervisor.
+    let mark = libc::CLOSE_RANGE_CLOEXEC as libc::c_int;
+    // SAFETY: The call takes no pointer and only marks descriptors for close on exec.
+    let result = unsafe { libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, ALL, mark) };
     if result == 0 {
         Ok(())
     } else {

@@ -51,11 +51,11 @@ impl Controls<'_> {
         }
     }
 
-    fn check(&self) -> Result<()> {
-        if self.signals.is_stopping() {
-            return Err(self.interrupted());
+    fn startup(&self, simulation: Option<&crate::debug::Schedule>) -> Startup<'_> {
+        Startup {
+            session: self,
+            arm_by: simulation.map(|schedule| schedule.arm_by),
         }
-        Ok(())
     }
 
     fn keyboard(&self, binding: KeyboardBinding) -> io::Result<Keyboard> {
@@ -71,11 +71,49 @@ impl Controls<'_> {
             }
         }
     }
+}
+
+// Before capture starts, the session cannot yet read the schedule's timeout.
+// Only simulation has an arming deadline. It never limits writer shutdown.
+struct Startup<'a> {
+    session: &'a Controls<'a>,
+    arm_by: Option<Instant>,
+}
+
+impl Startup<'_> {
+    fn timeout() -> RecordError {
+        RecordError::new(RecordProblem::Other, crate::debug::Schedule::ARM_TIMEOUT)
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        if self
+            .arm_by
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Self::timeout());
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.session.signals.is_stopping() {
+            return Err(self.session.interrupted());
+        }
+        self.check_deadline()
+    }
 
     fn wait<T: Send + 'static>(&self, work: Step<Result<T>>) -> Result<T> {
+        let work = match self.arm_by {
+            Some(deadline) => Step::start("simulation-startup-deadline", move || {
+                work.within(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|| Err(Self::timeout()))
+            })
+            .map_err(resources)?,
+            None => work,
+        };
         let result = work
-            .unless_stopped(self.signals)
-            .map_err(|_| self.interrupted())?;
+            .unless_stopped(self.session.signals)
+            .map_err(|_| self.session.interrupted())?;
         self.check()?;
         result
     }
@@ -105,7 +143,7 @@ fn discovery(reason: impl ToString) -> RecordError {
 fn search(
     process: &mut CameraProcess<'_>,
     loaded: &LoadedSession,
-    controls: &Controls<'_>,
+    controls: &Startup<'_>,
     status: &mut RecordStatus,
 ) -> Result<Preflight> {
     controls.check()?;
@@ -118,7 +156,8 @@ fn search(
     let allocation = Step::start("image-pool", move || Space::reserve_early(&requested));
     let mut stopping = false;
     let inventory = loop {
-        if controls.signals.is_stopping() && !stopping {
+        controls.check_deadline()?;
+        if controls.session.signals.is_stopping() && !stopping {
             // Complete the read-only request before asking the helper to release
             // the device. An actual search failure takes priority over Ctrl+C.
             status.warning(ENDING_SEARCH);
@@ -223,11 +262,23 @@ pub(crate) fn record(
     status: &mut RecordStatus,
 ) -> Result<FinishedSession> {
     let cameras = cameras.clone();
-    let mut supervisor = controls.step("camera-search", move || {
+    let supervisor = controls.startup(None).step("camera-search", move || {
         cameras
             .supervisor()
             .map_err(|reason| discovery(format!("{reason}; {}", unknown_outputs())))
     })?;
+    with_supervisor(supervisor, loaded, controls, status, None)
+}
+
+pub(crate) fn with_supervisor(
+    mut supervisor: Supervisor,
+    loaded: LoadedSession,
+    controls: Controls<'_>,
+    status: &mut RecordStatus,
+    simulation: Option<crate::debug::Schedule>,
+) -> Result<FinishedSession> {
+    let startup = controls.startup(simulation.as_ref());
+    startup.check_deadline()?;
     let mut process = supervisor.start().map_err(|error| {
         if let cam_recorder_camera_supervisor::StartError::NoAnswer { output, .. } = &error {
             report_output(status, output, true);
@@ -235,9 +286,9 @@ pub(crate) fn record(
         discovery(format!("{error}; {}", unknown_outputs()))
     })?;
     let setup = super::contained(|| -> Result<_> {
-        let preflight = search(&mut process, &loaded, &controls, status)?;
+        let preflight = search(&mut process, &loaded, &startup, status)?;
         let directory = loaded.session.directory().to_owned();
-        let (run, file) = controls.step("new-run", move || {
+        let (run, file) = startup.step("new-run", move || {
             let mut run = RunDirectory::create(&directory, SystemTime::now()).map_err(resources)?;
             let file = run.create_log().map_err(resources)?;
             Ok((run, file))
@@ -257,6 +308,10 @@ pub(crate) fn record(
         run_directory: run.path().display().to_string(),
     }));
     log.emit(preflight.space.event());
+    if let Some(schedule) = simulation {
+        log.notice(schedule.description.clone());
+        log.simulation = Some(schedule);
+    }
     if let Some(warning) = &preflight.space.player_warning {
         log.notice(warning);
     }
@@ -269,7 +324,7 @@ pub(crate) fn record(
             loaded,
             preflight,
             run,
-            &controls,
+            &startup,
             &mut log,
             &mut outputs,
         )
@@ -518,7 +573,7 @@ fn capture<'a, 'b>(
     loaded: LoadedSession,
     preflight: Preflight,
     run: RunDirectory,
-    controls: &Controls<'_>,
+    controls: &Startup<'_>,
     log: &'a mut Log<'b>,
     outputs: &mut Outputs,
 ) -> Result<FirstCapture<'a, 'b>> {
@@ -616,7 +671,9 @@ fn capture<'a, 'b>(
                     .is_some_and(|routes| routes.may_edit(client, run, lease, epoch))
             }),
     );
+    let simulated = session.sink_mut().simulation.is_some();
     let mut tuning = if live
+        && !simulated
         && let Some((controller, connected)) = Controller::connect(
             &mut session,
             run_id,
@@ -638,10 +695,14 @@ fn capture<'a, 'b>(
     for event in events {
         session.announce(event);
     }
-    let keyboard = match binding.map(|key| controls.keyboard(key)).transpose() {
+    let keyboard = match binding
+        .filter(|_| !simulated)
+        .map(|key| controls.session.keyboard(key))
+        .transpose()
+    {
         Ok(keyboard) => keyboard,
         // The stop is still in the channel for Session::capture.
-        Err(_) if controls.signals.is_stopping() => None,
+        Err(_) if controls.session.signals.is_stopping() => None,
         Err(error) => {
             // The session has open cameras, so close them through the ordinary
             // shutdown path. A closed gate prevents even the first pulse.
@@ -653,7 +714,7 @@ fn capture<'a, 'b>(
         }
     };
     session.sink_mut().keyboard = keyboard.as_ref().map(Keyboard::status);
-    let ended = tuning.capture(&mut session, process, controls);
+    let ended = tuning.capture(&mut session, process, controls.session);
     Ok(FirstCapture {
         session,
         recovery: Recovery {
@@ -754,7 +815,7 @@ fn prepare(
     loaded: LoadedSession,
     run: RunDirectory,
     opened: Opened,
-    controls: &Controls<'_>,
+    controls: &Startup<'_>,
     log: &mut Log<'_>,
 ) -> Result<Ready> {
     // The camera worker can answer before the reader finishes mapping.
@@ -805,7 +866,7 @@ fn prepare(
 
 fn wait_for_cameras(
     process: &mut CameraProcess<'_>,
-    controls: &Controls<'_>,
+    controls: &Startup<'_>,
     requested: &RequestedSession,
     inventory: &Inventory,
     pool: cam_recorder_images::ImagePool,
@@ -830,6 +891,54 @@ fn wait_for_cameras(
             return readback::verify(requested, inventory, opened);
         }
     }
+}
+
+#[test]
+fn an_unarmed_simulation_times_out_during_startup() {
+    use crate::debug::Schedule;
+    use cam_recorder_requests::StopSignals;
+    use std::{env, sync::mpsc};
+
+    // Keep signal handling separate from other tests in this executable.
+    const CHILD: &str = "TEST_SIMULATION_STARTUP_TIMEOUT";
+    if env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "record::connected::an_unarmed_simulation_times_out_during_startup",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+
+    let (signals, inputs) = StopSignals::install().unwrap();
+    let (release, held) = mpsc::channel();
+    let work = Step::start("held-startup", move || {
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (schedule, inputs) = Schedule::new(
+        String::new(),
+        vec![Duration::ZERO],
+        inputs,
+        Instant::now() + Duration::from_millis(50),
+    )
+    .unwrap();
+    let controls = Controls {
+        signals: &signals,
+        inputs,
+    };
+    let startup = controls.startup(Some(&schedule));
+    let error = startup.wait(work).unwrap_err();
+    assert_eq!(error.reason, Schedule::ARM_TIMEOUT);
+    release.send(()).unwrap();
+    assert!(!signals.is_stopping());
+    assert_eq!(startup.check().unwrap_err().reason, Schedule::ARM_TIMEOUT);
+    assert!(controls.startup(None).check().is_ok());
 }
 
 #[test]

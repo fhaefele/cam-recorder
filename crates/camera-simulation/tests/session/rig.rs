@@ -22,7 +22,7 @@ use cam_recorder_events::{
     RouteDetails, SessionLog, SessionStart, Startup,
 };
 use cam_recorder_images::ImagePool;
-use cam_recorder_model::{CameraName, RunId};
+use cam_recorder_model::{CameraName, PixelFormat, RunId};
 use cam_recorder_output::RunDirectory;
 use cam_recorder_recording::{Recording, Samples};
 use cam_recorder_requests::{
@@ -45,6 +45,7 @@ pub struct Setup {
     pub faults: Vec<PlannedFault>,
     pub front_input: Vec<(Duration, bool)>,
     pub cameras: usize,
+    pub pixel_format: PixelFormat,
     /// Whether all images have the same size.
     pub is_equal: bool,
     pub rate_hz: u32,
@@ -72,6 +73,7 @@ impl Default for Setup {
             faults: Vec::new(),
             front_input: Vec::new(),
             cameras: 2,
+            pixel_format: PixelFormat::Mono12,
             is_equal: false,
             rate_hz: 200,
             pre: 5,
@@ -215,16 +217,17 @@ impl Operator {
 }
 
 impl Setup {
-    fn toml(&self, takes: &Path) -> String {
+    pub(super) fn toml(&self, takes: &Path) -> String {
         let mut text = format!(
             "schema_version = 2\n\
              [hardware]\nboard_serial = \"SYN-BOARD\"\nframe_rate_hz = {}\npulse_width_us = 20\n\
-             [camera]\npixel_format = \"Mono12\"\nexposure_time_us = 300\n\
+             [camera]\npixel_format = \"{}\"\nexposure_time_us = 300\n\
              [recording]\ndirectory = \"{}\"\npre_trigger_frames = {}\n\
              post_trigger_frames = {}\nrecording_capacity = {}\nfilename = \"take\"\n\
              keyboard_enabled = {}\nfront_gpio_enabled = {}\nfront_gpio_debounce_ms = 2\n\
              acknowledgement_pulse_ms = {}\nauto_recovery = {}\n",
             self.rate_hz,
+            self.pixel_format.name(),
             takes.display(),
             self.pre,
             self.post,
@@ -533,8 +536,9 @@ pub fn assert_images(path: &Path) {
         let format = camera.pixel_format().unwrap();
         let mut pulses = Vec::new();
         for image in 0..images.count {
-            let Samples::Sixteen(samples) = recording.read_image(index, image).unwrap() else {
-                panic!("another format");
+            let samples = match recording.read_image(index, image).unwrap() {
+                Samples::Sixteen(samples) => samples,
+                Samples::Eight(samples) => samples.into_iter().map(u16::from).collect(),
             };
             // The picture begins with the camera and the number of the pulse.
             let digits = samples[1..5].iter().rev();

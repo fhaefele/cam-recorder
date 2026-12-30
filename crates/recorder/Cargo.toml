@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 cam-recorder-budget.workspace = true
 cam-recorder-camera-protocol.workspace = true
+cam-recorder-camera-simulation.workspace = true
 cam-recorder-camera-supervisor.workspace = true
 cam-recorder-cli.workspace = true
 cam-recorder-config.workspace = true

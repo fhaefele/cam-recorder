@@ -69,7 +69,9 @@ fn no_arguments_show_the_help_with_every_command() {
         .collect();
     assert_eq!(
         names,
-        ["check", "help", "inspect", "list", "record", "self"]
+        [
+            "check", "debug", "help", "inspect", "list", "record", "self"
+        ]
     );
     assert_eq!(output.stdout, recorder(&["--help"]).stdout);
     assert!(!text(&recorder(&["-h"]).stdout).contains("Examples:"));

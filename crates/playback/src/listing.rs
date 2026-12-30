@@ -29,6 +29,16 @@ pub(crate) struct Listing {
 }
 
 impl Directory {
+    /// Finished recording names in playback order. Fail instead of returning
+    /// part of a collection if any directory could not be fully listed.
+    pub fn finished_files(&self) -> Result<Vec<PathBuf>, String> {
+        let listing = self.list();
+        match listing.problem {
+            Some(problem) => Err(problem),
+            None => Ok(listing.files),
+        }
+    }
+
     /// All finished recordings by name, in their natural order.
     pub(crate) fn list(&self) -> Listing {
         let mut listing = Listing::default();

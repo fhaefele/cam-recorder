@@ -14,6 +14,10 @@ const HEIGHT: u64 = 2048;
 /// A board with the cameras `synthetic-1` and `synthetic-2`, which any session can
 /// use.
 pub fn inventory() -> Inventory {
+    with_cameras(2)
+}
+
+pub(crate) fn with_cameras(count: u8) -> Inventory {
     let link = PciLink {
         gigatransfers_per_s: 8.0,
         lanes: 8,
@@ -30,7 +34,7 @@ pub fn inventory() -> Inventory {
             current: link,
             highest: Some(link),
         }),
-        cameras: [1, 2].map(camera).into(),
+        cameras: (1..=count).map(camera).collect(),
     }
 }
 

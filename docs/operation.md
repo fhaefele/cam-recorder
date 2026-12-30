@@ -354,6 +354,65 @@ run directory and check each request's state. A later fault in the session
 log can cast doubt on an apparently valid file. Inspect individual files
 for details. See [recordings](recordings.md) for how to interpret both reports.
 
+## Simulate a recording session offline
+
+Use `cam-recorder debug simulate` to compare writer settings with no
+camera program, device or terminal. The command uses the recorder's
+history, trigger decisions, writers, verification and file publication.
+Allow space for real output files. Choose a **new directory** under an
+existing parent for each trial. The simulator ignores the configured
+recording directory.
+
+To replay an existing run, point to the directory containing
+`effective-session.toml`, `runtime.jsonl` and the finished recordings.
+
+```sh
+cam-recorder debug simulate --session run/ --output trial-one --writers 1 --capacity 4
+cam-recorder debug simulate --session run/ --output trial-two --writers 2 --capacity 4
+```
+
+The simulator reads the current recorder formats. It looks only in that
+directory, skips unfinished names and uses the player's filename order.
+Use `--config` to replace the settings or repeat `--source` to replace
+the image selection in command-line order. Use `--runtime` to replace
+the log, or `--triggers-ms` to supply a schedule instead.
+
+To build a trial from individual files or generate synthetic images,
+omit `--session` and pass a session TOML.
+
+```sh
+cam-recorder debug simulate --config session.toml --output trial-three \
+  --source take1.h5 --source take2.h5 --triggers-ms 0,3500,7000 --json
+cam-recorder debug simulate --config session.toml --output synthetic
+```
+
+- Without source files the simulator generates images. Source clips must
+  be complete, published and valid. Use one to four consecutive camera
+  slots starting at camera 1, with matching camera identities and frame
+  rate across files. The simulator accepts up to 256 clips with Mono8
+  images of equal size, up to 2448 by 2048 in multiples of four.
+- The configured frame rate drives a repeating sequence of synchronized
+  image groups, including the time between requests. The simulator preloads
+  up to 10 GiB of decoded images. Larger sets use a centered sample from
+  each clip. Check `input.selection` for the start, selected group count
+  and available groups per clip. The loop cannot reconstruct unsaved images.
+- A log schedules every request, including refusals, relative to the first
+  detection. Explicit offsets start at arming. Without a schedule, the
+  simulator requests one recording at arming. Up to 4096 requests can
+  span one hour. The simulator makes fresh decisions and keeps acquiring
+  through the last write. Ctrl+C stops new requests and drains accepted work.
+- Simulated cameras use new identities and timestamps. Requests follow the
+  keyboard route. No external trigger, acknowledgement signal or physical
+  link is tested. Preview follows the settings with live editing disabled.
+
+Use `--json` for one final report. Compare `saved_valid`, `refusals`
+and each writer's `detection_to_release_ns` at the same request intervals.
+A successful simulation can include refusals. Check for `writer_busy`
+before increasing capacity. More slots cannot shorten post-trigger capture
+or the time to refill history. Inspect the new run's
+[recording timings](recordings.md#measure-recording-delays) for individual
+stages. The report keeps only the latest delivery and preview samples.
+
 ## Read results in a script
 
 Use `--json` instead of `--verbose`. The `list` and `check` commands each print
