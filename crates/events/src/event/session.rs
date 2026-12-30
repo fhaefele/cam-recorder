@@ -36,6 +36,10 @@ pub struct Startup {
     pub configuration_sha256: String,
     pub effective_configuration_path: String,
     pub camera_count: u64,
+    /// Maximum helpers for compression or verification per simultaneous writer.
+    /// The writer itself and any background writeback thread are separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_helpers_per_worker: Option<u64>,
     #[serde(flatten)]
     pub capacity: Capacity,
     /// Unknown if a log has `null`, which stands for a number that is not finite.

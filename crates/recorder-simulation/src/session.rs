@@ -191,6 +191,7 @@ fn startup(
     let settings = session.settings();
     let recording = &settings.recording;
     Ok(Startup {
+        writer_helpers_per_worker: None,
         configuration_path: text(&loaded.path),
         run_directory: run_directory.into(),
         run_id: run_id.to_string(),
