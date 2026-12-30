@@ -32,18 +32,23 @@ const CUT_TIME: Duration = Duration::from_millis(500);
 
 /// An HTTP server for browsers on this machine.
 ///
-/// - It listens on the loopback address only. Another machine needs a tunnel.
+/// - It listens on loopback only. Another machine needs a tunnel or gateway.
 /// - Requests that name another host, or that come from a page of another site,
 ///   are refused. Only tuning commands may carry a body, up to 32 KiB.
-/// - Every connection has its own thread and carries one request. There are at
-///   most 32, and none can last without end: neither a browser that sends nor one
-///   that reads too slowly keeps its connection.
+/// - Up to 32 connections have one worker each. Each carries one request
+///   except for a gateway's Live stream. The time limit for each request
+///   includes waiting for it to start. Each answer has its own write limit.
 ///
 /// A gateway can read the server's identifier from `GET /api/instance` once,
 /// then prefix each path with `/remote` and send `X-Cam-Instance` with that
 /// identifier. A new server on the same port will refuse those requests.
 /// Check for the same header before forwarding the answer. The identifier
 /// grants no access.
+///
+/// For a Live stream only, send successive HTTP/1.1 `GET /remote/api/live`
+/// requests with Host, X-Cam-Instance and Connection: keep-alive. Wait for
+/// the complete answer before the next request. Any other route needs a
+/// separate connection.
 pub struct Server {
     listener: TcpListener,
     port: u16,
@@ -51,7 +56,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// The listener thread and one worker per active request.
+    /// The listener thread and one worker per open connection.
     pub const MAX_THREADS: usize = MAX_CONNECTIONS + 1;
 
     /// The listener, all active connections and one just accepted for refusal.
@@ -151,8 +156,8 @@ impl Server {
                 .name("web request".into())
                 .spawn(move || {
                     // The place is given back last, when nothing is in use.
-                    let (_place, stream, answer) = (place, stream, answer);
-                    serve_connection(&stream, &instance, &*answer);
+                    let (slot, stream, answer) = (place, stream, answer);
+                    serve_connection(&stream, &instance, &*answer, &slot.connections);
                 });
         }
     }
@@ -184,30 +189,54 @@ impl RunningServer {
     }
 }
 
-fn serve_connection(stream: &TcpStream, instance: &str, answer: &dyn Fn(&Request) -> Response) {
+fn serve_connection(
+    stream: &TcpStream,
+    instance: &str,
+    answer: &dyn Fn(&Request) -> Response,
+    connections: &Connections,
+) {
     let _ = stream.set_nodelay(true);
-    match request::read(stream, instance) {
-        Ok(incoming) => {
-            let request = incoming.request;
-            let result = match (request.method, request.path.as_str()) {
-                (Method::Get, "/api/instance") => {
-                    Response::json(&serde_json::json!({ "instance": instance }))
+    let mut live_only = false;
+    loop {
+        let incoming = match request::read(stream, instance, live_only) {
+            Ok(incoming) => incoming,
+            Err(Refusal::Silent) => return,
+            Err(Refusal::Status(status, problem)) => {
+                if Response::error(status, problem)
+                    .send(stream, None, false)
+                    .is_ok()
+                {
+                    let _ = request::discard_rest(stream);
                 }
-                (_, "/api/instance") => Response::error(405, "method not allowed"),
-                // Nothing of the connection is used after a panic, and what
-                // `answer` shares between requests must be sound after one.
-                _ => catch_unwind(AssertUnwindSafe(|| answer(&request)))
-                    .unwrap_or_else(|_| Response::error(500, "the request failed")),
-            };
-            // A browser that does not wait for its answer misses nothing.
-            let _ = result.send(stream, incoming.bound.then_some(instance));
-        }
-        Err(Refusal::Silent) => {}
-        Err(Refusal::Status(status, problem)) => {
-            if Response::error(status, problem).send(stream, None).is_ok() {
-                let _ = request::discard_rest(stream);
+                return;
             }
+        };
+        if live_only && connections.lock().is_stopping {
+            return;
         }
+        let request = incoming.request;
+        let result = match (request.method, request.path.as_str()) {
+            (Method::Get, "/api/instance") => {
+                Response::json(&serde_json::json!({ "instance": instance }))
+            }
+            (_, "/api/instance") => Response::error(405, "method not allowed"),
+            // Nothing of the connection is used after a panic, and what
+            // `answer` shares between requests must be sound after one.
+            _ => catch_unwind(AssertUnwindSafe(|| answer(&request)))
+                .unwrap_or_else(|_| Response::error(500, "the request failed")),
+        };
+        // A browser that does not wait for its answer misses nothing.
+        let again =
+            incoming.live_stream && result.status() == 200 && !connections.lock().is_stopping;
+        if result
+            .send(stream, incoming.bound.then_some(instance), again)
+            .is_err()
+            || !again
+        {
+            return;
+        }
+        // Drop this answer and its memory permit before waiting again.
+        live_only = true;
     }
 }
 
@@ -216,7 +245,7 @@ fn serve_connection(stream: &TcpStream, instance: &str, answer: &dyn Fn(&Request
 fn refuse(stream: &TcpStream) {
     if stream.set_nonblocking(true).is_ok() {
         let answer = Response::error(503, "too many connections");
-        let _ = answer.send(stream, None);
+        let _ = answer.send(stream, None, false);
     }
 }
 
