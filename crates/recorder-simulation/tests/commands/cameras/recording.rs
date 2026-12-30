@@ -1279,7 +1279,11 @@ fn a_failed_final_cleanup_names_the_outputs_that_may_be_on() {
 #[test]
 fn text_reports_arming_the_saved_path_and_totals() {
     let mut rig = live::configured("port = 0");
-    rig.trigger();
+    // At 20 Hz the simulated buffers cover half a second of scheduling delays.
+    // Give the recorder time to fill its history before the rising edge.
+    rig.session
+        .change("frame_rate_hz = 125", "frame_rate_hz = 20");
+    rig.script.front_input = vec![(Duration::from_secs(1), true)];
     let mut command = Command::new(PROGRAM);
     command.args(["record", "--config", &rig.session.config, "--color=never"]);
     rig.configure(&mut command);
@@ -1289,6 +1293,7 @@ fn text_reports_arming_the_saved_path_and_totals() {
     assert!(end_of(child).success(), "{}", rig.output("stderr"));
     let shown = rig.output("stdout");
     let log = rig.log();
+    check_images(one(&log, "writer-complete")["path"].as_str().unwrap());
     let ready = one(&log, "preview-ready");
     for field in ["url", "ssh_forwarding"] {
         assert_eq!(shown.matches(ready[field].as_str().unwrap()).count(), 1);
