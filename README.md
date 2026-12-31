@@ -40,9 +40,9 @@ Run this from the checkout root with the [pinned Rust toolchain](rust-toolchain.
 cargo run --locked -p cam-recorder-viewer -- crates/recording/tests/data/valid.h5
 ```
 
-Open the printed address in a local browser. Use <kbd>←</kbd> and <kbd>→</kbd>
-to step through the frames. Press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal
-to stop the viewer.
+If the browser doesn’t open, visit the printed address on the same computer.
+Use <kbd>←</kbd> and <kbd>→</kbd> to step through the frames. Press
+<kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal to stop the viewer.
 
 <details>
 <summary>Inspect the example from the terminal</summary>
