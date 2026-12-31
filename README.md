@@ -1,92 +1,121 @@
-# cam-recorder
+<h1 align="center">cam-recorder</h1>
 
-Record high-speed video from one to four CoaXPress cameras with a shared
-Frame Trigger. The recorder keeps a rolling history. Press Ctrl+R or send
-a GPIO edge to request a clip with frames from before and after the trigger.
-Each saved clip has one HDF5 file covering all cameras. Keep the session
-log alongside the files. A later fault can change whether you can trust a
-recording.
+<p align="center">
+  High-speed CoaXPress recording and browser playback in Rust.
+</p>
 
-**Before using the Rust recorder for an experiment**, check the
-[two-camera trials](https://github.com/fhaefele/cam-recorder/issues/25).
-A camera has [missed triggers](https://github.com/fhaefele/cam-recorder/issues/14)
-under load. Sustained loss-free operation at the highest rate,
-[exposure alignment and four-camera operation](https://github.com/fhaefele/cam-recorder/issues/26)
-still need physical verification.
+<p align="center">
+  <a href="#try-the-viewer">Quick start</a> ·
+  <a href="#install-on-linux">Install</a> ·
+  <a href="docs/operation.md">Record</a> ·
+  <a href="docs/configuration.md">Configure</a>
+</p>
 
-| I want to | Start here |
-| --- | --- |
-| Check the setup, record and stop safely | [Operator guide](docs/operation.md) |
-| View Live or Player from another device | [SSH tunnel](docs/operation.md#view-over-ssh) or [optional HTTPS gateway](docs/operation.md#share-over-https) |
-| Write a session file or choose a recording window | [Configuration reference](docs/configuration.md) |
-| Inspect a session, interpret timestamps or play a file | [Recording format and playback](docs/recordings.md) |
-| Build, test or understand the recorder | [Maintainer guide](docs/maintenance.md) |
+![Illustration of a drop hitting water across five frames. Positions −2 and −1 precede the recording boundary. Positions 0, +1 and +2 follow it.](docs/recording-window.svg)
 
-## Try the viewer without cameras
+Record **one to four cameras** with a shared Frame Trigger. By default, press
+<kbd>Ctrl</kbd>+<kbd>R</kbd> to request a clip, or configure a GPIO edge.
+The recorder keeps a rolling history, so you can save the moments leading
+up to an event. In the example above, each camera contributes two frames
+before the boundary and three starting at frame zero.
 
-The standalone viewer runs on Linux, macOS and Windows. It needs no Python,
-camera driver or Basler SDK. From a source checkout with the
-[pinned Rust toolchain](rust-toolchain.toml), try the small example recording.
+Each saved clip is one HDF5 file. Keep the run directory together with
+`runtime.jsonl`. A later fault can affect the validity of an earlier clip.
+
+> [!IMPORTANT]
+> Before relying on the recorder for an experiment, review the
+> [two-camera trials](https://github.com/fhaefele/cam-recorder/issues/25).
+> A camera has [missed triggers under load](https://github.com/fhaefele/cam-recorder/issues/14).
+> Sustained loss-free capture at the highest rate, [exposure alignment and
+> four-camera operation](https://github.com/fhaefele/cam-recorder/issues/26)
+> still need physical verification.
+
+## Try the viewer
+
+Open the bundled five-frame example on **Linux, macOS or Windows**.
+The standalone viewer needs no camera, driver, Basler SDK or Python.
+Run this from the checkout root with the [pinned Rust toolchain](rust-toolchain.toml).
 
 ```sh
-cargo run --locked -p cam-recorder-viewer -- inspect crates/recording/tests/data/valid.h5
 cargo run --locked -p cam-recorder-viewer -- crates/recording/tests/data/valid.h5
 ```
 
-Open the printed address on the same computer. Press Ctrl+C in the terminal
-to stop the viewer. Inspection reads metadata. Use playback to check the
-images you need.
+Open the printed address in a local browser. Use <kbd>←</kbd> and <kbd>→</kbd>
+to step through the frames. Press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal
+to stop the viewer.
 
-## Install on Linux x86-64
+<details>
+<summary>Inspect the example from the terminal</summary>
 
-Run [install.sh](install.sh) from the root of a source checkout as the user
-who will run the recorder. You need `curl`, `tar` and `sha256sum`.
-The development channel `main` also needs `timeout` and an authenticated
-[GitHub CLI](https://cli.github.com/) (`gh auth login`). It downloads the
-newest successful build while its archive is available. Once a release
-has been published, use `--channel stable` for the latest release without
-the GitHub CLI.
+```sh
+cargo run --locked -p cam-recorder-viewer -- inspect crates/recording/tests/data/valid.h5
+```
+
+Look for `pre/post 2/3 frames` and five stored frames per camera.
+Inspection checks metadata. Use playback to check the images you need.
+
+</details>
+
+## Install on Linux
+
+On **Linux x86-64**, run [install.sh](install.sh) from the root of your checkout
+as the user who will run the recorder. The `main` channel downloads the newest
+successful build while its archive is available. You need `curl`, `tar`,
+`sha256sum`, `timeout` and the [GitHub CLI](https://cli.github.com/).
+Sign in with `gh auth login`.
 
 ### Inspection and playback only
 
-No Rust toolchain, SDK or driver is needed for this installation.
+This installation needs no Rust toolchain, SDK or driver.
 
 ```sh
 sh install.sh --channel main --no-cameras
 ```
 
-If you already have a trusted Linux archive, you can instead run
-`./cam-recorder-install install . --no-cameras` in its unpacked directory.
-
 ### Recording with cameras
 
-1. Install the **[Basler Framegrabber SDK](https://docs.baslerweb.com/frame-grabbers/installing-the-framegrabber-sdk)
-   5.11.10 or later** and its menable driver. Include the development headers,
-   libraries and `gpioTool`. The recorder uses the standalone SDK directly.
-   You do not need pylon.
-2. Install a C compiler and libclang. On Ubuntu the packages are
-   `build-essential` and `libclang-dev`.
-3. Install Rust through [rustup](https://rustup.rs/). Keep the build tools
-   installed. The installer downloads the matching source and builds a camera
-   helper locally for each new version. This can take several minutes.
+Install these prerequisites before running the installer.
+
+- **[Basler Framegrabber SDK](https://docs.baslerweb.com/frame-grabbers/installing-the-framegrabber-sdk)
+  5.11.10 or later** with the menable driver, development headers, libraries
+  and `gpioTool`. The recorder uses the SDK directly. You don't need pylon.
+- **A C compiler and libclang.** On Ubuntu, install `build-essential` and `libclang-dev`.
+- **Rust via [rustup](https://rustup.rs/).** Keep the build tools installed.
+  Each update builds a matching camera helper locally, which can take several minutes.
 
 ```sh
 sh install.sh --channel main --cameras
 ```
 
-By default the installer selects the newest complete, supported
-`FramegrabberSDK<version>` under `/opt/Basler`. To select one explicitly,
-export `BASLER_FG_SDK_DIR` with its absolute path before installing or
-updating. An invalid override blocks the build. With a custom location
-or multiple SDKs, keep the same variable exported in each shell where
-you run `list`, `check` or `record`. The camera helper looks up `gpioTool`
-again when it checks the board outputs.
+<details>
+<summary>Choose an SDK installation or troubleshoot a build</summary>
 
-### Check the installation without opening the board
+The installer selects the newest complete, supported `FramegrabberSDK<version>`
+under `/opt/Basler`. To select one explicitly, export `BASLER_FG_SDK_DIR` with
+its absolute path before installing or updating. An invalid override blocks
+the build. With multiple SDKs or a custom location, keep the same variable
+exported in each shell where you run `list`, `check` or `record`. The camera
+helper looks up `gpioTool` again when it checks board outputs.
 
-The installer creates commands in `~/.local/bin` by default. Put that
-directory on your search path. Check which version is active, especially
-if a Python installation also provides `cam-recorder`.
+Read the first error above the installer summary.
+
+- **SDK missing or too old.** Check the selected directory for
+  `include/basler_fg.h`, `include/siso_genicam.h`, `lib64/libfglib5.so`,
+  `lib64/libsiso_genicam.so` and executable `bin/impl/gpioTool`.
+- **Cargo missing or wrong version.** Put rustup's `~/.cargo/bin` first on
+  `PATH`. Allow rustup to download the version pinned in the selected build's
+  [toolchain file](rust-toolchain.toml).
+- **C compiler or linker missing.** Check `cc --version` and install the C build tools.
+- **Bindgen cannot find libclang.** Install the development package. For a
+  custom location, set `LIBCLANG_PATH` to the directory containing the shared library.
+
+</details>
+
+### Verify the installation
+
+Put `~/.local/bin` on your `PATH` and check which recorder is active,
+especially if a Python installation also provides `cam-recorder`.
+These commands leave the board closed.
 
 ```sh
 cam-recorder --version
@@ -94,48 +123,58 @@ cam-recorder self status
 cam-recorder record --help
 ```
 
-For camera support, look for `cameras: used here`. Check the SDK version
-used to build the camera program and the version and directory detected
-in the current shell. If the build failed, check the first error above
-the installer summary.
+For camera support, look for `cameras: used here`. Compare the SDK version
+used to build the helper with the version and path detected in this shell.
 
-| Problem | What to check |
-| --- | --- |
-| SDK missing or too old | Check the selected directory for `include/basler_fg.h`, `include/siso_genicam.h`, `lib64/libfglib5.so`, `lib64/libsiso_genicam.so` and executable `bin/impl/gpioTool`. |
-| Cargo missing or wrong version | Put rustup's `~/.cargo/bin` first on `PATH`. Allow rustup to download the version pinned in the selected build's `rust-toolchain.toml` ([current checkout](rust-toolchain.toml)). |
-| C compiler or linker missing | Check `cc --version` and install the C build tools. |
-| Bindgen cannot find libclang | Install the libclang development package. For a custom location set `LIBCLANG_PATH` to the directory containing the shared library. |
+<details>
+<summary>Enable shell completion</summary>
 
-Compiler and libclang errors can surface during compilation. Read the
-[operator guide](docs/operation.md) before opening hardware. Even listing
-cameras changes board outputs.
-
-### Enable shell completion
-
-For Tab completion in both commands, add `--completion bash` to the Linux
-install command and start a new shell. Choose `bash`, `zsh` or `fish`, or
-give a comma-separated list such as `--completion bash,zsh`.
-
-To load completion in the current Bash session yourself, run
+Add `--completion bash` to either install command and start a new shell.
+Choose `bash`, `zsh` or `fish`, or pass a comma-separated list such as
+`--completion bash,zsh`. To enable both commands in the current Bash session, run
 
 ```bash
 source <(cam-recorder self completion bash)
 source <(cam-recorder-viewer self completion bash)
 ```
 
-Each command prints its own script. For the full list of supported shells,
-including PowerShell, run `cam-recorder-viewer self completion --help`.
+For all supported shells, including PowerShell, run
+`cam-recorder-viewer self completion --help`.
 
-## Update or roll back
+</details>
 
-Keep the previous archive. Between sessions, use `cam-recorder self update`
-to follow the installed channel. If status shows no channel after a local
-installation, choose one with `--channel main` or `--channel stable`.
+<details>
+<summary>Install from an archive, update or roll back</summary>
 
-To roll back, unpack the earlier Linux archive and run
-`./cam-recorder-install install .` from that directory. For camera support,
-the installer may need network access and the earlier Rust toolchain to
-rebuild the camera program. Check `cam-recorder self status` again. On macOS
-and Windows, replace the standalone viewer with the desired build.
+Keep the previous archive. To install from a trusted, unpacked Linux archive,
+run `./cam-recorder-install install .` in its directory. Add `--no-cameras`
+for inspection and playback only.
 
-See the [licence](LICENSE) for the project and third-party terms.
+Between sessions, run `cam-recorder self update` to follow the installed
+channel. If a local installation has no channel, specify `--channel main`.
+Once releases are available, `--channel stable` selects the latest release
+without the GitHub CLI.
+
+To roll back, install the earlier archive and check `cam-recorder self status`
+again. Rebuilding the camera helper may require network access and the
+earlier Rust toolchain. On macOS and Windows, replace the standalone viewer
+with the desired build.
+
+</details>
+
+## Work with a session
+
+> [!WARNING]
+> Even `list` and `check` open the board, stop pulses and reset output routes.
+> Outputs can briefly go high. Read the [hardware precautions](docs/operation.md#identify-the-cameras-and-check-the-session)
+> before connecting to the board.
+
+| Task | Guide |
+| --- | --- |
+| Configure a recording | [Two-camera example](docs/configuration.md#minimal-two-camera-session) · [Capacity and writers](docs/configuration.md#capacity-and-writers) |
+| Capture a clip | [Request a recording](docs/operation.md#start-and-request-a-recording) · [Stop safely](docs/operation.md#recover-or-stop) |
+| Watch in a browser | [Live](docs/operation.md#watch-live) · [SSH](docs/operation.md#view-over-ssh) · [HTTPS](docs/operation.md#share-over-https) |
+| Review a run | [Check the session and file](docs/recordings.md#check-the-session-and-the-file) · [Player](docs/recordings.md#view-the-images) |
+| Compare writer settings offline | [Simulate a session](docs/operation.md#simulate-a-recording-session-offline) · [Measure delays](docs/recordings.md#measure-recording-delays) |
+
+[Maintainer guide](docs/maintenance.md) · [MIT or Apache-2.0](LICENSE)
