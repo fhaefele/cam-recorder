@@ -75,7 +75,7 @@ class Selection(unittest.TestCase):
             self.assertIn("cam-recorder-install", ci.select([path], METADATA)["viewer"])
         self.assertEqual(ci.select(["scripts/build-archive.sh"], METADATA), ci.plan(set(), archives="all"))
         self.assertEqual(ci.select(["deny.toml"], METADATA), ci.plan(set(), dependencies=True))
-        self.assertEqual(ci.select(["MIGRATION_PROMPT.md"], METADATA), ci.plan(set()))
+        self.assertEqual(ci.select([".agents/skills/cam-recorder-docs/SKILL.md"], METADATA), ci.plan(set()))
         self.assertEqual(ci.select(["crates/recorder/src/main.rs"], METADATA)["archive"], "linux")
 
     def test_all_groups_are_disjoint_and_cover_new_members(self):
