@@ -1085,6 +1085,39 @@ fn remote_live_auto_follows_delivered_grids_and_waits_after_a_failed_upgrade() {
 
 #[test]
 #[ignore = "needs a Chromium"]
+fn remote_live_auto_reduces_detail_only_after_sustained_moderate_delay() {
+    let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
+    let mut tab = start(&recorder, "");
+    let report = tab.run(
+        r#"import('/live/connection.js').then(({Connection}) => {
+          let now = 0;
+          performance.now = () => now;
+          const {quality} = new Connection({});
+          const receive = (count, interval, waited = 0, capture = 60) => {
+            for (let i = 0; i < count; i++) quality.observe(now += interval, waited, 30, capture);
+            return quality.factor;
+          };
+          receive(1, 0);
+          const transient = [
+            receive(12, 40), receive(6, 33), // short slowdown, then recovery
+            receive(12, 40), receive(6, 60, 60), // the recorder waited
+            receive(24, 50, 0, 20), // the camera delivers 20 fps
+            receive(24, 36), // near target
+          ];
+          const sustained = [
+            receive(17, 40), receive(1, 40), // 25 fps at full size
+            receive(61, 33), // wait before retrying full size
+            receive(18, 45), // 22 fps even at half size
+            receive(24, 45), // preserve the coarser overview
+          ];
+          return [transient, sustained];
+        })"#,
+    );
+    assert_eq!(report, json!([[1, 1, 1, 1, 1, 1], [1, 2, 2, 4, 4]]));
+}
+
+#[test]
+#[ignore = "needs a Chromium"]
 fn remote_live_does_not_charge_a_slow_camera_for_the_wait_between_packets() {
     let recorder = Recorder::start(&SMALL, PixelFormat::Mono8, "port = 0", still);
     let mut tab = start(&recorder, "");
