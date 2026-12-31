@@ -160,7 +160,7 @@ export class Connection {
         // Retry over HTTPS, using only the last state the browser accepted.
         this.disconnect();
         this.retry = performance.now() + 10_000;
-        this.quality.last = null;
+        this.quality.restartMeasurement();
         throw Error('the live stream ended');
       }
       if (grid !== this.grid(this.wish())) {
@@ -204,7 +204,7 @@ export class Connection {
     if (Number.isFinite(header.capture_rate_hz)) this.captureRate = header.capture_rate_hz;
     if (factor && !slow) {
       // A status-only reply breaks the interval between consecutive images.
-      if (header.number === null) this.quality.last = null;
+      if (header.number === null) this.quality.restartMeasurement();
       else if (factor === this.quality.factor) {
         this.quality.observe(this.answered, header.waited_ms, this.targetRate, this.captureRate);
       }
@@ -257,7 +257,7 @@ export class Connection {
     } catch (error) {
       // Reduce only after our timeout interrupted actual image bytes.
       // An offline page or a partial status header says nothing about size.
-      this.quality.last = null;
+      this.quality.restartMeasurement();
       if (prefix && end.signal.aborted && navigator.onLine
           && length > 4 + new DataView(prefix.buffer).getUint32(0)
           && adaptiveGrid === this.grid(this.wish())) this.quality.reduce();
@@ -378,9 +378,14 @@ class Quality {
 
   reset(factor = 4) {
     this.factor = factor;
+    this.restartMeasurement();
+    this.retry = 0;
+  }
+
+  restartMeasurement() {
     this.last = null;
     this.intervals.length = 0;
-    this.retry = 0;
+    this.slowWindows = 0;
   }
 
   reduce() {
@@ -406,9 +411,13 @@ class Quality {
     const total = times.reduce((sum, time) => sum + time, 0);
     const average = (total - Math.max(...times) - Math.min(...times)) / 4;
     times.length = 0;
+    // A link just short of the target can keep several full grids in flight.
+    // Require three consecutive slow windows before trading detail for rate.
+    const keepingUp = period * 1.15;
+    this.slowWindows = this.factor < 4 && average > keepingUp ? this.slowWindows + 1 : 0;
     // Keep a useful overview at around 20 fps before resorting to 1/8.
-    if (average > period * (this.factor >= 4 ? 2.4 : 1.4)) this.reduce();
-    else if (this.factor > 1 && average < period * 1.15 && interval < period * 1.4 && now >= this.retry) {
+    if (this.slowWindows >= 3 || average > period * (this.factor >= 4 ? 2.4 : 1.4)) this.reduce();
+    else if (this.factor > 1 && average < keepingUp && interval < period * 1.4 && now >= this.retry) {
       this.reset(this.factor / 2);
     }
   }
