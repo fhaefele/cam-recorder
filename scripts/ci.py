@@ -78,7 +78,7 @@ def select(paths, metadata):
             archives = "all"
         elif path == "deny.toml":
             dependencies = True
-        elif path == "MIGRATION_PROMPT.md" or path.startswith(".agents/skills/"):
+        elif path.startswith(".agents/skills/"):
             continue
         else:
             owner = next((owners[p] for p in file.parents if p in owners), None)
